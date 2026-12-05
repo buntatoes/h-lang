@@ -2,7 +2,8 @@ extern "C" def c_argc() -> I32 = "hl_argc"
 extern "C" def c_argv(idx: I32) -> Ptr[U8] = "hl_argv"
 extern "C" def c_read_file(path: Ptr[U8], out_len: Ptr[Usize]) -> Ptr[U8]? = "hl_read_file"
 extern "C" def c_write_file(path: Ptr[U8], data: Ptr[U8], len: Usize) -> I32 = "hl_write_file"
-extern "C" def c_run_cmd(cmd: Ptr[U8]) -> I32 = "hl_run_cmd"
+extern "C" def c_spawn_argv(prog: Ptr[U8], args: Ptr[Ptr[U8]], argc: Usize) -> I32 = "hl_spawn_argv"
+extern "C" def c_wait_pid(pid: I32, out_status: Ptr[I32]) -> I32 = "hl_wait_pid"
 extern "C" def c_remove_file(path: Ptr[U8]) -> I32 = "hl_remove_file"
 extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
 extern "C" def c_getpid() -> I32 = "hl_getpid"
@@ -10,6 +11,8 @@ extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
 extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
 extern "C" def c_readlink(path: Ptr[U8], buf: Ptr[U8], bufsiz: Usize) -> I64 = "readlink"
 extern "C" def c_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
+extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
 
 def argc() -> I32
   c_argc()
@@ -34,8 +37,26 @@ def write_file(path: String, text: String) -> I32
   c_write_file(path.cstr, text.cstr, text.len)
 end
 
-def run_cmd(cmd: String) -> I32
-  c_run_cmd(cmd.cstr)
+def run_argv(prog: String, argv_list: Array[String]) -> I32
+  with_arena(256) do |a|
+    sl = a.alloc_slice[Ptr[U8]](argv_list.len)
+    i: Usize = 0
+    while i < argv_list.len
+      sl[i] = argv_list[i].cstr
+      i += 1
+    end
+    cpid = c_spawn_argv(prog.cstr, sl.ptr, argv_list.len)
+    if cpid <= 0
+      return -1
+    end
+    st = a.alloc[I32]()
+    st.* = -1
+    if c_wait_pid(cpid, st) != 0
+      return -1
+    end
+    return st.*
+  end
+  -1
 end
 
 def remove_file(path: String) -> I32
@@ -71,4 +92,58 @@ end
 
 def file_exists(path: String) -> Bool
   c_access(path.cstr, 0) == 0
+end
+
+def is_dir(path: String) -> Bool
+  c_path_kind(path.cstr) == 2
+end
+
+def str_less_os(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def list_dir_names(path: String) -> Array[String]?
+  with_arena(64) do |a|
+    kinds_slot = a.alloc[Ptr[U8]?]()
+    count_slot = a.alloc[Usize]()
+    kinds_slot.* = nil
+    count_slot.* = 0
+    raw_names = c_list_dir(path.cstr, kinds_slot, count_slot)
+    if raw_names == nil
+      return nil
+    end
+    out = Array[String].new()
+    if raw_names != nil
+      cnt = count_slot.*
+      i: Usize = 0
+      while i < cnt
+        out.push(String.from_cstr(raw_names[i]))
+        i += 1
+      end
+    end
+    si: Usize = 1
+    while si < out.len
+      cur = out[si]
+      sj = si
+      while sj > 0 and str_less_os(cur, out[sj - 1])
+        out[sj] = out[sj - 1]
+        sj -= 1
+      end
+      out[sj] = cur
+      si += 1
+    end
+    return out
+  end
+  nil
 end

@@ -1,0 +1,78 @@
+# CLI entry point for hlcheck.
+
+import args
+import process
+import result
+import checker
+
+def print_usage() -> Void
+  puts("Usage: hlcheck [options] <path> [...]")
+  puts("")
+  puts("Options:")
+  puts("  --all                Include hidden directories, zig-out, and build-self")
+  puts("  --trailing-ws        Report lines with trailing spaces or tabs")
+  puts("  --no-final-newline   Do not require a trailing newline on non-empty text files")
+  puts("  --ext <exts>         Comma-separated file extensions to check (e.g. .hl,.json)")
+  puts("  --json               Emit machine-readable JSON summary")
+  puts("  -h, --help           Show this help message")
+end
+
+def main() -> I32
+  ap = ArgParser.new()
+  ap.register_flag("all")
+  ap.register_flag("trailing-ws")
+  ap.register_flag("no-final-newline")
+  ap.register_flag("json")
+  ap.register_flag("help")
+  ap.register_flag("h")
+  ap.parse(process.args(), 1)
+
+  if ap.has_flag("help") or ap.has_flag("h")
+    print_usage()
+    return 0
+  end
+
+  if ap.positionals.len == 0
+    process.eputs("hlcheck: expected at least one file or directory path")
+    print_usage()
+    return 2
+  end
+
+  opts = CheckOptions.new()
+  opts.include_all = ap.has_flag("all")
+  opts.check_trailing_ws = ap.has_flag("trailing-ws")
+  opts.check_final_newline = !ap.has_flag("no-final-newline")
+  ext_opt = ap.get_opt("ext")
+  if ext_opt != nil
+    opts.add_exts_csv(ext_opt)
+  end
+
+  rep = CheckReport.new()
+  ti: Usize = 0
+  while ti < ap.positionals.len
+    res = checker.check_target(ap.positionals[ti], opts, rep)
+    match res
+    when .ok(_)
+    when .err(msg)
+      process.eputs("hlcheck: #{msg}")
+      return 2
+    end
+    ti += 1
+  end
+
+  if ap.has_flag("json")
+    puts(checker.report_to_json(rep))
+  else
+    ii: Usize = 0
+    while ii < rep.issues.len
+      puts(checker.format_issue(rep.issues[ii]))
+      ii += 1
+    end
+    puts("hlcheck: #{rep.files_checked} file(s), #{rep.dirs_visited} dir(s), #{rep.issues.len} issue(s)")
+  end
+
+  if rep.ok()
+    return 0
+  end
+  1
+end

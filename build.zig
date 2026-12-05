@@ -87,6 +87,10 @@ pub fn build(b: *std.Build) void {
         .file = b.path("runtime/hl_runtime.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-fno-sanitize=undefined" },
     });
+    runtime_mod.addCSourceFile(.{
+        .file = b.path("runtime/hl_os.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-fno-sanitize=undefined" },
+    });
     runtime_mod.linkSystemLibrary("gc", .{});
 
     const runtime_lib = b.addLibrary(.{
@@ -138,14 +142,40 @@ pub fn build(b: *std.Build) void {
     build_hlc_self.addArgs(&.{ "-o", "zig-out/bin/hlc-self" });
     build_hlc_self.step.dependOn(b.getInstallStep());
 
-    const build_rt_h = b.addSystemCommand(&.{
+    const build_rt_core = b.addSystemCommand(&.{
         "./zig-out/bin/hlc-self",
         "-c",
         "runtime/hl_runtime.hl",
         "-o",
+        "zig-out/lib/hl_runtime_core.o",
+    });
+    build_rt_core.step.dependOn(&build_hlc_self.step);
+
+    const build_rt_os = b.addSystemCommand(&.{
+        "gcc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Iruntime",
+        "-c",
+        "runtime/hl_os.c",
+        "-o",
+        "zig-out/lib/hl_os.o",
+    });
+    build_rt_os.step.dependOn(b.getInstallStep());
+
+    const build_rt_h = b.addSystemCommand(&.{
+        "gcc",
+        "-r",
+        "-nostdlib",
+        "zig-out/lib/hl_runtime_core.o",
+        "zig-out/lib/hl_os.o",
+        "-o",
         "zig-out/lib/libhl_runtime_h.o",
     });
-    build_rt_h.step.dependOn(&build_hlc_self.step);
+    build_rt_h.step.dependOn(&build_rt_core.step);
+    build_rt_h.step.dependOn(&build_rt_os.step);
 
     const build_hlc_pure = b.addSystemCommand(&.{
         "./zig-out/bin/hlc-self",
@@ -218,10 +248,34 @@ pub fn build(b: *std.Build) void {
     });
     build_hl_lsp.step.dependOn(self_host_step);
 
-    const tools_step = b.step("tools", "Build pure-H tools (hl-bindgen-cpp, hlfmt, hl-lsp)");
+    const build_hlcheck = b.addSystemCommand(&.{
+        "./zig-out/bin/hlc-pure",
+        "build",
+        "apps/hlcheck",
+        "--runtime",
+        "zig-out/lib/libhl_runtime_h.o",
+        "-o",
+        "zig-out/bin/hlcheck",
+    });
+    build_hlcheck.step.dependOn(self_host_step);
+
+    const build_hlrun = b.addSystemCommand(&.{
+        "./zig-out/bin/hlc-pure",
+        "build",
+        "apps/hlrun",
+        "--runtime",
+        "zig-out/lib/libhl_runtime_h.o",
+        "-o",
+        "zig-out/bin/hlrun",
+    });
+    build_hlrun.step.dependOn(self_host_step);
+
+    const tools_step = b.step("tools", "Build pure-H tools and apps (hl-bindgen-cpp, hlfmt, hl-lsp, hlcheck, hlrun)");
     tools_step.dependOn(&build_bindgen.step);
     tools_step.dependOn(&build_hlfmt.step);
     tools_step.dependOn(&build_hl_lsp.step);
+    tools_step.dependOn(&build_hlcheck.step);
+    tools_step.dependOn(&build_hlrun.step);
 
     // Native pure-H test suite (`zig build htest`).
     const run_htest = b.addSystemCommand(&.{
@@ -233,6 +287,24 @@ pub fn build(b: *std.Build) void {
     });
     run_htest.step.dependOn(self_host_step);
 
-    const htest_step = b.step("htest", "Run the native pure-H test suite via hlc-pure test");
-    htest_step.dependOn(&run_htest.step);
+    const run_hlcheck_test = b.addSystemCommand(&.{
+        "./zig-out/bin/hlc-pure",
+        "test",
+        "apps/hlcheck/",
+        "--runtime",
+        "zig-out/lib/libhl_runtime_h.o",
+    });
+    run_hlcheck_test.step.dependOn(&run_htest.step);
+
+    const run_hlrun_test = b.addSystemCommand(&.{
+        "./zig-out/bin/hlc-pure",
+        "test",
+        "apps/hlrun/",
+        "--runtime",
+        "zig-out/lib/libhl_runtime_h.o",
+    });
+    run_hlrun_test.step.dependOn(&run_hlcheck_test.step);
+
+    const htest_step = b.step("htest", "Run the native pure-H test suites via hlc-pure test");
+    htest_step.dependOn(&run_hlrun_test.step);
 }

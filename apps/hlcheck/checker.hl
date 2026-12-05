@@ -1,0 +1,366 @@
+# File and directory hygiene checker for H.
+# Walks directory trees deterministically via std/fs and validates symlinks,
+# UTF-8 encoding, line endings, final newlines, trailing whitespace, and JSON syntax.
+
+import fs
+import path
+import str
+import json
+import result
+
+enum IssueKind
+  broken_symlink
+  unreadable
+  invalid_utf8
+  crlf_line_ending
+  missing_final_newline
+  trailing_whitespace
+  invalid_json
+end
+
+struct CheckIssue
+  file_path: String
+  line: I64
+  kind: IssueKind
+  message: String
+end
+
+class CheckOptions
+  include_all: Bool
+  check_trailing_ws: Bool
+  check_final_newline: Bool
+  exts: Array[String]
+
+  def initialize()
+    @include_all = false
+    @check_trailing_ws = false
+    @check_final_newline = true
+    @exts = Array[String].new()
+  end
+
+  def add_exts_csv(csv: String) -> Void
+    parts = str.split(csv, ',')
+    i: Usize = 0
+    while i < parts.len
+      item = str.trim(parts[i])
+      if item.len > 0
+        if item[0] != '.'
+          item = "." + item
+        end
+        @exts.push(item)
+      end
+      i += 1
+    end
+  end
+
+  def matches_ext(fpath: String) -> Bool
+    if @exts.len == 0
+      return true
+    end
+    ext = path.extension(fpath)
+    i: Usize = 0
+    while i < @exts.len
+      if @exts[i] == ext
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+class CheckReport
+  files_checked: I64
+  dirs_visited: I64
+  bytes_checked: I64
+  binary_skipped: I64
+  issues: Array[CheckIssue]
+
+  def initialize()
+    @files_checked = 0
+    @dirs_visited = 0
+    @bytes_checked = 0
+    @binary_skipped = 0
+    @issues = Array[CheckIssue].new()
+  end
+
+  def add_issue(fpath: String, line: I64, kind: IssueKind, msg: String) -> Void
+    @issues.push(CheckIssue.new(fpath, line, kind, msg))
+  end
+
+  def ok() -> Bool
+    @issues.len == 0
+  end
+end
+
+def issue_kind_name(k: IssueKind) -> String
+  match k
+  when .broken_symlink
+    "broken-symlink"
+  when .unreadable
+    "unreadable"
+  when .invalid_utf8
+    "invalid-utf8"
+  when .crlf_line_ending
+    "crlf"
+  when .missing_final_newline
+    "missing-final-newline"
+  when .trailing_whitespace
+    "trailing-whitespace"
+  when .invalid_json
+    "invalid-json"
+  end
+end
+
+def should_skip_dir(name: String, opts: CheckOptions) -> Bool
+  if opts.include_all
+    return false
+  end
+  if name.len > 0 and name[0] == '.'
+    return true
+  end
+  name == "zig-out" or name == "build-self"
+end
+
+@[nogc]
+def has_nul_byte(content: String) -> Bool
+  limit = content.len
+  if limit > 8192
+    limit = 8192
+  end
+  i: Usize = 0
+  while i < limit
+    if content[i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def is_utf8_cont(b: U8) -> Bool
+  (b & 0xc0) == 0x80
+end
+
+# Returns 0 if valid UTF-8, or the 1-based line number of the first invalid byte sequence.
+@[nogc]
+def find_invalid_utf8_line(s: String) -> I64
+  line: I64 = 1
+  i: Usize = 0
+  n = s.len
+  while i < n
+    b0 = s[i]
+    if b0 < 0x80
+      if b0 == '\n'
+        line += 1
+      end
+      i += 1
+    elsif b0 >= 0xc2 and b0 <= 0xdf
+      if i + 1 >= n or !is_utf8_cont(s[i + 1])
+        return line
+      end
+      i += 2
+    elsif b0 >= 0xe0 and b0 <= 0xef
+      if i + 2 >= n
+        return line
+      end
+      b1 = s[i + 1]
+      b2 = s[i + 2]
+      if !is_utf8_cont(b1) or !is_utf8_cont(b2)
+        return line
+      end
+      if b0 == 0xe0 and b1 < 0xa0
+        return line
+      end
+      if b0 == 0xed and b1 >= 0xa0
+        return line
+      end
+      i += 3
+    elsif b0 >= 0xf0 and b0 <= 0xf4
+      if i + 3 >= n
+        return line
+      end
+      b1 = s[i + 1]
+      b2 = s[i + 2]
+      b3 = s[i + 3]
+      if !is_utf8_cont(b1) or !is_utf8_cont(b2) or !is_utf8_cont(b3)
+        return line
+      end
+      if b0 == 0xf0 and b1 < 0x90
+        return line
+      end
+      if b0 == 0xf4 and b1 >= 0x90
+        return line
+      end
+      i += 4
+    else
+      return line
+    end
+  end
+  0
+end
+
+def check_file_contents(fpath: String, content: String, opts: CheckOptions, rep: CheckReport) -> Void
+  if has_nul_byte(content)
+    rep.binary_skipped += 1
+    return
+  end
+
+  rep.files_checked += 1
+  rep.bytes_checked += content.len.to_i64
+
+  bad_utf8_line = find_invalid_utf8_line(content)
+  if bad_utf8_line > 0
+    rep.add_issue(fpath, bad_utf8_line, IssueKind.invalid_utf8, "invalid UTF-8 byte sequence")
+    return
+  end
+
+  if content.len > 0
+    first_crlf_line: I64 = 0
+    line_no: I64 = 1
+    line_start: Usize = 0
+    i: Usize = 0
+    while i < content.len
+      if content[i] == '\n'
+        line_end = i
+        if line_end > line_start and content[line_end - 1] == '\r'
+          if first_crlf_line == 0
+            first_crlf_line = line_no
+          end
+          line_end -= 1
+        end
+        if opts.check_trailing_ws and line_end > line_start
+          last_ch = content[line_end - 1]
+          if last_ch == ' ' or last_ch == '\t'
+            rep.add_issue(fpath, line_no, IssueKind.trailing_whitespace, "line has trailing whitespace")
+          end
+        end
+        line_no += 1
+        line_start = i + 1
+      end
+      i += 1
+    end
+
+    if first_crlf_line > 0
+      rep.add_issue(fpath, first_crlf_line, IssueKind.crlf_line_ending, "CRLF line ending found (expected LF)")
+    end
+
+    if content[content.len - 1] != '\n'
+      if opts.check_trailing_ws and content.len > line_start
+        last_tail = content[content.len - 1]
+        if last_tail == ' ' or last_tail == '\t'
+          rep.add_issue(fpath, line_no, IssueKind.trailing_whitespace, "line has trailing whitespace")
+        end
+      end
+      if opts.check_final_newline
+        rep.add_issue(fpath, line_no, IssueKind.missing_final_newline, "non-empty file is missing trailing newline")
+      end
+    end
+  end
+
+  if path.has_ext(fpath, ".json")
+    jres = json.parse(content)
+    match jres
+    when .ok(_)
+    when .err(emsg)
+      rep.add_issue(fpath, 1, IssueKind.invalid_json, emsg)
+    end
+  end
+end
+
+def check_single_file(fpath: String, opts: CheckOptions, rep: CheckReport) -> Void
+  if !opts.matches_ext(fpath)
+    return
+  end
+  raw = fs.read_file(fpath)
+  if raw == nil
+    rep.add_issue(fpath, 0, IssueKind.unreadable, "cannot read regular file")
+    return
+  end
+  if raw != nil
+    check_file_contents(fpath, raw, opts, rep)
+  end
+end
+
+def check_dir_recursive(dir_path: String, opts: CheckOptions, rep: CheckReport) -> Result[Bool, String]
+  entries = fs.list_dir(dir_path)?
+  rep.dirs_visited += 1
+
+  i: Usize = 0
+  while i < entries.len
+    ent = entries[i]
+    full = path.join(dir_path, ent.name)
+    match ent.kind
+    when .symlink
+      if !fs.exists(full)
+        rep.add_issue(full, 0, IssueKind.broken_symlink, "dangling symbolic link")
+      elsif fs.is_file(full)
+        check_single_file(full, opts, rep)
+      end
+    when .dir
+      if !should_skip_dir(ent.name, opts)
+        _ = check_dir_recursive(full, opts, rep)?
+      end
+    when .file
+      check_single_file(full, opts, rep)
+    when .other
+    end
+    i += 1
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+def check_target(target: String, opts: CheckOptions, rep: CheckReport) -> Result[Bool, String]
+  if fs.is_symlink(target) and !fs.exists(target)
+    rep.add_issue(target, 0, IssueKind.broken_symlink, "dangling symbolic link")
+    return Result[Bool, String].ok(true)
+  end
+  if !fs.exists(target)
+    return Result[Bool, String].err("target path does not exist: '#{target}'")
+  end
+  if fs.is_dir(target)
+    return check_dir_recursive(target, opts, rep)
+  end
+  if fs.is_file(target)
+    check_single_file(target, opts, rep)
+    return Result[Bool, String].ok(true)
+  end
+  Result[Bool, String].ok(true)
+end
+
+def format_issue(iss: CheckIssue) -> String
+  kname = issue_kind_name(iss.kind)
+  if iss.line > 0
+    return "#{iss.file_path}:#{iss.line}: [#{kname}] #{iss.message}"
+  end
+  "#{iss.file_path}: [#{kname}] #{iss.message}"
+end
+
+def report_to_json(rep: CheckReport) -> String
+  j_issues = Array[JsonValue].new()
+  i: Usize = 0
+  while i < rep.issues.len
+    iss = rep.issues[i]
+    fields = [
+      JsonField.new("path", json.j_str(iss.file_path)),
+      JsonField.new("line", json.j_int(iss.line)),
+      JsonField.new("kind", json.j_str(issue_kind_name(iss.kind))),
+      JsonField.new("message", json.j_str(iss.message))
+    ]
+    j_issues.push(json.j_obj(fields))
+    i += 1
+  end
+
+  root = [
+    JsonField.new("ok", json.j_bool(rep.ok())),
+    JsonField.new("files_checked", json.j_int(rep.files_checked)),
+    JsonField.new("dirs_visited", json.j_int(rep.dirs_visited)),
+    JsonField.new("bytes_checked", json.j_int(rep.bytes_checked)),
+    JsonField.new("binary_skipped", json.j_int(rep.binary_skipped)),
+    JsonField.new("issue_count", json.j_int(rep.issues.len.to_i64)),
+    JsonField.new("issues", json.j_arr(j_issues))
+  ]
+  json.stringify(json.j_obj(root))
+end

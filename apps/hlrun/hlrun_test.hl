@@ -1,0 +1,113 @@
+import test
+import fs
+import process
+import json
+import result
+import runner
+
+extern "C" def c_chmod_hr(path: Ptr[U8], mode: U32) -> I32 = "chmod"
+extern "C" def c_symlink_hr(target: Ptr[U8], linkpath: Ptr[U8]) -> I32 = "symlink"
+extern "C" def c_rmdir_hr(path: Ptr[U8]) -> I32 = "rmdir"
+
+def test_discover_and_direct_execution() -> Void
+  pid = process.pid()
+  root = "/tmp/hlrun_test_#{pid}"
+  script_ok = "#{root}/echo_args"
+  script_fail = "#{root}/exit_code"
+  readme_txt = "#{root}/notes.txt"
+  tasks_path = "#{root}/tasks.json"
+
+  test.assert(fs.mkdir(root), "mkdir hlrun root")
+  test.assert(fs.write_file(script_ok, "#!/bin/sh\nprintf 'argc=%d' \"$#\"\nfor a in \"$@\"; do printf '|%s' \"$a\"; done\n"), "write echo_args")
+  _ = c_chmod_hr(script_ok.cstr, 493)
+
+  test.assert(fs.write_file(script_fail, "#!/bin/sh\nprintf 'err-msg' >&2\nexit 19\n"), "write exit_code")
+  _ = c_chmod_hr(script_fail.cstr, 493)
+
+  test.assert(fs.write_file(readme_txt, "not executable\n"), "write notes.txt")
+
+  tasks_json = "{\n  \"tasks\": {\n    \"greet\": {\"cmd\": \"./echo_args\", \"args\": [\"hello\", \"from task\"], \"desc\": \"Greet task\"},\n    \"fail19\": {\"cmd\": \"./exit_code\", \"desc\": \"Return 19\"}\n  }\n}\n"
+  test.assert(fs.write_file(tasks_path, tasks_json), "write tasks.json")
+
+  # Discovery returns sorted tasks + executables, excluding non-executable notes.txt
+  dres = runner.discover_targets(root)
+  match dres
+  when .ok(targets)
+    test.assert_eq(targets.len.to_i64, 4, "4 targets discovered (2 execs + 2 tasks)")
+    test.assert_eq_str(targets[0].name, "echo_args", "target[0] echo_args")
+    test.assert_eq_str(targets[1].name, "exit_code", "target[1] exit_code")
+    test.assert_eq_str(targets[2].name, "fail19", "target[2] fail19")
+    test.assert_eq_str(targets[3].name, "greet", "target[3] greet")
+  when .err(e)
+    test.fail("discover_targets failed: #{e}")
+  end
+
+  # Directory validation succeeds on valid tasks.json
+  cres = runner.check_directory(root)
+  match cres
+  when .ok(sum)
+    test.assert(sum.ok(), "valid directory passes check")
+    test.assert_eq(sum.executables, 2, "2 executables counted")
+    test.assert_eq(sum.tasks, 2, "2 tasks counted")
+  when .err(e)
+    test.fail("check_directory failed: #{e}")
+  end
+
+  # Direct argv execution with spaces and shell metacharacters (zero shell interpolation)
+  meta_arg = "$HOME; echo bad; $(id) 'single'"
+  cap = runner.capture_target(root, "greet", [meta_arg, "with spaces"])
+  match cap
+  when .ok(out)
+    test.assert_eq(out.status.to_i64, 0, "greet exit 0")
+    test.assert_eq_str(out.stdout, "argc=4|hello|from task|$HOME; echo bad; $(id) 'single'|with spaces", "task + forwarded argv verbatim")
+    jstr = runner.capture_to_json(out)
+    test.assert(result.is_ok(json.parse(jstr)), "capture_to_json produces valid JSON")
+  when .err(e)
+    test.fail("capture_target greet failed: #{e}")
+  end
+
+  # Exact non-zero exit code + stderr propagation
+  cap2 = runner.capture_target(root, "fail19", Array[String].new())
+  match cap2
+  when .ok(out)
+    test.assert_eq(out.status.to_i64, 19, "fail19 exit status 19")
+    test.assert_eq_str(out.stderr, "err-msg", "fail19 stderr captured")
+  when .err(e)
+    test.fail("capture_target fail19 failed: #{e}")
+  end
+
+  # Missing target returns Err
+  miss = runner.exec_target(root, "no_such_target", Array[String].new())
+  test.assert(result.is_err(miss), "unknown target returns Err")
+
+  _ = fs.remove(tasks_path)
+  _ = fs.remove(readme_txt)
+  _ = fs.remove(script_fail)
+  _ = fs.remove(script_ok)
+  _ = c_rmdir_hr(root.cstr)
+end
+
+def test_check_detects_broken_tasks_and_symlinks() -> Void
+  pid = process.pid()
+  root = "/tmp/hlrun_bad_#{pid}"
+  tasks_path = "#{root}/tasks.json"
+  broken_lnk = "#{root}/dangling"
+
+  test.assert(fs.mkdir(root), "mkdir bad root")
+  _ = c_symlink_hr("#{root}/missing_file".cstr, broken_lnk.cstr)
+  bad_tasks = "{\n  \"tasks\": {\n    \"ghost\": {\"cmd\": \"./missing_tool\"}\n  }\n}\n"
+  test.assert(fs.write_file(tasks_path, bad_tasks), "write broken tasks.json")
+
+  cres = runner.check_directory(root)
+  match cres
+  when .ok(sum)
+    test.assert(!sum.ok(), "broken tasks + symlink fails check")
+    test.assert_eq(sum.errors.len.to_i64, 2, "2 errors reported (broken symlink + missing task target)")
+  when .err(e)
+    test.fail("check_directory failed unexpectedly: #{e}")
+  end
+
+  _ = fs.remove(tasks_path)
+  _ = fs.remove(broken_lnk)
+  _ = c_rmdir_hr(root.cstr)
+end

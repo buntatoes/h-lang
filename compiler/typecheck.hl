@@ -71,8 +71,36 @@ class TcGlobal
   name: String
   ty: TypeRef
   is_const: Bool
+  init_expr: Expr?
 
-  def initialize(@owner_mod: I32, @name: String, @ty: TypeRef, @is_const: Bool)
+  def initialize(@owner_mod: I32, @name: String, @ty: TypeRef, @is_const: Bool, @init_expr: Expr?)
+  end
+end
+
+class TcActiveYield
+  block: DoBlock
+  caller_locals: Array[TcLocal]
+  caller_mod: I32
+  caller_agg: TcAgg?
+  caller_is_mut: Bool
+  caller_nogc: Bool
+  caller_loop: I32
+  caller_sn: Array[String]
+  caller_sv: Array[TypeRef]
+  prev: TcActiveYield?
+
+  def initialize(
+    @block: DoBlock,
+    @caller_locals: Array[TcLocal],
+    @caller_mod: I32,
+    @caller_agg: TcAgg?,
+    @caller_is_mut: Bool,
+    @caller_nogc: Bool,
+    @caller_loop: I32,
+    @caller_sn: Array[String],
+    @caller_sv: Array[TypeRef],
+    @prev: TcActiveYield?
+  )
   end
 end
 
@@ -89,6 +117,8 @@ class TcFn
   uses_yield: Bool
   ast_decl: FnDecl?
   owner_agg: TcAgg?
+  subst_names: Array[String]
+  subst_vals: Array[TypeRef]
 
   def initialize(
     @owner_mod: I32,
@@ -104,6 +134,8 @@ class TcFn
     @ast_decl: FnDecl?,
     @owner_agg: TcAgg?
   )
+    @subst_names = Array[String].new()
+    @subst_vals = Array[TypeRef].new()
   end
 end
 
@@ -148,6 +180,63 @@ class TcPendingMono
     @subst_vals: Array[TypeRef]
   )
   end
+end
+
+struct TcMatchOut
+  ty: TypeRef
+  terminated: Bool
+end
+
+def tc_expr_diverges(e: Expr) -> Bool
+  if e.kind == ExprKind.call
+    if e.text == "hl_panic" or e.text == "abort" or e.text == "c_abort" or e.text == "exit" or e.text == "c_exit"
+      return true
+    end
+  end
+  false
+end
+
+def tc_stmts_have_break(stmts: Array[Stmt]) -> Bool
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if st.kind == StmtKind.break_s
+      return true
+    end
+    if st.kind == StmtKind.if_s
+      if tc_stmts_have_break(st.then_body) or tc_stmts_have_break(st.else_body)
+        return true
+      end
+    elsif st.kind == StmtKind.with_arena_s
+      if tc_stmts_have_break(st.then_body)
+        return true
+      end
+    elsif st.kind == StmtKind.expr_s
+      ex = st.expr
+      if ex != nil
+        if ex.kind == ExprKind.match_e
+          ai: Usize = 0
+          while ai < ex.arms.len
+            if tc_stmts_have_break(ex.arms[ai].body)
+              return true
+            end
+            ai += 1
+          end
+          if tc_stmts_have_break(ex.else_body)
+            return true
+          end
+        end
+        blk = ex.block
+        if blk != nil
+          if tc_stmts_have_break(blk.body)
+            return true
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  false
 end
 
 def tc_stmts_have_yield(stmts: Array[Stmt]) -> Bool
@@ -388,6 +477,7 @@ class TypeChecker
   saw_gc: Bool
   loop_depth: I32
   in_yield: Bool
+  active_yield: TcActiveYield?
   diags: Array[TcDiag]
   err_ty: TypeRef
 
@@ -414,6 +504,7 @@ class TypeChecker
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
+    @active_yield = nil
     @diags = Array[TcDiag].new()
     @err_ty = ast.type_named("__hl_err_t")
   end
@@ -510,30 +601,34 @@ class TypeChecker
     nil
   end
 
-  def find_visible_iface(name: String) -> TcInterface?
-    own = self.find_iface_in_mod(@cur_mod_id, name)
+  def find_visible_iface_in_mod(ctx_mod: I32, name: String, line: I64) -> TcInterface?
+    own = self.find_iface_in_mod(ctx_mod, name)
     if own != nil
       return own
     end
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
+    found: TcInterface? = nil
+    if ctx_mod >= 0 and ctx_mod.to_usize < @mods.len
+      m = @mods[ctx_mod.to_usize]
       i: Usize = 0
       while i < m.import_ids.len
-        f = self.find_iface_in_mod(m.import_ids[i], name)
-        if f != nil
-          return f
+        cand = self.find_iface_in_mod(m.import_ids[i], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous interface '#{name}' matches multiple imported modules")
+              return nil
+            end
+          end
+          found = cand
         end
         i += 1
       end
     end
-    i: Usize = 0
-    while i < @interfaces.len
-      if @interfaces[i].decl.name == name
-        return @interfaces[i]
-      end
-      i += 1
-    end
-    nil
+    found
+  end
+
+  def find_visible_iface(name: String, line: I64) -> TcInterface?
+    self.find_visible_iface_in_mod(@cur_mod_id, name, line)
   end
 
   def find_enum_in_mod(mid: I32, name: String) -> TcEnum?
@@ -547,30 +642,40 @@ class TypeChecker
     nil
   end
 
-  def find_visible_enum(name: String) -> TcEnum?
+  def find_visible_enum(name: String, line: I64) -> TcEnum?
     own = self.find_enum_in_mod(@cur_mod_id, name)
     if own != nil
       return own
     end
+    found: TcEnum? = nil
     if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
       m = @mods[@cur_mod_id.to_usize]
       i: Usize = 0
       while i < m.import_ids.len
-        f = self.find_enum_in_mod(m.import_ids[i], name)
-        if f != nil
-          return f
+        cand = self.find_enum_in_mod(m.import_ids[i], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous type '#{name}' matches multiple imported modules")
+              return nil
+            end
+          end
+          found = cand
         end
         i += 1
       end
     end
-    i: Usize = 0
-    while i < @enums.len
-      if @enums[i].decl.name == name
-        return @enums[i]
-      end
-      i += 1
+    found
+  end
+
+  def find_enum_by_type(ty: TypeRef) -> TcEnum?
+    if ty.kind != TypeKind.named_t
+      return nil
     end
-    nil
+    if ty.resolved_mod >= 0
+      return self.find_enum_in_mod(ty.resolved_mod, ty.name)
+    end
+    self.find_visible_enum(ty.name, 0)
   end
 
   def find_enum_tag(ed: EnumDecl, vname: String) -> I32
@@ -595,30 +700,84 @@ class TypeChecker
     nil
   end
 
-  def find_visible_agg(name: String) -> TcAgg?
+  def find_visible_agg(name: String, line: I64) -> TcAgg?
     own = self.find_agg_in_mod(@cur_mod_id, name)
     if own != nil
       return own
     end
+    found: TcAgg? = nil
     if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
       m = @mods[@cur_mod_id.to_usize]
       i: Usize = 0
       while i < m.import_ids.len
-        f = self.find_agg_in_mod(m.import_ids[i], name)
-        if f != nil
-          return f
+        cand = self.find_agg_in_mod(m.import_ids[i], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous type '#{name}' matches multiple imported modules")
+              return nil
+            end
+          end
+          found = cand
         end
         i += 1
       end
     end
-    i: Usize = 0
-    while i < @aggs.len
-      if @aggs[i].decl.name == name
-        return @aggs[i]
-      end
-      i += 1
+    found
+  end
+
+  def find_agg_by_type(ty: TypeRef) -> TcAgg?
+    if ty.kind != TypeKind.named_t
+      return nil
     end
-    nil
+    if ty.resolved_mod >= 0
+      return self.find_agg_in_mod(ty.resolved_mod, ty.name)
+    end
+    self.find_visible_agg(ty.name, 0)
+  end
+
+  def has_ambig_type_in_imports(name: String) -> Bool
+    if self.find_enum_in_mod(@cur_mod_id, name) != nil or self.find_agg_in_mod(@cur_mod_id, name) != nil
+      return false
+    end
+    seen_mod: I32 = -1
+    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+      m = @mods[@cur_mod_id.to_usize]
+      i: Usize = 0
+      while i < m.import_ids.len
+        mid = m.import_ids[i]
+        if self.find_enum_in_mod(mid, name) != nil or self.find_agg_in_mod(mid, name) != nil
+          if seen_mod >= 0 and seen_mod != mid
+            return true
+          end
+          seen_mod = mid
+        end
+        i += 1
+      end
+    end
+    false
+  end
+
+  def has_ambig_gen_type_in_imports(name: String) -> Bool
+    if self.find_gen_enum_in_mod(@cur_mod_id, name) != nil or self.find_gen_agg_in_mod(@cur_mod_id, name) != nil
+      return false
+    end
+    seen_mod: I32 = -1
+    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+      m = @mods[@cur_mod_id.to_usize]
+      i: Usize = 0
+      while i < m.import_ids.len
+        mid = m.import_ids[i]
+        if self.find_gen_enum_in_mod(mid, name) != nil or self.find_gen_agg_in_mod(mid, name) != nil
+          if seen_mod >= 0 and seen_mod != mid
+            return true
+          end
+          seen_mod = mid
+        end
+        i += 1
+      end
+    end
+    false
   end
 
   def find_field_idx(ad: AggDecl, fname: String) -> I32
@@ -680,31 +839,10 @@ class TypeChecker
     found
   end
 
-  def find_gen_enum(name: String) -> TcGenEnum?
+  def find_gen_enum_in_mod(mid: I32, name: String) -> TcGenEnum?
     i: Usize = 0
     while i < @gen_enums.len
-      if @gen_enums[i].owner_mod == @cur_mod_id and @gen_enums[i].decl.name == name
-        return @gen_enums[i]
-      end
-      i += 1
-    end
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
-      mi: Usize = 0
-      while mi < m.import_ids.len
-        i = 0
-        while i < @gen_enums.len
-          if @gen_enums[i].owner_mod == m.import_ids[mi] and @gen_enums[i].decl.name == name
-            return @gen_enums[i]
-          end
-          i += 1
-        end
-        mi += 1
-      end
-    end
-    i = 0
-    while i < @gen_enums.len
-      if @gen_enums[i].decl.name == name
+      if @gen_enums[i].owner_mod == mid and @gen_enums[i].decl.name == name
         return @gen_enums[i]
       end
       i += 1
@@ -712,36 +850,67 @@ class TypeChecker
     nil
   end
 
-  def find_gen_agg(name: String) -> TcGenAgg?
-    i: Usize = 0
-    while i < @gen_aggs.len
-      if @gen_aggs[i].owner_mod == @cur_mod_id and @gen_aggs[i].decl.name == name
-        return @gen_aggs[i]
-      end
-      i += 1
+  def find_gen_enum(name: String, line: I64) -> TcGenEnum?
+    own = self.find_gen_enum_in_mod(@cur_mod_id, name)
+    if own != nil
+      return own
     end
+    found: TcGenEnum? = nil
     if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
       m = @mods[@cur_mod_id.to_usize]
       mi: Usize = 0
       while mi < m.import_ids.len
-        i = 0
-        while i < @gen_aggs.len
-          if @gen_aggs[i].owner_mod == m.import_ids[mi] and @gen_aggs[i].decl.name == name
-            return @gen_aggs[i]
+        cand = self.find_gen_enum_in_mod(m.import_ids[mi], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous generic type '#{name}' matches multiple imported modules")
+              return nil
+            end
           end
-          i += 1
+          found = cand
         end
         mi += 1
       end
     end
-    i = 0
+    found
+  end
+
+  def find_gen_agg_in_mod(mid: I32, name: String) -> TcGenAgg?
+    i: Usize = 0
     while i < @gen_aggs.len
-      if @gen_aggs[i].decl.name == name
+      if @gen_aggs[i].owner_mod == mid and @gen_aggs[i].decl.name == name
         return @gen_aggs[i]
       end
       i += 1
     end
     nil
+  end
+
+  def find_gen_agg(name: String, line: I64) -> TcGenAgg?
+    own = self.find_gen_agg_in_mod(@cur_mod_id, name)
+    if own != nil
+      return own
+    end
+    found: TcGenAgg? = nil
+    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+      m = @mods[@cur_mod_id.to_usize]
+      mi: Usize = 0
+      while mi < m.import_ids.len
+        cand = self.find_gen_agg_in_mod(m.import_ids[mi], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous generic type '#{name}' matches multiple imported modules")
+              return nil
+            end
+          end
+          found = cand
+        end
+        mi += 1
+      end
+    end
+    found
   end
 
   def find_gen_fn_in_mod(mid: I32, name: String) -> TcGenFn?
@@ -755,32 +924,46 @@ class TypeChecker
     nil
   end
 
-  def find_visible_gen_fn(name: String) -> TcGenFn?
+  def find_visible_gen_fn(name: String, line: I64) -> TcGenFn?
     own = self.find_gen_fn_in_mod(@cur_mod_id, name)
     if own != nil
       return own
     end
+    found: TcGenFn? = nil
     if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
       m = @mods[@cur_mod_id.to_usize]
       i: Usize = 0
       while i < m.import_ids.len
-        f = self.find_gen_fn_in_mod(m.import_ids[i], name)
-        if f != nil
-          return f
+        cand = self.find_gen_fn_in_mod(m.import_ids[i], name)
+        if cand != nil
+          if found != nil
+            if found.owner_mod != cand.owner_mod
+              self.add_err(line, "ambiguous generic function '#{name}' matches multiple imported modules; qualify with 'module.#{name}'")
+              return nil
+            end
+          end
+          found = cand
         end
         i += 1
       end
     end
-    nil
+    found
   end
 
   def check_iface(ty: TypeRef, iface_name: String, line: I64) -> Void
+    self.check_iface_in_mod(ty, iface_name, @cur_mod_id, line)
+  end
+
+  def check_iface_in_mod(ty: TypeRef, iface_name: String, iface_mod: I32, line: I64) -> Void
     if self.is_err_ty(ty)
       return
     end
-    ie = self.find_visible_iface(iface_name)
+    d0 = @diags.len
+    ie = self.find_visible_iface_in_mod(iface_mod, iface_name, line)
     if ie == nil
-      self.add_err(line, "unknown interface '#{iface_name}'")
+      if @diags.len == d0
+        self.add_err(line, "unknown interface '#{iface_name}'")
+      end
       return
     end
     if ie != nil
@@ -791,7 +974,7 @@ class TypeChecker
         msig = ie.decl.methods[mi]
         matched: TcFn? = nil
         if rty.kind == TypeKind.named_t
-          ae = self.find_visible_agg(rty.name)
+          ae = self.find_agg_by_type(rty)
           if ae != nil
             matched = self.find_fn_by_sym("#{ae.sym_name}__#{msig.name}")
           end
@@ -898,6 +1081,9 @@ class TypeChecker
       end
       ast.type_fn(nps, nr, t.fn_nogc)
     when .named_t
+      if t.resolved_mod >= 0
+        return t
+      end
       if t.type_args.len > 0
         rargs = Array[TypeRef].new()
         i: Usize = 0
@@ -905,30 +1091,49 @@ class TypeChecker
           rargs.push(self.resolve_type(t.type_args[i], line))
           i += 1
         end
-        ge = self.find_gen_enum(t.name)
+        if self.has_ambig_gen_type_in_imports(t.name)
+          self.add_err(line, "ambiguous generic type '#{t.name}' matches multiple imported modules")
+          return @err_ty
+        end
+        d0 = @diags.len
+        ge = self.find_gen_enum(t.name, line)
         if ge != nil
           en = self.ensure_mono_enum(ge, rargs, line)
           if en != nil
-            return ast.type_named(en.decl.name)
+            return ast.type_named_mod(en.decl.name, en.owner_mod)
           end
           return @err_ty
         end
-        ga = self.find_gen_agg(t.name)
+        ga = self.find_gen_agg(t.name, line)
         if ga != nil
           ae = self.ensure_mono_agg(ga, rargs, line)
           if ae != nil
-            return ast.type_named(ae.decl.name)
+            return ast.type_named_mod(ae.decl.name, ae.owner_mod)
           end
           return @err_ty
         end
-        self.add_err(line, "unknown generic type '#{t.name}'")
+        if @diags.len == d0
+          self.add_err(line, "unknown generic type '#{t.name}'")
+        end
         return @err_ty
       end
-      if self.find_visible_enum(t.name) == nil and self.find_visible_agg(t.name) == nil
+      if self.has_ambig_type_in_imports(t.name)
+        self.add_err(line, "ambiguous type '#{t.name}' matches multiple imported modules")
+        return @err_ty
+      end
+      d1 = @diags.len
+      ve = self.find_visible_enum(t.name, line)
+      if ve != nil
+        return ast.type_named_mod(ve.decl.name, ve.owner_mod)
+      end
+      va = self.find_visible_agg(t.name, line)
+      if va != nil
+        return ast.type_named_mod(va.decl.name, va.owner_mod)
+      end
+      if @diags.len == d1
         self.add_err(line, "unknown type '#{t.name}'")
-        return @err_ty
       end
-      t
+      @err_ty
     else
       t
     end
@@ -956,7 +1161,7 @@ class TypeChecker
       tp = ge.decl.type_params[i]
       tp_names.push(tp.name)
       if tp.bound.len > 0
-        self.check_iface(rargs[i], tp.bound, line)
+        self.check_iface_in_mod(rargs[i], tp.bound, ge.owner_mod, line)
       end
       i += 1
     end
@@ -1034,7 +1239,7 @@ class TypeChecker
       tp = ga.decl.type_params[i]
       tp_names.push(tp.name)
       if tp.bound.len > 0
-        self.check_iface(rargs[i], tp.bound, line)
+        self.check_iface_in_mod(rargs[i], tp.bound, ga.owner_mod, line)
       end
       i += 1
     end
@@ -1052,7 +1257,8 @@ class TypeChecker
       sym_n = "#{om.name}__#{mname}"
     end
     cfields = Array[FieldDecl].new()
-    cdecl = AggDecl.new(mname, ga.decl.is_class, ga.decl.repr_c, cfields, ga.decl.methods)
+    cmethods = Array[FnDecl].new()
+    cdecl = AggDecl.new(mname, ga.decl.is_class, ga.decl.repr_c, cfields, cmethods)
     cdecl.interfaces = ga.decl.interfaces
     cdecl.line = ga.decl.line
     ae = TcAgg.new(ga.owner_mod, sym_n, cdecl)
@@ -1069,10 +1275,11 @@ class TypeChecker
 
     j: Usize = 0
     while j < ga.decl.methods.len
-      md = ga.decl.methods[j]
+      md = ast.clone_fn_decl(ga.decl.methods[j])
+      cmethods.push(md)
       mangled = "#{ae.sym_name}__#{md.name}"
       ptys = Array[TypeRef].new()
-      self_ty = ast.type_named(ae.decl.name)
+      self_ty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
       if !ae.decl.is_class and md.is_mut
         self_ty = ast.type_ptr(self_ty)
       end
@@ -1080,12 +1287,16 @@ class TypeChecker
       k: Usize = 0
       while k < md.params.len
         mpty = self.resolve_type(self.resolve_param_ty(ae.decl, md.params[k], md.line), line)
+        md.params[k].ty = mpty
         ptys.push(mpty)
         k += 1
       end
       rret = self.resolve_type(md.ret, line)
+      md.ret = rret
       uy = tc_stmts_have_yield(md.body)
       fe = TcFn.new(ga.owner_mod, mangled, mangled, ptys, rret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
+      fe.subst_names = tp_names
+      fe.subst_vals = rargs
       @fns.push(fe)
       if !uy
         @pending_monos.push(TcPendingMono.new(ga.owner_mod, fe, md, ae, tp_names, rargs))
@@ -1095,7 +1306,7 @@ class TypeChecker
 
     ii: Usize = 0
     while ii < ga.decl.interfaces.len
-      self.check_iface(ast.type_named(ae.decl.name), ga.decl.interfaces[ii], line)
+      self.check_iface_in_mod(ast.type_named_mod(ae.decl.name, ae.owner_mod), ga.decl.interfaces[ii], ga.owner_mod, line)
       ii += 1
     end
 
@@ -1131,7 +1342,7 @@ class TypeChecker
       tp = gf.decl.type_params[i]
       tp_names.push(tp.name)
       if tp.bound.len > 0
-        self.check_iface(rargs[i], tp.bound, line)
+        self.check_iface_in_mod(rargs[i], tp.bound, gf.owner_mod, line)
       end
       i += 1
     end
@@ -1143,21 +1354,27 @@ class TypeChecker
     @subst_names = tp_names
     @subst_vals = rargs
 
+    fd_c = ast.clone_fn_decl(gf.decl)
     ptys = Array[TypeRef].new()
     pi: Usize = 0
-    while pi < gf.decl.params.len
-      po = gf.decl.params[pi].ty
+    while pi < fd_c.params.len
+      po = fd_c.params[pi].ty
       if po != nil
-        ptys.push(self.resolve_type(po, line))
+        rpty = self.resolve_type(po, line)
+        fd_c.params[pi].ty = rpty
+        ptys.push(rpty)
       end
       pi += 1
     end
-    rret = self.resolve_type(gf.decl.ret, line)
-    uy = tc_stmts_have_yield(gf.decl.body)
-    fe = TcFn.new(gf.owner_mod, sym, sym, ptys, rret, false, false, false, gf.decl.is_nogc, uy, gf.decl, nil)
+    rret = self.resolve_type(fd_c.ret, line)
+    fd_c.ret = rret
+    uy = tc_stmts_have_yield(fd_c.body)
+    fe = TcFn.new(gf.owner_mod, sym, sym, ptys, rret, false, false, false, fd_c.is_nogc, uy, fd_c, nil)
+    fe.subst_names = tp_names
+    fe.subst_vals = rargs
     @fns.push(fe)
     if !uy
-      @pending_monos.push(TcPendingMono.new(gf.owner_mod, fe, gf.decl, nil, tp_names, rargs))
+      @pending_monos.push(TcPendingMono.new(gf.owner_mod, fe, fd_c, nil, tp_names, rargs))
     end
 
     @cur_mod_id = saved_mod
@@ -1184,7 +1401,7 @@ class TypeChecker
       return
     end
     if pat.kind == TypeKind.named_t and pat.type_args.len > 0 and actual.kind == TypeKind.named_t
-      ae = self.find_visible_agg(actual.name)
+      ae = self.find_agg_by_type(actual)
       if ae != nil
         if ae.orig_name == pat.name and ae.orig_args.len == pat.type_args.len
           i: Usize = 0
@@ -1195,7 +1412,7 @@ class TypeChecker
           return
         end
       end
-      en = self.find_visible_enum(actual.name)
+      en = self.find_enum_by_type(actual)
       if en != nil
         if en.orig_name == pat.name and en.orig_args.len == pat.type_args.len
           i: Usize = 0
@@ -1383,7 +1600,14 @@ class TypeChecker
       gi: Usize = 0
       while gi < m.globals.len
         gd = m.globals[gi]
-        @globals.push(TcGlobal.new(m.id, gd.name, self.resolve_type(gd.ty, 0), gd.is_const))
+        if gd.has_ty
+          rty = self.resolve_type(gd.ty, gd.line)
+          gd.ty = rty
+          @globals.push(TcGlobal.new(m.id, gd.name, rty, gd.is_const, gd.init_expr))
+        else
+          # Placeholder until Pass 2a infers initializer expression type
+          @globals.push(TcGlobal.new(m.id, gd.name, @err_ty, gd.is_const, gd.init_expr))
+        end
         gi += 1
       end
       xi: Usize = 0
@@ -1418,18 +1642,22 @@ class TypeChecker
             md = ae.decl.methods[j]
             mangled = "#{ae.sym_name}__#{md.name}"
             ptys = Array[TypeRef].new()
-            self_ty = ast.type_named(ae.decl.name)
+            self_ty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
             if !ae.decl.is_class and md.is_mut
               self_ty = ast.type_ptr(self_ty)
             end
             ptys.push(self_ty)
             k: Usize = 0
             while k < md.params.len
-              ptys.push(self.resolve_type(self.resolve_param_ty(ae.decl, md.params[k], md.line), md.line))
+              mpty = self.resolve_type(self.resolve_param_ty(ae.decl, md.params[k], md.line), md.line)
+              md.params[k].ty = mpty
+              ptys.push(mpty)
               k += 1
             end
+            mret = self.resolve_type(md.ret, md.line)
+            md.ret = mret
             uy = tc_stmts_have_yield(md.body)
-            @fns.push(TcFn.new(m.id, mangled, mangled, ptys, self.resolve_type(md.ret, md.line), false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae))
+            @fns.push(TcFn.new(m.id, mangled, mangled, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae))
             j += 1
           end
         end
@@ -1445,19 +1673,25 @@ class TypeChecker
           while pi < fd.params.len
             po = fd.params[pi].ty
             if po != nil
-              ptys.push(self.resolve_type(po, fd.line))
+              rpty = self.resolve_type(po, fd.line)
+              fd.params[pi].ty = rpty
+              ptys.push(rpty)
             end
             pi += 1
           end
           sym = fd.name
-          if !m.is_entry
+          if m.is_entry and fd.name == "main"
+            sym = "__hl_user_main"
+          elsif !m.is_entry
             sym = "#{m.name}__#{fd.name}"
           end
           uy = tc_stmts_have_yield(fd.body)
           if m.is_entry and fd.name == "main" and uy
             self.add_err(fd.line, "'main' cannot use 'yield'")
           end
-          @fns.push(TcFn.new(m.id, fd.name, sym, ptys, self.resolve_type(fd.ret, fd.line), false, false, false, fd.is_nogc, uy, fd, nil))
+          fret = self.resolve_type(fd.ret, fd.line)
+          fd.ret = fret
+          @fns.push(TcFn.new(m.id, fd.name, sym, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil))
         end
         fi += 1
       end
@@ -1471,10 +1705,52 @@ class TypeChecker
       @cur_mod_id = ae.owner_mod
       ii: Usize = 0
       while ii < ae.decl.interfaces.len
-        self.check_iface(ast.type_named(ae.decl.name), ae.decl.interfaces[ii], ae.decl.line)
+        self.check_iface(ast.type_named_mod(ae.decl.name, ae.owner_mod), ae.decl.interfaces[ii], ae.decl.line)
         ii += 1
       end
       ai += 1
+    end
+
+    # Pass 2a: Typecheck module-level global initializers in dependency order
+    @locals = Array[TcLocal].new()
+    @cur_agg = nil
+    @cur_is_mut = false
+    @cur_nogc = false
+    @loop_depth = 0
+    mi = 0
+    while mi < @mods.len
+      m = @mods[mi]
+      @cur_mod_id = m.id
+      gi: Usize = 0
+      while gi < m.globals.len
+        gd = m.globals[gi]
+        gv = self.find_global(gd.name)
+        iex = gd.init_expr
+        if iex != nil
+          if gd.has_ty
+            if gv != nil
+              vt = self.check_expr(iex, gv.ty)
+              self.check_assignable(vt, gv.ty, gd.line)
+            end
+          else
+            vt = self.check_expr(iex, nil)
+            if !self.is_err_ty(vt)
+              if vt.kind == TypeKind.void_t
+                self.add_err(gd.line, "cannot initialize global '#{gd.name}' with Void expression")
+              elsif iex.kind == ExprKind.nil_lit
+                self.add_err(gd.line, "top-level 'nil' initializer requires explicit 'T?' type annotation")
+              end
+            end
+            gd.ty = vt
+            gd.has_ty = true
+            if gv != nil
+              gv.ty = vt
+            end
+          end
+        end
+        gi += 1
+      end
+      mi += 1
     end
 
     # Pass 2: Check all concrete method & function bodies
@@ -1547,7 +1823,7 @@ class TypeChecker
 
     param_off: Usize = 0
     if owner_agg != nil
-      self_ty = ast.type_named(owner_agg.decl.name)
+      self_ty = ast.type_named_mod(owner_agg.decl.name, owner_agg.owner_mod)
       if !owner_agg.decl.is_class and fd.is_mut
         self_ty = ast.type_ptr(self_ty)
       end
@@ -1570,7 +1846,11 @@ class TypeChecker
       i += 1
     end
 
-    _ = self.check_stmt_list(fd.body, fe.ret_ty.kind != TypeKind.void_t)
+    need_ret = fe.ret_ty.kind != TypeKind.void_t
+    terminated = self.check_stmt_list(fd.body, need_ret)
+    if need_ret and !terminated
+      self.add_err(fd.line, "missing return value in non-Void function '#{fd.name}'")
+    end
   end
 
   def collect_narrowings(cond_ex: Expr, then_vars: Array[TcLocal], else_vars: Array[TcLocal]) -> Void
@@ -1673,9 +1953,22 @@ class TypeChecker
         if st.kind == StmtKind.expr_s
           ex = st.expr
           if ex != nil
-            vt = self.check_expr(ex, @cur_ret)
-            self.check_assignable(vt, @cur_ret, st.line)
-            terminated = true
+            if tc_expr_diverges(ex)
+              _ = self.check_expr(ex, nil)
+              terminated = true
+            elsif ex.kind == ExprKind.match_e
+              mo = self.check_match_full(ex, @cur_ret)
+              if mo.terminated
+                terminated = true
+              elsif mo.ty.kind != TypeKind.void_t
+                self.check_assignable(mo.ty, @cur_ret, st.line)
+                terminated = true
+              end
+            else
+              vt = self.check_expr(ex, @cur_ret)
+              self.check_assignable(vt, @cur_ret, st.line)
+              terminated = true
+            end
           end
         elsif st.kind == StmtKind.if_s and st.else_body.len > 0
           terminated = self.check_if_stmt(st, true, post_saves)
@@ -1733,6 +2026,98 @@ class TypeChecker
     false
   end
 
+  def peek_expr_ty_quiet(e: Expr) -> TypeRef
+    it = e.inferred_ty
+    if it != nil
+      return it
+    end
+    d0 = @diags.len
+    g0 = @saw_gc
+    t = self.check_expr(e, nil)
+    @saw_gc = g0
+    while @diags.len > d0
+      _ = @diags.pop
+    end
+    t
+  end
+
+  # Returns 1 for mutable addressable place, -1 for immutable binding, 0 for temporary rvalue
+  def place_mutability(ex: Expr) -> I32
+    if ex.kind == ExprKind.ident
+      lv = self.find_local(ex.text)
+      if lv != nil
+        if lv.is_const
+          return -1
+        end
+        return 1
+      end
+      gv = self.find_global(ex.text)
+      if gv != nil
+        if gv.is_const
+          return -1
+        end
+        return 1
+      end
+      return 0
+    end
+    if ex.kind == ExprKind.ivar
+      if @cur_agg != nil
+        if @cur_is_mut
+          return 1
+        end
+        return -1
+      end
+      return 0
+    end
+    if ex.kind == ExprKind.deref
+      return 1
+    end
+    if ex.kind == ExprKind.chain and !ex.safe_nav and !ex.has_parens and ex.args.len == 0
+      lex = ex.lhs
+      if lex != nil
+        lty = self.peek_expr_ty_quiet(lex)
+        if lty.kind == TypeKind.ptr_t
+          pi = lty.inner
+          if pi != nil
+            if pi.kind == TypeKind.named_t
+              ae = self.find_agg_by_type(pi)
+              if ae != nil
+                if self.find_field_idx(ae.decl, ex.text) >= 0
+                  return 1
+                end
+              end
+            end
+          end
+        elsif lty.kind == TypeKind.named_t
+          ae = self.find_agg_by_type(lty)
+          if ae != nil
+            if self.find_field_idx(ae.decl, ex.text) >= 0
+              if ae.decl.is_class
+                return 1
+              end
+              return self.place_mutability(lex)
+            end
+          end
+        end
+      end
+      return 0
+    end
+    if ex.kind == ExprKind.index
+      lex = ex.lhs
+      if lex != nil
+        lty = self.peek_expr_ty_quiet(lex)
+        if lty.kind == TypeKind.array_t or lty.kind == TypeKind.slice_t or lty.kind == TypeKind.ptr_t
+          return 1
+        end
+        if lty.kind == TypeKind.static_array_t
+          return self.place_mutability(lex)
+        end
+      end
+      return 0
+    end
+    0
+  end
+
   def check_stmt(st: Stmt, post_saves: Array[TcNarrowSave]) -> Bool
     match st.kind
     when .var_assign
@@ -1741,7 +2126,9 @@ class TypeChecker
         if st.name == "_" and !st.is_const
           ann = st.type_ann
           if ann != nil
-            _ = self.check_expr(ex, self.resolve_type(ann, st.line))
+            rann0 = self.resolve_type(ann, st.line)
+            st.type_ann = rann0
+            _ = self.check_expr(ex, rann0)
           else
             _ = self.check_expr(ex, nil)
           end
@@ -1771,6 +2158,7 @@ class TypeChecker
         ann = st.type_ann
         if ann != nil
           rann = self.resolve_type(ann, st.line)
+          st.type_ann = rann
           vt = self.check_expr(ex, rann)
           self.check_assignable(vt, rann, st.line)
           @locals.push(TcLocal.new(st.name, rann, st.is_const, nil))
@@ -1817,31 +2205,30 @@ class TypeChecker
           if self.is_err_ty(tt)
             return false
           end
-          aname = ""
+          agg_ty: TypeRef? = nil
           is_ptr = false
           if tt.kind == TypeKind.named_t
-            aname = tt.name
+            agg_ty = tt
           elsif tt.kind == TypeKind.ptr_t
             pi = tt.inner
             if pi != nil
               if pi.kind == TypeKind.named_t
-                aname = pi.name
+                agg_ty = pi
                 is_ptr = true
               end
             end
           end
-          if aname.len > 0
-            ae = self.find_visible_agg(aname)
+          if agg_ty != nil
+            ae = self.find_agg_by_type(agg_ty)
             if ae != nil
               if !ae.decl.is_class and !is_ptr
-                if tgt.kind == ExprKind.ident
-                  lv = self.find_local(tgt.text)
-                  if lv != nil
-                    if lv.is_const
-                      self.add_err(st.line, "cannot mutate field on immutable struct binding")
-                      return false
-                    end
-                  end
+                pm = self.place_mutability(tgt)
+                if pm < 0
+                  self.add_err(st.line, "cannot mutate field on immutable struct binding")
+                  return false
+                elsif pm == 0
+                  self.add_err(st.line, "cannot mutate field on temporary struct value")
+                  return false
                 end
               end
               idx = self.find_field_idx(ae.decl, st.name)
@@ -1872,8 +2259,12 @@ class TypeChecker
             else
               inn = pt.inner
               if inn != nil
-                vt = self.check_expr(ex, inn)
-                self.check_assignable(vt, inn, st.line)
+                if inn.kind == TypeKind.void_t
+                  self.add_err(st.line, "cannot dereference Ptr[Void]")
+                else
+                  vt = self.check_expr(ex, inn)
+                  self.check_assignable(vt, inn, st.line)
+                end
               end
             end
           end
@@ -1893,7 +2284,7 @@ class TypeChecker
               return false
             end
             if tt.kind == TypeKind.named_t
-              ae = self.find_visible_agg(tt.name)
+              ae = self.find_agg_by_type(tt)
               if ae != nil
                 mfe = self.find_fn_by_sym("#{ae.sym_name}____op_index_set")
                 if mfe != nil
@@ -1901,12 +2292,12 @@ class TypeChecker
                     self.mark_gc(st.line, "@[nogc] function cannot call non-@[nogc] operator '[]='")
                   end
                   if mfe.param_tys.len == 3
-                    if !ae.decl.is_class and mfe.is_mut and tgt.kind == ExprKind.ident
-                      lv = self.find_local(tgt.text)
-                      if lv != nil
-                        if lv.is_const
-                          self.add_err(st.line, "cannot call mut '[]=' on immutable binding")
-                        end
+                    if !ae.decl.is_class and mfe.is_mut
+                      pm = self.place_mutability(tgt)
+                      if pm < 0
+                        self.add_err(st.line, "cannot call mut '[]=' on immutable binding")
+                      elsif pm == 0
+                        self.add_err(st.line, "cannot call mut '[]=' on temporary value")
                       end
                     end
                     it = self.check_expr(ix, mfe.param_tys[1])
@@ -1920,13 +2311,11 @@ class TypeChecker
             end
             _ = self.check_expr(ix, ast.type_simple(TypeKind.usize_t))
             if tt.kind == TypeKind.static_array_t
-              if tgt.kind == ExprKind.ident
-                lv = self.find_local(tgt.text)
-                if lv != nil
-                  if lv.is_const
-                    self.add_err(st.line, "cannot mutate const StaticArray binding")
-                  end
-                end
+              pm_sa = self.place_mutability(tgt)
+              if pm_sa < 0
+                self.add_err(st.line, "cannot mutate const StaticArray binding")
+              elsif pm_sa == 0
+                self.add_err(st.line, "cannot mutate temporary StaticArray value")
               end
               inn = tt.inner
               if inn != nil
@@ -1952,7 +2341,11 @@ class TypeChecker
 
     when .while_s
       cex = st.expr
+      w_inf = false
       if cex != nil
+        if cex.kind == ExprKind.bool_lit and cex.bool_val and !tc_stmts_have_break(st.then_body)
+          w_inf = true
+        end
         ct = self.check_expr(cex, ast.type_simple(TypeKind.bool_t))
         self.require_bool(ct, st.line, "while condition must be non-nullable Bool")
         wt = Array[TcLocal].new()
@@ -1964,7 +2357,7 @@ class TypeChecker
         @loop_depth -= 1
         self.restore_narrowings(ws)
       end
-      false
+      w_inf
 
     when .for_s
       iex = st.expr
@@ -2024,11 +2417,11 @@ class TypeChecker
       end
       saved = @locals.len
       @locals.push(TcLocal.new(st.name, ast.type_simple(TypeKind.arena_t), true, nil))
-      _ = self.check_stmt_list(st.then_body, false)
+      w_term = self.check_stmt_list(st.then_body, false)
       while @locals.len > saved
         _ = @locals.pop
       end
-      false
+      w_term
 
     when .defer_s
       dex = st.expr
@@ -2038,13 +2431,70 @@ class TypeChecker
       false
 
     when .yield_s
-      if !@in_yield
+      ay = @active_yield
+      if !@in_yield or ay == nil
         self.add_err(st.line, "'yield' used outside block-accepting call")
+        i: Usize = 0
+        while i < st.args.len
+          _ = self.check_expr(st.args[i], nil)
+          i += 1
+        end
+        return false
       end
-      i: Usize = 0
-      while i < st.args.len
-        _ = self.check_expr(st.args[i], nil)
-        i += 1
+      if ay != nil
+        ytys = Array[TypeRef].new()
+        yi: Usize = 0
+        while yi < st.args.len
+          ytys.push(self.check_expr(st.args[yi], nil))
+          yi += 1
+        end
+        if st.args.len != ay.block.params.len
+          self.add_err(st.line, "wrong number of arguments passed to 'yield'")
+          return false
+        end
+        saved_l = @locals
+        saved_m = @cur_mod_id
+        saved_a = @cur_agg
+        saved_mut = @cur_is_mut
+        saved_ng = @cur_nogc
+        saved_lp = @loop_depth
+        saved_sn = @subst_names
+        saved_sv = @subst_vals
+        saved_iy = @in_yield
+        saved_ay = @active_yield
+
+        @locals = ay.caller_locals
+        @cur_mod_id = ay.caller_mod
+        @cur_agg = ay.caller_agg
+        @cur_is_mut = ay.caller_is_mut
+        @cur_nogc = ay.caller_nogc
+        @loop_depth = ay.caller_loop
+        @subst_names = ay.caller_sn
+        @subst_vals = ay.caller_sv
+        @in_yield = (ay.prev != nil)
+        @active_yield = ay.prev
+
+        base_len = @locals.len
+        pi: Usize = 0
+        while pi < ay.block.params.len
+          @locals.push(TcLocal.new(ay.block.params[pi], ytys[pi], true, nil))
+          pi += 1
+        end
+        _ = self.check_stmt_list(ay.block.body, false)
+        while @locals.len > base_len
+          _ = @locals.pop
+        end
+
+        @locals = saved_l
+        @cur_mod_id = saved_m
+        @cur_agg = saved_a
+        @cur_is_mut = saved_mut
+        @cur_nogc = saved_ng
+        @loop_depth = saved_lp
+        @subst_names = saved_sn
+        @subst_vals = saved_sv
+        @in_yield = saved_iy
+        @active_yield = saved_ay
       end
       false
 
@@ -2073,8 +2523,13 @@ class TypeChecker
     when .expr_s
       ex = st.expr
       if ex != nil
+        if tc_expr_diverges(ex)
+          _ = self.check_expr(ex, nil)
+          return true
+        end
         if ex.kind == ExprKind.match_e
-          _ = self.check_expr(ex, ast.type_simple(TypeKind.void_t))
+          mo = self.check_match_full(ex, ast.type_simple(TypeKind.void_t))
+          return mo.terminated
         else
           _ = self.check_expr(ex, nil)
         end
@@ -2098,6 +2553,12 @@ class TypeChecker
   end
 
   def check_expr(e: Expr, expected: TypeRef?) -> TypeRef
+    res = self.check_expr_inner(e, expected)
+    e.inferred_ty = res
+    res
+  end
+
+  def check_expr_inner(e: Expr, expected: TypeRef?) -> TypeRef
     inner_exp: TypeRef? = expected
     if expected != nil
       if expected.kind == TypeKind.opt_t
@@ -2159,7 +2620,12 @@ class TypeChecker
       self.mark_gc(e.line, "string interpolation allocates on the GC heap and is forbidden in @[nogc]")
       i: Usize = 0
       while i < e.args.len
-        _ = self.check_expr(e.args[i], nil)
+        pt = self.check_expr(e.args[i], nil)
+        if !self.is_err_ty(pt)
+          if pt.kind != TypeKind.string_t and pt.kind != TypeKind.bool_t and !ast.type_is_numeric(pt)
+            self.add_err(e.line, "unsupported type in string interpolation")
+          end
+        end
         i += 1
       end
       ast.type_simple(TypeKind.string_t)
@@ -2260,6 +2726,7 @@ class TypeChecker
           self.add_err(e.line, "cannot take '&' reference to a 'yield' function")
           return @err_ty
         end
+        e.resolved_sym = fe.sym_name
         return ast.type_fn(fe.param_tys, fe.ret_ty, fe.is_nogc)
       end
       @err_ty
@@ -2340,14 +2807,16 @@ class TypeChecker
       p = e.cl_params[pi]
       bound.push(p.name)
       pt = p.ty
+      rpty = ast.type_simple(TypeKind.i64_t)
       if pt != nil
-        ptys.push(self.resolve_type(pt, e.line))
-      else
-        ptys.push(ast.type_simple(TypeKind.i64_t))
+        rpty = self.resolve_type(pt, e.line)
       end
+      p.ty = rpty
+      ptys.push(rpty)
       pi += 1
     end
     ret_ty = self.resolve_type(e.cl_ret ?? ast.type_simple(TypeKind.void_t), e.line)
+    e.cl_ret = ret_ty
 
     cands = Array[String].new()
     tc_scan_stmts_free(e.cl_body, bound, cands)
@@ -2395,7 +2864,11 @@ class TypeChecker
       @locals.push(TcLocal.new(e.cl_params[pi].name, ptys[pi], true, nil))
       pi += 1
     end
-    _ = self.check_stmt_list(e.cl_body, ret_ty.kind != TypeKind.void_t)
+    cl_need_ret = ret_ty.kind != TypeKind.void_t
+    cl_term = self.check_stmt_list(e.cl_body, cl_need_ret)
+    if cl_need_ret and !cl_term
+      self.add_err(e.line, "missing return value in non-Void closure")
+    end
     body_gc = @saw_gc
 
     @locals = saved_locals
@@ -2407,8 +2880,10 @@ class TypeChecker
     @loop_depth = saved_loop
 
     if cap_vars.len > 0 or body_gc
+      e.cl_inferred_nogc = false
       return ast.type_fn(ptys, ret_ty, false)
     end
+    e.cl_inferred_nogc = true
     ast.type_fn(ptys, ret_ty, true)
   end
 
@@ -2422,7 +2897,7 @@ class TypeChecker
           return @err_ty
         end
         if tt.kind == TypeKind.named_t
-          ae = self.find_visible_agg(tt.name)
+          ae = self.find_agg_by_type(tt)
           if ae != nil
             mfe = self.find_fn_by_sym("#{ae.sym_name}____op_index")
             if mfe != nil
@@ -2555,7 +3030,7 @@ class TypeChecker
         end
 
         if (e.bop == BinOp.eq or e.bop == BinOp.neq) and lt.kind == TypeKind.named_t
-          en = self.find_visible_enum(lt.name)
+          en = self.find_enum_by_type(lt)
           if en != nil
             if en.has_payload
               self.add_err(e.line, "use 'match' to compare enums with payloads")
@@ -2565,7 +3040,7 @@ class TypeChecker
         end
 
         if lt.kind == TypeKind.named_t
-          ae = self.find_visible_agg(lt.name)
+          ae = self.find_agg_by_type(lt)
           if ae != nil
             op_m = tc_bop_method(e.bop)
             if op_m.len > 0
@@ -2636,12 +3111,83 @@ class TypeChecker
     false
   end
 
+  def check_yield_inline(fe: TcFn, recv_ty: TypeRef?, blk: DoBlock, line: I64) -> Void
+    fd = fe.ast_decl
+    if fd != nil
+      ay = TcActiveYield.new(blk, @locals, @cur_mod_id, @cur_agg, @cur_is_mut, @cur_nogc, @loop_depth, @subst_names, @subst_vals, @active_yield)
+      saved_l = @locals
+      saved_m = @cur_mod_id
+      saved_a = @cur_agg
+      saved_mut = @cur_is_mut
+      saved_ng = @cur_nogc
+      saved_lp = @loop_depth
+      saved_sn = @subst_names
+      saved_sv = @subst_vals
+      saved_iy = @in_yield
+      saved_ay = @active_yield
+
+      @locals = Array[TcLocal].new()
+      @cur_mod_id = fe.owner_mod
+      @cur_agg = fe.owner_agg
+      @cur_is_mut = fe.is_mut
+      @cur_nogc = fe.is_nogc
+      @loop_depth = 0
+      @subst_names = fe.subst_names
+      @subst_vals = fe.subst_vals
+      @in_yield = true
+      @active_yield = ay
+
+      param_off: Usize = 0
+      if fe.owner_agg != nil
+        oa = fe.owner_agg
+        if oa != nil
+          sty = ast.type_named_mod(oa.decl.name, oa.owner_mod)
+          if !oa.decl.is_class and fd.is_mut
+            sty = ast.type_ptr(sty)
+          end
+          @locals.push(TcLocal.new("self", sty, !fe.is_mut, nil))
+          param_off = 1
+        end
+      end
+      pi: Usize = 0
+      while pi < fd.params.len
+        if param_off + pi < fe.param_tys.len
+          pty = fe.param_tys[param_off + pi]
+          @locals.push(TcLocal.new(fd.params[pi].name, pty, true, nil))
+          dv = fd.params[pi].default_val
+          if dv != nil
+            dt = self.check_expr(dv, pty)
+            self.check_assignable(dt, pty, line)
+          end
+        end
+        pi += 1
+      end
+      _ = self.check_stmt_list(fd.body, false)
+
+      @locals = saved_l
+      @cur_mod_id = saved_m
+      @cur_agg = saved_a
+      @cur_is_mut = saved_mut
+      @cur_nogc = saved_ng
+      @loop_depth = saved_lp
+      @subst_names = saved_sn
+      @subst_vals = saved_sv
+      @in_yield = saved_iy
+      @active_yield = saved_ay
+    end
+  end
+
   def check_fn_call_args(fe: TcFn, args: Array[Expr], blk: DoBlock?, line: I64) -> TypeRef
     if !fe.is_nogc
       self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] function '#{fe.short_name}'")
     end
     if !fe.is_variadic
-      if !self.check_default_arity(fe.ast_decl, fe.param_tys, 0, args.len)
+      if fe.uses_yield
+        if args.len != fe.param_tys.len
+          self.add_err(line, "wrong argument count for '#{fe.short_name}'")
+          return fe.ret_ty
+        end
+      elsif !self.check_default_arity(fe.ast_decl, fe.param_tys, 0, args.len)
         self.add_err(line, "wrong argument count for '#{fe.short_name}'")
         return fe.ret_ty
       end
@@ -2660,16 +3206,7 @@ class TypeChecker
       if blk == nil
         self.add_err(line, "'#{fe.short_name}' uses 'yield' and requires a 'do |...| ... end' block")
       else
-        saved_l = @locals.len
-        pi: Usize = 0
-        while pi < blk.params.len
-          @locals.push(TcLocal.new(blk.params[pi], @err_ty, true, nil))
-          pi += 1
-        end
-        _ = self.check_stmt_list(blk.body, false)
-        while @locals.len > saved_l
-          _ = @locals.pop
-        end
+        self.check_yield_inline(fe, nil, blk, line)
       end
     elsif blk != nil
       self.add_err(line, "unexpected 'do' block on non-yield function '#{fe.short_name}'")
@@ -2677,12 +3214,26 @@ class TypeChecker
     fe.ret_ty
   end
 
-  def check_gen_fn_call(gf: TcGenFn, explicit_targs: Array[TypeRef], recv_ty: TypeRef?, args: Array[Expr], blk: DoBlock?, line: I64) -> TypeRef
+  def check_gen_default_arity(fd: FnDecl, provided: Usize) -> Bool
+    if provided > fd.params.len
+      return false
+    end
+    k = provided
+    while k < fd.params.len
+      if fd.params[k].default_val == nil
+        return false
+      end
+      k += 1
+    end
+    true
+  end
+
+  def check_gen_fn_call(call_ex: Expr, gf: TcGenFn, explicit_targs: Array[TypeRef], recv_ty: TypeRef?, args: Array[Expr], blk: DoBlock?, line: I64) -> TypeRef
     total = args.len
     if recv_ty != nil
       total += 1
     end
-    if total != gf.decl.params.len
+    if !self.check_gen_default_arity(gf.decl, total)
       self.add_err(line, "wrong number of arguments to generic function '#{gf.decl.name}'")
       return @err_ty
     end
@@ -2714,7 +3265,7 @@ class TypeChecker
         ti += 1
       end
       pi: Usize = 0
-      while pi < gf.decl.params.len
+      while pi < pre_tys.len and pi < gf.decl.params.len
         pt = gf.decl.params[pi].ty
         if pt != nil
           self.unify(pt, pre_tys[pi], tp_names, bound)
@@ -2740,6 +3291,7 @@ class TypeChecker
       return @err_ty
     end
     if fe != nil
+      call_ex.resolved_sym = fe.sym_name
       if !fe.is_nogc
         self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] function '#{gf.decl.name}'")
       end
@@ -2783,6 +3335,15 @@ class TypeChecker
           i += 1
         end
       end
+      if fe.uses_yield
+        if blk == nil
+          self.add_err(line, "'#{fe.short_name}' uses 'yield' and requires a 'do |...| ... end' block")
+        else
+          self.check_yield_inline(fe, recv_ty, blk, line)
+        end
+      elsif blk != nil
+        self.add_err(line, "unexpected 'do' block on non-yield function '#{fe.short_name}'")
+      end
       return fe.ret_ty
     end
     @err_ty
@@ -2791,6 +3352,7 @@ class TypeChecker
   def check_call(e: Expr) -> TypeRef
     lv = self.find_local(e.text)
     if lv != nil
+      e.aux = "local_fn"
       ct = lv.narrowed ?? lv.ty
       if self.is_err_ty(ct)
         return @err_ty
@@ -2816,6 +3378,7 @@ class TypeChecker
     end
 
     if e.text == "puts"
+      e.aux = "puts"
       if e.args.len != 1
         self.add_err(e.line, "puts expects 1 argument")
       else
@@ -2824,34 +3387,45 @@ class TypeChecker
       return ast.type_simple(TypeKind.i32_t)
     end
 
+    d0 = @diags.len
     if e.type_args.len > 0
-      gf = self.find_visible_gen_fn(e.text)
+      gf = self.find_visible_gen_fn(e.text, e.line)
       if gf != nil
-        return self.check_gen_fn_call(gf, e.type_args, nil, e.args, e.block, e.line)
+        e.aux = "fn"
+        return self.check_gen_fn_call(e, gf, e.type_args, nil, e.args, e.block, e.line)
       end
-      self.add_err(e.line, "undefined generic function '#{e.text}'")
+      if @diags.len == d0
+        self.add_err(e.line, "undefined generic function '#{e.text}'")
+      end
       return @err_ty
     end
 
     fe = self.find_visible_fn(e.text, e.line)
     if fe != nil
+      e.aux = "fn"
+      e.resolved_sym = fe.sym_name
       return self.check_fn_call_args(fe, e.args, e.block, e.line)
     end
 
-    gf2 = self.find_visible_gen_fn(e.text)
+    gf2 = self.find_visible_gen_fn(e.text, e.line)
     if gf2 != nil
-      return self.check_gen_fn_call(gf2, e.type_args, nil, e.args, e.block, e.line)
+      e.aux = "fn"
+      return self.check_gen_fn_call(e, gf2, e.type_args, nil, e.args, e.block, e.line)
     end
 
-    self.add_err(e.line, "undefined function '#{e.text}'")
+    if @diags.len == d0
+      self.add_err(e.line, "undefined function '#{e.text}'")
+    end
     @err_ty
   end
 
   def check_type_call(e: Expr) -> TypeRef
     tname = e.text
+    resolved_rty: TypeRef? = nil
     rty_raw = e.recv_type
     if rty_raw != nil
       rty = self.resolve_type(rty_raw, e.line)
+      e.recv_type = rty
       if self.is_err_ty(rty)
         return @err_ty
       end
@@ -2864,6 +3438,7 @@ class TypeChecker
       end
       if rty.kind == TypeKind.named_t
         tname = rty.name
+        resolved_rty = rty
       else
         self.add_err(e.line, "unsupported generic static call '#{e.text}.#{e.aux}'")
         return @err_ty
@@ -2874,7 +3449,9 @@ class TypeChecker
       if e.aux == "alloc"
         tr = e.type_arg
         if tr != nil
-          return ast.type_ptr(self.resolve_type(tr, e.line))
+          rtarg = self.resolve_type(tr, e.line)
+          e.type_arg = rtarg
+          return ast.type_ptr(rtarg)
         end
       end
       if e.aux == "free" and e.args.len == 1
@@ -2896,12 +3473,23 @@ class TypeChecker
       return ast.type_simple(TypeKind.string_t)
     end
 
-    en = self.find_visible_enum(tname)
+    if resolved_rty == nil and self.has_ambig_type_in_imports(tname)
+      self.add_err(e.line, "ambiguous type '#{tname}' matches multiple imported modules")
+      return @err_ty
+    end
+
+    d_tc = @diags.len
+    en: TcEnum? = nil
+    if resolved_rty != nil
+      en = self.find_enum_by_type(resolved_rty)
+    else
+      en = self.find_visible_enum(tname, e.line)
+    end
     if en != nil
       tag = self.find_enum_tag(en.decl, e.aux)
       if tag < 0
         self.add_err(e.line, "unknown variant '#{e.aux}' on enum #{tname}")
-        return ast.type_named(en.decl.name)
+        return ast.type_named_mod(en.decl.name, en.owner_mod)
       end
       vd = en.decl.variants[tag.to_usize]
       if e.args.len != vd.payload.len
@@ -2914,10 +3502,15 @@ class TypeChecker
           pi += 1
         end
       end
-      return ast.type_named(en.decl.name)
+      return ast.type_named_mod(en.decl.name, en.owner_mod)
     end
 
-    ae = self.find_visible_agg(tname)
+    ae: TcAgg? = nil
+    if resolved_rty != nil
+      ae = self.find_agg_by_type(resolved_rty)
+    else
+      ae = self.find_visible_agg(tname, e.line)
+    end
     if ae != nil
       if e.aux == "new"
         if ae.decl.is_class
@@ -2958,11 +3551,13 @@ class TypeChecker
             end
           end
         end
-        return ast.type_named(ae.decl.name)
+        return ast.type_named_mod(ae.decl.name, ae.owner_mod)
       end
     end
 
-    self.add_err(e.line, "unknown static call '#{e.text}.#{e.aux}'")
+    if @diags.len == d_tc
+      self.add_err(e.line, "unknown static call '#{e.text}.#{e.aux}'")
+    end
     @err_ty
   end
 
@@ -2979,16 +3574,20 @@ class TypeChecker
           if e.type_args.len > 0
             mgf = self.find_gen_fn_in_mod(tmod, e.text)
             if mgf != nil
-              return self.check_gen_fn_call(mgf, e.type_args, nil, e.args, e.block, e.line)
+              e.aux = "mod_call"
+              return self.check_gen_fn_call(e, mgf, e.type_args, nil, e.args, e.block, e.line)
             end
           end
           mfe = self.find_fn_in_mod(tmod, e.text)
           if mfe != nil
+            e.aux = "mod_call"
+            e.resolved_sym = mfe.sym_name
             return self.check_fn_call_args(mfe, e.args, e.block, e.line)
           end
           mgf2 = self.find_gen_fn_in_mod(tmod, e.text)
           if mgf2 != nil
-            return self.check_gen_fn_call(mgf2, e.type_args, nil, e.args, e.block, e.line)
+            e.aux = "mod_call"
+            return self.check_gen_fn_call(e, mgf2, e.type_args, nil, e.args, e.block, e.line)
           end
           self.add_err(e.line, "undefined function '#{e.text}' in module '#{rex.text}'")
           return @err_ty
@@ -3056,6 +3655,9 @@ class TypeChecker
     blk = e.block
     if blk != nil
       if e.text == "times" and e.args.len == 0 and ast.type_is_int(rty)
+        if blk.params.len > 1
+          self.add_err(e.line, "'times' block accepts at most 1 parameter")
+        end
         sl = @locals.len
         if blk.params.len > 0
           @locals.push(TcLocal.new(blk.params[0], rty, true, nil))
@@ -3076,6 +3678,13 @@ class TypeChecker
           et = ast.type_simple(TypeKind.u8_t)
         end
         if et != nil
+          need_p: Usize = 1
+          if e.text == "each_with_index"
+            need_p = 2
+          end
+          if blk.params.len != need_p
+            self.add_err(e.line, "wrong number of block parameters for 'each'")
+          end
           sl = @locals.len
           if blk.params.len > 0
             @locals.push(TcLocal.new(blk.params[0], et, true, nil))
@@ -3110,6 +3719,7 @@ class TypeChecker
       tr = e.type_arg
       if tr != nil
         targ = self.resolve_type(tr, e.line)
+        e.type_arg = targ
         if e.text == "alloc"
           return ast.type_ptr(targ)
         end
@@ -3124,6 +3734,7 @@ class TypeChecker
       tr = e.type_arg
       if tr != nil
         targ = self.resolve_type(tr, e.line)
+        e.type_arg = targ
         if e.text == "as_ptr"
           return ast.type_ptr(targ)
         end
@@ -3141,7 +3752,9 @@ class TypeChecker
       tr = e.type_arg
       if tr != nil
         if e.text == "as_ptr"
-          return ast.type_ptr(self.resolve_type(tr, e.line))
+          targ_f = self.resolve_type(tr, e.line)
+          e.type_arg = targ_f
+          return ast.type_ptr(targ_f)
         end
       end
     end
@@ -3150,7 +3763,9 @@ class TypeChecker
       tr = e.type_arg
       if tr != nil
         if e.text == "as_ptr" and e.args.len == 0
-          return ast.type_ptr(self.resolve_type(tr, e.line))
+          targ_i = self.resolve_type(tr, e.line)
+          e.type_arg = targ_i
+          return ast.type_ptr(targ_i)
         end
       end
     end
@@ -3232,37 +3847,43 @@ class TypeChecker
       end
     end
 
-    aname = ""
+    agg_ty: TypeRef? = nil
     is_ptr = false
     if rty.kind == TypeKind.named_t
-      aname = rty.name
+      agg_ty = rty
     elsif rty.kind == TypeKind.ptr_t
       pi = rty.inner
       if pi != nil
         if pi.kind == TypeKind.named_t
-          aname = pi.name
+          agg_ty = pi
           is_ptr = true
         end
       end
     end
-    if aname.len > 0
-      ae = self.find_visible_agg(aname)
+    if agg_ty != nil
+      ae = self.find_agg_by_type(agg_ty)
       if ae != nil
         fidx = self.find_field_idx(ae.decl, e.text)
         if fidx >= 0
           fty = ae.decl.fields[fidx.to_usize].ty
           if !e.has_parens and e.args.len == 0
+            e.aux = "field"
             return fty
           end
           if e.has_parens and fty.kind == TypeKind.fn_t
+            e.aux = "field_fn"
             if !fty.fn_nogc
               self.mark_gc(e.line, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
             end
-            i: Usize = 0
-            while i < e.args.len and i < fty.fn_params.len
-              at = self.check_expr(e.args[i], fty.fn_params[i])
-              self.check_assignable(at, fty.fn_params[i], e.line)
-              i += 1
+            if e.args.len != fty.fn_params.len
+              self.add_err(e.line, "wrong number of arguments to Fn callback")
+            else
+              i: Usize = 0
+              while i < e.args.len
+                at = self.check_expr(e.args[i], fty.fn_params[i])
+                self.check_assignable(at, fty.fn_params[i], e.line)
+                i += 1
+              end
             end
             return fty.fn_ret ?? ast.type_simple(TypeKind.void_t)
           end
@@ -3270,19 +3891,17 @@ class TypeChecker
 
         mfe = self.find_fn_by_sym("#{ae.sym_name}__#{e.text}")
         if mfe != nil
+          e.aux = "method"
+          e.resolved_sym = mfe.sym_name
           if !mfe.is_nogc
             self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] method '#{e.text}'")
           end
           if !ae.decl.is_class and mfe.is_mut and !is_ptr
             if rex != nil
-              if rex.kind == ExprKind.ident
-                lv = self.find_local(rex.text)
-                if lv != nil
-                  if lv.is_const
-                    self.add_err(e.line, "cannot call mut method '#{e.text}' on immutable binding")
-                  end
-                end
-              else
+              pm = self.place_mutability(rex)
+              if pm < 0
+                self.add_err(e.line, "cannot call mut method '#{e.text}' on immutable binding")
+              elsif pm == 0
                 self.add_err(e.line, "cannot call mut method '#{e.text}' on temporary value")
               end
             end
@@ -3297,18 +3916,30 @@ class TypeChecker
               i += 1
             end
           end
+          if mfe.uses_yield
+            if blk == nil
+              self.add_err(e.line, "'#{e.text}' uses 'yield' and requires a 'do |...| ... end' block")
+            else
+              self.check_yield_inline(mfe, rty, blk, e.line)
+            end
+          elsif blk != nil
+            self.add_err(e.line, "unexpected 'do' block on non-yield method '#{e.text}'")
+          end
           return mfe.ret_ty
         end
       end
     end
 
     # UFCS free function fallback (concrete + generic)
+    d_ufcs = @diags.len
     fe = self.find_visible_fn(e.text, e.line)
     if fe != nil
       if !fe.is_nogc
         self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] function '#{e.text}'")
       end
-      if fe.param_tys.len == e.args.len + 1
+      if fe.param_tys.len >= 1 and self.check_default_arity(fe.ast_decl, fe.param_tys, 0, e.args.len + 1)
+        e.aux = "ufcs"
+        e.resolved_sym = fe.sym_name
         self.check_assignable(rty, fe.param_tys[0], e.line)
         i: Usize = 0
         while i < e.args.len
@@ -3316,36 +3947,60 @@ class TypeChecker
           self.check_assignable(at, fe.param_tys[i + 1], e.line)
           i += 1
         end
+        if fe.uses_yield
+          if blk == nil
+            self.add_err(e.line, "'#{fe.short_name}' uses 'yield' and requires a 'do |...| ... end' block")
+          else
+            self.check_yield_inline(fe, rty, blk, e.line)
+          end
+        elsif blk != nil
+          self.add_err(e.line, "unexpected 'do' block on non-yield function '#{fe.short_name}'")
+        end
+        return fe.ret_ty
+      end
+      if self.find_visible_gen_fn(e.text, e.line) == nil
+        self.add_err(e.line, "wrong argument count for '#{fe.short_name}'")
         return fe.ret_ty
       end
     end
 
-    ugf = self.find_visible_gen_fn(e.text)
+    ugf = self.find_visible_gen_fn(e.text, e.line)
     if ugf != nil
-      if ugf.decl.params.len == e.args.len + 1
-        return self.check_gen_fn_call(ugf, e.type_args, rty, e.args, e.block, e.line)
+      if ugf.decl.params.len >= 1 and self.check_gen_default_arity(ugf.decl, e.args.len + 1)
+        e.aux = "ufcs"
+        return self.check_gen_fn_call(e, ugf, e.type_args, rty, e.args, e.block, e.line)
       end
+      self.add_err(e.line, "wrong number of arguments to generic function '#{ugf.decl.name}'")
+      return @err_ty
     end
 
-    if rty.kind == TypeKind.opt_t
-      self.add_err(e.line, "cannot access member with '.' on nullable 'T?'; unwrap first or use '&.'")
-    else
-      self.add_err(e.line, "undefined member or chained function '#{e.text}'")
+    if @diags.len == d_ufcs
+      if rty.kind == TypeKind.opt_t
+        self.add_err(e.line, "cannot access member with '.' on nullable 'T?'; unwrap first or use '&.'")
+      else
+        self.add_err(e.line, "undefined member or chained function '#{e.text}'")
+      end
     end
     @err_ty
   end
 
   def check_match(e: Expr, expected: TypeRef?) -> TypeRef
+    mo = self.check_match_full(e, expected)
+    mo.ty
+  end
+
+  def check_match_full(e: Expr, expected: TypeRef?) -> TcMatchOut
+    void_ty = ast.type_simple(TypeKind.void_t)
     scrut_ex = e.lhs
     if scrut_ex == nil
-      return ast.type_simple(TypeKind.void_t)
+      return TcMatchOut.new(void_ty, false)
     end
     if scrut_ex != nil
       st = self.check_expr(scrut_ex, nil)
       scrut_en: TcEnum? = nil
       covered = Array[Bool].new()
       if st.kind == TypeKind.named_t
-        en = self.find_visible_enum(st.name)
+        en = self.find_enum_by_type(st)
         if en != nil
           scrut_en = en
           vi: Usize = 0
@@ -3356,7 +4011,7 @@ class TypeChecker
         end
       end
 
-      res_ty = ast.type_simple(TypeKind.void_t)
+      res_ty = void_ty
       produce = true
       inferred = false
       if expected != nil
@@ -3367,6 +4022,9 @@ class TypeChecker
           inferred = true
         end
       end
+
+      all_arms_term = true
+      any_arm_val = false
 
       ai: Usize = 0
       while ai < e.arms.len
@@ -3425,36 +4083,64 @@ class TypeChecker
           end
         end
 
-        if produce and arm.body.len > 0
-          arm_post = Array[TcNarrowSave].new()
-          si: Usize = 0
-          while si < arm.body.len
-            is_last = (si + 1 == arm.body.len)
-            st_a = arm.body[si]
-            if is_last and st_a.kind == StmtKind.expr_s
-              lex = st_a.expr
-              if lex != nil
-                if !inferred
-                  vt = self.check_expr(lex, nil)
-                  if vt.kind != TypeKind.void_t
-                    res_ty = vt
-                    inferred = true
+        arm_term = false
+        if produce
+          if arm.body.len == 0
+            if inferred
+              self.add_err(arm.line, "match arm does not return or produce a value")
+            else
+              produce = false
+            end
+          else
+            arm_post = Array[TcNarrowSave].new()
+            si: Usize = 0
+            while si < arm.body.len
+              if arm_term
+                break
+              end
+              is_last = (si + 1 == arm.body.len)
+              st_a = arm.body[si]
+              if is_last and st_a.kind == StmtKind.expr_s
+                lex = st_a.expr
+                if lex != nil
+                  if tc_expr_diverges(lex)
+                    _ = self.check_expr(lex, nil)
+                    arm_term = true
+                  elsif !inferred
+                    vt = self.check_expr(lex, nil)
+                    if vt.kind != TypeKind.void_t
+                      res_ty = vt
+                      inferred = true
+                      any_arm_val = true
+                    else
+                      produce = false
+                    end
+                  else
+                    vt = self.check_expr(lex, res_ty)
+                    self.check_assignable(vt, res_ty, arm.line)
+                    any_arm_val = true
+                  end
+                end
+              else
+                arm_term = self.check_stmt(st_a, arm_post)
+                if is_last and !arm_term
+                  if inferred
+                    self.add_err(arm.line, "match arm does not return or produce a value")
                   else
                     produce = false
                   end
-                else
-                  vt = self.check_expr(lex, res_ty)
-                  self.check_assignable(vt, res_ty, arm.line)
                 end
               end
-            else
-              _ = self.check_stmt(st_a, arm_post)
+              si += 1
             end
-            si += 1
+            self.restore_narrowings(arm_post)
           end
-          self.restore_narrowings(arm_post)
         else
-          _ = self.check_stmt_list(arm.body, false)
+          arm_term = self.check_stmt_list(arm.body, false)
+        end
+
+        if !arm_term
+          all_arms_term = false
         end
 
         while @locals.len > saved_l
@@ -3463,60 +4149,103 @@ class TypeChecker
         ai += 1
       end
 
+      is_exhaustive = e.has_else
       if scrut_en != nil
         if !e.has_else
+          all_cov = true
           vi: Usize = 0
           while vi < covered.len
             if !covered[vi]
+              all_cov = false
               self.add_err(e.line, "non-exhaustive match on enum '#{scrut_en.decl.name}'")
               break
             end
             vi += 1
           end
+          is_exhaustive = all_cov
         end
       end
 
       if e.has_else
-        if produce and e.else_body.len > 0
-          saved_el = @locals.len
-          el_post = Array[TcNarrowSave].new()
-          si: Usize = 0
-          while si < e.else_body.len
-            is_last = (si + 1 == e.else_body.len)
-            st_e = e.else_body[si]
-            if is_last and st_e.kind == StmtKind.expr_s
-              lex = st_e.expr
-              if lex != nil
-                if !inferred
-                  vt = self.check_expr(lex, nil)
-                  if vt.kind != TypeKind.void_t
-                    res_ty = vt
-                    inferred = true
+        el_term = false
+        if produce
+          if e.else_body.len == 0
+            if inferred
+              self.add_err(e.line, "match 'else' branch does not return or produce a value")
+            else
+              produce = false
+            end
+          else
+            saved_el = @locals.len
+            el_post = Array[TcNarrowSave].new()
+            si: Usize = 0
+            while si < e.else_body.len
+              if el_term
+                break
+              end
+              is_last = (si + 1 == e.else_body.len)
+              st_e = e.else_body[si]
+              if is_last and st_e.kind == StmtKind.expr_s
+                lex = st_e.expr
+                if lex != nil
+                  if tc_expr_diverges(lex)
+                    _ = self.check_expr(lex, nil)
+                    el_term = true
+                  elsif !inferred
+                    vt = self.check_expr(lex, nil)
+                    if vt.kind != TypeKind.void_t
+                      res_ty = vt
+                      inferred = true
+                      any_arm_val = true
+                    else
+                      produce = false
+                    end
+                  else
+                    vt = self.check_expr(lex, res_ty)
+                    self.check_assignable(vt, res_ty, e.line)
+                    any_arm_val = true
                   end
-                else
-                  vt = self.check_expr(lex, res_ty)
-                  self.check_assignable(vt, res_ty, e.line)
+                end
+              else
+                el_term = self.check_stmt(st_e, el_post)
+                if is_last and !el_term
+                  if inferred
+                    self.add_err(e.line, "match 'else' branch does not return or produce a value")
+                  else
+                    produce = false
+                  end
                 end
               end
-            else
-              _ = self.check_stmt(st_e, el_post)
+              si += 1
             end
-            si += 1
-          end
-          self.restore_narrowings(el_post)
-          while @locals.len > saved_el
-            _ = @locals.pop
+            self.restore_narrowings(el_post)
+            while @locals.len > saved_el
+              _ = @locals.pop
+            end
           end
         else
-          _ = self.check_stmt_list(e.else_body, false)
+          el_term = self.check_stmt_list(e.else_body, false)
+        end
+        if !el_term
+          all_arms_term = false
         end
       end
 
-      if produce and inferred
-        return res_ty
+      has_any_branch = (e.arms.len > 0 or e.has_else)
+      if is_exhaustive and has_any_branch and all_arms_term
+        return TcMatchOut.new(res_ty, true)
+      end
+
+      if produce and any_arm_val
+        if !is_exhaustive
+          if scrut_en == nil
+            self.add_err(e.line, "non-exhaustive match expression requires an 'else' branch")
+          end
+        end
+        return TcMatchOut.new(res_ty, false)
       end
     end
-    ast.type_simple(TypeKind.void_t)
+    TcMatchOut.new(void_ty, false)
   end
 
   def check_try_op(e: Expr) -> TypeRef
@@ -3539,7 +4268,7 @@ class TypeChecker
         end
       end
       if vt.kind == TypeKind.named_t
-        en = self.find_visible_enum(vt.name)
+        en = self.find_enum_by_type(vt)
         if en != nil
           ok_tag = self.find_enum_tag(en.decl, "ok")
           err_tag = self.find_enum_tag(en.decl, "err")
@@ -3551,7 +4280,7 @@ class TypeChecker
               err_ty = err_v.payload[0]
               ret_en: TcEnum? = nil
               if @cur_ret.kind == TypeKind.named_t
-                ret_en = self.find_visible_enum(@cur_ret.name)
+                ret_en = self.find_enum_by_type(@cur_ret)
               end
               if ret_en == nil
                 self.add_err(e.line, "'?' on Result requires enclosing function to return a matching Result[_, E] enum")

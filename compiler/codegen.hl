@@ -1,9 +1,10 @@
 # LLVM IR emitter for checked H programs.
-# Assumes compiler/typecheck.hl has validated all types, nil safety, @[nogc],
-# mutability, interfaces, and match exhaustiveness.
+# Consumes semantic tables and resolved AST annotations from compiler/typecheck.hl
+# and lowers accepted programs to LLVM IR without duplicating frontend validation.
 
 import ast
 import diag
+import typecheck
 import llvm_c
 
 class Val
@@ -102,8 +103,12 @@ class GlobalEntry
   ty: TypeRef
   ll_ptr: Ptr[Void]
   is_const: Bool
+  init_expr: Expr?
+  needs_rt_init: Bool
 
   def initialize(@owner_mod: I32, @name: String, @ty: TypeRef, @ll_ptr: Ptr[Void], @is_const: Bool)
+    @init_expr = nil
+    @needs_rt_init = false
   end
 end
 
@@ -118,49 +123,6 @@ class AggEntry
   def initialize(@owner_mod: I32, @llvm_name: String, @decl: AggDecl, @ll_struct_ty: Ptr[Void])
     @orig_name = ""
     @orig_args = Array[TypeRef].new()
-  end
-end
-
-class GenEnumTemplate
-  owner_mod: I32
-  decl: EnumDecl
-
-  def initialize(@owner_mod: I32, @decl: EnumDecl)
-  end
-end
-
-class GenAggTemplate
-  owner_mod: I32
-  decl: AggDecl
-
-  def initialize(@owner_mod: I32, @decl: AggDecl)
-  end
-end
-
-class GenFnTemplate
-  owner_mod: I32
-  decl: FnDecl
-
-  def initialize(@owner_mod: I32, @decl: FnDecl)
-  end
-end
-
-class PendingMonoFn
-  owner_mod: I32
-  fe: FnEntry
-  fd: FnDecl
-  owner_agg: AggEntry?
-  subst_names: Array[String]
-  subst_vals: Array[TypeRef]
-
-  def initialize(
-    @owner_mod: I32,
-    @fe: FnEntry,
-    @fd: FnDecl,
-    @owner_agg: AggEntry?,
-    @subst_names: Array[String],
-    @subst_vals: Array[TypeRef]
-  )
   end
 end
 
@@ -222,36 +184,6 @@ def is_plain_num_expr(e: Expr) -> Bool
     if opd != nil
       return opd.kind == ExprKind.int_lit or opd.kind == ExprKind.float_lit
     end
-  end
-  false
-end
-
-def stmts_contain_yield(stmts: Array[Stmt]) -> Bool
-  i: Usize = 0
-  while i < stmts.len
-    st = stmts[i]
-    if st.kind == StmtKind.yield_s
-      return true
-    end
-    if stmts_contain_yield(st.then_body) or stmts_contain_yield(st.else_body)
-      return true
-    end
-    ex = st.expr
-    if ex != nil
-      if ex.kind == ExprKind.match_e
-        ai: Usize = 0
-        while ai < ex.arms.len
-          if stmts_contain_yield(ex.arms[ai].body)
-            return true
-          end
-          ai += 1
-        end
-        if stmts_contain_yield(ex.else_body)
-          return true
-        end
-      end
-    end
-    i += 1
   end
   false
 end
@@ -427,12 +359,6 @@ class Codegen
   mods: Array[ModuleAst]
   enums: Array[EnumEntry]
   aggs: Array[AggEntry]
-  gen_enums: Array[GenEnumTemplate]
-  gen_aggs: Array[GenAggTemplate]
-  gen_fns: Array[GenFnTemplate]
-  pending_mono_fns: Array[PendingMonoFn]
-  type_subst_names: Array[String]
-  type_subst_vals: Array[TypeRef]
   globals: Array[GlobalEntry]
   fns: Array[FnEntry]
   rt_fns: Array[FnEntry]
@@ -446,7 +372,6 @@ class Codegen
   cur_ret: TypeRef
   cur_agg: AggEntry?
   cur_is_mut: Bool
-  saw_gc_op: Bool
   active_yield: ActiveYield?
   thunk_counter: I64
   closure_counter: I64
@@ -497,12 +422,6 @@ class Codegen
     @mods = Array[ModuleAst].new()
     @enums = Array[EnumEntry].new()
     @aggs = Array[AggEntry].new()
-    @gen_enums = Array[GenEnumTemplate].new()
-    @gen_aggs = Array[GenAggTemplate].new()
-    @gen_fns = Array[GenFnTemplate].new()
-    @pending_mono_fns = Array[PendingMonoFn].new()
-    @type_subst_names = Array[String].new()
-    @type_subst_vals = Array[TypeRef].new()
     @globals = Array[GlobalEntry].new()
     @fns = Array[FnEntry].new()
     @rt_fns = Array[FnEntry].new()
@@ -516,7 +435,6 @@ class Codegen
     @cur_ret = ast.type_simple(TypeKind.void_t)
     @cur_agg = nil
     @cur_is_mut = false
-    @saw_gc_op = false
     @active_yield = nil
     @thunk_counter = 0
     @closure_counter = 0
@@ -738,6 +656,10 @@ class Codegen
   end
 
   def fill_default_args(fd_opt: FnDecl?, param_tys: Array[TypeRef], param_offset: Usize, provided: Usize, ll_args: Array[Ptr[Void]], line: I64) -> Bool
+    self.fill_default_args_in_mod(@cur_mod_id, fd_opt, param_tys, param_offset, provided, ll_args, line)
+  end
+
+  def fill_default_args_in_mod(owner_mod: I32, fd_opt: FnDecl?, param_tys: Array[TypeRef], param_offset: Usize, provided: Usize, ll_args: Array[Ptr[Void]], line: I64) -> Bool
     total_user = param_tys.len - param_offset
     if provided > total_user
       return false
@@ -754,10 +676,18 @@ class Codegen
         if k >= fd_opt.params.len
           return false
         end
-        def_ex = fd_opt.params[k].default_val
-        if def_ex == nil
+        if fd_opt.params[k].default_val == nil
           return false
         end
+        k += 1
+      end
+      saved_mod = @cur_mod_id
+      saved_locals = @locals
+      @cur_mod_id = owner_mod
+      @locals = Array[LocalVar].new()
+      k = provided
+      while k < total_user
+        def_ex = fd_opt.params[k].default_val
         if def_ex != nil
           pty = param_tys[param_offset + k]
           dv = self.emit_expr_expected(def_ex, pty)
@@ -766,13 +696,11 @@ class Codegen
         end
         k += 1
       end
+      @cur_mod_id = saved_mod
+      @locals = saved_locals
       return true
     end
     false
-  end
-
-  def note_gc_alloc() -> Void
-    @saw_gc_op = true
   end
 
   def dummy_val(ty: TypeRef) -> Val
@@ -893,11 +821,309 @@ class Codegen
     nil
   end
 
-  def is_class_type(ty: TypeRef) -> Bool
+  def find_agg_by_type_cg(ty: TypeRef) -> AggEntry?
     if ty.kind != TypeKind.named_t
-      return false
+      return nil
     end
-    ae = self.find_visible_agg(ty.name)
+    if ty.resolved_mod >= 0
+      return self.find_agg_in_mod(ty.resolved_mod, ty.name)
+    end
+    self.find_visible_agg(ty.name)
+  end
+
+  def find_enum_by_type_cg(ty: TypeRef) -> EnumEntry?
+    if ty.kind != TypeKind.named_t
+      return nil
+    end
+    if ty.resolved_mod >= 0
+      return self.find_enum_in_mod(ty.resolved_mod, ty.name)
+    end
+    self.find_visible_enum(ty.name)
+  end
+
+  def peek_expr_type_cg(ex: Expr) -> TypeRef?
+    if ex.kind == ExprKind.ident
+      lv = self.find_local(ex.text)
+      if lv != nil
+        return lv.narrowed ?? lv.ty
+      end
+      gv = self.find_global(ex.text)
+      if gv != nil
+        return gv.ty
+      end
+    end
+    ex.inferred_ty
+  end
+
+  def peek_place_type_cg(ex: Expr) -> TypeRef?
+    if ex.kind == ExprKind.ident
+      lv = self.find_local(ex.text)
+      if lv != nil
+        if lv.is_const
+          return nil
+        end
+        nr = lv.narrowed
+        if nr != nil
+          if self.opt_uses_npo(nr)
+            return nil
+          end
+          return nr
+        end
+        return lv.ty
+      end
+      gv = self.find_global(ex.text)
+      if gv != nil
+        return gv.ty
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.ivar
+      ae = @cur_agg
+      if ae != nil
+        if @cur_is_mut
+          idx = self.find_agg_field_idx(ae.decl, ex.text)
+          if idx >= 0
+            return ae.decl.fields[idx.to_usize].ty
+          end
+        end
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.deref
+      return self.peek_expr_type_cg(ex)
+    end
+    if ex.kind == ExprKind.chain and !ex.safe_nav and !ex.has_parens and ex.args.len == 0
+      lex = ex.lhs
+      if lex != nil
+        lt = self.peek_expr_type_cg(lex)
+        if lt != nil
+          if lt.kind == TypeKind.ptr_t
+            pi = lt.inner
+            if pi != nil
+              if pi.kind == TypeKind.named_t
+                ae = self.find_agg_by_type_cg(pi)
+                if ae != nil
+                  if !ae.decl.is_class
+                    fidx = self.find_agg_field_idx(ae.decl, ex.text)
+                    if fidx >= 0
+                      return ae.decl.fields[fidx.to_usize].ty
+                    end
+                  end
+                end
+              end
+            end
+          elsif lt.kind == TypeKind.named_t
+            ae = self.find_agg_by_type_cg(lt)
+            if ae != nil
+              fidx = self.find_agg_field_idx(ae.decl, ex.text)
+              if fidx >= 0
+                if ae.decl.is_class
+                  return ae.decl.fields[fidx.to_usize].ty
+                end
+                if self.peek_place_type_cg(lex) != nil
+                  return ae.decl.fields[fidx.to_usize].ty
+                end
+              end
+            end
+          end
+        end
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.index
+      lex = ex.lhs
+      if lex != nil
+        lt = self.peek_expr_type_cg(lex)
+        if lt != nil
+          if lt.kind == TypeKind.array_t or lt.kind == TypeKind.slice_t or lt.kind == TypeKind.ptr_t
+            return lt.inner
+          end
+          if lt.kind == TypeKind.static_array_t and self.peek_place_type_cg(lex) != nil
+            return lt.inner
+          end
+        end
+      end
+      return nil
+    end
+    nil
+  end
+
+  def emit_place_addr(ex: Expr) -> Val?
+    if ex.kind == ExprKind.ident
+      lv = self.find_local(ex.text)
+      if lv != nil
+        nr = lv.narrowed
+        if nr != nil
+          if !self.opt_uses_npo(nr)
+            gep = llvm_c.build_struct_gep2(@builder, self.ll_type(lv.ty), lv.alloca, 1, "nplace")
+            return Val.new(gep, nr)
+          end
+          return nil
+        end
+        return Val.new(lv.alloca, lv.ty)
+      end
+      gv = self.find_global(ex.text)
+      if gv != nil
+        return Val.new(gv.ll_ptr, gv.ty)
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.ivar
+      ae = @cur_agg
+      slf = self.find_local("self")
+      if ae != nil
+        if slf != nil
+          if @cur_is_mut
+            idx = self.find_agg_field_idx(ae.decl, ex.text)
+            if idx >= 0
+              fty = ae.decl.fields[idx.to_usize].ty
+              self_ptr = llvm_c.build_load2(@builder, @ptr_ty, slf.alloca, "selfp")
+              gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, self_ptr, idx.to_u32, "ivplace")
+              return Val.new(gep, fty)
+            end
+          end
+        end
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.deref
+      opd = ex.lhs
+      if opd != nil
+        pv = self.emit_expr_expected(opd, nil)
+        if pv.ty.kind == TypeKind.ptr_t
+          inn = pv.ty.inner
+          if inn != nil
+            return Val.new(pv.ll, inn)
+          end
+        end
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.chain and !ex.safe_nav and !ex.has_parens and ex.args.len == 0
+      lex = ex.lhs
+      if lex != nil
+        lt = self.peek_expr_type_cg(lex)
+        if lt != nil
+          if self.is_struct_type(lt)
+            p_place = self.emit_place_addr(lex)
+            pae = self.find_agg_by_type_cg(lt)
+            if p_place != nil
+              if pae != nil
+                fidx = self.find_agg_field_idx(pae.decl, ex.text)
+                if fidx >= 0
+                  fty = pae.decl.fields[fidx.to_usize].ty
+                  gep = llvm_c.build_struct_gep2(@builder, pae.ll_struct_ty, p_place.ll, fidx.to_u32, "fplace")
+                  return Val.new(gep, fty)
+                end
+              end
+            end
+          elsif self.is_class_type(lt)
+            pv = self.emit_expr_expected(lex, nil)
+            pae = self.find_agg_by_type_cg(lt)
+            if pae != nil
+              fidx = self.find_agg_field_idx(pae.decl, ex.text)
+              if fidx >= 0
+                fty = pae.decl.fields[fidx.to_usize].ty
+                gep = llvm_c.build_struct_gep2(@builder, pae.ll_struct_ty, pv.ll, fidx.to_u32, "cplace")
+                return Val.new(gep, fty)
+              end
+            end
+          elsif lt.kind == TypeKind.ptr_t
+            pi = lt.inner
+            if pi != nil
+              if self.is_struct_type(pi)
+                pv = self.emit_expr_expected(lex, nil)
+                pae = self.find_agg_by_type_cg(pi)
+                if pae != nil
+                  fidx = self.find_agg_field_idx(pae.decl, ex.text)
+                  if fidx >= 0
+                    fty = pae.decl.fields[fidx.to_usize].ty
+                    gep = llvm_c.build_struct_gep2(@builder, pae.ll_struct_ty, pv.ll, fidx.to_u32, "pplace")
+                    return Val.new(gep, fty)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      return nil
+    end
+    if ex.kind == ExprKind.index
+      lex = ex.lhs
+      rex = ex.rhs
+      if lex != nil
+        if rex != nil
+          lt = self.peek_expr_type_cg(lex)
+          if lt != nil
+            if lt.kind == TypeKind.static_array_t
+              p_place = self.emit_place_addr(lex)
+              elem_ty = lt.inner
+              if p_place != nil
+                if elem_ty != nil
+                  iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
+                  idx_ll = self.coerce_to_usize(iv)
+                  fbc = self.find_rt_fn("hl_bounds_check")
+                  if fbc != nil
+                    _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@i64_ty, lt.arr_len, 0)], "")
+                  end
+                  z0 = llvm_c.const_int(@i64_ty, 0, 0)
+                  gep = llvm_c.build_gep2(@builder, self.ll_type(lt), p_place.ll, [z0, idx_ll].as_slice.ptr, 2, "saplace")
+                  return Val.new(gep, elem_ty)
+                end
+              end
+            elsif lt.kind == TypeKind.array_t
+              elem_ty = lt.inner
+              if elem_ty != nil
+                tv = self.emit_expr_expected(lex, nil)
+                iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
+                idx_ll = self.coerce_to_usize(iv)
+                dp_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 0, "adp")
+                dp = llvm_c.build_load2(@builder, @ptr_ty, dp_p, "ad")
+                len_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 1, "alenp")
+                len_v = llvm_c.build_load2(@builder, @i64_ty, len_p, "alen")
+                fbc = self.find_rt_fn("hl_bounds_check")
+                if fbc != nil
+                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
+                end
+                gep = llvm_c.build_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "aplace")
+                return Val.new(gep, elem_ty)
+              end
+            elsif lt.kind == TypeKind.slice_t
+              elem_ty = lt.inner
+              if elem_ty != nil
+                tv = self.emit_expr_expected(lex, nil)
+                iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
+                idx_ll = self.coerce_to_usize(iv)
+                dp = llvm_c.build_extract_value(@builder, tv.ll, 0, "sdp")
+                len_v = llvm_c.build_extract_value(@builder, tv.ll, 1, "slen")
+                fbc = self.find_rt_fn("hl_bounds_check")
+                if fbc != nil
+                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
+                end
+                gep = llvm_c.build_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "slplace")
+                return Val.new(gep, elem_ty)
+              end
+            elsif lt.kind == TypeKind.ptr_t
+              elem_ty = lt.inner
+              if elem_ty != nil
+                tv = self.emit_expr_expected(lex, nil)
+                iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
+                idx_ll = self.coerce_to_usize(iv)
+                gep = llvm_c.build_gep2(@builder, self.ll_type(elem_ty), tv.ll, [idx_ll].as_slice.ptr, 1, "ptplace")
+                return Val.new(gep, elem_ty)
+              end
+            end
+          end
+        end
+      end
+      return nil
+    end
+    nil
+  end
+
+  def is_class_type(ty: TypeRef) -> Bool
+    ae = self.find_agg_by_type_cg(ty)
     if ae != nil
       return ae.decl.is_class
     end
@@ -905,10 +1131,7 @@ class Codegen
   end
 
   def is_struct_type(ty: TypeRef) -> Bool
-    if ty.kind != TypeKind.named_t
-      return false
-    end
-    ae = self.find_visible_agg(ty.name)
+    ae = self.find_agg_by_type_cg(ty)
     if ae != nil
       return !ae.decl.is_class
     end
@@ -916,10 +1139,7 @@ class Codegen
   end
 
   def is_enum_type(ty: TypeRef) -> Bool
-    if ty.kind != TypeKind.named_t
-      return false
-    end
-    self.find_visible_enum(ty.name) != nil
+    self.find_enum_by_type_cg(ty) != nil
   end
 
   def opt_uses_npo(inner: TypeRef) -> Bool
@@ -971,14 +1191,14 @@ class Codegen
       end
       8
     when .named_t
-      en = self.find_visible_enum(ty.name)
+      en = self.find_enum_by_type_cg(ty)
       if en != nil
         if en.has_payload
           return 8 + en.payload_words * 8
         end
         return 4
       end
-      ae = self.find_visible_agg(ty.name)
+      ae = self.find_agg_by_type_cg(ty)
       if ae != nil
         if ae.decl.is_class
           return 8
@@ -1035,32 +1255,6 @@ class Codegen
     nil
   end
 
-  def find_visible_fn(short_name: String, line: I64) -> FnEntry?
-    own = self.find_fn_in_mod(@cur_mod_id, short_name)
-    if own != nil
-      return own
-    end
-    found: FnEntry? = nil
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
-      i: Usize = 0
-      while i < m.import_ids.len
-        cand = self.find_fn_in_mod(m.import_ids[i], short_name)
-        if cand != nil
-          if found != nil
-            if found.llvm_name != cand.llvm_name
-              self.set_err(line, "ambiguous function '#{short_name}' matches multiple imported modules; qualify with 'module.#{short_name}'")
-              return nil
-            end
-          end
-          found = cand
-        end
-        i += 1
-      end
-    end
-    found
-  end
-
   def find_local(name: String) -> LocalVar?
     i = @locals.len
     while i > 0
@@ -1070,629 +1264,6 @@ class Codegen
       end
     end
     nil
-  end
-
-  def find_gen_enum_in_mod(mid: I32, name: String) -> GenEnumTemplate?
-    i: Usize = 0
-    while i < @gen_enums.len
-      if @gen_enums[i].owner_mod == mid and @gen_enums[i].decl.name == name
-        return @gen_enums[i]
-      end
-      i += 1
-    end
-    nil
-  end
-
-  def find_visible_gen_enum(name: String) -> GenEnumTemplate?
-    own = self.find_gen_enum_in_mod(@cur_mod_id, name)
-    if own != nil
-      return own
-    end
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
-      i: Usize = 0
-      while i < m.import_ids.len
-        found = self.find_gen_enum_in_mod(m.import_ids[i], name)
-        if found != nil
-          return found
-        end
-        i += 1
-      end
-    end
-    i: Usize = 0
-    while i < @gen_enums.len
-      if @gen_enums[i].decl.name == name
-        return @gen_enums[i]
-      end
-      i += 1
-    end
-    nil
-  end
-
-  def find_gen_agg_in_mod(mid: I32, name: String) -> GenAggTemplate?
-    i: Usize = 0
-    while i < @gen_aggs.len
-      if @gen_aggs[i].owner_mod == mid and @gen_aggs[i].decl.name == name
-        return @gen_aggs[i]
-      end
-      i += 1
-    end
-    nil
-  end
-
-  def find_visible_gen_agg(name: String) -> GenAggTemplate?
-    own = self.find_gen_agg_in_mod(@cur_mod_id, name)
-    if own != nil
-      return own
-    end
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
-      i: Usize = 0
-      while i < m.import_ids.len
-        found = self.find_gen_agg_in_mod(m.import_ids[i], name)
-        if found != nil
-          return found
-        end
-        i += 1
-      end
-    end
-    i: Usize = 0
-    while i < @gen_aggs.len
-      if @gen_aggs[i].decl.name == name
-        return @gen_aggs[i]
-      end
-      i += 1
-    end
-    nil
-  end
-
-  def find_gen_fn_in_mod(mid: I32, name: String) -> GenFnTemplate?
-    i: Usize = 0
-    while i < @gen_fns.len
-      if @gen_fns[i].owner_mod == mid and @gen_fns[i].decl.name == name
-        return @gen_fns[i]
-      end
-      i += 1
-    end
-    nil
-  end
-
-  def find_visible_gen_fn(name: String) -> GenFnTemplate?
-    own = self.find_gen_fn_in_mod(@cur_mod_id, name)
-    if own != nil
-      return own
-    end
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      m = @mods[@cur_mod_id.to_usize]
-      i: Usize = 0
-      while i < m.import_ids.len
-        found = self.find_gen_fn_in_mod(m.import_ids[i], name)
-        if found != nil
-          return found
-        end
-        i += 1
-      end
-    end
-    nil
-  end
-
-  def resolve_type(ty: TypeRef, line: I64) -> TypeRef
-    t = ast.type_subst(ty, @type_subst_names, @type_subst_vals)
-    match t.kind
-    when .ptr_t
-      inn = t.inner
-      if inn != nil
-        return ast.type_ptr(self.resolve_type(inn, line))
-      end
-      t
-    when .array_t
-      inn = t.inner
-      if inn != nil
-        return ast.type_array(self.resolve_type(inn, line))
-      end
-      t
-    when .slice_t
-      inn = t.inner
-      if inn != nil
-        return ast.type_slice(self.resolve_type(inn, line))
-      end
-      t
-    when .static_array_t
-      inn = t.inner
-      if inn != nil
-        return ast.type_static_array(self.resolve_type(inn, line), t.arr_len)
-      end
-      t
-    when .opt_t
-      inn = t.inner
-      if inn != nil
-        return ast.type_opt(self.resolve_type(inn, line))
-      end
-      t
-    when .fn_t
-      nps = Array[TypeRef].new()
-      i: Usize = 0
-      while i < t.fn_params.len
-        nps.push(self.resolve_type(t.fn_params[i], line))
-        i += 1
-      end
-      nr = ast.type_simple(TypeKind.void_t)
-      rr = t.fn_ret
-      if rr != nil
-        nr = self.resolve_type(rr, line)
-      end
-      ast.type_fn(nps, nr, t.fn_nogc)
-    when .named_t
-      if t.type_args.len > 0
-        rargs = Array[TypeRef].new()
-        i: Usize = 0
-        while i < t.type_args.len
-          rargs.push(self.resolve_type(t.type_args[i], line))
-          i += 1
-        end
-        ge = self.find_visible_gen_enum(t.name)
-        if ge != nil
-          en = self.ensure_mono_enum(ge, rargs, line)
-          if en != nil
-            return ast.type_named(en.decl.name)
-          end
-          return ast.type_simple(TypeKind.i64_t)
-        end
-        ga = self.find_visible_gen_agg(t.name)
-        if ga != nil
-          ae = self.ensure_mono_agg(ga, rargs, line)
-          if ae != nil
-            return ast.type_named(ae.decl.name)
-          end
-          return ast.type_simple(TypeKind.i64_t)
-        end
-        self.set_err(line, "unknown generic type '#{t.name}'")
-        return ast.type_simple(TypeKind.i64_t)
-      end
-      t
-    else
-      t
-    end
-  end
-
-  def ensure_mono_enum(ge: GenEnumTemplate, rargs: Array[TypeRef], line: I64) -> EnumEntry?
-    if rargs.len != ge.decl.type_params.len
-      self.set_err(line, "generic enum '#{ge.decl.name}' expects #{ge.decl.type_params.len} type argument(s), got #{rargs.len}")
-      return nil
-    end
-    mname = ge.decl.name
-    i: Usize = 0
-    while i < rargs.len
-      mname = "#{mname}__#{ast.type_mangle(rargs[i])}"
-      i += 1
-    end
-    existing = self.find_enum_in_mod(ge.owner_mod, mname)
-    if existing != nil
-      return existing
-    end
-
-    tp_names = Array[String].new()
-    i = 0
-    while i < ge.decl.type_params.len
-      tp_names.push(ge.decl.type_params[i].name)
-      i += 1
-    end
-
-    saved_mod = @cur_mod_id
-    saved_sn = @type_subst_names
-    saved_sv = @type_subst_vals
-    @cur_mod_id = ge.owner_mod
-    @type_subst_names = tp_names
-    @type_subst_vals = rargs
-
-    variants = Array[EnumVariantDecl].new()
-    has_pay = false
-    vi: Usize = 0
-    while vi < ge.decl.variants.len
-      vd = ge.decl.variants[vi]
-      np = Array[TypeRef].new()
-      pi: Usize = 0
-      while pi < vd.payload.len
-        has_pay = true
-        np.push(self.resolve_type(vd.payload[pi], line))
-        pi += 1
-      end
-      variants.push(EnumVariantDecl.new(vd.name, np))
-      vi += 1
-    end
-
-    cdecl = EnumDecl.new(mname, variants)
-    cdecl.line = ge.decl.line
-    en = EnumEntry.new(ge.owner_mod, cdecl, has_pay, @i32_ty, 0)
-    en.orig_name = ge.decl.name
-    en.orig_args = rargs
-    @enums.push(en)
-
-    if en.has_payload
-      max_b: U64 = 8
-      vi = 0
-      while vi < en.decl.variants.len
-        v = en.decl.variants[vi]
-        vb: U64 = 0
-        pi: Usize = 0
-        while pi < v.payload.len
-          pb = self.estimate_type_bytes(v.payload[pi])
-          if pb < 8
-            pb = 8
-          end
-          vb += pb
-          pi += 1
-        end
-        if vb > max_b
-          max_b = vb
-        end
-        vi += 1
-      end
-      words = (max_b + 7) / 8
-      if words < 1
-        words = 1
-      end
-      en.payload_words = words
-      pay_arr = llvm_c.array_type2(@i64_ty, words)
-      elems = [@i32_ty, pay_arr]
-      en.ll_ty = llvm_c.struct_type(@ctx, elems.as_slice.ptr, 2, 0)
-    end
-
-    @cur_mod_id = saved_mod
-    @type_subst_names = saved_sn
-    @type_subst_vals = saved_sv
-    en
-  end
-
-  def ensure_mono_agg(ga: GenAggTemplate, rargs: Array[TypeRef], line: I64) -> AggEntry?
-    if rargs.len != ga.decl.type_params.len
-      self.set_err(line, "generic type '#{ga.decl.name}' expects #{ga.decl.type_params.len} type argument(s), got #{rargs.len}")
-      return nil
-    end
-    mname = ga.decl.name
-    i: Usize = 0
-    while i < rargs.len
-      mname = "#{mname}__#{ast.type_mangle(rargs[i])}"
-      i += 1
-    end
-    existing = self.find_agg_in_mod(ga.owner_mod, mname)
-    if existing != nil
-      return existing
-    end
-
-    tp_names = Array[String].new()
-    i = 0
-    while i < ga.decl.type_params.len
-      tp_names.push(ga.decl.type_params[i].name)
-      i += 1
-    end
-
-    saved_mod = @cur_mod_id
-    saved_sn = @type_subst_names
-    saved_sv = @type_subst_vals
-    @cur_mod_id = ga.owner_mod
-    @type_subst_names = tp_names
-    @type_subst_vals = rargs
-
-    om = @mods[ga.owner_mod.to_usize]
-    ll_name = mname
-    if !om.is_entry
-      ll_name = "#{om.name}__#{mname}"
-    end
-    st = llvm_c.struct_create_named(@ctx, ll_name.cstr)
-    cfields = Array[FieldDecl].new()
-    cdecl = AggDecl.new(mname, ga.decl.is_class, ga.decl.repr_c, cfields, ga.decl.methods)
-    cdecl.interfaces = ga.decl.interfaces
-    cdecl.line = ga.decl.line
-    ae = AggEntry.new(ga.owner_mod, ll_name, cdecl, st)
-    ae.orig_name = ga.decl.name
-    ae.orig_args = rargs
-    @aggs.push(ae)
-
-    ftys = Array[Ptr[Void]].new()
-    fi: Usize = 0
-    while fi < ga.decl.fields.len
-      rft = self.resolve_type(ga.decl.fields[fi].ty, line)
-      cfields.push(FieldDecl.new(ga.decl.fields[fi].name, rft))
-      ftys.push(self.ll_type(rft))
-      fi += 1
-    end
-    if ftys.len == 0
-      llvm_c.struct_set_body(ae.ll_struct_ty, nil, 0, 0)
-    else
-      llvm_c.struct_set_body(ae.ll_struct_ty, ftys.as_slice.ptr, ftys.len.to_u32, 0)
-    end
-
-    j: Usize = 0
-    while j < ga.decl.methods.len
-      md = ga.decl.methods[j]
-      mangled = "#{ae.llvm_name}__#{md.name}"
-      ll_params = Array[Ptr[Void]].new()
-      ptys = Array[TypeRef].new()
-      self_ty = ast.type_named(ae.decl.name)
-      if !ae.decl.is_class and md.is_mut
-        self_ty = ast.type_ptr(self_ty)
-      end
-      ll_params.push(self.ll_type(self_ty))
-      ptys.push(self_ty)
-      k: Usize = 0
-      while k < md.params.len
-        mp = md.params[k]
-        mpty = self.resolve_type(self.resolve_param_ty(ae.decl, mp), line)
-        ll_params.push(self.ll_type(mpty))
-        ptys.push(mpty)
-        k += 1
-      end
-      rret = self.resolve_type(md.ret, line)
-      uy = stmts_contain_yield(md.body)
-      ft = mk_fn_ty(self.ll_type(rret), ll_params, 0)
-      fval = @void_ty
-      if !uy
-        fval = llvm_c.add_function(@mod, mangled.cstr, ft)
-      end
-      fe = FnEntry.new(ga.owner_mod, mangled, mangled, fval, ft, ptys, rret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
-      @fns.push(fe)
-      if !uy
-        @pending_mono_fns.push(PendingMonoFn.new(ga.owner_mod, fe, md, ae, tp_names, rargs))
-      end
-      j += 1
-    end
-
-    @cur_mod_id = saved_mod
-    @type_subst_names = saved_sn
-    @type_subst_vals = saved_sv
-    ae
-  end
-
-  def ensure_mono_fn(gf: GenFnTemplate, rargs: Array[TypeRef], line: I64) -> FnEntry?
-    if rargs.len != gf.decl.type_params.len
-      self.set_err(line, "generic function '#{gf.decl.name}' expects #{gf.decl.type_params.len} type argument(s), got #{rargs.len}")
-      return nil
-    end
-    om = @mods[gf.owner_mod.to_usize]
-    sym = gf.decl.name
-    if !om.is_entry
-      sym = "#{om.name}__#{gf.decl.name}"
-    end
-    i: Usize = 0
-    while i < rargs.len
-      sym = "#{sym}__#{ast.type_mangle(rargs[i])}"
-      i += 1
-    end
-    existing = self.find_fn_by_llvm(sym)
-    if existing != nil
-      return existing
-    end
-
-    tp_names = Array[String].new()
-    i = 0
-    while i < gf.decl.type_params.len
-      tp_names.push(gf.decl.type_params[i].name)
-      i += 1
-    end
-
-    saved_mod = @cur_mod_id
-    saved_sn = @type_subst_names
-    saved_sv = @type_subst_vals
-    @cur_mod_id = gf.owner_mod
-    @type_subst_names = tp_names
-    @type_subst_vals = rargs
-
-    ll_params = Array[Ptr[Void]].new()
-    ptys = Array[TypeRef].new()
-    pi: Usize = 0
-    while pi < gf.decl.params.len
-      pty_opt = gf.decl.params[pi].ty
-      if pty_opt != nil
-        rpty = self.resolve_type(pty_opt, line)
-        ll_params.push(self.ll_type(rpty))
-        ptys.push(rpty)
-      end
-      pi += 1
-    end
-    rret = self.resolve_type(gf.decl.ret, line)
-    uy = stmts_contain_yield(gf.decl.body)
-    ft = mk_fn_ty(self.ll_type(rret), ll_params, 0)
-    fval = @void_ty
-    if !uy
-      fval = llvm_c.add_function(@mod, sym.cstr, ft)
-    end
-    fe = FnEntry.new(gf.owner_mod, sym, sym, fval, ft, ptys, rret, false, false, false, gf.decl.is_nogc, uy, gf.decl, nil)
-    @fns.push(fe)
-    if !uy
-      @pending_mono_fns.push(PendingMonoFn.new(gf.owner_mod, fe, gf.decl, nil, tp_names, rargs))
-    end
-
-    @cur_mod_id = saved_mod
-    @type_subst_names = saved_sn
-    @type_subst_vals = saved_sv
-    fe
-  end
-
-  def unify_type_arg(pat: TypeRef, actual: TypeRef, tp_names: Array[String], bound_vals: Array[TypeRef?]) -> Void
-    if pat.kind == TypeKind.named_t and pat.type_args.len == 0
-      i: Usize = 0
-      while i < tp_names.len
-        if tp_names[i] == pat.name
-          if bound_vals[i] == nil
-            bound_vals[i] = actual
-          end
-          return
-        end
-        i += 1
-      end
-      return
-    end
-    if pat.kind == TypeKind.named_t and pat.type_args.len > 0 and actual.kind == TypeKind.named_t
-      ae = self.find_visible_agg(actual.name)
-      if ae != nil
-        if ae.orig_name == pat.name and ae.orig_args.len == pat.type_args.len
-          i: Usize = 0
-          while i < pat.type_args.len
-            self.unify_type_arg(pat.type_args[i], ae.orig_args[i], tp_names, bound_vals)
-            i += 1
-          end
-          return
-        end
-      end
-      en = self.find_visible_enum(actual.name)
-      if en != nil
-        if en.orig_name == pat.name and en.orig_args.len == pat.type_args.len
-          i: Usize = 0
-          while i < pat.type_args.len
-            self.unify_type_arg(pat.type_args[i], en.orig_args[i], tp_names, bound_vals)
-            i += 1
-          end
-          return
-        end
-      end
-      return
-    end
-    if pat.kind == actual.kind
-      if pat.kind == TypeKind.array_t or pat.kind == TypeKind.slice_t or pat.kind == TypeKind.ptr_t or pat.kind == TypeKind.opt_t or pat.kind == TypeKind.static_array_t
-        pi = pat.inner
-        ai = actual.inner
-        if pi != nil
-          if ai != nil
-            self.unify_type_arg(pi, ai, tp_names, bound_vals)
-          end
-        end
-        return
-      end
-      if pat.kind == TypeKind.fn_t and pat.fn_params.len == actual.fn_params.len
-        i: Usize = 0
-        while i < pat.fn_params.len
-          self.unify_type_arg(pat.fn_params[i], actual.fn_params[i], tp_names, bound_vals)
-          i += 1
-        end
-        pr = pat.fn_ret
-        ar = actual.fn_ret
-        if pr != nil
-          if ar != nil
-            self.unify_type_arg(pr, ar, tp_names, bound_vals)
-          end
-        end
-      end
-    end
-  end
-
-  def invoke_gen_fn(gf: GenFnTemplate, explicit_targs: Array[TypeRef], recv_val: Val?, args_ast: Array[Expr], blk: DoBlock?, line: I64) -> Val
-    total_args = args_ast.len
-    if recv_val != nil
-      total_args += 1
-    end
-    if total_args != gf.decl.params.len
-      self.set_err(line, "wrong number of arguments to generic function '#{gf.decl.name}'")
-      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-    end
-
-    rargs = Array[TypeRef].new()
-    pre_vals = Array[Val].new()
-    used_pre = false
-
-    if explicit_targs.len > 0
-      i: Usize = 0
-      while i < explicit_targs.len
-        rargs.push(self.resolve_type(explicit_targs[i], line))
-        i += 1
-      end
-    else
-      used_pre = true
-      if recv_val != nil
-        pre_vals.push(recv_val)
-      end
-      ai: Usize = 0
-      while ai < args_ast.len
-        pre_vals.push(self.emit_expr_expected(args_ast[ai], nil))
-        ai += 1
-      end
-      tp_names = Array[String].new()
-      bound_vals = Array[TypeRef?].new()
-      ti: Usize = 0
-      while ti < gf.decl.type_params.len
-        tp_names.push(gf.decl.type_params[ti].name)
-        bound_vals.push(nil)
-        ti += 1
-      end
-      pi: Usize = 0
-      while pi < gf.decl.params.len
-        pt = gf.decl.params[pi].ty
-        if pt != nil
-          self.unify_type_arg(pt, pre_vals[pi].ty, tp_names, bound_vals)
-        end
-        pi += 1
-      end
-      ti = 0
-      while ti < bound_vals.len
-        bv = bound_vals[ti]
-        if bv == nil
-          self.set_err(line, "cannot infer type argument '#{tp_names[ti]}' for generic function '#{gf.decl.name}'")
-          return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-        end
-        if bv != nil
-          rargs.push(bv)
-        end
-        ti += 1
-      end
-    end
-
-    fe = self.ensure_mono_fn(gf, rargs, line)
-    if fe == nil
-      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-    end
-    if fe != nil
-      if !fe.is_nogc
-        self.note_gc_alloc()
-      end
-      if !used_pre
-        if recv_val != nil
-          pre_vals.push(recv_val)
-        end
-        ai: Usize = 0
-        while ai < args_ast.len
-          idx = ai
-          if recv_val != nil
-            idx += 1
-          end
-          pty = fe.param_tys[idx]
-          pre_vals.push(self.emit_expr_expected(args_ast[ai], pty))
-          ai += 1
-        end
-      end
-      ll_args = Array[Ptr[Void]].new()
-      i: Usize = 0
-      while i < pre_vals.len
-        pv = pre_vals[i]
-        if used_pre and !ast.type_eql(pv.ty, fe.param_tys[i])
-          arg_idx_ok = false
-          arg_idx: Usize = i
-          if recv_val != nil
-            if i > 0
-              arg_idx = i - 1
-              arg_idx_ok = true
-            end
-          else
-            arg_idx_ok = true
-          end
-          if arg_idx_ok and arg_idx < args_ast.len
-            aex = args_ast[arg_idx]
-            if aex.kind == ExprKind.int_lit or aex.kind == ExprKind.char_lit or aex.kind == ExprKind.float_lit or aex.kind == ExprKind.nil_lit or aex.kind == ExprKind.unary
-              pv = self.emit_expr_expected(aex, fe.param_tys[i])
-            end
-          end
-        end
-        cv = self.coerce_val(pv, fe.param_tys[i], line)
-        ll_args.push(cv.ll)
-        i += 1
-      end
-      cname = ""
-      if fe.ret_ty.kind != TypeKind.void_t
-        cname = "gcall"
-      end
-      rv = mk_call(@builder, fe.ll_ty, fe.ll_fn, ll_args, cname)
-      return Val.new(rv, fe.ret_ty)
-    end
-    self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 
   def emit_try_op(e: Expr) -> Val
@@ -1705,10 +1276,6 @@ class Codegen
       if v.ty.kind == TypeKind.opt_t
         inner = v.ty.inner
         if inner != nil
-          if @cur_ret.kind != TypeKind.opt_t
-            self.set_err(e.line, "'?' on nullable value requires enclosing function to return an optional 'T?' type")
-            return self.dummy_val(inner)
-          end
           is_some = self.emit_is_some(v)
           ok_bb = llvm_c.append_bb(@ctx, @cur_fn, "try.ok")
           err_bb = llvm_c.append_bb(@ctx, @cur_fn, "try.none")
@@ -1724,30 +1291,19 @@ class Codegen
       end
 
       if v.ty.kind == TypeKind.named_t
-        src_en = self.find_visible_enum(v.ty.name)
+        src_en = self.find_enum_by_type_cg(v.ty)
+        ret_en = self.find_enum_by_type_cg(@cur_ret)
         if src_en != nil
-          ok_tag = self.find_enum_tag(src_en.decl, "ok")
-          err_tag = self.find_enum_tag(src_en.decl, "err")
-          if ok_tag >= 0 and err_tag >= 0
-            ok_v = src_en.decl.variants[ok_tag.to_usize]
-            err_v = src_en.decl.variants[err_tag.to_usize]
-            if ok_v.payload.len == 1 and err_v.payload.len == 1
-              ok_ty = ok_v.payload[0]
-              err_ty = err_v.payload[0]
-              ret_en: EnumEntry? = nil
-              if @cur_ret.kind == TypeKind.named_t
-                ret_en = self.find_visible_enum(@cur_ret.name)
-              end
-              if ret_en == nil
-                self.set_err(e.line, "'?' on Result requires enclosing function to return a matching Result[_, E] enum")
-                return self.dummy_val(ok_ty)
-              end
-              if ret_en != nil
-                ret_err_tag = self.find_enum_tag(ret_en.decl, "err")
-                if ret_err_tag < 0 or ret_en.decl.variants[ret_err_tag.to_usize].payload.len != 1 or !ast.type_eql(ret_en.decl.variants[ret_err_tag.to_usize].payload[0], err_ty)
-                  self.set_err(e.line, "'?' error type mismatch with enclosing function return Result")
-                  return self.dummy_val(ok_ty)
-                end
+          if ret_en != nil
+            ok_tag = self.find_enum_tag(src_en.decl, "ok")
+            err_tag = self.find_enum_tag(src_en.decl, "err")
+            ret_err_tag = self.find_enum_tag(ret_en.decl, "err")
+            if ok_tag >= 0 and err_tag >= 0 and ret_err_tag >= 0
+              ok_v = src_en.decl.variants[ok_tag.to_usize]
+              err_v = src_en.decl.variants[err_tag.to_usize]
+              if ok_v.payload.len == 1 and err_v.payload.len == 1
+                ok_ty = ok_v.payload[0]
+                err_ty = err_v.payload[0]
 
                 src_slot = self.emit_alloca(src_en.ll_ty, "try.src")
                 _ = llvm_c.build_store(@builder, v.ll, src_slot)
@@ -1790,8 +1346,6 @@ class Codegen
           end
         end
       end
-
-      self.set_err(e.line, "'?' operator requires an optional 'T?' or Result[T, E] enum")
     end
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
@@ -1851,18 +1405,17 @@ class Codegen
       end
       @ptr_ty
     when .named_t
-      en = self.find_visible_enum(ty.name)
+      en = self.find_enum_by_type_cg(ty)
       if en != nil
         return en.ll_ty
       end
-      ae = self.find_visible_agg(ty.name)
+      ae = self.find_agg_by_type_cg(ty)
       if ae != nil
         if ae.decl.is_class
           return @ptr_ty
         end
         return ae.ll_struct_ty
       end
-      self.set_err(0, "unknown type '#{ty.name}'")
       @i64_ty
     end
   end
@@ -1938,67 +1491,31 @@ class Codegen
     self.declare_rt("hl_str_from_bytes", [@ptr_ty, @i64_ty], @ptr_ty, pu8_t)
   end
 
-  def compile_modules(mods: Array[ModuleAst]) -> Void
+  def compile_checked(tc: TypeChecker, mods: Array[ModuleAst]) -> Void
     @mods = mods
     self.init_debug_info()
     self.declare_runtime()
 
-    # Pass 1a: Pre-register generic templates, concrete enums, and concrete structs/classes
-    mi: Usize = 0
-    while mi < @mods.len
-      m = @mods[mi]
-      @cur_mod_id = m.id
-      ei: Usize = 0
-      while ei < m.enums.len
-        ed = m.enums[ei]
-        if ed.type_params.len > 0
-          @gen_enums.push(GenEnumTemplate.new(m.id, ed))
-        else
-          has_pay = false
-          vi: Usize = 0
-          while vi < ed.variants.len
-            if ed.variants[vi].payload.len > 0
-              has_pay = true
-            end
-            vi += 1
-          end
-          @enums.push(EnumEntry.new(m.id, ed, has_pay, @i32_ty, 0))
-        end
-        ei += 1
-      end
-      ai: Usize = 0
-      while ai < m.aggs.len
-        ad = m.aggs[ai]
-        if ad.type_params.len > 0
-          @gen_aggs.push(GenAggTemplate.new(m.id, ad))
-        else
-          ll_name = ad.name
-          if !m.is_entry
-            ll_name = "#{m.name}__#{ad.name}"
-          end
-          st = llvm_c.struct_create_named(@ctx, ll_name.cstr)
-          @aggs.push(AggEntry.new(m.id, ll_name, ad, st))
-        end
-        ai += 1
-      end
-      fi_g: Usize = 0
-      while fi_g < m.fns.len
-        if m.fns[fi_g].type_params.len > 0
-          @gen_fns.push(GenFnTemplate.new(m.id, m.fns[fi_g]))
-        end
-        fi_g += 1
-      end
-      mi += 1
+    # Pass 1a: Register opaque LLVM struct headers for all concrete & monomorphized structs/classes
+    ai: Usize = 0
+    while ai < tc.aggs.len
+      ta = tc.aggs[ai]
+      st = llvm_c.struct_create_named(@ctx, ta.sym_name.cstr)
+      ae = AggEntry.new(ta.owner_mod, ta.sym_name, ta.decl, st)
+      ae.orig_name = ta.orig_name
+      ae.orig_args = ta.orig_args
+      @aggs.push(ae)
+      ai += 1
     end
 
-    concrete_enum_count = @enums.len
-    concrete_agg_count = @aggs.len
-
-    # Pass 1b: Finalize concrete payload enum LLVM types
+    # Pass 1b: Register LLVM enum representations for all concrete & monomorphized enums
     ei: Usize = 0
-    while ei < concrete_enum_count
-      en = @enums[ei]
-      @cur_mod_id = en.owner_mod
+    while ei < tc.enums.len
+      te = tc.enums[ei]
+      @cur_mod_id = te.owner_mod
+      en = EnumEntry.new(te.owner_mod, te.decl, te.has_payload, @i32_ty, 0)
+      en.orig_name = te.orig_name
+      en.orig_args = te.orig_args
       if en.has_payload
         max_b: U64 = 8
         vi: Usize = 0
@@ -2007,9 +1524,7 @@ class Codegen
           vb: U64 = 0
           pi: Usize = 0
           while pi < v.payload.len
-            rpty = self.resolve_type(v.payload[pi], en.decl.line)
-            v.payload[pi] = rpty
-            pb = self.estimate_type_bytes(rpty)
+            pb = self.estimate_type_bytes(v.payload[pi])
             if pb < 8
               pb = 8
             end
@@ -2030,20 +1545,19 @@ class Codegen
         elems = [@i32_ty, pay_arr]
         en.ll_ty = llvm_c.struct_type(@ctx, elems.as_slice.ptr, 2, 0)
       end
+      @enums.push(en)
       ei += 1
     end
 
-    # Pass 1c: Populate concrete struct/class LLVM bodies
-    ai: Usize = 0
-    while ai < concrete_agg_count
+    # Pass 1c: Populate LLVM struct/class field layouts
+    ai = 0
+    while ai < @aggs.len
       ae = @aggs[ai]
       @cur_mod_id = ae.owner_mod
       ftys = Array[Ptr[Void]].new()
       fi: Usize = 0
       while fi < ae.decl.fields.len
-        rfty = self.resolve_type(ae.decl.fields[fi].ty, ae.decl.line)
-        ae.decl.fields[fi].ty = rfty
-        ftys.push(self.ll_type(rfty))
+        ftys.push(self.ll_type(ae.decl.fields[fi].ty))
         fi += 1
       end
       if ftys.len == 0
@@ -2054,208 +1568,84 @@ class Codegen
       ai += 1
     end
 
-    # Pass 1c2: Declare module-level globals
-    mi = 0
-    while mi < @mods.len
-      m = @mods[mi]
-      @cur_mod_id = m.id
-      gi: Usize = 0
-      while gi < m.globals.len
-        gd = m.globals[gi]
-        rgty = self.resolve_type(gd.ty, 0)
-        gll = self.ll_type(rgty)
-        gsym = gd.name
-        if !m.is_entry
-          gsym = "#{m.name}__#{gd.name}"
-        end
-        gv = llvm_c.add_global(@mod, gll, gsym.cstr)
+    # Pass 1d: Declare module-level globals from checked symbol table
+    gi: Usize = 0
+    while gi < tc.globals.len
+      tg = tc.globals[gi]
+      m = @mods[tg.owner_mod.to_usize]
+      @cur_mod_id = tg.owner_mod
+      gll = self.ll_type(tg.ty)
+      gsym = tg.name
+      if !m.is_entry
+        gsym = "#{m.name}__#{tg.name}"
+      end
+      gv = llvm_c.add_global(@mod, gll, gsym.cstr)
+      ge = GlobalEntry.new(tg.owner_mod, tg.name, tg.ty, gv, tg.is_const)
+      ge.init_expr = tg.init_expr
+      cinit = self.try_const_global_init(tg.init_expr, tg.ty, gll)
+      if cinit != nil
+        llvm_c.set_initializer(gv, cinit)
+      else
         llvm_c.set_initializer(gv, llvm_c.const_null(gll))
-        @globals.push(GlobalEntry.new(m.id, gd.name, rgty, gv, gd.is_const))
-        gi += 1
+        if tg.init_expr != nil
+          ge.needs_rt_init = true
+        end
       end
-      mi += 1
+      @globals.push(ge)
+      gi += 1
     end
 
-    # Pass 1d: Declare extern functions, concrete methods, and concrete top-level functions across all modules
-    mi = 0
-    while mi < @mods.len
-      m = @mods[mi]
-      @cur_mod_id = m.id
-
-      xi: Usize = 0
-      while xi < m.externs.len
-        ex = m.externs[xi]
-        ll_params = Array[Ptr[Void]].new()
-        ptys = Array[TypeRef].new()
-        pi: Usize = 0
-        while pi < ex.params.len
-          pty_opt = ex.params[pi].ty
-          if pty_opt != nil
-            pty = self.resolve_type(pty_opt, 0)
-            if pty.kind == TypeKind.fn_t and !pty.fn_nogc
-              rt = pty.fn_ret
-              if rt != nil
-                pty = ast.type_fn(pty.fn_params, rt, true)
-              end
-            end
-            ll_params.push(self.ll_type(pty))
-            ptys.push(pty)
-          end
-          pi += 1
-        end
-        vflag: I32 = 0
-        if ex.is_variadic
-          vflag = 1
-        end
-        eret = self.resolve_type(ex.ret, 0)
-        ft = mk_fn_ty(self.ll_type(eret), ll_params, vflag)
-        existing = llvm_c.get_named_function(@mod, ex.link_name.cstr)
-        fval = @void_ty
-        if existing != nil
-          fval = existing
+    # Pass 1e: Declare externs, concrete methods/functions, and monomorphized functions/methods
+    fi: Usize = 0
+    while fi < tc.fns.len
+      tf = tc.fns[fi]
+      @cur_mod_id = tf.owner_mod
+      ll_params = Array[Ptr[Void]].new()
+      pi: Usize = 0
+      while pi < tf.param_tys.len
+        ll_params.push(self.ll_type(tf.param_tys[pi]))
+        pi += 1
+      end
+      vflag: I32 = 0
+      if tf.is_variadic
+        vflag = 1
+      end
+      ft = mk_fn_ty(self.ll_type(tf.ret_ty), ll_params, vflag)
+      fval = @void_ty
+      if !tf.uses_yield
+        ex_fn = llvm_c.get_named_function(@mod, tf.sym_name.cstr)
+        if ex_fn != nil
+          fval = ex_fn
         else
-          fval = llvm_c.add_function(@mod, ex.link_name.cstr, ft)
+          fval = llvm_c.add_function(@mod, tf.sym_name.cstr, ft)
         end
-        @fns.push(FnEntry.new(m.id, ex.name, ex.link_name, fval, ft, ptys, eret, true, ex.is_variadic, false, true, false, nil, nil))
-        xi += 1
       end
-
-      ai = 0
-      while ai < concrete_agg_count
-        ae = @aggs[ai]
-        if ae.owner_mod == m.id
-          j: Usize = 0
-          while j < ae.decl.methods.len
-            md = ae.decl.methods[j]
-            mangled = "#{ae.llvm_name}__#{md.name}"
-            ll_params = Array[Ptr[Void]].new()
-            ptys = Array[TypeRef].new()
-            self_ty = ast.type_named(ae.decl.name)
-            if !ae.decl.is_class and md.is_mut
-              self_ty = ast.type_ptr(self_ty)
-            end
-            ll_params.push(self.ll_type(self_ty))
-            ptys.push(self_ty)
-            k: Usize = 0
-            while k < md.params.len
-              mp = md.params[k]
-              mpty = self.resolve_type(self.resolve_param_ty(ae.decl, mp), md.line)
-              ll_params.push(self.ll_type(mpty))
-              ptys.push(mpty)
-              k += 1
-            end
-            mret = self.resolve_type(md.ret, md.line)
-            uy = stmts_contain_yield(md.body)
-            ft = mk_fn_ty(self.ll_type(mret), ll_params, 0)
-            fval = @void_ty
-            if !uy
-              fval = llvm_c.add_function(@mod, mangled.cstr, ft)
-            end
-            @fns.push(FnEntry.new(m.id, mangled, mangled, fval, ft, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae))
-            j += 1
-          end
-        end
-        ai += 1
+      cg_agg: AggEntry? = nil
+      toa = tf.owner_agg
+      if toa != nil
+        cg_agg = self.find_agg_in_mod(toa.owner_mod, toa.decl.name)
       end
-
-      fi: Usize = 0
-      while fi < m.fns.len
-        fd = m.fns[fi]
-        if fd.type_params.len == 0
-          ll_params = Array[Ptr[Void]].new()
-          ptys = Array[TypeRef].new()
-          pi: Usize = 0
-          while pi < fd.params.len
-            pty_opt = fd.params[pi].ty
-            if pty_opt != nil
-              rpty = self.resolve_type(pty_opt, fd.line)
-              ll_params.push(self.ll_type(rpty))
-              ptys.push(rpty)
-            end
-            pi += 1
-          end
-          sym = fd.name
-          if m.is_entry and fd.name == "main"
-            sym = "__hl_user_main"
-          elsif !m.is_entry
-            sym = "#{m.name}__#{fd.name}"
-          end
-          fret = self.resolve_type(fd.ret, fd.line)
-          uy = stmts_contain_yield(fd.body)
-          ft = mk_fn_ty(self.ll_type(fret), ll_params, 0)
-          fval = @void_ty
-          if !uy
-            ex_fn = llvm_c.get_named_function(@mod, sym.cstr)
-            if ex_fn != nil
-              fval = ex_fn
-            else
-              fval = llvm_c.add_function(@mod, sym.cstr, ft)
-            end
-          end
-          entry = FnEntry.new(m.id, fd.name, sym, fval, ft, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil)
-          @fns.push(entry)
-          if m.is_entry and fd.name == "main" and !uy
-            @has_user_main = true
-            @user_main_fn = entry
-          end
-        end
-        fi += 1
+      entry = FnEntry.new(tf.owner_mod, tf.short_name, tf.sym_name, fval, ft, tf.param_tys, tf.ret_ty, tf.is_extern, tf.is_variadic, tf.is_mut, tf.is_nogc, tf.uses_yield, tf.ast_decl, cg_agg)
+      @fns.push(entry)
+      if tf.sym_name == "__hl_user_main" and !tf.uses_yield
+        @has_user_main = true
+        @user_main_fn = entry
       end
-
-      mi += 1
+      fi += 1
     end
 
-    # Pass 2: Emit non-yield concrete method and function bodies across all modules
-    ai = 0
-    while ai < concrete_agg_count and !self.has_err()
-      ae = @aggs[ai]
-      @cur_mod_id = ae.owner_mod
-      j: Usize = 0
-      while j < ae.decl.methods.len and !self.has_err()
-        md = ae.decl.methods[j]
-        mangled = "#{ae.llvm_name}__#{md.name}"
-        fe = self.find_fn_by_llvm(mangled)
-        if fe != nil
-          if !fe.uses_yield
-            self.emit_fn_body(fe, md, ae)
-          end
+    # Pass 2: Emit all non-extern, non-yield bodies
+    fi = 0
+    while fi < @fns.len and !self.has_err()
+      fe = @fns[fi]
+      if !fe.is_extern and !fe.uses_yield
+        fd = fe.ast_decl
+        if fd != nil
+          @cur_mod_id = fe.owner_mod
+          self.emit_fn_body(fe, fd, fe.owner_agg)
         end
-        j += 1
       end
-      ai += 1
-    end
-
-    mi = 0
-    while mi < @mods.len and !self.has_err()
-      m = @mods[mi]
-      @cur_mod_id = m.id
-      fi: Usize = 0
-      while fi < m.fns.len and !self.has_err()
-        fd = m.fns[fi]
-        if fd.type_params.len == 0
-          fe = self.find_fn_in_mod(m.id, fd.name)
-          if fe != nil
-            if !fe.uses_yield
-              self.emit_fn_body(fe, fd, nil)
-            end
-          end
-        end
-        fi += 1
-      end
-      mi += 1
-    end
-
-    # Pass 2b: Drain all monomorphized generic functions & methods (may queue more!)
-    pidx: Usize = 0
-    while pidx < @pending_mono_fns.len and !self.has_err()
-      pm = @pending_mono_fns[pidx]
-      @cur_mod_id = pm.owner_mod
-      @type_subst_names = pm.subst_names
-      @type_subst_vals = pm.subst_vals
-      self.emit_fn_body(pm.fe, pm.fd, pm.owner_agg)
-      @type_subst_names = Array[String].new()
-      @type_subst_vals = Array[TypeRef].new()
-      pidx += 1
+      fi += 1
     end
 
     if @has_user_main and !self.has_err()
@@ -2269,19 +1659,53 @@ class Codegen
     end
   end
 
-  def resolve_param_ty(ad: AggDecl, p: Param) -> TypeRef
-    pt = p.ty
-    if pt != nil
-      return pt
+  def try_const_global_init(iex: Expr?, ty: TypeRef, gll: Ptr[Void]) -> Ptr[Void]?
+    if iex == nil
+      return llvm_c.const_null(gll)
     end
-    if p.is_ivar
-      idx = self.find_agg_field_idx(ad, p.name)
-      if idx >= 0
-        return ad.fields[idx.to_usize].ty
+    if iex != nil
+      if iex.kind == ExprKind.nil_lit
+        return llvm_c.const_null(gll)
+      end
+      if iex.kind == ExprKind.bool_lit and ty.kind == TypeKind.bool_t
+        b: U64 = 0
+        if iex.bool_val
+          b = 1
+        end
+        return llvm_c.const_int(@i1_ty, b, 0)
+      end
+      if iex.kind == ExprKind.char_lit and ast.type_is_int(ty)
+        return llvm_c.const_int(gll, iex.int_val.to_u64, 0)
+      end
+      if iex.kind == ExprKind.int_lit
+        if ast.type_is_int(ty)
+          sext: I32 = 0
+          if ast.type_is_signed_int(ty)
+            sext = 1
+          end
+          return llvm_c.const_int(gll, iex.int_val.to_u64, sext)
+        end
+        if ast.type_is_float(ty)
+          return llvm_c.const_real(gll, iex.int_val.to_f64)
+        end
+      end
+      if iex.kind == ExprKind.float_lit and ast.type_is_float(ty)
+        return llvm_c.const_real(gll, iex.float_val)
+      end
+      if iex.kind == ExprKind.unary and iex.uop == UnaryOp.neg
+        opd = iex.lhs
+        if opd != nil
+          if opd.kind == ExprKind.int_lit and ast.type_is_signed_int(ty)
+            neg_v = 0 - opd.int_val
+            return llvm_c.const_int(gll, neg_v.to_u64, 1)
+          end
+          if opd.kind == ExprKind.float_lit and ast.type_is_float(ty)
+            return llvm_c.const_real(gll, 0.0 - opd.float_val)
+          end
+        end
       end
     end
-    self.set_err(0, "missing type annotation for parameter '#{p.name}'")
-    ast.type_simple(TypeKind.i64_t)
+    nil
   end
 
   def emit_c_main() -> Void
@@ -2289,12 +1713,33 @@ class Codegen
     c_main_ty = mk_fn_ty(@i32_ty, p_tys, 0)
     c_main = llvm_c.add_function(@mod, "main", c_main_ty)
     entry = llvm_c.append_bb(@ctx, c_main, "entry")
-    llvm_c.position_at_end(@builder, entry)
+    body = llvm_c.append_bb(@ctx, c_main, "body")
+    llvm_c.position_at_end(@alloca_builder, entry)
+    llvm_c.position_at_end(@builder, body)
+    @cur_fn = c_main
+    @locals = Array[LocalVar].new()
+    @cleanups = Array[CleanupItem].new()
+    @scope_depth = 0
 
     init_fn = self.find_rt_fn("hl_init_args")
     if init_fn != nil
       init_args = [llvm_c.get_param(c_main, 0), llvm_c.get_param(c_main, 1)]
       _ = mk_call(@builder, init_fn.ll_ty, init_fn.ll_fn, init_args, "")
+    end
+
+    gi: Usize = 0
+    while gi < @globals.len
+      ge = @globals[gi]
+      if ge.needs_rt_init
+        iex = ge.init_expr
+        if iex != nil
+          @cur_mod_id = ge.owner_mod
+          iv = self.emit_expr_expected(iex, ge.ty)
+          cv = self.coerce_val(iv, ge.ty, 0)
+          _ = llvm_c.build_store(@builder, cv.ll, ge.ll_ptr)
+        end
+      end
+      gi += 1
     end
 
     umain = @user_main_fn
@@ -2313,6 +1758,9 @@ class Codegen
     else
       _ = llvm_c.build_ret(@builder, llvm_c.const_int(@i32_ty, 0, 0))
     end
+
+    llvm_c.position_at_end(@alloca_builder, entry)
+    _ = llvm_c.build_br(@alloca_builder, body)
   end
 
   def emit_cleanups_down_to(min_depth: I32) -> Void
@@ -2372,7 +1820,6 @@ class Codegen
     @cur_ret = fe.ret_ty
     @cur_agg = owner_agg
     @cur_is_mut = fd.is_mut
-    @saw_gc_op = false
     @active_yield = nil
     if owner_agg != nil
       if owner_agg.decl.is_class
@@ -2408,7 +1855,7 @@ class Codegen
 
     param_offset: U32 = 0
     if owner_agg != nil
-      self_ty = ast.type_named(owner_agg.decl.name)
+      self_ty = ast.type_named_mod(owner_agg.decl.name, owner_agg.owner_mod)
       if !owner_agg.decl.is_class and fd.is_mut
         self_ty = ast.type_ptr(self_ty)
       end
@@ -2555,19 +2002,14 @@ class Codegen
 
         ann = st.type_ann
         if ann != nil
-          rann = self.resolve_type(ann, st.line)
-          v = self.emit_expr_expected(ex, rann)
-          cv = self.coerce_val(v, rann, st.line)
-          slot = self.emit_alloca(self.ll_type(rann), st.name)
+          v = self.emit_expr_expected(ex, ann)
+          cv = self.coerce_val(v, ann, st.line)
+          slot = self.emit_alloca(self.ll_type(ann), st.name)
           _ = llvm_c.build_store(@builder, cv.ll, slot)
-          @locals.push(LocalVar.new(st.name, rann, slot, st.is_const, nil))
-          self.emit_debug_local(st.name, rann, slot, st.line, 0)
+          @locals.push(LocalVar.new(st.name, ann, slot, st.is_const, nil))
+          self.emit_debug_local(st.name, ann, slot, st.line, 0)
         else
           v = self.emit_expr_expected(ex, nil)
-          if v.ty.kind == TypeKind.void_t
-            self.set_err(st.line, "cannot bind Void expression to '#{st.name}'")
-            return
-          end
           slot = self.emit_alloca(self.ll_type(v.ty), st.name)
           _ = llvm_c.build_store(@builder, v.ll, slot)
           @locals.push(LocalVar.new(st.name, v.ty, slot, st.is_const, nil))
@@ -2583,19 +2025,15 @@ class Codegen
           slf = self.find_local("self")
           if slf != nil
             idx = self.find_agg_field_idx(ae.decl, st.name)
-            if idx < 0
-              self.set_err(st.line, "unknown field '@#{st.name}' on #{ae.decl.name}")
-              return
+            if idx >= 0
+              fty = ae.decl.fields[idx.to_usize].ty
+              v = self.emit_expr_expected(ex, fty)
+              cv = self.coerce_val(v, fty, st.line)
+              self_ptr = llvm_c.build_load2(@builder, @ptr_ty, slf.alloca, "selfp")
+              gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, self_ptr, idx.to_u32, "fgep")
+              _ = llvm_c.build_store(@builder, cv.ll, gep)
             end
-            fty = ae.decl.fields[idx.to_usize].ty
-            v = self.emit_expr_expected(ex, fty)
-            cv = self.coerce_val(v, fty, st.line)
-            self_ptr = llvm_c.build_load2(@builder, @ptr_ty, slf.alloca, "selfp")
-            gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, self_ptr, idx.to_u32, "fgep")
-            _ = llvm_c.build_store(@builder, cv.ll, gep)
           end
-        else
-          self.set_err(st.line, "@#{st.name} used outside struct/class method")
         end
       end
 
@@ -2604,57 +2042,53 @@ class Codegen
       ex = st.expr
       if tgt != nil
         if ex != nil
-          if tgt.kind == ExprKind.ident
-            lv = self.find_local(tgt.text)
-            if lv != nil
-              if self.is_struct_type(lv.ty)
-                se = self.find_visible_agg(lv.ty.name)
-                if se != nil
-                  idx = self.find_agg_field_idx(se.decl, st.name)
-                  if idx < 0
-                    self.set_err(st.line, "unknown field '#{st.name}' on #{lv.ty.name}")
+          pt = self.peek_place_type_cg(tgt)
+          if pt != nil
+            if self.is_struct_type(pt)
+              se = self.find_agg_by_type_cg(pt)
+              if se != nil
+                idx = self.find_agg_field_idx(se.decl, st.name)
+                if idx >= 0
+                  p_addr = self.emit_place_addr(tgt)
+                  if p_addr != nil
+                    fty = se.decl.fields[idx.to_usize].ty
+                    v = self.emit_expr_expected(ex, fty)
+                    cv = self.coerce_val(v, fty, st.line)
+                    gep = llvm_c.build_struct_gep2(@builder, se.ll_struct_ty, p_addr.ll, idx.to_u32, "fgep")
+                    _ = llvm_c.build_store(@builder, cv.ll, gep)
                     return
                   end
-                  fty = se.decl.fields[idx.to_usize].ty
-                  v = self.emit_expr_expected(ex, fty)
-                  cv = self.coerce_val(v, fty, st.line)
-                  gep = llvm_c.build_struct_gep2(@builder, se.ll_struct_ty, lv.alloca, idx.to_u32, "fgep")
-                  _ = llvm_c.build_store(@builder, cv.ll, gep)
-                  return
                 end
               end
             end
           end
 
           recv = self.emit_expr_expected(tgt, nil)
-          agg_name = ""
+          agg_ty_r: TypeRef? = nil
           if self.is_class_type(recv.ty)
-            agg_name = recv.ty.name
+            agg_ty_r = recv.ty
           elsif recv.ty.kind == TypeKind.ptr_t
             pi = recv.ty.inner
             if pi != nil
               if self.is_struct_type(pi)
-                agg_name = pi.name
+                agg_ty_r = pi
               end
             end
           end
-          if agg_name.len > 0
-            ae = self.find_visible_agg(agg_name)
+          if agg_ty_r != nil
+            ae = self.find_agg_by_type_cg(agg_ty_r)
             if ae != nil
               idx = self.find_agg_field_idx(ae.decl, st.name)
-              if idx < 0
-                self.set_err(st.line, "unknown field '#{st.name}' on #{agg_name}")
+              if idx >= 0
+                fty = ae.decl.fields[idx.to_usize].ty
+                v = self.emit_expr_expected(ex, fty)
+                cv = self.coerce_val(v, fty, st.line)
+                gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, recv.ll, idx.to_u32, "fgep")
+                _ = llvm_c.build_store(@builder, cv.ll, gep)
                 return
               end
-              fty = ae.decl.fields[idx.to_usize].ty
-              v = self.emit_expr_expected(ex, fty)
-              cv = self.coerce_val(v, fty, st.line)
-              gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, recv.ll, idx.to_u32, "fgep")
-              _ = llvm_c.build_store(@builder, cv.ll, gep)
-              return
             end
           end
-          self.set_err(st.line, "field assignment requires class, mutable struct, or Ptr[Struct]")
         end
       end
 
@@ -2664,19 +2098,13 @@ class Codegen
       if p_ex != nil
         if val_ex != nil
           pv = self.emit_expr_expected(p_ex, nil)
-          if pv.ty.kind != TypeKind.ptr_t
-            self.set_err(st.line, "'.*' assignment requires Ptr[T]")
-            return
-          end
-          inner = pv.ty.inner
-          if inner != nil
-            if inner.kind == TypeKind.void_t
-              self.set_err(st.line, "cannot dereference Ptr[Void]")
-              return
+          if pv.ty.kind == TypeKind.ptr_t
+            inner = pv.ty.inner
+            if inner != nil
+              v = self.emit_expr_expected(val_ex, inner)
+              cv = self.coerce_val(v, inner, st.line)
+              _ = llvm_c.build_store(@builder, cv.ll, pv.ll)
             end
-            v = self.emit_expr_expected(val_ex, inner)
-            cv = self.coerce_val(v, inner, st.line)
-            _ = llvm_c.build_store(@builder, cv.ll, pv.ll)
           end
         end
       end
@@ -2688,24 +2116,43 @@ class Codegen
       if tgt_ex != nil
         if idx_ex != nil
           if val_ex != nil
-            if tgt_ex.kind == ExprKind.ident
-              lv = self.find_local(tgt_ex.text)
-              if lv != nil
-                if lv.ty.kind == TypeKind.static_array_t
-                  iv = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
-                  idx_ll = self.coerce_to_usize(iv)
-                  elem_ty = lv.ty.inner
+            pt_ia = self.peek_place_type_cg(tgt_ex)
+            if pt_ia != nil
+              if pt_ia.kind == TypeKind.static_array_t
+                elem_ty = pt_ia.inner
+                p_addr = self.emit_place_addr(tgt_ex)
+                if p_addr != nil
                   if elem_ty != nil
+                    iv = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
+                    idx_ll = self.coerce_to_usize(iv)
                     v = self.emit_expr_expected(val_ex, elem_ty)
                     cv = self.coerce_val(v, elem_ty, st.line)
                     fbc = self.find_rt_fn("hl_bounds_check")
                     if fbc != nil
-                      _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@i64_ty, lv.ty.arr_len, 0)], "")
+                      _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@i64_ty, pt_ia.arr_len, 0)], "")
                     end
                     z0 = llvm_c.const_int(@i64_ty, 0, 0)
-                    gep = llvm_c.build_gep2(@builder, self.ll_type(lv.ty), lv.alloca, [z0, idx_ll].as_slice.ptr, 2, "sae")
+                    gep = llvm_c.build_gep2(@builder, self.ll_type(pt_ia), p_addr.ll, [z0, idx_ll].as_slice.ptr, 2, "sae")
                     _ = llvm_c.build_store(@builder, cv.ll, gep)
                     return
+                  end
+                end
+              elsif self.is_struct_type(pt_ia)
+                ae_m = self.find_agg_by_type_cg(pt_ia)
+                if ae_m != nil
+                  mfe_m = self.find_fn_by_llvm("#{ae_m.llvm_name}____op_index_set")
+                  if mfe_m != nil
+                    if mfe_m.is_mut and mfe_m.param_tys.len == 3
+                      p_addr = self.emit_place_addr(tgt_ex)
+                      if p_addr != nil
+                        iv_o = self.emit_expr_expected(idx_ex, mfe_m.param_tys[1])
+                        ic_o = self.coerce_val(iv_o, mfe_m.param_tys[1], st.line)
+                        vv_o = self.emit_expr_expected(val_ex, mfe_m.param_tys[2])
+                        vc_o = self.coerce_val(vv_o, mfe_m.param_tys[2], st.line)
+                        _ = mk_call(@builder, mfe_m.ll_ty, mfe_m.ll_fn, [p_addr.ll, ic_o.ll, vc_o.ll], "")
+                        return
+                      end
+                    end
                   end
                 end
               end
@@ -2713,28 +2160,16 @@ class Codegen
 
             tv = self.emit_expr_expected(tgt_ex, nil)
             if tv.ty.kind == TypeKind.named_t
-              ae = self.find_visible_agg(tv.ty.name)
+              ae = self.find_agg_by_type_cg(tv.ty)
               if ae != nil
                 mfe = self.find_fn_by_llvm("#{ae.llvm_name}____op_index_set")
                 if mfe != nil
-                  if !mfe.is_nogc
-                    self.note_gc_alloc()
-                  end
                   if mfe.param_tys.len == 3
-                    self_val = tv.ll
-                    if !ae.decl.is_class and mfe.is_mut
-                      if tgt_ex.kind == ExprKind.ident
-                        tlv = self.find_local(tgt_ex.text)
-                        if tlv != nil
-                          self_val = tlv.alloca
-                        end
-                      end
-                    end
                     iv_o = self.emit_expr_expected(idx_ex, mfe.param_tys[1])
                     ic_o = self.coerce_val(iv_o, mfe.param_tys[1], st.line)
                     vv_o = self.emit_expr_expected(val_ex, mfe.param_tys[2])
                     vc_o = self.coerce_val(vv_o, mfe.param_tys[2], st.line)
-                    _ = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, [self_val, ic_o.ll, vc_o.ll], "")
+                    _ = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, [tv.ll, ic_o.ll, vc_o.ll], "")
                     return
                   end
                 end
@@ -2781,8 +2216,6 @@ class Codegen
                 gep = llvm_c.build_gep2(@builder, self.ll_type(elem_ty), tv.ll, [idx_ll].as_slice.ptr, 1, "eptr")
                 _ = llvm_c.build_store(@builder, cv.ll, gep)
               end
-            else
-              self.set_err(st.line, "index assignment requires Array, Slice, StaticArray, or Ptr")
             end
           end
         end
@@ -2839,10 +2272,6 @@ class Codegen
                 ev = self.emit_expr_expected(e_ex, sv.ty)
               end
               ec = self.coerce_val(ev, sv.ty, st.line)
-              if !ast.type_is_int(sv.ty)
-                self.set_err(st.line, "range bounds in 'for' loop must be integers")
-                return
-              end
               ill = self.ll_type(sv.ty)
               idx_slot = self.emit_alloca(ill, "for.idx")
               _ = llvm_c.build_store(@builder, sv.ll, idx_slot)
@@ -2923,9 +2352,6 @@ class Codegen
             _ = llvm_c.build_store(@builder, iv.ll, tmp)
             data_ptr = tmp
             len_v = llvm_c.const_int(@i64_ty, iv.ty.arr_len, 0)
-          else
-            self.set_err(st.line, "'for .. in' requires a range, Array, Slice, StaticArray, or String")
-            return
           end
 
           if elem_ty != nil
@@ -3008,10 +2434,6 @@ class Codegen
     when .yield_s
       ay = @active_yield
       if ay != nil
-        if st.args.len != ay.block.params.len
-          self.set_err(st.line, "wrong number of arguments passed to 'yield'")
-          return
-        end
         yvals = Array[Val].new()
         yi: Usize = 0
         while yi < st.args.len
@@ -3033,7 +2455,7 @@ class Codegen
 
         caller_base_len = @locals.len
         pi: Usize = 0
-        while pi < ay.block.params.len
+        while pi < ay.block.params.len and pi < yvals.len
           yv = yvals[pi]
           pslot = self.emit_alloca(self.ll_type(yv.ty), ay.block.params[pi])
           _ = llvm_c.build_store(@builder, yv.ll, pslot)
@@ -3050,27 +2472,21 @@ class Codegen
         @cur_agg = saved_agg
         @cur_is_mut = saved_mut
         @active_yield = saved_yield
-      else
-        self.set_err(st.line, "'yield' used outside block-accepting call")
       end
 
     when .break_s
-      if @loops.len == 0
-        self.set_err(st.line, "'break' outside loop")
-        return
+      if @loops.len > 0
+        lt = @loops[@loops.len - 1]
+        self.emit_cleanups_down_to(lt.scope_depth + 1)
+        _ = llvm_c.build_br(@builder, lt.end_bb)
       end
-      lt = @loops[@loops.len - 1]
-      self.emit_cleanups_down_to(lt.scope_depth + 1)
-      _ = llvm_c.build_br(@builder, lt.end_bb)
 
     when .next_s
-      if @loops.len == 0
-        self.set_err(st.line, "'next' outside loop")
-        return
+      if @loops.len > 0
+        lt = @loops[@loops.len - 1]
+        self.emit_cleanups_down_to(lt.scope_depth + 1)
+        _ = llvm_c.build_br(@builder, lt.step_bb)
       end
-      lt = @loops[@loops.len - 1]
-      self.emit_cleanups_down_to(lt.scope_depth + 1)
-      _ = llvm_c.build_br(@builder, lt.step_bb)
 
     when .return_s
       ex = st.expr
@@ -3325,7 +2741,6 @@ class Codegen
         return Val.new(u2, target)
       end
     end
-    self.set_err(line, "type mismatch")
     self.dummy_val(target)
   end
 
@@ -3338,7 +2753,6 @@ class Codegen
   end
 
   def emit_str_concat(a: Val, b: Val, line: I64) -> Val
-    self.note_gc_alloc()
     fn_cat = self.find_rt_fn("hl_str_concat_len")
     if fn_cat != nil
       a_ptr = llvm_c.build_extract_value(@builder, a.ll, 0, "ap")
@@ -3408,7 +2822,6 @@ class Codegen
         out_ptr = mk_call(@builder, f.ll_ty, f.ll_fn, [fv, out_slot], "fs")
       end
     else
-      self.set_err(line, "unsupported type in string interpolation")
       return self.emit_str_lit("")
     end
 
@@ -3481,12 +2894,15 @@ class Codegen
       Val.new(llvm_c.const_int(@i1_ty, b, 0), ast.type_simple(TypeKind.bool_t))
 
     when .nil_lit
-      if expected != nil
-        if expected.kind == TypeKind.opt_t
-          return Val.new(llvm_c.const_null(self.ll_type(expected)), expected)
+      ty_n: TypeRef? = expected
+      if ty_n == nil
+        ty_n = e.inferred_ty
+      end
+      if ty_n != nil
+        if ty_n.kind == TypeKind.opt_t
+          return Val.new(llvm_c.const_null(self.ll_type(ty_n)), ty_n)
         end
       end
-      self.set_err(e.line, "'nil' requires a nullable 'T?' type")
       self.dummy_val(ast.type_simple(TypeKind.i64_t))
 
     when .str_lit
@@ -3504,7 +2920,6 @@ class Codegen
       self.emit_str_lit(e.text)
 
     when .str_interp
-      self.note_gc_alloc()
       if e.args.len == 0
         return self.emit_str_lit("")
       end
@@ -3535,7 +2950,6 @@ class Codegen
         raw = llvm_c.build_load2(@builder, self.ll_type(gv.ty), gv.ll_ptr, gv.name.cstr)
         return Val.new(raw, gv.ty)
       end
-      self.set_err(e.line, "undefined variable '#{e.text}'")
       self.dummy_val(ast.type_simple(TypeKind.i64_t))
 
     when .ivar
@@ -3544,21 +2958,17 @@ class Codegen
         slf = self.find_local("self")
         if slf != nil
           idx = self.find_agg_field_idx(ae.decl, e.text)
-          if idx < 0
-            self.set_err(e.line, "unknown field '@#{e.text}' on #{ae.decl.name}")
-            return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+          if idx >= 0
+            fty = ae.decl.fields[idx.to_usize].ty
+            base_ptr = slf.alloca
+            if @cur_is_mut
+              base_ptr = llvm_c.build_load2(@builder, @ptr_ty, slf.alloca, "selfp")
+            end
+            gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, base_ptr, idx.to_u32, "fgep")
+            ld = llvm_c.build_load2(@builder, self.ll_type(fty), gep, e.text.cstr)
+            return Val.new(ld, fty)
           end
-          fty = ae.decl.fields[idx.to_usize].ty
-          base_ptr = slf.alloca
-          if @cur_is_mut
-            base_ptr = llvm_c.build_load2(@builder, @ptr_ty, slf.alloca, "selfp")
-          end
-          gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, base_ptr, idx.to_u32, "fgep")
-          ld = llvm_c.build_load2(@builder, self.ll_type(fty), gep, e.text.cstr)
-          return Val.new(ld, fty)
         end
-      else
-        self.set_err(e.line, "@#{e.text} used outside struct/class method")
       end
       self.dummy_val(ast.type_simple(TypeKind.i64_t))
 
@@ -3572,17 +2982,11 @@ class Codegen
       opd_ex = e.lhs
       if opd_ex != nil
         pv = self.emit_expr_expected(opd_ex, nil)
-        if pv.ty.kind != TypeKind.ptr_t
-          self.set_err(e.line, "'.*' requires Ptr[T]")
-          return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-        end
-        inner = pv.ty.inner
-        if inner != nil
-          if inner.kind == TypeKind.void_t
-            self.set_err(e.line, "cannot dereference Ptr[Void]")
-            return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+        if pv.ty.kind == TypeKind.ptr_t
+          inner = pv.ty.inner
+          if inner != nil
+            return Val.new(llvm_c.build_load2(@builder, self.ll_type(inner), pv.ll, "deref"), inner)
           end
-          return Val.new(llvm_c.build_load2(@builder, self.ll_type(inner), pv.ll, "deref"), inner)
         end
       end
       self.dummy_val(ast.type_simple(TypeKind.i64_t))
@@ -3629,32 +3033,13 @@ class Codegen
       self.emit_try_op(e)
 
     when .range_e
-      self.set_err(e.line, "range '..' / '..=' can only be used in a 'for .. in' loop")
       self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
   end
 
   def emit_fn_ref(e: Expr) -> Val
-    fe: FnEntry? = nil
-    if e.aux.len > 0
-      tmod = self.find_import_by_alias(e.aux)
-      if tmod < 0
-        self.set_err(e.line, "unknown module alias '#{e.aux}' in '&' reference")
-        return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-      end
-      fe = self.find_fn_in_mod(tmod, e.text)
-    else
-      fe = self.find_visible_fn(e.text, e.line)
-    end
-    if fe == nil
-      self.set_err(e.line, "undefined function '#{e.text}' in '&' reference")
-      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-    end
+    fe = self.find_fn_by_llvm(e.resolved_sym)
     if fe != nil
-      if fe.uses_yield
-        self.set_err(e.line, "cannot take '&' reference to a 'yield' function")
-        return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-      end
       if fe.is_nogc
         return Val.new(fe.ll_fn, ast.type_fn(fe.param_tys, fe.ret_ty, true))
       end
@@ -3672,13 +3057,13 @@ class Codegen
       bound.push(p.name)
       pt = p.ty
       if pt != nil
-        ptys.push(self.resolve_type(pt, e.line))
+        ptys.push(pt)
       else
         ptys.push(ast.type_simple(TypeKind.i64_t))
       end
       pi += 1
     end
-    ret_ty = self.resolve_type(e.cl_ret ?? ast.type_simple(TypeKind.void_t), e.line)
+    ret_ty = e.cl_ret ?? ast.type_simple(TypeKind.void_t)
 
     cand_names = Array[String].new()
     scan_stmts_free(e.cl_body, bound, cand_names)
@@ -3714,12 +3099,9 @@ class Codegen
     saved_depth = @scope_depth
     saved_agg = @cur_agg
     saved_mut = @cur_is_mut
-    saved_saw_gc = @saw_gc_op
     saved_yield = @active_yield
 
     if cap_vars.len > 0
-      self.note_gc_alloc()
-
       env_field_lls = Array[Ptr[Void]].new()
       ci = 0
       while ci < cap_vals.len
@@ -3758,7 +3140,6 @@ class Codegen
       @scope_depth = 0
       @cur_agg = nil
       @cur_is_mut = false
-      @saw_gc_op = false
       @active_yield = nil
       saved_di_scope = @di_cur_scope
       saved_di_line = @di_cur_line
@@ -3807,7 +3188,6 @@ class Codegen
       @scope_depth = saved_depth
       @cur_agg = saved_agg
       @cur_is_mut = saved_mut
-      @saw_gc_op = true
       @active_yield = saved_yield
       @di_cur_scope = saved_di_scope
       self.set_debug_loc(saved_di_line)
@@ -3839,7 +3219,6 @@ class Codegen
     @scope_depth = 0
     @cur_agg = nil
     @cur_is_mut = false
-    @saw_gc_op = false
     @active_yield = nil
     saved_di_scope2 = @di_cur_scope
     saved_di_line2 = @di_cur_line
@@ -3864,7 +3243,6 @@ class Codegen
         _ = llvm_c.build_ret(@builder, llvm_c.const_null(self.ll_type(ret_ty)))
       end
     end
-    body_saw_gc = @saw_gc_op
     llvm_c.position_at_end(@alloca_builder, entry_bb)
     _ = llvm_c.build_br(@alloca_builder, body_bb)
 
@@ -3876,14 +3254,13 @@ class Codegen
     @scope_depth = saved_depth
     @cur_agg = saved_agg
     @cur_is_mut = saved_mut
-    @saw_gc_op = saved_saw_gc
     @active_yield = saved_yield
     @di_cur_scope = saved_di_scope2
     self.set_debug_loc(saved_di_line2)
     llvm_c.position_at_end(@builder, saved_bb)
     llvm_c.position_at_end(@alloca_builder, saved_abb)
 
-    if !body_saw_gc
+    if e.cl_inferred_nogc
       return Val.new(cl_fn, raw_ty)
     end
     self.box_raw_fn(cl_fn, ast.type_fn(ptys, ret_ty, false))
@@ -3894,10 +3271,6 @@ class Codegen
       if expected.kind == TypeKind.static_array_t
         elem_ty = expected.inner
         if elem_ty != nil
-          if e.args.len.to_u64 != expected.arr_len
-            self.set_err(e.line, "StaticArray literal length does not match N")
-            return self.dummy_val(expected)
-          end
           agg = llvm_c.get_undef(self.ll_type(expected))
           i: Usize = 0
           while i < e.args.len
@@ -3911,12 +3284,18 @@ class Codegen
       end
     end
 
-    self.note_gc_alloc()
-
     elem_ty_opt: TypeRef? = nil
     if expected != nil
       if expected.kind == TypeKind.array_t
         elem_ty_opt = expected.inner
+      end
+    end
+    if elem_ty_opt == nil
+      inf_arr = e.inferred_ty
+      if inf_arr != nil
+        if inf_arr.kind == TypeKind.array_t
+          elem_ty_opt = inf_arr.inner
+        end
       end
     end
 
@@ -3930,7 +3309,6 @@ class Codegen
           return Val.new(ap, arr_ty)
         end
       end
-      self.set_err(e.line, "empty array literal requires explicit Array[T] type")
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
 
@@ -3995,13 +3373,10 @@ class Codegen
         tv = self.emit_expr_expected(tgt_opt, nil)
 
         if tv.ty.kind == TypeKind.named_t
-          ae = self.find_visible_agg(tv.ty.name)
+          ae = self.find_agg_by_type_cg(tv.ty)
           if ae != nil
             mfe = self.find_fn_by_llvm("#{ae.llvm_name}____op_index")
             if mfe != nil
-              if !mfe.is_nogc
-                self.note_gc_alloc()
-              end
               if mfe.param_tys.len == 2
                 iv_o = self.emit_expr_expected(idx_opt, mfe.param_tys[1])
                 ic_o = self.coerce_val(iv_o, mfe.param_tys[1], e.line)
@@ -4080,10 +3455,6 @@ class Codegen
         if tv.ty.kind == TypeKind.ptr_t
           elem_ty = tv.ty.inner
           if elem_ty != nil
-            if elem_ty.kind == TypeKind.void_t
-              self.set_err(e.line, "cannot index Ptr[Void]")
-              return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-            end
             ell = self.ll_type(elem_ty)
             gep = llvm_c.build_gep2(@builder, ell, tv.ll, [idx_ll].as_slice.ptr, 1, "ep")
             ev = llvm_c.build_load2(@builder, ell, gep, "ev")
@@ -4092,7 +3463,6 @@ class Codegen
         end
       end
     end
-    self.set_err(e.line, "indexing requires String, Slice, Array, StaticArray, or Ptr")
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 
@@ -4111,7 +3481,7 @@ class Codegen
     scrut_tag = scrut.ll
     scrut_slot = @void_ty
     if scrut.ty.kind == TypeKind.named_t
-      en = self.find_visible_enum(scrut.ty.name)
+      en = self.find_enum_by_type_cg(scrut.ty)
       if en != nil
         scrut_enum = en
         if en.has_payload
@@ -4169,9 +3539,6 @@ class Codegen
         cmp_ll = llvm_c.const_int(@i1_ty, 0, 0)
         if pat.is_enum_pat
           if scrut_enum != nil
-            if pat.enum_name.len > 0 and pat.enum_name != scrut_enum.decl.name
-              self.set_err(arm.line, "enum pattern '#{pat.enum_name}' does not match scrutinee '#{scrut_enum.decl.name}'")
-            end
             tag = self.find_enum_tag(scrut_enum.decl, pat.variant_name)
             if tag >= 0
               cmp_ll = llvm_c.build_icmp(@builder, 32, scrut_tag, llvm_c.const_int(@i32_ty, tag.to_u64, 0), "meq")
@@ -4183,8 +3550,6 @@ class Codegen
                 end
               end
             end
-          else
-            self.set_err(arm.line, "'.#{pat.variant_name}' pattern requires an enum scrutinee")
           end
         else
           pe = pat.expr
@@ -4340,10 +3705,6 @@ class Codegen
   def emit_binary_pair(bop: BinOp, lhs_ex: Expr, rhs_ex: Expr, line: I64) -> Val
     if bop == BinOp.coalesce
       lv = self.emit_raw_ident(lhs_ex)
-      if lv.ty.kind != TypeKind.opt_t
-        self.set_err(line, "'??' left operand must be nullable 'T?'")
-        return lv
-      end
       inner = lv.ty.inner
       if inner != nil
         res_slot = self.emit_alloca(self.ll_type(inner), "qq.res")
@@ -4423,10 +3784,6 @@ class Codegen
         other = rhs_ex
       end
       ov = self.emit_raw_ident(other)
-      if ov.ty.kind != TypeKind.opt_t
-        self.set_err(line, "only nullable 'T?' values can be compared to nil")
-        return self.dummy_val(ast.type_simple(TypeKind.bool_t))
-      end
       is_some = self.emit_is_some(ov)
       if bop == BinOp.neq
         return Val.new(is_some, ast.type_simple(TypeKind.bool_t))
@@ -4461,26 +3818,13 @@ class Codegen
       return Val.new(eq, ast.type_simple(TypeKind.bool_t))
     end
 
-    if (bop == BinOp.eq or bop == BinOp.neq) and lv.ty.kind == TypeKind.named_t
-      en = self.find_visible_enum(lv.ty.name)
-      if en != nil
-        if en.has_payload
-          self.set_err(line, "use 'match' to compare enums with payloads")
-          return self.dummy_val(ast.type_simple(TypeKind.bool_t))
-        end
-      end
-    end
-
     if lv.ty.kind == TypeKind.named_t
-      ae = self.find_visible_agg(lv.ty.name)
+      ae = self.find_agg_by_type_cg(lv.ty)
       if ae != nil
         op_m = self.bop_to_op_method(bop)
         if op_m.len > 0
           mfe = self.find_fn_by_llvm("#{ae.llvm_name}__#{op_m}")
           if mfe != nil
-            if !mfe.is_nogc
-              self.note_gc_alloc()
-            end
             if mfe.param_tys.len == 2
               rhs_v = rv
               if !ast.type_eql(rv.ty, mfe.param_tys[1]) and is_plain_num_expr(rhs_ex)
@@ -4493,9 +3837,6 @@ class Codegen
           elsif bop == BinOp.neq
             eq_fe = self.find_fn_by_llvm("#{ae.llvm_name}____op_eq")
             if eq_fe != nil
-              if !eq_fe.is_nogc
-                self.note_gc_alloc()
-              end
               if eq_fe.param_tys.len == 2
                 rc = self.coerce_val(rv, eq_fe.param_tys[1], line)
                 eq_r = mk_call(@builder, eq_fe.ll_ty, eq_fe.ll_fn, [lv.ll, rc.ll], "opeq")
@@ -4605,18 +3946,6 @@ class Codegen
   end
 
   def emit_indirect_call(callee: Val, args_ast: Array[Expr], line: I64) -> Val
-    if callee.ty.kind != TypeKind.fn_t
-      self.set_err(line, "value is not a callable Fn(...) -> R")
-      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-    end
-    if !callee.ty.fn_nogc
-      self.note_gc_alloc()
-    end
-    if args_ast.len != callee.ty.fn_params.len
-      self.set_err(line, "wrong number of arguments to Fn callback")
-      return self.dummy_val(callee.ty.fn_ret ?? ast.type_simple(TypeKind.void_t))
-    end
-
     ll_args = Array[Ptr[Void]].new()
     fn_ptr = callee.ll
     if !callee.ty.fn_nogc
@@ -4625,7 +3954,7 @@ class Codegen
       ll_args.push(env_ptr)
     end
     i: Usize = 0
-    while i < args_ast.len
+    while i < args_ast.len and i < callee.ty.fn_params.len
       pty = callee.ty.fn_params[i]
       av = self.emit_expr_expected(args_ast[i], pty)
       cv = self.coerce_val(av, pty, line)
@@ -4643,12 +3972,8 @@ class Codegen
     Val.new(rv, ret_ty)
   end
 
-  def inline_yield_call(fe: FnEntry, arg_vals: Array[Val], blk: DoBlock, line: I64) -> Val
+  def inline_yield_call(fe: FnEntry, self_val: Val?, arg_vals: Array[Val], blk: DoBlock, line: I64) -> Val
     fd = fe.ast_decl
-    if fd == nil
-      self.set_err(line, "missing AST for yield function")
-      return self.dummy_val(fe.ret_ty)
-    end
     if fd != nil
       ay = ActiveYield.new(blk, @locals, @cur_mod_id, @cur_agg, @cur_is_mut, @active_yield)
       saved_locals = @locals
@@ -4663,12 +3988,34 @@ class Codegen
       @cur_is_mut = fe.is_mut
       @active_yield = ay
 
+      param_off: Usize = 0
+      if self_val != nil
+        self_slot = self.emit_alloca(self.ll_type(self_val.ty), "self")
+        _ = llvm_c.build_store(@builder, self_val.ll, self_slot)
+        @locals.push(LocalVar.new("self", self_val.ty, self_slot, !@cur_is_mut, nil))
+        param_off = 1
+      end
+
       pi: Usize = 0
       while pi < fd.params.len
-        av = arg_vals[pi]
-        slot = self.emit_alloca(self.ll_type(av.ty), fd.params[pi].name)
-        _ = llvm_c.build_store(@builder, av.ll, slot)
-        @locals.push(LocalVar.new(fd.params[pi].name, av.ty, slot, true, nil))
+        if pi < arg_vals.len
+          av = arg_vals[pi]
+          slot = self.emit_alloca(self.ll_type(av.ty), fd.params[pi].name)
+          _ = llvm_c.build_store(@builder, av.ll, slot)
+          @locals.push(LocalVar.new(fd.params[pi].name, av.ty, slot, true, nil))
+        else
+          def_ex = fd.params[pi].default_val
+          if def_ex != nil
+            if param_off + pi < fe.param_tys.len
+              pty = fe.param_tys[param_off + pi]
+              dv = self.emit_expr_expected(def_ex, pty)
+              cv = self.coerce_val(dv, pty, line)
+              slot = self.emit_alloca(self.ll_type(pty), fd.params[pi].name)
+              _ = llvm_c.build_store(@builder, cv.ll, slot)
+              @locals.push(LocalVar.new(fd.params[pi].name, pty, slot, true, nil))
+            end
+          end
+        end
         pi += 1
       end
 
@@ -4684,36 +4031,18 @@ class Codegen
   end
 
   def invoke_fn_entry(fe: FnEntry, args_ast: Array[Expr], blk: DoBlock?, line: I64) -> Val
-    if !fe.is_nogc
-      self.note_gc_alloc()
-    end
-    if !fe.is_variadic and args_ast.len > fe.param_tys.len
-      self.set_err(line, "wrong argument count for '#{fe.short_name}'")
-      return self.dummy_val(fe.ret_ty)
-    end
-
     if fe.uses_yield
       if blk != nil
-        if args_ast.len != fe.param_tys.len
-          self.set_err(line, "wrong argument count for '#{fe.short_name}'")
-          return self.dummy_val(fe.ret_ty)
-        end
         avals = Array[Val].new()
         i: Usize = 0
-        while i < args_ast.len
+        while i < args_ast.len and i < fe.param_tys.len
           pty = fe.param_tys[i]
           av = self.emit_expr_expected(args_ast[i], pty)
           avals.push(self.coerce_val(av, pty, line))
           i += 1
         end
-        return self.inline_yield_call(fe, avals, blk, line)
+        return self.inline_yield_call(fe, nil, avals, blk, line)
       end
-      self.set_err(line, "'#{fe.short_name}' uses 'yield' and requires a 'do |...| ... end' block")
-      return self.dummy_val(fe.ret_ty)
-    end
-
-    if blk != nil
-      self.set_err(line, "unexpected 'do' block on non-yield function '#{fe.short_name}'")
       return self.dummy_val(fe.ret_ty)
     end
 
@@ -4735,10 +4064,7 @@ class Codegen
     end
 
     if !fe.is_variadic and args_ast.len < fe.param_tys.len
-      if !self.fill_default_args(fe.ast_decl, fe.param_tys, 0, args_ast.len, ll_args, line)
-        self.set_err(line, "wrong argument count for '#{fe.short_name}'")
-        return self.dummy_val(fe.ret_ty)
-      end
+      _ = self.fill_default_args_in_mod(fe.owner_mod, fe.ast_decl, fe.param_tys, 0, args_ast.len, ll_args, line)
     end
 
     cname = ""
@@ -4750,73 +4076,57 @@ class Codegen
   end
 
   def emit_call(e: Expr) -> Val
-    lv = self.find_local(e.text)
-    if lv != nil
-      raw = llvm_c.build_load2(@builder, self.ll_type(lv.ty), lv.alloca, lv.name.cstr)
-      nr = lv.narrowed
-      callee = Val.new(raw, lv.ty)
-      if nr != nil
-        callee = self.emit_unwrap_opt(callee, nr)
-      end
-      return self.emit_indirect_call(callee, e.args, e.line)
-    end
-
-    if e.text == "puts"
-      if e.args.len != 1
-        self.set_err(e.line, "puts expects 1 argument")
-        return self.dummy_val(ast.type_simple(TypeKind.i32_t))
-      end
-      arg = self.emit_expr_expected(e.args[0], nil)
-      if arg.ty.kind == TypeKind.string_t
-        fp = self.find_rt_fn("hl_puts_len")
-        if fp != nil
-          ap = llvm_c.build_extract_value(@builder, arg.ll, 0, "pp")
-          al = llvm_c.build_extract_value(@builder, arg.ll, 1, "pl")
-          rv = mk_call(@builder, fp.ll_ty, fp.ll_fn, [ap, al], "puts")
-          return Val.new(rv, ast.type_simple(TypeKind.i32_t))
+    if e.aux == "local_fn"
+      lv = self.find_local(e.text)
+      if lv != nil
+        raw = llvm_c.build_load2(@builder, self.ll_type(lv.ty), lv.alloca, lv.name.cstr)
+        nr = lv.narrowed
+        callee = Val.new(raw, lv.ty)
+        if nr != nil
+          callee = self.emit_unwrap_opt(callee, nr)
         end
-      else
-        fp = self.find_rt_fn("hl_puts")
-        if fp != nil
-          rv = mk_call(@builder, fp.ll_ty, fp.ll_fn, [arg.ll], "puts")
-          return Val.new(rv, ast.type_simple(TypeKind.i32_t))
-        end
+        return self.emit_indirect_call(callee, e.args, e.line)
       end
-    end
-
-    if e.type_args.len > 0
-      gf = self.find_visible_gen_fn(e.text)
-      if gf != nil
-        return self.invoke_gen_fn(gf, e.type_args, nil, e.args, e.block, e.line)
-      end
-      self.set_err(e.line, "undefined generic function '#{e.text}'")
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
 
-    fe = self.find_visible_fn(e.text, e.line)
+    if e.aux == "puts"
+      if e.args.len == 1
+        arg = self.emit_expr_expected(e.args[0], nil)
+        if arg.ty.kind == TypeKind.string_t
+          fp = self.find_rt_fn("hl_puts_len")
+          if fp != nil
+            ap = llvm_c.build_extract_value(@builder, arg.ll, 0, "pp")
+            al = llvm_c.build_extract_value(@builder, arg.ll, 1, "pl")
+            rv = mk_call(@builder, fp.ll_ty, fp.ll_fn, [ap, al], "puts")
+            return Val.new(rv, ast.type_simple(TypeKind.i32_t))
+          end
+        else
+          fp = self.find_rt_fn("hl_puts")
+          if fp != nil
+            rv = mk_call(@builder, fp.ll_ty, fp.ll_fn, [arg.ll], "puts")
+            return Val.new(rv, ast.type_simple(TypeKind.i32_t))
+          end
+        end
+      end
+      return self.dummy_val(ast.type_simple(TypeKind.i32_t))
+    end
+
+    fe = self.find_fn_by_llvm(e.resolved_sym)
     if fe != nil
       return self.invoke_fn_entry(fe, e.args, e.block, e.line)
     end
-
-    gf2 = self.find_visible_gen_fn(e.text)
-    if gf2 != nil
-      return self.invoke_gen_fn(gf2, e.type_args, nil, e.args, e.block, e.line)
-    end
-
-    self.set_err(e.line, "undefined function '#{e.text}'")
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 
   def emit_type_call(e: Expr) -> Val
     target_tname = e.text
-    rty_raw = e.recv_type
-    if rty_raw != nil
-      rty = self.resolve_type(rty_raw, e.line)
+    rty = e.recv_type
+    if rty != nil
       if rty.kind == TypeKind.static_array_t and e.aux == "zero"
         return Val.new(llvm_c.const_null(self.ll_type(rty)), rty)
       end
       if rty.kind == TypeKind.array_t and e.aux == "new"
-        self.note_gc_alloc()
         elem_ty = rty.inner
         if elem_ty != nil
           fnew = self.find_rt_fn("hl_array_new")
@@ -4829,17 +4139,13 @@ class Codegen
       end
       if rty.kind == TypeKind.named_t
         target_tname = rty.name
-      else
-        self.set_err(e.line, "unsupported generic static call '#{e.text}.#{e.aux}'")
-        return self.dummy_val(ast.type_simple(TypeKind.i64_t))
       end
     end
 
     if target_tname == "Heap"
       if e.aux == "alloc"
-        targ_raw = e.type_arg
-        if targ_raw != nil
-          targ = self.resolve_type(targ_raw, e.line)
+        targ = e.type_arg
+        if targ != nil
           fa = self.find_rt_fn("hl_manual_alloc")
           if fa != nil
             p = mk_call(@builder, fa.ll_ty, fa.ll_fn, [llvm_c.size_of(self.ll_type(targ))], "halloc")
@@ -4858,7 +4164,6 @@ class Codegen
     end
 
     if target_tname == "String" and e.aux == "from_cstr" and e.args.len == 1
-      self.note_gc_alloc()
       p = self.emit_expr_expected(e.args[0], ast.type_ptr(ast.type_simple(TypeKind.u8_t)))
       fl = self.find_rt_fn("hl_cstr_len")
       fb = self.find_rt_fn("hl_str_from_bytes")
@@ -4875,7 +4180,6 @@ class Codegen
     end
 
     if target_tname == "String" and e.aux == "from_bytes" and e.args.len == 2
-      self.note_gc_alloc()
       p = self.emit_expr_expected(e.args[0], ast.type_ptr(ast.type_simple(TypeKind.u8_t)))
       lv = self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t))
       ln = self.coerce_to_usize(lv)
@@ -4889,53 +4193,60 @@ class Codegen
       end
     end
 
-    en = self.find_visible_enum(target_tname)
+    ity = e.inferred_ty
+    en: EnumEntry? = nil
+    if ity != nil
+      en = self.find_enum_by_type_cg(ity)
+    else
+      en = self.find_visible_enum(target_tname)
+    end
     if en != nil
+      out_ety = ast.type_named_mod(en.decl.name, en.owner_mod)
       tag = self.find_enum_tag(en.decl, e.aux)
-      if tag < 0
-        self.set_err(e.line, "unknown variant '#{e.aux}' on enum #{target_tname}")
-        return self.dummy_val(ast.type_named(en.decl.name))
-      end
-      vdecl = en.decl.variants[tag.to_usize]
-      if e.args.len != vdecl.payload.len
-        self.set_err(e.line, "wrong number of payload arguments for #{target_tname}.#{e.aux}")
-        return self.dummy_val(ast.type_named(en.decl.name))
-      end
-      if !en.has_payload
-        return Val.new(llvm_c.const_int(@i32_ty, tag.to_u64, 0), ast.type_named(en.decl.name))
-      end
-      eslot = self.emit_alloca(en.ll_ty, "enum.v")
-      _ = llvm_c.build_store(@builder, llvm_c.const_null(en.ll_ty), eslot)
-      tgep = llvm_c.build_struct_gep2(@builder, en.ll_ty, eslot, 0, "etag")
-      _ = llvm_c.build_store(@builder, llvm_c.const_int(@i32_ty, tag.to_u64, 0), tgep)
-      if vdecl.payload.len > 0
-        p_lls = Array[Ptr[Void]].new()
-        pi: Usize = 0
-        while pi < vdecl.payload.len
-          p_lls.push(self.ll_type(vdecl.payload[pi]))
-          pi += 1
+      if tag >= 0
+        vdecl = en.decl.variants[tag.to_usize]
+        if !en.has_payload
+          return Val.new(llvm_c.const_int(@i32_ty, tag.to_u64, 0), out_ety)
         end
-        pay_st = llvm_c.struct_type(@ctx, p_lls.as_slice.ptr, p_lls.len.to_u32, 0)
-        pay_ptr = llvm_c.build_struct_gep2(@builder, en.ll_ty, eslot, 1, "epay")
-        pi = 0
-        while pi < vdecl.payload.len
-          pty = vdecl.payload[pi]
-          av = self.emit_expr_expected(e.args[pi], pty)
-          cv = self.coerce_val(av, pty, e.line)
-          fgep = llvm_c.build_struct_gep2(@builder, pay_st, pay_ptr, pi.to_u32, "epf")
-          _ = llvm_c.build_store(@builder, cv.ll, fgep)
-          pi += 1
+        eslot = self.emit_alloca(en.ll_ty, "enum.v")
+        _ = llvm_c.build_store(@builder, llvm_c.const_null(en.ll_ty), eslot)
+        tgep = llvm_c.build_struct_gep2(@builder, en.ll_ty, eslot, 0, "etag")
+        _ = llvm_c.build_store(@builder, llvm_c.const_int(@i32_ty, tag.to_u64, 0), tgep)
+        if vdecl.payload.len > 0
+          p_lls = Array[Ptr[Void]].new()
+          pi: Usize = 0
+          while pi < vdecl.payload.len
+            p_lls.push(self.ll_type(vdecl.payload[pi]))
+            pi += 1
+          end
+          pay_st = llvm_c.struct_type(@ctx, p_lls.as_slice.ptr, p_lls.len.to_u32, 0)
+          pay_ptr = llvm_c.build_struct_gep2(@builder, en.ll_ty, eslot, 1, "epay")
+          pi = 0
+          while pi < vdecl.payload.len and pi < e.args.len
+            pty = vdecl.payload[pi]
+            av = self.emit_expr_expected(e.args[pi], pty)
+            cv = self.coerce_val(av, pty, e.line)
+            fgep = llvm_c.build_struct_gep2(@builder, pay_st, pay_ptr, pi.to_u32, "epf")
+            _ = llvm_c.build_store(@builder, cv.ll, fgep)
+            pi += 1
+          end
         end
+        ev = llvm_c.build_load2(@builder, en.ll_ty, eslot, "eval")
+        return Val.new(ev, out_ety)
       end
-      ev = llvm_c.build_load2(@builder, en.ll_ty, eslot, "eval")
-      return Val.new(ev, ast.type_named(en.decl.name))
+      return self.dummy_val(out_ety)
     end
 
-    ae = self.find_visible_agg(target_tname)
+    ae: AggEntry? = nil
+    if ity != nil
+      ae = self.find_agg_by_type_cg(ity)
+    else
+      ae = self.find_visible_agg(target_tname)
+    end
     if ae != nil
+      out_aty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
       if e.aux == "new"
         if ae.decl.is_class
-          self.note_gc_alloc()
           fgc = self.find_rt_fn("hl_gc_alloc")
           if fgc != nil
             sz = llvm_c.size_of(ae.ll_struct_ty)
@@ -4943,13 +4254,9 @@ class Codegen
             init_name = "#{ae.llvm_name}__initialize"
             init_fe = self.find_fn_by_llvm(init_name)
             if init_fe != nil
-              if e.args.len + 1 > init_fe.param_tys.len
-                self.set_err(e.line, "wrong number of arguments to #{e.text}.new")
-                return Val.new(obj, ast.type_named(ae.decl.name))
-              end
               ll_args = [obj]
               i: Usize = 0
-              while i < e.args.len
+              while i < e.args.len and i + 1 < init_fe.param_tys.len
                 pty = init_fe.param_tys[i + 1]
                 av = self.emit_expr_expected(e.args[i], pty)
                 cv = self.coerce_val(av, pty, e.line)
@@ -4957,19 +4264,12 @@ class Codegen
                 i += 1
               end
               if e.args.len + 1 < init_fe.param_tys.len
-                if !self.fill_default_args(init_fe.ast_decl, init_fe.param_tys, 1, e.args.len, ll_args, e.line)
-                  self.set_err(e.line, "wrong number of arguments to #{e.text}.new")
-                  return Val.new(obj, ast.type_named(ae.decl.name))
-                end
+                _ = self.fill_default_args_in_mod(init_fe.owner_mod, init_fe.ast_decl, init_fe.param_tys, 1, e.args.len, ll_args, e.line)
               end
               _ = mk_call(@builder, init_fe.ll_ty, init_fe.ll_fn, ll_args, "")
             else
-              if e.args.len != ae.decl.fields.len
-                self.set_err(e.line, "wrong number of field arguments to #{e.text}.new")
-                return Val.new(obj, ast.type_named(ae.decl.name))
-              end
               i: Usize = 0
-              while i < e.args.len
+              while i < e.args.len and i < ae.decl.fields.len
                 fty = ae.decl.fields[i].ty
                 av = self.emit_expr_expected(e.args[i], fty)
                 cv = self.coerce_val(av, fty, e.line)
@@ -4978,28 +4278,23 @@ class Codegen
                 i += 1
               end
             end
-            return Val.new(obj, ast.type_named(ae.decl.name))
+            return Val.new(obj, out_aty)
           end
         else
-          if e.args.len != ae.decl.fields.len
-            self.set_err(e.line, "wrong number of arguments to #{e.text}.new")
-            return self.dummy_val(ast.type_named(ae.decl.name))
-          end
           agg = llvm_c.get_undef(ae.ll_struct_ty)
           i: Usize = 0
-          while i < e.args.len
+          while i < e.args.len and i < ae.decl.fields.len
             fty = ae.decl.fields[i].ty
             fv = self.emit_expr_expected(e.args[i], fty)
             cv = self.coerce_val(fv, fty, e.line)
             agg = llvm_c.build_insert_value(@builder, agg, cv.ll, i.to_u32, "sf")
             i += 1
           end
-          return Val.new(agg, ast.type_named(ae.decl.name))
+          return Val.new(agg, out_aty)
         end
       end
     end
 
-    self.set_err(e.line, "unknown static call '#{e.text}.#{e.aux}'")
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 
@@ -5074,10 +4369,6 @@ class Codegen
   end
 
   def emit_times_block(cnt: Val, blk: DoBlock, line: I64) -> Val
-    if blk.params.len > 1
-      self.set_err(line, "'times' block accepts at most 1 parameter")
-      return self.dummy_val(ast.type_simple(TypeKind.void_t))
-    end
     ity = cnt.ty
     ill = self.ll_type(ity)
     idx_slot = self.emit_alloca(ill, "times.i")
@@ -5125,15 +4416,6 @@ class Codegen
   end
 
   def emit_each_block(recv_ex: Expr?, recv: Val, blk: DoBlock, with_idx: Bool, line: I64) -> Val
-    need: Usize = 1
-    if with_idx
-      need = 2
-    end
-    if blk.params.len != need
-      self.set_err(line, "wrong number of block parameters for 'each'")
-      return self.dummy_val(ast.type_simple(TypeKind.void_t))
-    end
-
     elem_ty = ast.type_simple(TypeKind.i64_t)
     len_ll = llvm_c.const_int(@i64_ty, 0, 0)
     data_ptr = llvm_c.const_null(@ptr_ty)
@@ -5154,6 +4436,10 @@ class Codegen
         data_ptr = llvm_c.build_extract_value(@builder, recv.ll, 0, "ed")
         len_ll = llvm_c.build_extract_value(@builder, recv.ll, 1, "elen")
       end
+    elsif recv.ty.kind == TypeKind.string_t
+      elem_ty = ast.type_simple(TypeKind.u8_t)
+      data_ptr = llvm_c.build_extract_value(@builder, recv.ll, 0, "ed")
+      len_ll = llvm_c.build_extract_value(@builder, recv.ll, 1, "elen")
     elsif recv.ty.kind == TypeKind.static_array_t
       et = recv.ty.inner
       if et != nil
@@ -5176,7 +4462,6 @@ class Codegen
         end
       end
     else
-      self.set_err(line, "'each' requires Array, Slice, or StaticArray")
       return self.dummy_val(ast.type_simple(TypeKind.void_t))
     end
 
@@ -5200,10 +4485,12 @@ class Codegen
     saved_loc = @locals.len
     gep = llvm_c.build_gep2(@builder, ell, data_ptr, [cur_i].as_slice.ptr, 1, "eptr")
     elt = llvm_c.build_load2(@builder, ell, gep, "elt")
-    eslot = self.emit_alloca(ell, blk.params[0])
-    _ = llvm_c.build_store(@builder, elt, eslot)
-    @locals.push(LocalVar.new(blk.params[0], elem_ty, eslot, true, nil))
-    if with_idx
+    if blk.params.len > 0
+      eslot = self.emit_alloca(ell, blk.params[0])
+      _ = llvm_c.build_store(@builder, elt, eslot)
+      @locals.push(LocalVar.new(blk.params[0], elem_ty, eslot, true, nil))
+    end
+    if with_idx and blk.params.len > 1
       islot = self.emit_alloca(@i64_ty, blk.params[1])
       _ = llvm_c.build_store(@builder, cur_i, islot)
       @locals.push(LocalVar.new(blk.params[1], ast.type_simple(TypeKind.usize_t), islot, true, nil))
@@ -5236,35 +4523,17 @@ class Codegen
 
   def emit_chain_on(recv_ex: Expr, e: Expr) -> Val
     # 0. Module-qualified function call (`mod.fn(...)`)
-    if !e.safe_nav and recv_ex.kind == ExprKind.ident and self.find_local(recv_ex.text) == nil
-      target_mod = self.find_import_by_alias(recv_ex.text)
-      if target_mod >= 0
-        if e.type_args.len > 0
-          mgf = self.find_gen_fn_in_mod(target_mod, e.text)
-          if mgf != nil
-            return self.invoke_gen_fn(mgf, e.type_args, nil, e.args, e.block, e.line)
-          end
-        end
-        mfe = self.find_fn_in_mod(target_mod, e.text)
-        if mfe != nil
-          return self.invoke_fn_entry(mfe, e.args, e.block, e.line)
-        end
-        mgf2 = self.find_gen_fn_in_mod(target_mod, e.text)
-        if mgf2 != nil
-          return self.invoke_gen_fn(mgf2, e.type_args, nil, e.args, e.block, e.line)
-        end
-        self.set_err(e.line, "undefined function '#{e.text}' in module '#{recv_ex.text}'")
-        return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+    if e.aux == "mod_call"
+      mfe = self.find_fn_by_llvm(e.resolved_sym)
+      if mfe != nil
+        return self.invoke_fn_entry(mfe, e.args, e.block, e.line)
       end
+      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
 
     # 0b. Safe navigation (`recv&.member`)
     if e.safe_nav
       recv_opt = self.emit_expr_expected(recv_ex, nil)
-      if recv_opt.ty.kind != TypeKind.opt_t
-        self.set_err(e.line, "'&.' safe navigation requires a nullable 'T?' receiver")
-        return self.dummy_val(ast.type_simple(TypeKind.i64_t))
-      end
       inner = recv_opt.ty.inner
       if inner != nil
         is_some = self.emit_is_some(recv_opt)
@@ -5306,51 +4575,60 @@ class Codegen
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
 
-    # 1. Mutable struct method call or StaticArray.as_slice directly on local variable
-    if recv_ex.kind == ExprKind.ident
-      lv = self.find_local(recv_ex.text)
-      if lv != nil
-        if lv.ty.kind == TypeKind.static_array_t and e.text == "as_slice" and e.args.len == 0
-          elem_ty = lv.ty.inner
-          if elem_ty != nil
+    # 1. Mutable struct method call or StaticArray.as_slice on any addressable place
+    pt_ch = self.peek_place_type_cg(recv_ex)
+    if pt_ch != nil
+      if pt_ch.kind == TypeKind.static_array_t and e.text == "as_slice" and e.args.len == 0
+        elem_ty = pt_ch.inner
+        p_addr = self.emit_place_addr(recv_ex)
+        if elem_ty != nil
+          if p_addr != nil
             s0 = llvm_c.get_undef(@str_ty)
-            s1 = llvm_c.build_insert_value(@builder, s0, lv.alloca, 0, "sp")
-            s2 = llvm_c.build_insert_value(@builder, s1, llvm_c.const_int(@i64_ty, lv.ty.arr_len, 0), 1, "sl")
+            s1 = llvm_c.build_insert_value(@builder, s0, p_addr.ll, 0, "sp")
+            s2 = llvm_c.build_insert_value(@builder, s1, llvm_c.const_int(@i64_ty, pt_ch.arr_len, 0), 1, "sl")
             return Val.new(s2, ast.type_slice(elem_ty))
           end
         end
-        if self.is_struct_type(lv.ty)
-          ae = self.find_visible_agg(lv.ty.name)
-          if ae != nil
-            mangled = "#{ae.llvm_name}__#{e.text}"
-            mfe = self.find_fn_by_llvm(mangled)
-            if mfe != nil
-              if mfe.is_mut
-                if !mfe.is_nogc
-                  self.note_gc_alloc()
-                end
-                ll_args = [lv.alloca]
-                i: Usize = 0
-                while i < e.args.len
-                  pty = mfe.param_tys[i + 1]
-                  av = self.emit_expr_expected(e.args[i], pty)
-                  cv = self.coerce_val(av, pty, e.line)
-                  ll_args.push(cv.ll)
-                  i += 1
-                end
-                if e.args.len + 1 < mfe.param_tys.len
-                  if !self.fill_default_args(mfe.ast_decl, mfe.param_tys, 1, e.args.len, ll_args, e.line)
-                    self.set_err(e.line, "wrong number of arguments to method '#{e.text}'")
-                    return self.dummy_val(mfe.ret_ty)
+      end
+      if e.aux == "method" and self.is_struct_type(pt_ch)
+        mfe = self.find_fn_by_llvm(e.resolved_sym)
+        if mfe != nil
+          if mfe.is_mut
+            p_addr = self.emit_place_addr(recv_ex)
+            if p_addr != nil
+              if mfe.uses_yield
+                blk_m = e.block
+                if blk_m != nil
+                  avals_m = Array[Val].new()
+                  i: Usize = 0
+                  while i < e.args.len and i + 1 < mfe.param_tys.len
+                    pty = mfe.param_tys[i + 1]
+                    av = self.emit_expr_expected(e.args[i], pty)
+                    avals_m.push(self.coerce_val(av, pty, e.line))
+                    i += 1
                   end
+                  return self.inline_yield_call(mfe, Val.new(p_addr.ll, ast.type_ptr(pt_ch)), avals_m, blk_m, e.line)
                 end
-                cname = ""
-                if mfe.ret_ty.kind != TypeKind.void_t
-                  cname = "mcall"
-                end
-                rv = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, ll_args, cname)
-                return Val.new(rv, mfe.ret_ty)
+                return self.dummy_val(mfe.ret_ty)
               end
+              ll_args = [p_addr.ll]
+              i: Usize = 0
+              while i < e.args.len and i + 1 < mfe.param_tys.len
+                pty = mfe.param_tys[i + 1]
+                av = self.emit_expr_expected(e.args[i], pty)
+                cv = self.coerce_val(av, pty, e.line)
+                ll_args.push(cv.ll)
+                i += 1
+              end
+              if e.args.len + 1 < mfe.param_tys.len
+                _ = self.fill_default_args_in_mod(mfe.owner_mod, mfe.ast_decl, mfe.param_tys, 1, e.args.len, ll_args, e.line)
+              end
+              cname = ""
+              if mfe.ret_ty.kind != TypeKind.void_t
+                cname = "mcall"
+              end
+              rv = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, ll_args, cname)
+              return Val.new(rv, mfe.ret_ty)
             end
           end
         end
@@ -5378,13 +4656,23 @@ class Codegen
       if e.text == "len"
         return Val.new(llvm_c.const_int(@i64_ty, recv.ty.arr_len, 0), ast.type_simple(TypeKind.usize_t))
       end
+      if e.text == "as_slice"
+        elem_ty = recv.ty.inner
+        if elem_ty != nil
+          tmp = self.emit_alloca(self.ll_type(recv.ty), "satmp.sl")
+          _ = llvm_c.build_store(@builder, recv.ll, tmp)
+          s0 = llvm_c.get_undef(@str_ty)
+          s1 = llvm_c.build_insert_value(@builder, s0, tmp, 0, "sp")
+          s2 = llvm_c.build_insert_value(@builder, s1, llvm_c.const_int(@i64_ty, recv.ty.arr_len, 0), 1, "sl")
+          return Val.new(s2, ast.type_slice(elem_ty))
+        end
+      end
     end
 
     # 2. Arena methods
     if recv.ty.kind == TypeKind.arena_t
-      targ_raw = e.type_arg
-      if targ_raw != nil
-        targ = self.resolve_type(targ_raw, e.line)
+      targ = e.type_arg
+      if targ != nil
         if e.text == "alloc"
           fa = self.find_rt_fn("hl_arena_alloc")
           if fa != nil
@@ -5415,9 +4703,8 @@ class Codegen
 
     # 3. Ptr[T], raw Fn, and integer pointer-cast helpers
     if recv.ty.kind == TypeKind.ptr_t
-      targ_raw = e.type_arg
-      if targ_raw != nil
-        targ = self.resolve_type(targ_raw, e.line)
+      targ = e.type_arg
+      if targ != nil
         if e.text == "as_ptr"
           return Val.new(recv.ll, ast.type_ptr(targ))
         end
@@ -5436,9 +4723,8 @@ class Codegen
     end
 
     if recv.ty.kind == TypeKind.fn_t and recv.ty.fn_nogc
-      targ_raw = e.type_arg
-      if targ_raw != nil
-        targ = self.resolve_type(targ_raw, e.line)
+      targ = e.type_arg
+      if targ != nil
         if e.text == "as_ptr"
           return Val.new(recv.ll, ast.type_ptr(targ))
         end
@@ -5446,9 +4732,8 @@ class Codegen
     end
 
     if ast.type_is_int(recv.ty)
-      targ_raw = e.type_arg
-      if targ_raw != nil
-        targ = self.resolve_type(targ_raw, e.line)
+      targ = e.type_arg
+      if targ != nil
         if e.text == "as_ptr" and e.args.len == 0
           return Val.new(llvm_c.build_int_to_ptr(@builder, recv.ll, @ptr_ty, "itop"), ast.type_ptr(targ))
         end
@@ -5495,7 +4780,6 @@ class Codegen
             return Val.new(llvm_c.build_extract_value(@builder, recv.ll, 0, "sptr"), ast.type_ptr(elem_ty))
           end
           if e.text == "to_string" and elem_ty.kind == TypeKind.u8_t
-            self.note_gc_alloc()
             dp = llvm_c.build_extract_value(@builder, recv.ll, 0, "sp")
             ln = llvm_c.build_extract_value(@builder, recv.ll, 1, "sl")
             fb = self.find_rt_fn("hl_str_from_bytes")
@@ -5584,7 +4868,6 @@ class Codegen
           end
         end
         if e.text == "push" and e.args.len == 1
-          self.note_gc_alloc()
           fpush = self.find_rt_fn("hl_array_push_slot")
           if fpush != nil
             av = self.emit_expr_expected(e.args[0], elem_ty)
@@ -5594,6 +4877,24 @@ class Codegen
             _ = llvm_c.build_store(@builder, cv.ll, slot_p)
             return self.dummy_val(ast.type_simple(TypeKind.void_t))
           end
+        end
+        if e.text == "slice" and e.args.len == 2
+          sv = self.coerce_to_usize(self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t)))
+          ev = self.coerce_to_usize(self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t)))
+          dp_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, recv.ll, 0, "adp")
+          dp = llvm_c.build_load2(@builder, @ptr_ty, dp_p, "ad")
+          lp = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, recv.ll, 1, "alenp")
+          ln = llvm_c.build_load2(@builder, @i64_ty, lp, "alen")
+          fsc = self.find_rt_fn("hl_slice_check")
+          if fsc != nil
+            _ = mk_call(@builder, fsc.ll_ty, fsc.ll_fn, [sv, ev, ln], "")
+          end
+          np = llvm_c.build_gep2(@builder, self.ll_type(elem_ty), dp, [sv].as_slice.ptr, 1, "slp")
+          nl = llvm_c.build_sub(@builder, ev, sv, "sll")
+          s0 = llvm_c.get_undef(@str_ty)
+          s1 = llvm_c.build_insert_value(@builder, s0, np, 0, "sp")
+          s2 = llvm_c.build_insert_value(@builder, s1, nl, 1, "sl")
+          return Val.new(s2, ast.type_slice(elem_ty))
         end
       end
     end
@@ -5607,116 +4908,130 @@ class Codegen
     end
 
     # 8. Struct / Class / Ptr[Struct] field read or method call
-    agg_name = ""
-    agg_is_ptr = false
-    if recv.ty.kind == TypeKind.named_t
-      agg_name = recv.ty.name
-    elsif recv.ty.kind == TypeKind.ptr_t
-      pi = recv.ty.inner
-      if pi != nil
-        if pi.kind == TypeKind.named_t
-          agg_name = pi.name
-          agg_is_ptr = true
+    if e.aux == "field" or e.aux == "field_fn" or e.aux == "method"
+      agg_ty: TypeRef? = nil
+      agg_is_ptr = false
+      if recv.ty.kind == TypeKind.named_t
+        agg_ty = recv.ty
+      elsif recv.ty.kind == TypeKind.ptr_t
+        pi = recv.ty.inner
+        if pi != nil
+          if pi.kind == TypeKind.named_t
+            agg_ty = pi
+            agg_is_ptr = true
+          end
+        end
+      end
+      if agg_ty != nil
+        ae = self.find_agg_by_type_cg(agg_ty)
+        if ae != nil
+          if e.aux == "field" or e.aux == "field_fn"
+            idx = self.find_agg_field_idx(ae.decl, e.text)
+            if idx >= 0
+              fty = ae.decl.fields[idx.to_usize].ty
+              fval = self.dummy_val(fty)
+              if ae.decl.is_class or agg_is_ptr
+                gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, recv.ll, idx.to_u32, "fgep")
+                fval = Val.new(llvm_c.build_load2(@builder, self.ll_type(fty), gep, e.text.cstr), fty)
+              else
+                fval = Val.new(llvm_c.build_extract_value(@builder, recv.ll, idx.to_u32, e.text.cstr), fty)
+              end
+              if e.aux == "field_fn"
+                return self.emit_indirect_call(fval, e.args, e.line)
+              end
+              return fval
+            end
+          end
+
+          if e.aux == "method"
+            mfe = self.find_fn_by_llvm(e.resolved_sym)
+            if mfe != nil
+              self_val = recv.ll
+              self_ty = recv.ty
+              if agg_is_ptr and !ae.decl.is_class and !mfe.is_mut
+                self_val = llvm_c.build_load2(@builder, ae.ll_struct_ty, recv.ll, "sderef")
+                self_ty = agg_ty
+              end
+              if mfe.uses_yield
+                if blk != nil
+                  avals_m = Array[Val].new()
+                  i: Usize = 0
+                  while i < e.args.len and i + 1 < mfe.param_tys.len
+                    pty = mfe.param_tys[i + 1]
+                    av = self.emit_expr_expected(e.args[i], pty)
+                    avals_m.push(self.coerce_val(av, pty, e.line))
+                    i += 1
+                  end
+                  return self.inline_yield_call(mfe, Val.new(self_val, self_ty), avals_m, blk, e.line)
+                end
+                return self.dummy_val(mfe.ret_ty)
+              end
+              ll_args = [self_val]
+              i: Usize = 0
+              while i < e.args.len and i + 1 < mfe.param_tys.len
+                pty = mfe.param_tys[i + 1]
+                av = self.emit_expr_expected(e.args[i], pty)
+                cv = self.coerce_val(av, pty, e.line)
+                ll_args.push(cv.ll)
+                i += 1
+              end
+              if e.args.len + 1 < mfe.param_tys.len
+                _ = self.fill_default_args_in_mod(mfe.owner_mod, mfe.ast_decl, mfe.param_tys, 1, e.args.len, ll_args, e.line)
+              end
+              cname = ""
+              if mfe.ret_ty.kind != TypeKind.void_t
+                cname = "mcall"
+              end
+              rv = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, ll_args, cname)
+              return Val.new(rv, mfe.ret_ty)
+            end
+          end
         end
       end
     end
-    if agg_name.len > 0
-      ae = self.find_visible_agg(agg_name)
-      if ae != nil
-        idx = self.find_agg_field_idx(ae.decl, e.text)
-        if idx >= 0
-          fty = ae.decl.fields[idx.to_usize].ty
-          fval = self.dummy_val(fty)
-          if ae.decl.is_class or agg_is_ptr
-            gep = llvm_c.build_struct_gep2(@builder, ae.ll_struct_ty, recv.ll, idx.to_u32, "fgep")
-            fval = Val.new(llvm_c.build_load2(@builder, self.ll_type(fty), gep, e.text.cstr), fty)
-          else
-            fval = Val.new(llvm_c.build_extract_value(@builder, recv.ll, idx.to_u32, e.text.cstr), fty)
-          end
-          if !e.has_parens and e.args.len == 0
-            return fval
-          end
-          if e.has_parens and fty.kind == TypeKind.fn_t
-            return self.emit_indirect_call(fval, e.args, e.line)
-          end
-        end
 
-        mangled = "#{ae.llvm_name}__#{e.text}"
-        mfe = self.find_fn_by_llvm(mangled)
-        if mfe != nil
-          if !mfe.is_nogc
-            self.note_gc_alloc()
+    # 9. UFCS free function (concrete + monomorphized generic)
+    if e.aux == "ufcs"
+      fe = self.find_fn_by_llvm(e.resolved_sym)
+      if fe != nil
+        if fe.param_tys.len >= 1
+          recv_c = self.coerce_val(recv, fe.param_tys[0], e.line)
+          if fe.uses_yield
+            if blk != nil
+              avals_u = [recv_c]
+              i: Usize = 0
+              while i < e.args.len and i + 1 < fe.param_tys.len
+                pty = fe.param_tys[i + 1]
+                av = self.emit_expr_expected(e.args[i], pty)
+                avals_u.push(self.coerce_val(av, pty, e.line))
+                i += 1
+              end
+              return self.inline_yield_call(fe, nil, avals_u, blk, e.line)
+            end
+            return self.dummy_val(fe.ret_ty)
           end
-          if e.args.len + 1 > mfe.param_tys.len
-            self.set_err(e.line, "wrong number of arguments to method '#{e.text}'")
-            return self.dummy_val(mfe.ret_ty)
-          end
-          self_val = recv.ll
-          if agg_is_ptr and !ae.decl.is_class and !mfe.is_mut
-            self_val = llvm_c.build_load2(@builder, ae.ll_struct_ty, recv.ll, "sderef")
-          end
-          ll_args = [self_val]
+          ll_args = [recv_c.ll]
           i: Usize = 0
-          while i < e.args.len
-            pty = mfe.param_tys[i + 1]
+          while i < e.args.len and i + 1 < fe.param_tys.len
+            pty = fe.param_tys[i + 1]
             av = self.emit_expr_expected(e.args[i], pty)
             cv = self.coerce_val(av, pty, e.line)
             ll_args.push(cv.ll)
             i += 1
           end
-          if e.args.len + 1 < mfe.param_tys.len
-            if !self.fill_default_args(mfe.ast_decl, mfe.param_tys, 1, e.args.len, ll_args, e.line)
-              self.set_err(e.line, "wrong number of arguments to method '#{e.text}'")
-              return self.dummy_val(mfe.ret_ty)
-            end
+          if ll_args.len < fe.param_tys.len
+            _ = self.fill_default_args_in_mod(fe.owner_mod, fe.ast_decl, fe.param_tys, 0, e.args.len + 1, ll_args, e.line)
           end
           cname = ""
-          if mfe.ret_ty.kind != TypeKind.void_t
-            cname = "mcall"
+          if fe.ret_ty.kind != TypeKind.void_t
+            cname = "ufcs"
           end
-          rv = mk_call(@builder, mfe.ll_ty, mfe.ll_fn, ll_args, cname)
-          return Val.new(rv, mfe.ret_ty)
+          rv = mk_call(@builder, fe.ll_ty, fe.ll_fn, ll_args, cname)
+          return Val.new(rv, fe.ret_ty)
         end
       end
     end
 
-    # 9. UFCS free function fallback (concrete + generic)
-    fe = self.find_visible_fn(e.text, e.line)
-    if fe != nil
-      if !fe.is_nogc
-        self.note_gc_alloc()
-      end
-      if fe.param_tys.len == e.args.len + 1
-        ll_args = [self.coerce_val(recv, fe.param_tys[0], e.line).ll]
-        i: Usize = 0
-        while i < e.args.len
-          pty = fe.param_tys[i + 1]
-          av = self.emit_expr_expected(e.args[i], pty)
-          cv = self.coerce_val(av, pty, e.line)
-          ll_args.push(cv.ll)
-          i += 1
-        end
-        cname = ""
-        if fe.ret_ty.kind != TypeKind.void_t
-          cname = "ufcs"
-        end
-        rv = mk_call(@builder, fe.ll_ty, fe.ll_fn, ll_args, cname)
-        return Val.new(rv, fe.ret_ty)
-      end
-    end
-
-    ugf = self.find_visible_gen_fn(e.text)
-    if ugf != nil
-      if ugf.decl.params.len == e.args.len + 1
-        return self.invoke_gen_fn(ugf, e.type_args, recv, e.args, e.block, e.line)
-      end
-    end
-
-    if recv.ty.kind == TypeKind.opt_t
-      self.set_err(e.line, "cannot access member with '.' on nullable 'T?'; unwrap first or use '&.'")
-    else
-      self.set_err(e.line, "undefined member or chained function '#{e.text}'")
-    end
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 

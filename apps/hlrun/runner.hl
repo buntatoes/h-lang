@@ -1,0 +1,346 @@
+# Directory executable discovery, tasks.json validation, and shell-free process launching.
+
+import fs
+import path
+import str
+import json
+import process
+import result
+
+enum TargetKind
+  executable
+  task
+end
+
+struct RunTarget
+  name: String
+  kind: TargetKind
+  prog: String
+  default_args: Array[String]
+  description: String
+end
+
+class DirCheckSummary
+  files: I64
+  dirs: I64
+  executables: I64
+  tasks: I64
+  errors: Array[String]
+
+  def initialize()
+    @files = 0
+    @dirs = 0
+    @executables = 0
+    @tasks = 0
+    @errors = Array[String].new()
+  end
+
+  def ok() -> Bool
+    @errors.len == 0
+  end
+end
+
+@[nogc]
+def str_less_run(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+@[nogc]
+def has_slash(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '/'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def resolve_exec_path(dir_path: String, name: String) -> String
+  joined = path.join(dir_path, name)
+  if has_slash(joined)
+    return joined
+  end
+  "./" + joined
+end
+
+def resolve_task_cmd(dir_path: String, cmd: String) -> String
+  if cmd.len > 0 and cmd[0] == '/'
+    return cmd
+  end
+  if has_slash(cmd)
+    if str.starts_with(cmd, "./")
+      trimmed = cmd.slice(2, cmd.len).to_string
+      return resolve_exec_path(dir_path, trimmed)
+    end
+    return resolve_exec_path(dir_path, cmd)
+  end
+  cmd
+end
+
+def load_tasks_json(dir_path: String) -> Result[Array[RunTarget], String]
+  out = Array[RunTarget].new()
+  tpath = path.join(dir_path, "tasks.json")
+  if !fs.is_file(tpath)
+    return Result[Array[RunTarget], String].ok(out)
+  end
+  raw = fs.read_file(tpath)
+  if raw == nil
+    return Result[Array[RunTarget], String].err("cannot read '#{tpath}'")
+  end
+  if raw != nil
+    parsed = json.parse(raw)?
+    tasks_val = json.obj_get(parsed, "tasks")
+    if tasks_val == nil
+      return Result[Array[RunTarget], String].err("'#{tpath}' missing top-level 'tasks' object")
+    end
+    if tasks_val != nil
+      tfields = json.as_obj(tasks_val)
+      if tfields == nil
+        return Result[Array[RunTarget], String].err("'#{tpath}' field 'tasks' must be an object")
+      end
+      if tfields != nil
+        i: Usize = 0
+        while i < tfields.len
+          tf = tfields[i]
+          tname = tf.key
+          cmd_opt = json.obj_get_str(tf.val, "cmd")
+          if cmd_opt == nil
+            return Result[Array[RunTarget], String].err("task '#{tname}' in '#{tpath}' missing string 'cmd'")
+          end
+          if cmd_opt != nil
+            if cmd_opt.len == 0
+              return Result[Array[RunTarget], String].err("task '#{tname}' in '#{tpath}' has empty 'cmd'")
+            end
+            targs = Array[String].new()
+            args_v = json.obj_get(tf.val, "args")
+            if args_v != nil
+              aarr = json.as_arr(args_v)
+              if aarr == nil
+                return Result[Array[RunTarget], String].err("task '#{tname}' in '#{tpath}' field 'args' must be an array")
+              end
+              if aarr != nil
+                ai: Usize = 0
+                while ai < aarr.len
+                  as_opt = json.as_str(aarr[ai])
+                  if as_opt == nil
+                    return Result[Array[RunTarget], String].err("task '#{tname}' in '#{tpath}' has non-string element in 'args'")
+                  end
+                  if as_opt != nil
+                    targs.push(as_opt)
+                  end
+                  ai += 1
+                end
+              end
+            end
+            desc = json.obj_get_str(tf.val, "desc") ?? ""
+            prog = resolve_task_cmd(dir_path, cmd_opt)
+            out.push(RunTarget.new(tname, TargetKind.task, prog, targs, desc))
+          end
+          i += 1
+        end
+      end
+    end
+  end
+
+  # Sort tasks deterministically by name
+  si: Usize = 1
+  while si < out.len
+    cur = out[si]
+    sj = si
+    while sj > 0 and str_less_run(cur.name, out[sj - 1].name)
+      out[sj] = out[sj - 1]
+      sj -= 1
+    end
+    out[sj] = cur
+    si += 1
+  end
+  Result[Array[RunTarget], String].ok(out)
+end
+
+def discover_targets(dir_path: String) -> Result[Array[RunTarget], String]
+  if !fs.is_dir(dir_path)
+    return Result[Array[RunTarget], String].err("not a directory: '#{dir_path}'")
+  end
+
+  tasks = load_tasks_json(dir_path)?
+  entries = fs.list_dir(dir_path)?
+
+  out = Array[RunTarget].new()
+  ti: Usize = 0
+  while ti < tasks.len
+    out.push(tasks[ti])
+    ti += 1
+  end
+
+  ei: Usize = 0
+  while ei < entries.len
+    ent = entries[ei]
+    full = resolve_exec_path(dir_path, ent.name)
+    if fs.is_executable(full)
+      dup = false
+      ki: Usize = 0
+      while ki < tasks.len
+        if tasks[ki].name == ent.name
+          dup = true
+          break
+        end
+        ki += 1
+      end
+      if !dup
+        out.push(RunTarget.new(ent.name, TargetKind.executable, full, Array[String].new(), ""))
+      end
+    end
+    ei += 1
+  end
+
+  si: Usize = 1
+  while si < out.len
+    cur = out[si]
+    sj = si
+    while sj > 0 and str_less_run(cur.name, out[sj - 1].name)
+      out[sj] = out[sj - 1]
+      sj -= 1
+    end
+    out[sj] = cur
+    si += 1
+  end
+  Result[Array[RunTarget], String].ok(out)
+end
+
+def walk_check_dir(dir_path: String, sum: DirCheckSummary) -> Result[Bool, String]
+  entries = fs.list_dir(dir_path)?
+  sum.dirs += 1
+  i: Usize = 0
+  while i < entries.len
+    ent = entries[i]
+    full = path.join(dir_path, ent.name)
+    match ent.kind
+    when .symlink
+      if !fs.exists(full)
+        sum.errors.push("broken symlink: #{full}")
+      elsif fs.is_file(full)
+        sum.files += 1
+      end
+    when .dir
+      if !(ent.name.len > 0 and ent.name[0] == '.')
+        _ = walk_check_dir(full, sum)?
+      end
+    when .file
+      sum.files += 1
+      if !fs.exists(full)
+        sum.errors.push("unreadable file: #{full}")
+      end
+    when .other
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def check_directory(dir_path: String) -> Result[DirCheckSummary, String]
+  if !fs.is_dir(dir_path)
+    return Result[DirCheckSummary, String].err("not a directory: '#{dir_path}'")
+  end
+  sum = DirCheckSummary.new()
+  _ = walk_check_dir(dir_path, sum)?
+
+  entries = fs.list_dir(dir_path)?
+  ei: Usize = 0
+  while ei < entries.len
+    full = resolve_exec_path(dir_path, entries[ei].name)
+    if fs.is_executable(full)
+      sum.executables += 1
+    end
+    ei += 1
+  end
+
+  tres = load_tasks_json(dir_path)
+  match tres
+  when .ok(tasks)
+    sum.tasks = tasks.len.to_i64
+    ti: Usize = 0
+    while ti < tasks.len
+      t = tasks[ti]
+      if has_slash(t.prog)
+        if !fs.is_executable(t.prog)
+          sum.errors.push("task '#{t.name}' target is missing or not executable: #{t.prog}")
+        end
+      end
+      ti += 1
+    end
+  when .err(msg)
+    sum.errors.push(msg)
+  end
+
+  Result[DirCheckSummary, String].ok(sum)
+end
+
+def resolve_target(dir_path: String, target_name: String) -> Result[RunTarget, String]
+  targets = discover_targets(dir_path)?
+  i: Usize = 0
+  while i < targets.len
+    if targets[i].name == target_name
+      return Result[RunTarget, String].ok(targets[i])
+    end
+    i += 1
+  end
+  Result[RunTarget, String].err("target '#{target_name}' not found in '#{dir_path}'")
+end
+
+def build_full_args(target: RunTarget, extra_args: Array[String]) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < target.default_args.len
+    out.push(target.default_args[i])
+    i += 1
+  end
+  j: Usize = 0
+  while j < extra_args.len
+    out.push(extra_args[j])
+    j += 1
+  end
+  out
+end
+
+def exec_target(dir_path: String, target_name: String, extra_args: Array[String]) -> Result[I32, String]
+  t = resolve_target(dir_path, target_name)?
+  full_args = build_full_args(t, extra_args)
+  process.run_argv(t.prog, full_args)
+end
+
+def capture_target(dir_path: String, target_name: String, extra_args: Array[String]) -> Result[ProcessOutput, String]
+  t = resolve_target(dir_path, target_name)?
+  full_args = build_full_args(t, extra_args)
+  process.capture(t.prog, full_args)
+end
+
+def target_kind_label(k: TargetKind) -> String
+  match k
+  when .executable
+    "exec"
+  when .task
+    "task"
+  end
+end
+
+def capture_to_json(out: ProcessOutput) -> String
+  fields = [
+    JsonField.new("status", json.j_int(out.status.to_i64)),
+    JsonField.new("stdout", json.j_str(out.stdout)),
+    JsonField.new("stderr", json.j_str(out.stderr))
+  ]
+  json.stringify(json.j_obj(fields))
+end

@@ -1,0 +1,3 @@
+name = "hlrun"
+entry = "main.hl"
+opt = 2

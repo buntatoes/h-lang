@@ -359,7 +359,44 @@ def split_lines_nonempty(s: String) -> Array[String]
   out
 end
 
-def run_test_file(tfile: String, runtime_path: String, extra_link: String, opt_level: I32, debug_info: Bool) -> Bool
+def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+  gcc_args = Array[String].new()
+  if debug_info
+    gcc_args.push("-g")
+  end
+  gcc_args.push(obj_path)
+  gcc_args.push(runtime_path)
+  gcc_args.push("-lgc")
+  gcc_args.push("-lm")
+  gcc_args.push("-lpthread")
+  i: Usize = 0
+  while i < extra_link.len
+    gcc_args.push(extra_link[i])
+    i += 1
+  end
+  gcc_args.push("-o")
+  gcc_args.push(out_path)
+  os.run_argv("gcc", gcc_args)
+end
+
+def run_executable(exe_path: String) -> I32
+  has_slash = false
+  i: Usize = 0
+  while i < exe_path.len
+    if exe_path[i] == '/'
+      has_slash = true
+      break
+    end
+    i += 1
+  end
+  target = exe_path
+  if !has_slash
+    target = "./#{exe_path}"
+  end
+  os.run_argv(target, Array[String].new())
+end
+
+def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String], opt_level: I32, debug_info: Bool) -> Bool
   src = os.read_file(tfile)
   if src == nil
     os.eputs("hlc test: cannot read '#{tfile}'")
@@ -460,7 +497,7 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: String, opt_l
   if debug_info
     cg.enable_debug()
   end
-  cg.compile_modules(loader.mods)
+  cg.compile_checked(tc, loader.mods)
   cerr = cg.err_msg
   if cerr != nil
     os.eputs(cerr)
@@ -478,24 +515,19 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: String, opt_l
     return false
   end
 
-  dbg_flag = ""
-  if debug_info
-    dbg_flag = " -g"
-  end
-  cmd = "gcc#{dbg_flag} #{obj_path} #{runtime_path} -lgc -lm -lpthread#{extra_link} -o #{exe_path}"
-  link_rc = os.run_cmd(cmd)
+  link_rc = link_with_gcc(obj_path, runtime_path, extra_link, exe_path, debug_info)
   _ = os.remove_file(obj_path)
   if link_rc != 0
-    os.eputs("hlc test: link failed for '#{tfile}': #{cmd}")
+    os.eputs("hlc test: link failed for '#{tfile}'")
     return false
   end
 
-  run_rc = os.run_cmd(exe_path)
+  run_rc = run_executable(exe_path)
   _ = os.remove_file(exe_path)
   run_rc == 0
 end
 
-def run_test_suite(target_path: String, runtime_path: String, extra_link: String, opt_level: I32, debug_info: Bool) -> I32
+def run_test_suite(target_path: String, runtime_path: String, extra_link: Array[String], opt_level: I32, debug_info: Bool) -> I32
   files = Array[String].new()
   tpath = target_path
   if tpath.len == 0
@@ -505,13 +537,16 @@ def run_test_suite(target_path: String, runtime_path: String, extra_link: String
   if has_suffix(tpath, ".hl")
     files.push(tpath)
   else
-    pid = os.getpid()
-    list_path = "/tmp/hl_tlist_#{pid}.txt"
-    _ = os.run_cmd("sh -c 'ls -1 #{tpath}/*_test.hl 2>/dev/null > #{list_path}'")
-    txt = os.read_file(list_path)
-    _ = os.remove_file(list_path)
-    if txt != nil
-      files = split_lines_nonempty(txt)
+    names = os.list_dir_names(tpath)
+    if names != nil
+      ni: Usize = 0
+      while ni < names.len
+        nm = names[ni]
+        if has_suffix(nm, "_test.hl")
+          files.push("#{tpath}/#{nm}")
+        end
+        ni += 1
+      end
     end
   end
 
@@ -667,7 +702,7 @@ def main() -> I32
   output_path = ""
   runtime_path = "zig-out/lib/libhl_runtime.a"
   runtime_explicit = false
-  extra_link = ""
+  extra_link = Array[String].new()
   inc_dirs = Array[String].new()
   dep_names = Array[String].new()
   dep_dirs = Array[String].new()
@@ -731,7 +766,7 @@ def main() -> I32
     elsif has_prefix(arg, "-I") and arg.len > 2
       inc_dirs.push(arg.slice(2, arg.len).to_string)
     elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".a")
-      extra_link = extra_link + " " + arg
+      extra_link.push(arg)
     elsif arg == "-h" or arg == "--help"
       print_usage()
       return 0
@@ -794,9 +829,9 @@ def main() -> I32
           if li > lstart
             libn = ls.slice(lstart, li).to_string
             if has_prefix(libn, "-")
-              extra_link = extra_link + " " + libn
+              extra_link.push(libn)
             else
-              extra_link = extra_link + " -l" + libn
+              extra_link.push("-l" + libn)
             end
           end
         end
@@ -853,7 +888,7 @@ def main() -> I32
     cg.enable_debug()
   end
 
-  cg.compile_modules(loader.mods)
+  cg.compile_checked(tc, loader.mods)
   cerr = cg.err_msg
   if cerr != nil
     os.eputs(cerr)
@@ -911,20 +946,15 @@ def main() -> I32
     end
   end
 
-  dbg_flag = ""
-  if debug_info
-    dbg_flag = " -g"
-  end
-  cmd = "gcc#{dbg_flag} #{obj_path} #{runtime_path} -lgc -lm -lpthread#{extra_link} -o #{final_out}"
-  link_rc = os.run_cmd(cmd)
+  link_rc = link_with_gcc(obj_path, runtime_path, extra_link, final_out, debug_info)
   _ = os.remove_file(obj_path)
   if link_rc != 0
-    os.eputs("hlc: link command failed: #{cmd}")
+    os.eputs("hlc: gcc link failed for '#{final_out}'")
     return 1
   end
 
   if run_after
-    run_rc = os.run_cmd(final_out)
+    run_rc = run_executable(final_out)
     if temp_exe
       _ = os.remove_file(final_out)
     end

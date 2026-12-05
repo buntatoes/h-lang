@@ -32,6 +32,26 @@ const char *hl_read_file(const char *path, size_t *out_len);
 int32_t hl_write_file(const char *path, const char *data, size_t len);
 int32_t hl_run_cmd(const char *cmd);
 int32_t hl_remove_file(const char *path);
+int32_t hl_file_exists(const char *path);
+int32_t hl_is_executable(const char *path);
+int32_t hl_path_kind(const char *path);
+int32_t hl_lpath_kind(const char *path);
+int64_t hl_file_size(const char *path);
+int32_t hl_mkdir(const char *path, int32_t mode);
+const char **hl_list_dir(const char *path, uint8_t **out_kinds, size_t *out_count);
+int32_t hl_spawn_argv(const char *prog, const char *const *args, size_t argc);
+int32_t hl_wait_pid(int32_t pid, int32_t *out_status);
+int32_t hl_kill_pid(int32_t pid, int32_t sig);
+int32_t hl_capture_argv(
+    const char *prog,
+    const char *const *args,
+    size_t argc,
+    const char **out_stdout,
+    size_t *out_stdout_len,
+    const char **out_stderr,
+    size_t *out_stderr_len,
+    int32_t *out_status
+);
 void hl_eputs(const char *msg);
 int32_t hl_getpid(void);
 

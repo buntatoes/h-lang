@@ -1,0 +1,3 @@
+name = "hlcheck"
+entry = "main.hl"
+opt = 2

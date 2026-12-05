@@ -41,8 +41,11 @@ esac
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
-echo "Building pure-H runtime with $SEED_HLC..."
-"$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/libhl_runtime_h.o"
+echo "Building H runtime + POSIX OS layer with $SEED_HLC..."
+"$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
+gcc -std=c11 -O2 -Wall -Wextra -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
+gcc -r -nostdlib "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
+rm -f "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o"
 
 echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 # shellcheck disable=SC2086
@@ -54,12 +57,17 @@ echo "Verifying bit-for-bit fixed-point..."
 cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlc2"
 rm -f "$OUT_DIR/bin/hlc2"
 
-echo "Building pure-H developer tools..."
+echo "Building pure-H developer tools and apps..."
 "$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
 "$OUT_DIR/bin/hlc" tools/hl_lsp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
 "$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
+"$OUT_DIR/bin/hlc" build apps/hlcheck --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlcheck"
+"$OUT_DIR/bin/hlc" build apps/hlrun --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlrun"
 
-echo "Running pure-H test suite..."
+echo "Running pure-H test suites..."
 "$OUT_DIR/bin/hlc" test tests/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o"
+"$OUT_DIR/bin/hlc" test apps/hlcheck/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o"
+"$OUT_DIR/bin/hlc" test apps/hlrun/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o"
+"$OUT_DIR/bin/hlrun" "$OUT_DIR/bin" hlcheck -- compiler/ std/ tools/ apps/hlcheck/ apps/hlrun/ examples/ tests/
 
-echo "Self-hosted build complete (no Zig used): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp}"
+echo "Self-hosted build complete (no Zig used): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hlcheck,hlrun}"

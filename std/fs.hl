@@ -1,6 +1,43 @@
+import result
+
 extern "C" def c_read_file(path: Ptr[U8], out_len: Ptr[Usize]) -> Ptr[U8]? = "hl_read_file"
 extern "C" def c_write_file(path: Ptr[U8], data: Ptr[U8], len: Usize) -> I32 = "hl_write_file"
 extern "C" def c_remove_file(path: Ptr[U8]) -> I32 = "hl_remove_file"
+extern "C" def c_file_exists(path: Ptr[U8]) -> I32 = "hl_file_exists"
+extern "C" def c_is_executable(path: Ptr[U8]) -> I32 = "hl_is_executable"
+extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
+extern "C" def c_lpath_kind(path: Ptr[U8]) -> I32 = "hl_lpath_kind"
+extern "C" def c_file_size(path: Ptr[U8]) -> I64 = "hl_file_size"
+extern "C" def c_mkdir(path: Ptr[U8], mode: I32) -> I32 = "hl_mkdir"
+extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
+
+enum DirEntryKind
+  file
+  dir
+  symlink
+  other
+end
+
+struct DirEntry
+  name: String
+  kind: DirEntryKind
+end
+
+@[nogc]
+def str_less_fs(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
 
 def read_file(path: String) -> String?
   with_arena(64) do |a|
@@ -18,9 +55,104 @@ def write_file(path: String, content: String) -> Bool
 end
 
 def exists(path: String) -> Bool
-  read_file(path) != nil
+  c_file_exists(path.cstr) != 0
+end
+
+def is_file(path: String) -> Bool
+  c_path_kind(path.cstr) == 1
+end
+
+def is_dir(path: String) -> Bool
+  c_path_kind(path.cstr) == 2
+end
+
+def is_symlink(path: String) -> Bool
+  c_lpath_kind(path.cstr) == 3
+end
+
+def is_executable(path: String) -> Bool
+  c_is_executable(path.cstr) != 0
+end
+
+def file_size(path: String) -> I64?
+  sz = c_file_size(path.cstr)
+  if sz < 0
+    return nil
+  end
+  sz
+end
+
+def mkdir(path: String) -> Bool
+  c_mkdir(path.cstr, 493) == 0
 end
 
 def remove(path: String) -> Bool
   c_remove_file(path.cstr) == 0
+end
+
+def decode_entry_kind(raw: U8) -> DirEntryKind
+  if raw == 1
+    return DirEntryKind.file
+  end
+  if raw == 2
+    return DirEntryKind.dir
+  end
+  if raw == 3
+    return DirEntryKind.symlink
+  end
+  DirEntryKind.other
+end
+
+def list_dir(path: String) -> Result[Array[DirEntry], String]
+  with_arena(64) do |a|
+    kinds_slot = a.alloc[Ptr[U8]?]()
+    count_slot = a.alloc[Usize]()
+    kinds_slot.* = nil
+    count_slot.* = 0
+    raw_names = c_list_dir(path.cstr, kinds_slot, count_slot)
+    if raw_names == nil
+      return Result[Array[DirEntry], String].err("cannot open directory '#{path}'")
+    end
+    out = Array[DirEntry].new()
+    if raw_names != nil
+      cnt = count_slot.*
+      kinds_ptr = kinds_slot.*
+      i: Usize = 0
+      while i < cnt
+        nm = String.from_cstr(raw_names[i])
+        kraw: U8 = 4
+        if kinds_ptr != nil
+          kraw = kinds_ptr[i]
+        end
+        out.push(DirEntry.new(nm, decode_entry_kind(kraw)))
+        i += 1
+      end
+    end
+
+    # Sort entries lexicographically by name for deterministic traversal
+    si: Usize = 1
+    while si < out.len
+      cur = out[si]
+      sj = si
+      while sj > 0 and str_less_fs(cur.name, out[sj - 1].name)
+        out[sj] = out[sj - 1]
+        sj -= 1
+      end
+      out[sj] = cur
+      si += 1
+    end
+    return Result[Array[DirEntry], String].ok(out)
+  end
+  Result[Array[DirEntry], String].err("cannot open directory '#{path}'")
+end
+
+def list_names(path: String) -> Result[Array[String], String]
+  entries = list_dir(path)?
+  out = Array[String].new()
+  i: Usize = 0
+  while i < entries.len
+    out.push(entries[i].name)
+    i += 1
+  end
+  Result[Array[String], String].ok(out)
 end

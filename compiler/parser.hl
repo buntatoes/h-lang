@@ -208,13 +208,36 @@ class Parser
         aggs.push(self.parse_agg(true, repr_c))
       elsif k == TokenKind.kw_def
         fns.push(self.parse_fn(is_nogc, false))
+      elsif k == TokenKind.kw_const
+        gln = self.cur().line
+        _ = self.advance()
+        gname = self.expect(TokenKind.ident, "expected lowercase constant name after 'const'").lexeme
+        has_gty = false
+        gty = ast.type_simple(TypeKind.i64_t)
+        if self.cur().kind == TokenKind.colon
+          _ = self.advance()
+          gty = self.parse_type()
+          has_gty = true
+        end
+        _ = self.expect(TokenKind.eq, "expected '=' in top-level const declaration")
+        ginit = self.parse_expr()
+        gd = GlobalDecl.new(gname, gty, true)
+        gd.has_ty = has_gty
+        gd.init_expr = ginit
+        gd.line = gln
+        globals.push(gd)
       elsif k == TokenKind.ident and self.peek(1).kind == TokenKind.colon
+        gln = self.cur().line
         gname = self.advance().lexeme
         _ = self.advance()
         gty = self.parse_type()
         _ = self.expect(TokenKind.eq, "expected '=' in module global declaration")
-        _ = self.parse_expr()
-        globals.push(GlobalDecl.new(gname, gty, false))
+        ginit = self.parse_expr()
+        gd = GlobalDecl.new(gname, gty, false)
+        gd.has_ty = true
+        gd.init_expr = ginit
+        gd.line = gln
+        globals.push(gd)
       else
         self.set_err("expected top-level declaration")
         break

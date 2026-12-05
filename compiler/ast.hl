@@ -32,6 +32,7 @@ class TypeRef
   fn_ret: TypeRef?
   fn_nogc: Bool
   type_args: Array[TypeRef]
+  resolved_mod: I32
 
   def initialize(
     @kind: TypeKind,
@@ -43,6 +44,7 @@ class TypeRef
     @fn_nogc: Bool
   )
     @type_args = Array[TypeRef].new()
+    @resolved_mod = -1
   end
 end
 
@@ -52,6 +54,12 @@ end
 
 def type_named(name: String) -> TypeRef
   TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_named_mod(name: String, mod_id: I32) -> TypeRef
+  t = TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+  t.resolved_mod = mod_id
+  t
 end
 
 def type_named_gen(name: String, targs: Array[TypeRef]) -> TypeRef
@@ -90,6 +98,9 @@ def type_eql(a: TypeRef, b: TypeRef) -> Bool
   end
   if a.kind == TypeKind.named_t
     if a.name != b.name or a.type_args.len != b.type_args.len
+      return false
+    end
+    if a.resolved_mod >= 0 and b.resolved_mod >= 0 and a.resolved_mod != b.resolved_mod
       return false
     end
     ti: Usize = 0
@@ -295,12 +306,14 @@ def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRe
   end
   if t.kind == TypeKind.named_t
     if t.type_args.len == 0
-      i: Usize = 0
-      while i < names.len
-        if names[i] == t.name
-          return vals[i]
+      if t.resolved_mod < 0
+        i: Usize = 0
+        while i < names.len
+          if names[i] == t.name
+            return vals[i]
+          end
+          i += 1
         end
-        i += 1
       end
       return t
     end
@@ -644,6 +657,9 @@ class Expr
   cl_ret: TypeRef?
   cl_body: Array[Stmt]
   cl_nogc: Bool
+  cl_inferred_nogc: Bool
+  inferred_ty: TypeRef?
+  resolved_sym: String
   line: I64
 
   def initialize(
@@ -673,6 +689,9 @@ class Expr
     @line: I64
   )
     @type_args = Array[TypeRef].new()
+    @cl_inferred_nogc = false
+    @inferred_ty = nil
+    @resolved_sym = ""
   end
 end
 
@@ -827,9 +846,15 @@ end
 class GlobalDecl
   name: String
   ty: TypeRef
+  has_ty: Bool
   is_const: Bool
+  init_expr: Expr?
+  line: I64
 
   def initialize(@name: String, @ty: TypeRef, @is_const: Bool)
+    @has_ty = true
+    @init_expr = nil
+    @line = 0
   end
 end
 
@@ -864,4 +889,125 @@ class ModuleAst
     @source = ""
     @interfaces = Array[InterfaceDecl].new()
   end
+end
+
+def clone_expr_opt(eo: Expr?) -> Expr?
+  if eo != nil
+    return clone_expr(eo)
+  end
+  nil
+end
+
+def clone_expr_list(xs: Array[Expr]) -> Array[Expr]
+  out = Array[Expr].new()
+  i: Usize = 0
+  while i < xs.len
+    out.push(clone_expr(xs[i]))
+    i += 1
+  end
+  out
+end
+
+def clone_params(ps: Array[Param]) -> Array[Param]
+  out = Array[Param].new()
+  i: Usize = 0
+  while i < ps.len
+    p = ps[i]
+    np = Param.new(p.name, p.ty, p.is_ivar)
+    np.default_val = clone_expr_opt(p.default_val)
+    out.push(np)
+    i += 1
+  end
+  out
+end
+
+def clone_expr(e: Expr) -> Expr
+  arms_c = Array[MatchArm].new()
+  ai: Usize = 0
+  while ai < e.arms.len
+    arm = e.arms[ai]
+    pats_c = Array[MatchPat].new()
+    pi: Usize = 0
+    while pi < arm.patterns.len
+      pat = arm.patterns[pi]
+      pats_c.push(MatchPat.new(pat.is_enum_pat, pat.enum_name, pat.variant_name, pat.bindings, clone_expr_opt(pat.expr)))
+      pi += 1
+    end
+    arms_c.push(MatchArm.new(pats_c, clone_stmts(arm.body), arm.line))
+    ai += 1
+  end
+
+  blk_c: DoBlock? = nil
+  eblk = e.block
+  if eblk != nil
+    blk_c = DoBlock.new(eblk.params, clone_stmts(eblk.body), eblk.line)
+  end
+
+  ne = Expr.new(
+    e.kind,
+    e.text,
+    e.aux,
+    e.int_val,
+    e.float_val,
+    e.bool_val,
+    e.uop,
+    e.bop,
+    clone_expr_opt(e.lhs),
+    clone_expr_opt(e.rhs),
+    clone_expr_list(e.args),
+    e.recv_type,
+    e.type_arg,
+    arms_c,
+    clone_stmts(e.else_body),
+    e.has_else,
+    e.has_parens,
+    e.safe_nav,
+    blk_c,
+    clone_params(e.cl_params),
+    e.cl_ret,
+    clone_stmts(e.cl_body),
+    e.cl_nogc,
+    e.line
+  )
+  targs_c = Array[TypeRef].new()
+  ti: Usize = 0
+  while ti < e.type_args.len
+    targs_c.push(e.type_args[ti])
+    ti += 1
+  end
+  ne.type_args = targs_c
+  ne
+end
+
+def clone_stmt(st: Stmt) -> Stmt
+  Stmt.new(
+    st.kind,
+    st.name,
+    st.is_const,
+    st.type_ann,
+    clone_expr_opt(st.target),
+    clone_expr_opt(st.index_expr),
+    clone_expr_opt(st.expr),
+    clone_expr_list(st.args),
+    clone_stmts(st.then_body),
+    clone_stmts(st.else_body),
+    st.line
+  )
+end
+
+def clone_stmts(xs: Array[Stmt]) -> Array[Stmt]
+  out = Array[Stmt].new()
+  i: Usize = 0
+  while i < xs.len
+    out.push(clone_stmt(xs[i]))
+    i += 1
+  end
+  out
+end
+
+def clone_fn_decl(fd: FnDecl) -> FnDecl
+  nf = FnDecl.new(fd.name, clone_params(fd.params), fd.ret, clone_stmts(fd.body), fd.is_nogc, fd.is_mut)
+  nf.type_params = fd.type_params
+  nf.line = fd.line
+  nf
 end

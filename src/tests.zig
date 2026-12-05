@@ -109,15 +109,36 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         try std.testing.expectEqualSlices(u8, s2_bytes, s3_bytes);
     }
 
-    // 3. Pure-H runtime + zero-C-runtime fixed-point (hlc_pure1 == hlc_pure2)
+    // 3. H runtime + portable POSIX C layer fixed-point (hlc_pure1 == hlc_pure2)
     {
-        const res = try std.process.run(std.testing.allocator, io, .{
-            .argv = &.{ hlc_s3, "-c", "runtime/hl_runtime.hl", "-o", rt_h_obj },
+        const rt_core_obj = "/tmp/hl_t_rt_core.o";
+        const rt_os_obj = "/tmp/hl_t_rt_os.o";
+        defer std.Io.Dir.deleteFileAbsolute(io, rt_core_obj) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, rt_os_obj) catch {};
+
+        const res1 = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "-c", "runtime/hl_runtime.hl", "-o", rt_core_obj },
         });
-        defer std.testing.allocator.free(res.stdout);
-        defer std.testing.allocator.free(res.stderr);
-        if (res.term != .exited or res.term.exited != 0) std.debug.print("hl_runtime.hl stderr: {s}\n", .{res.stderr});
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        defer std.testing.allocator.free(res1.stdout);
+        defer std.testing.allocator.free(res1.stderr);
+        if (res1.term != .exited or res1.term.exited != 0) std.debug.print("hl_runtime.hl stderr: {s}\n", .{res1.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res1.term);
+
+        const res2 = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Iruntime", "-c", "runtime/hl_os.c", "-o", rt_os_obj },
+        });
+        defer std.testing.allocator.free(res2.stdout);
+        defer std.testing.allocator.free(res2.stderr);
+        if (res2.term != .exited or res2.term.exited != 0) std.debug.print("hl_os.c stderr: {s}\n", .{res2.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res2.term);
+
+        const res3 = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "gcc", "-r", "-nostdlib", rt_core_obj, rt_os_obj, "-o", rt_h_obj },
+        });
+        defer std.testing.allocator.free(res3.stdout);
+        defer std.testing.allocator.free(res3.stderr);
+        if (res3.term != .exited or res3.term.exited != 0) std.debug.print("rt link stderr: {s}\n", .{res3.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res3.term);
     }
     {
         var argv: std.ArrayList([]const u8) = .empty;
@@ -185,6 +206,62 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         try std.testing.expect(std.mem.indexOf(u8, res.stdout, "define i64 @add(i64 %0, i64 %1)") != null);
     }
 
+    // 4b. Build and exercise apps/hlcheck (non-compiler project built via h.toml)
+    {
+        const hlcheck_bin = "/tmp/hl_t_hlcheck";
+        const bad_json_path = "/tmp/hl_t_bad_check.json";
+        defer std.Io.Dir.deleteFileAbsolute(io, hlcheck_bin) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, bad_json_path) catch {};
+
+        const bres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "build", "apps/hlcheck", "--runtime", rt_h_obj, "-o", hlcheck_bin },
+        });
+        defer std.testing.allocator.free(bres.stdout);
+        defer std.testing.allocator.free(bres.stderr);
+        if (bres.term != .exited or bres.term.exited != 0) std.debug.print("hlcheck build stderr: {s}\n", .{bres.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, bres.term);
+
+        const ok_res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlcheck_bin, "apps/hlcheck" },
+        });
+        defer std.testing.allocator.free(ok_res.stdout);
+        defer std.testing.allocator.free(ok_res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ok_res.term);
+        try std.testing.expect(std.mem.indexOf(u8, ok_res.stdout, "0 issue(s)") != null);
+
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_json_path, .data = "{\"broken\": [1, 2}" });
+        const bad_res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlcheck_bin, "--json", bad_json_path },
+        });
+        defer std.testing.allocator.free(bad_res.stdout);
+        defer std.testing.allocator.free(bad_res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, bad_res.term);
+        try std.testing.expect(std.mem.indexOf(u8, bad_res.stdout, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bad_res.stdout, "missing-final-newline") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bad_res.stdout, "invalid-json") != null);
+
+        // 4c. Build and exercise apps/hlrun launching hlcheck directly without a shell
+        const hlrun_bin = "/tmp/hl_t_hlrun";
+        defer std.Io.Dir.deleteFileAbsolute(io, hlrun_bin) catch {};
+
+        const rbres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "build", "apps/hlrun", "--runtime", rt_h_obj, "-o", hlrun_bin },
+        });
+        defer std.testing.allocator.free(rbres.stdout);
+        defer std.testing.allocator.free(rbres.stderr);
+        if (rbres.term != .exited or rbres.term.exited != 0) std.debug.print("hlrun build stderr: {s}\n", .{rbres.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rbres.term);
+
+        const cap_res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlrun_bin, "--capture", "--json", "/tmp", "hl_t_hlcheck", "--", "apps/hlrun" },
+        });
+        defer std.testing.allocator.free(cap_res.stdout);
+        defer std.testing.allocator.free(cap_res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cap_res.term);
+        try std.testing.expect(std.mem.indexOf(u8, cap_res.stdout, "\"status\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cap_res.stdout, "0 issue(s)") != null);
+    }
+
     // 5. Negative SPEC.md enforcement in compiler/typecheck.hl via hlc_pure2
     const neg_cases = [_]struct { src: []const u8, needle: []const u8 }{
         .{ .src = "@[nogc]\ndef main() -> I32\n  x = 5\n  s = \"x=#{x}\"\n  0\nend\n", .needle = "@[nogc]" },
@@ -201,6 +278,22 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         .{ .src = "def bad(p: Ptr[Void]) -> Void\n  _ = p.*\nend\ndef main() -> I32\n  0\nend\n", .needle = "Ptr[Void]" },
         .{ .src = "def main() -> I32\n  x = 1\n  y = x ?? 2\n  0\nend\n", .needle = "nullable" },
         .{ .src = "def main() -> I32\n  x = 1\n  y = x&.to_i32\n  0\nend\n", .needle = "nullable" },
+        .{ .src = "const g_lim = 10\ndef main() -> I32\n  g_lim = 20\n  0\nend\n", .needle = "immutable" },
+        .{ .src = "g_bad: I64 = \"nope\"\ndef main() -> I32\n  0\nend\n", .needle = "type mismatch" },
+        .{ .src = "def broken(x: I64) -> String\n  if x > 0\n    return \"pos\"\n  end\nend\ndef main() -> I32\n  0\nend\n", .needle = "missing return" },
+        .{ .src = "def main() -> I32\n  cb = fn(x: I64) -> I64 do\n    if x > 0\n      return x\n    end\n  end\n  _ = cb(1)\n  0\nend\n", .needle = "missing return" },
+        .{ .src = "def pick(x: I64) -> String\n  match x\n  when 1\n    \"one\"\n  end\nend\ndef main() -> I32\n  0\nend\n", .needle = "non-exhaustive" },
+        .{ .src = "def add_req(a: I64, b: I64, c: I64 = 1) -> I64\n  a + b + c\nend\ndef main() -> I32\n  _ = 10.add_req\n  0\nend\n", .needle = "wrong argument count" },
+        .{ .src = "struct S\n  cb: Fn(I64, I64) -> I64\nend\ndef add2(a: I64, b: I64) -> I64\n  a + b\nend\ndef main() -> I32\n  s = S.new(&add2)\n  _ = s.cb(1)\n  0\nend\n", .needle = "wrong number of arguments to Fn callback" },
+        .{ .src = "struct Inner\n  n: I64\n  mut def bump() -> Void\n    @n += 1\n  end\nend\nstruct Outer\n  inner: Inner\nend\ndef main() -> I32\n  const o = Outer.new(Inner.new(0))\n  o.inner.bump()\n  0\nend\n", .needle = "immutable" },
+        .{ .src = "struct Inner\n  n: I64\n  mut def bump() -> Void\n    @n += 1\n  end\nend\nstruct Outer\n  inner: Inner\nend\ndef mk() -> Outer\n  Outer.new(Inner.new(0))\nend\ndef main() -> I32\n  mk().inner.bump()\n  0\nend\n", .needle = "temporary" },
+        .{ .src = "struct Inner\n  n: I64\nend\nstruct Outer\n  inner: Inner\nend\ndef mk() -> Outer\n  Outer.new(Inner.new(0))\nend\ndef main() -> I32\n  mk().inner.n = 5\n  0\nend\n", .needle = "temporary" },
+        .{ .src = "def bad(p: Ptr[Void]) -> Void\n  p.* = 1\nend\ndef main() -> I32\n  0\nend\n", .needle = "Ptr[Void]" },
+        .{ .src = "struct Pt\n  x: I64\nend\ndef main() -> I32\n  p = Pt.new(1)\n  _ = \"pt=#{p}\"\n  0\nend\n", .needle = "unsupported type in string interpolation" },
+        .{ .src = "def gen_two() -> Void\n  yield 1, 2\nend\ndef main() -> I32\n  gen_two() do |x|\n    _ = x\n  end\n  0\nend\n", .needle = "wrong number of arguments passed to 'yield'" },
+        .{ .src = "def gen_str() -> Void\n  yield \"hello\"\nend\ndef main() -> I32\n  gen_str() do |x|\n    y: I64 = x\n    _ = y\n  end\n  0\nend\n", .needle = "type mismatch" },
+        .{ .src = "def main() -> I32\n  xs = [1, 2, 3]\n  xs.each do |a, b|\n    _ = a\n    _ = b\n  end\n  0\nend\n", .needle = "wrong number of block parameters for 'each'" },
+        .{ .src = "def main() -> I32\n  3.times do |a, b|\n    _ = a\n    _ = b\n  end\n  0\nend\n", .needle = "'times' block accepts at most 1 parameter" },
     };
     for (neg_cases) |nc| {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_src_path, .data = nc.src });
@@ -217,6 +310,70 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
             std.debug.print("missing needle '{s}' in stderr:\n{s}\n", .{ nc.needle, res.stderr });
         }
         try std.testing.expect(std.mem.indexOf(u8, res.stderr, nc.needle) != null);
+    }
+
+    // 5b. Multi-module type/interface visibility & ambiguity enforcement
+    {
+        const leaf_path = "/tmp/hl_t_mod_leaf.hl";
+        const mid_path = "/tmp/hl_t_mod_mid.hl";
+        const dup1_path = "/tmp/hl_t_mod_dup1.hl";
+        const dup2_path = "/tmp/hl_t_mod_dup2.hl";
+        defer std.Io.Dir.deleteFileAbsolute(io, leaf_path) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, mid_path) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, dup1_path) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, dup2_path) catch {};
+
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = leaf_path,
+            .data = "struct SecretBox\n  val: I64\nend\n",
+        });
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = mid_path,
+            .data = "import hl_t_mod_leaf\ndef open_secret() -> SecretBox\n  SecretBox.new(77)\nend\n",
+        });
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = dup1_path,
+            .data = "struct SharedCfg\n  port: I64\nend\ninterface Measurable\n  def measure() -> I64\nend\n",
+        });
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = dup2_path,
+            .data = "struct SharedCfg\n  port: I64\nend\ninterface Measurable\n  def measure() -> I64\nend\n",
+        });
+
+        // Positive: caller of imported module can use returned value's fields without importing transitive module
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = custom_src_path,
+            .data = "import hl_t_mod_mid\ndef main() -> I32\n  b = hl_t_mod_mid.open_secret()\n  puts(\"#{b.val}\")\n  0\nend\n",
+        });
+        {
+            const res = try std.process.run(std.testing.allocator, io, .{
+                .argv = &.{ hlc_pure2, "run", "--runtime", rt_h_obj, custom_src_path },
+            });
+            defer std.testing.allocator.free(res.stdout);
+            defer std.testing.allocator.free(res.stderr);
+            if (res.term != .exited or res.term.exited != 0) std.debug.print("mod positive stderr: {s}\n", .{res.stderr});
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+            try std.testing.expectEqualStrings("77\n", res.stdout);
+        }
+
+        const mod_neg_cases = [_]struct { src: []const u8, needle: []const u8 }{
+            .{ .src = "import hl_t_mod_mid\ndef main() -> I32\n  x: SecretBox = hl_t_mod_mid.open_secret()\n  _ = x\n  0\nend\n", .needle = "unknown type 'SecretBox'" },
+            .{ .src = "import hl_t_mod_dup1\nimport hl_t_mod_dup2\ndef take(c: SharedCfg) -> I64\n  c.port\nend\ndef main() -> I32\n  0\nend\n", .needle = "ambiguous type 'SharedCfg'" },
+            .{ .src = "import hl_t_mod_dup1\nimport hl_t_mod_dup2\nstruct Item < Measurable\n  n: I64\n  def measure() -> I64\n    @n\n  end\nend\ndef main() -> I32\n  0\nend\n", .needle = "ambiguous interface 'Measurable'" },
+        };
+        for (mod_neg_cases) |mnc| {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_src_path, .data = mnc.src });
+            const res = try std.process.run(std.testing.allocator, io, .{
+                .argv = &.{ hlc_pure2, custom_src_path, "--runtime", rt_h_obj, "-o", custom_bin_path },
+            });
+            defer std.testing.allocator.free(res.stdout);
+            defer std.testing.allocator.free(res.stderr);
+            try std.testing.expect(res.term != .exited or res.term.exited != 0);
+            if (std.mem.indexOf(u8, res.stderr, mnc.needle) == null) {
+                std.debug.print("missing mod needle '{s}' in stderr:\n{s}\n", .{ mnc.needle, res.stderr });
+            }
+            try std.testing.expect(std.mem.indexOf(u8, res.stderr, mnc.needle) != null);
+        }
     }
 
     // 6. C++ interop bridge via pure-H hl-bindgen-cpp
