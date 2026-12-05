@@ -221,6 +221,13 @@ void *hl_dotnet_open(const char *runtime_config_path, const char *dotnet_root) {
     wchar_t *wcfg = hl_utf8_to_wide(runtime_config_path);
     if (!wcfg) return NULL;
 
+    wchar_t full_cfg[4096];
+    const wchar_t *cfg_arg = wcfg;
+    DWORD cfg_len = GetFullPathNameW(wcfg, (DWORD)(sizeof(full_cfg) / sizeof(full_cfg[0])), full_cfg, NULL);
+    if (cfg_len > 0 && cfg_len < (DWORD)(sizeof(full_cfg) / sizeof(full_cfg[0]))) {
+        cfg_arg = full_cfg;
+    }
+
     const char *use_root = (dotnet_root && dotnet_root[0] != '\0') ? dotnet_root :
                            (detected_root[0] != '\0' ? detected_root : NULL);
     wchar_t *wroot = use_root ? hl_utf8_to_wide(use_root) : NULL;
@@ -235,7 +242,7 @@ void *hl_dotnet_open(const char *runtime_config_path, const char *dotnet_root) {
     }
 
     void *fxr_handle = NULL;
-    int32_t rc = init_fn(wcfg, params_ptr, &fxr_handle);
+    int32_t rc = init_fn(cfg_arg, params_ptr, &fxr_handle);
     free(wcfg);
     free(wroot);
     if (rc < 0 || !fxr_handle) return NULL;
@@ -282,9 +289,16 @@ void *hl_dotnet_get_fn(
         return NULL;
     }
 
+    wchar_t full_asm[4096];
+    const wchar_t *asm_arg = wasm;
+    DWORD full_len = GetFullPathNameW(wasm, (DWORD)(sizeof(full_asm) / sizeof(full_asm[0])), full_asm, NULL);
+    if (full_len > 0 && full_len < (DWORD)(sizeof(full_asm) / sizeof(full_asm[0]))) {
+        asm_arg = full_asm;
+    }
+
     const wchar_t *del_arg = delegate_type_name ? wdel : (const wchar_t *)(intptr_t)-1;
     void *out_fn = NULL;
-    int32_t rc = host->load_fn(wasm, wtype, wmeth, del_arg, NULL, &out_fn);
+    int32_t rc = host->load_fn(asm_arg, wtype, wmeth, del_arg, NULL, &out_fn);
 
     free(wasm);
     free(wtype);
