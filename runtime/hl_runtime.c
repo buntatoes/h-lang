@@ -1,6 +1,7 @@
 #include "hl_runtime.h"
 
 #include <gc/gc.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +17,10 @@ void *hl_gc_alloc(size_t size) {
 }
 
 void *hl_gc_alloc_atomic(size_t size) {
-    void *ptr = GC_MALLOC_ATOMIC(size > 0 ? size : 1);
+    size_t n = size > 0 ? size : 1;
+    void *ptr = GC_MALLOC_ATOMIC(n);
     if (!ptr) hl_panic("out of GC atomic memory");
-    memset(ptr, 0, size > 0 ? size : 1);
+    memset(ptr, 0, n);
     return ptr;
 }
 
@@ -82,61 +84,82 @@ void hl_arena_destroy(HlArena *arena) {
     free(arena);
 }
 
-const char *hl_str_from_cstr(const char *s) {
-    if (!s) return "";
-    size_t len = strlen(s);
-    char *buf = (char *)hl_gc_alloc_atomic(len + 1);
-    memcpy(buf, s, len + 1);
+const char *hl_str_concat_len(
+    const char *a_ptr,
+    size_t a_len,
+    const char *b_ptr,
+    size_t b_len,
+    size_t *out_len
+) {
+    size_t total = a_len + b_len;
+    char *buf = (char *)hl_gc_alloc_atomic(total + 1);
+    if (a_len > 0 && a_ptr) memcpy(buf, a_ptr, a_len);
+    if (b_len > 0 && b_ptr) memcpy(buf + a_len, b_ptr, b_len);
+    buf[total] = '\0';
+    if (out_len) *out_len = total;
     return buf;
 }
 
-const char *hl_str_concat(const char *a, const char *b) {
-    const char *sa = a ? a : "";
-    const char *sb = b ? b : "";
-    size_t la = strlen(sa);
-    size_t lb = strlen(sb);
-    char *buf = (char *)hl_gc_alloc_atomic(la + lb + 1);
-    memcpy(buf, sa, la);
-    memcpy(buf + la, sb, lb);
-    buf[la + lb] = '\0';
-    return buf;
-}
-
-const char *hl_i64_to_str(int64_t val) {
+const char *hl_i64_to_str_len(int64_t val, size_t *out_len) {
     char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
-    if (n < 0) return "0";
+    int n = snprintf(tmp, sizeof(tmp), "%" PRId64, val);
+    if (n < 0) n = 0;
     char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
-    memcpy(buf, tmp, (size_t)n + 1);
+    if (n > 0) memcpy(buf, tmp, (size_t)n);
+    buf[n] = '\0';
+    if (out_len) *out_len = (size_t)n;
     return buf;
 }
 
-const char *hl_f64_to_str(double val) {
+const char *hl_u64_to_str_len(uint64_t val, size_t *out_len) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, val);
+    if (n < 0) n = 0;
+    char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
+    if (n > 0) memcpy(buf, tmp, (size_t)n);
+    buf[n] = '\0';
+    if (out_len) *out_len = (size_t)n;
+    return buf;
+}
+
+const char *hl_f64_to_str_len(double val, size_t *out_len) {
     char tmp[64];
     int n = snprintf(tmp, sizeof(tmp), "%.15g", val);
-    if (n < 0) return "0";
+    if (n < 0) n = 0;
     char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
-    memcpy(buf, tmp, (size_t)n + 1);
+    if (n > 0) memcpy(buf, tmp, (size_t)n);
+    buf[n] = '\0';
+    if (out_len) *out_len = (size_t)n;
     return buf;
 }
 
-const char *hl_bool_to_str(bool val) {
-    return val ? "true" : "false";
+const char *hl_bool_to_str_len(bool val, size_t *out_len) {
+    if (val) {
+        if (out_len) *out_len = 4;
+        return "true";
+    }
+    if (out_len) *out_len = 5;
+    return "false";
 }
 
-int32_t hl_puts(const char *s) {
-    return (int32_t)puts(s ? s : "nil");
+bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len) {
+    if (a_len != b_len) return false;
+    if (a_len == 0 || a_ptr == b_ptr) return true;
+    return memcmp(a_ptr, b_ptr, a_len) == 0;
 }
 
-void hl_print_i64(int64_t val) {
-    printf("%lld\n", (long long)val);
+int32_t hl_puts(const char *cstr) {
+    return (int32_t)puts(cstr ? cstr : "nil");
 }
 
-void hl_print_f64(double val) {
-    printf("%.15g\n", val);
+int32_t hl_puts_len(const char *ptr, size_t len) {
+    if (ptr && len > 0) {
+        (void)fwrite(ptr, 1, len, stdout);
+    }
+    return (int32_t)fputc('\n', stdout);
 }
 
 void hl_panic(const char *msg) {
-    fprintf(stderr, "H-lang runtime panic: %s\n", msg ? msg : "unknown error");
+    fprintf(stderr, "H runtime panic: %s\n", msg ? msg : "unknown error");
     abort();
 }

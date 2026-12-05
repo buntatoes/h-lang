@@ -1,0 +1,23 @@
+extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+
+@[repr(C)]
+struct Packet
+  id: I32
+  score: F64
+end
+
+@[nogc]
+def log_packet() -> I32
+  with_arena(1024) do |scratch|
+    pkt = scratch.alloc[Packet]()   # Ptr[Packet], auto-dereferenced by '.'
+    pkt.id = 7
+    pkt.score = 98.5
+    # Plain literal coerces to NUL-terminated Ptr[U8] in .rodata at compile time:
+    printf("packet id=%d score=%.1f\n", pkt.id, pkt.score)
+  end
+  0
+end
+
+def main() -> I32
+  log_packet()
+end

@@ -1,4 +1,4 @@
-// Minimal LLVM-C 23 declarations for the H-lang Stage 0 walking skeleton.
+// LLVM-C 23 C ABI declarations for hlc.
 
 pub const Bool = c_int;
 pub const ContextRef = *opaque {};
@@ -41,6 +41,28 @@ pub const CodeGenFileType = enum(c_int) {
     object_file = 1,
 };
 
+pub const IntPredicate = enum(c_int) {
+    eq = 32,
+    ne = 33,
+    ugt = 34,
+    uge = 35,
+    ult = 36,
+    ule = 37,
+    sgt = 38,
+    sge = 39,
+    slt = 40,
+    sle = 41,
+};
+
+pub const RealPredicate = enum(c_int) {
+    oeq = 1,
+    ogt = 2,
+    oge = 3,
+    olt = 4,
+    ole = 5,
+    one = 6,
+};
+
 pub extern "c" fn LLVMInitializeX86TargetInfo() void;
 pub extern "c" fn LLVMInitializeX86Target() void;
 pub extern "c" fn LLVMInitializeX86TargetMC() void;
@@ -76,13 +98,21 @@ pub extern "c" fn LLVMGetInsertBlock(b: BuilderRef) BasicBlockRef;
 pub extern "c" fn LLVMGetBasicBlockTerminator(bb: BasicBlockRef) ?ValueRef;
 
 pub extern "c" fn LLVMVoidTypeInContext(c: ContextRef) TypeRef;
+pub extern "c" fn LLVMInt1TypeInContext(c: ContextRef) TypeRef;
 pub extern "c" fn LLVMInt8TypeInContext(c: ContextRef) TypeRef;
+pub extern "c" fn LLVMInt16TypeInContext(c: ContextRef) TypeRef;
 pub extern "c" fn LLVMInt32TypeInContext(c: ContextRef) TypeRef;
 pub extern "c" fn LLVMInt64TypeInContext(c: ContextRef) TypeRef;
+pub extern "c" fn LLVMFloatTypeInContext(c: ContextRef) TypeRef;
 pub extern "c" fn LLVMDoubleTypeInContext(c: ContextRef) TypeRef;
 pub extern "c" fn LLVMPointerTypeInContext(c: ContextRef, address_space: c_uint) TypeRef;
 pub extern "c" fn LLVMFunctionType(ret: TypeRef, params: ?[*]TypeRef, param_count: c_uint, is_vararg: Bool) TypeRef;
+pub extern "c" fn LLVMStructTypeInContext(c: ContextRef, elems: ?[*]TypeRef, elem_count: c_uint, packed_flag: Bool) TypeRef;
+pub extern "c" fn LLVMStructCreateNamed(c: ContextRef, name: [*:0]const u8) TypeRef;
+pub extern "c" fn LLVMStructSetBody(struct_ty: TypeRef, elems: ?[*]TypeRef, elem_count: c_uint, packed_flag: Bool) void;
 
+pub extern "c" fn LLVMConstNull(ty: TypeRef) ValueRef;
+pub extern "c" fn LLVMGetUndef(ty: TypeRef) ValueRef;
 pub extern "c" fn LLVMConstInt(int_ty: TypeRef, n: c_ulonglong, sign_extend: Bool) ValueRef;
 pub extern "c" fn LLVMConstReal(real_ty: TypeRef, n: f64) ValueRef;
 pub extern "c" fn LLVMAddFunction(m: ModuleRef, name: [*:0]const u8, fn_ty: TypeRef) ValueRef;
@@ -91,15 +121,50 @@ pub extern "c" fn LLVMAppendBasicBlockInContext(c: ContextRef, fn_val: ValueRef,
 
 pub extern "c" fn LLVMBuildRetVoid(b: BuilderRef) ValueRef;
 pub extern "c" fn LLVMBuildRet(b: BuilderRef, v: ValueRef) ValueRef;
+pub extern "c" fn LLVMBuildBr(b: BuilderRef, dest: BasicBlockRef) ValueRef;
+pub extern "c" fn LLVMBuildCondBr(b: BuilderRef, cond: ValueRef, then_bb: BasicBlockRef, else_bb: BasicBlockRef) ValueRef;
+pub extern "c" fn LLVMBuildPhi(b: BuilderRef, ty: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMAddIncoming(phi: ValueRef, vals: [*]ValueRef, blocks: [*]BasicBlockRef, count: c_uint) void;
+
 pub extern "c" fn LLVMBuildAlloca(b: BuilderRef, ty: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildLoad2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildStore(b: BuilderRef, val: ValueRef, ptr: ValueRef) ValueRef;
+pub extern "c" fn LLVMBuildStructGEP2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildExtractValue(b: BuilderRef, agg: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildInsertValue(b: BuilderRef, agg: ValueRef, elt: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildGlobalStringPtr(b: BuilderRef, str: [*:0]const u8, name: [*:0]const u8) ValueRef;
+
+pub extern "c" fn LLVMBuildNeg(b: BuilderRef, v: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFNeg(b: BuilderRef, v: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildNot(b: BuilderRef, v: ValueRef, name: [*:0]const u8) ValueRef;
+
 pub extern "c" fn LLVMBuildAdd(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildSub(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildMul(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildSDiv(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildUDiv(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildSRem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildURem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+
+pub extern "c" fn LLVMBuildFAdd(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFSub(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFMul(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFDiv(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFRem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+
 pub extern "c" fn LLVMBuildTrunc(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildSExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildZExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFPExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFPTrunc(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildSIToFP(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildUIToFP(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFPToSI(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFPToUI(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+
+pub extern "c" fn LLVMBuildICmp(b: BuilderRef, pred: IntPredicate, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildFCmp(b: BuilderRef, pred: RealPredicate, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildIsNotNull(b: BuilderRef, val: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildCall2(b: BuilderRef, fn_ty: TypeRef, fn_val: ValueRef, args: ?[*]ValueRef, num_args: c_uint, name: [*:0]const u8) ValueRef;
 
 pub extern "c" fn LLVMVerifyModule(m: ModuleRef, action: VerifierFailureAction, out_msg: ?*[*:0]u8) Bool;
@@ -118,6 +183,8 @@ pub extern "c" fn LLVMDisposeTargetMachine(tm: TargetMachineRef) void;
 pub extern "c" fn LLVMCreateTargetDataLayout(tm: TargetMachineRef) TargetDataRef;
 pub extern "c" fn LLVMCopyStringRepOfTargetData(td: TargetDataRef) [*:0]u8;
 pub extern "c" fn LLVMDisposeTargetData(td: TargetDataRef) void;
+pub extern "c" fn LLVMABISizeOfType(td: TargetDataRef, ty: TypeRef) c_ulonglong;
+pub extern "c" fn LLVMABIAlignmentOfType(td: TargetDataRef, ty: TypeRef) c_uint;
 pub extern "c" fn LLVMTargetMachineEmitToFile(
     tm: TargetMachineRef,
     m: ModuleRef,

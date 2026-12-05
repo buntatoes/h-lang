@@ -1,0 +1,38 @@
+def double(n: I64) -> I64
+  n * 2
+end
+
+def add_offset(n: I64, offset: I64) -> I64
+  n + offset
+end
+
+def find_even_above(limit: I64) -> I64?
+  i = 1
+  while i <= limit
+    if i % 2 == 0 and i > 6
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def main() -> I32
+  chained = 10
+    .double
+    .add_offset(5)
+  puts("chained=#{chained}")
+
+  found = find_even_above(10)
+  if found != nil
+    puts("found=#{found}")
+  else
+    puts("none found")
+  end
+
+  fallback = find_even_above(4) ?? -1
+  flag: Bool? = false
+  resolved_flag = flag ?? true
+  puts("fallback=#{fallback}, resolved_flag=#{resolved_flag}")
+  0
+end

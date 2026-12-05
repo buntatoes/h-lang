@@ -8,7 +8,7 @@ end
 @[nogc]
 def main() -> I32
   ans = compute_answer(6, 7)
-  printf("Hello from H-lang! 6 * 7 = %lld\n", \
+  printf("Hello from H! 6 * 7 = %lld\n", \
     ans)
   0
 end

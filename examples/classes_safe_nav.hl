@@ -1,0 +1,55 @@
+class Player
+  name: String
+  score: I64
+  mentor: Player?
+
+  def initialize(@name: String, @score: I64)
+    @mentor = nil
+  end
+
+  def add_score(points: I64) -> Void
+    @score += points
+  end
+
+  def badge() -> String
+    "#{@name}:#{@score}"
+  end
+end
+
+@[nogc]
+def triple(n: I64) -> I64
+  n * 3
+end
+
+@[nogc]
+def run_nogc_cb(x: I64, cb: @[nogc] Fn(I64) -> I64) -> I64
+  cb(x)
+end
+
+def find_player(present: Bool) -> Player?
+  if present
+    p = Player.new("Lin", 100)
+    p.mentor = Player.new("Ada", 500)
+    return p
+  end
+  nil
+end
+
+def main() -> I32
+  active = find_player(true)
+  missing = find_player(false)
+
+  active&.add_score(15)
+  missing&.add_score(99)
+
+  a_badge = active&.badge ?? "none"
+  m_badge = missing&.badge ?? "none"
+  mentor_name = active
+    &.mentor
+    &.name ?? "no-mentor"
+  missing_mentor = missing&.mentor&.name ?? "no-mentor"
+
+  fast = run_nogc_cb(14, &triple)
+  puts("active=#{a_badge}, missing=#{m_badge}, mentor=#{mentor_name}, none=#{missing_mentor}, fast=#{fast}")
+  0
+end
