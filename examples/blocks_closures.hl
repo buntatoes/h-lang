@@ -1,0 +1,64 @@
+@[nogc]
+def repeat_scaled(base: I64) -> Void
+  yield(base)
+  yield(base * 2)
+  yield(base * 3)
+end
+
+@[nogc]
+def apply_nogc(n: I64, op: @[nogc] Fn(I64) -> I64) -> I64
+  op(n)
+end
+
+@[nogc]
+def nogc_blocks_and_stateless_fn() -> I64
+  buf: StaticArray[I64, 4] = [2, 4, 6, 8]
+  sum = 0
+  buf.each do |v|
+    sum += v
+  end
+
+  weighted = 0
+  buf.each_with_index do |v, i|
+    weighted += v * i.to_i64
+  end
+
+  5.times do |k|
+    sum += k
+  end
+
+  repeat_scaled(10) do |x|
+    sum += x
+  end
+
+  # Stateless fn(...) -> R do ... end works inside @[nogc] with zero heap allocation
+  sq = fn(x: I64) -> I64 do x * x end
+  sum + weighted + apply_nogc(3, sq)
+end
+
+def apply_twice(n: I64, op: Fn(I64) -> I64) -> I64
+  op(op(n))
+end
+
+def make_adder(offset: I64) -> Fn(I64) -> I64
+  fn(x: I64) -> I64 do
+    x + offset
+  end
+end
+
+def main() -> I32
+  fast = nogc_blocks_and_stateless_fn()
+  add7 = make_adder(7)
+  res = apply_twice(10, add7)
+
+  factor = 3
+  scaled = [1, 2, 3]
+  total = 0
+  scaled.each do |item|
+    cb = fn(v: I64) -> I64 do v * factor end
+    total += cb(item)
+  end
+
+  puts("fast=#{fast}, add7_twice=#{res}, closure_sum=#{total}")
+  0
+end

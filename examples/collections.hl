@@ -1,0 +1,58 @@
+extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+
+@[nogc]
+def sum_slice(xs: Slice[I32]) -> I32
+  total: I32 = 0
+  i: Usize = 0
+  while i < xs.len
+    total += xs[i]
+    i += 1
+  end
+  total
+end
+
+@[nogc]
+def nogc_collections() -> I32
+  buf: StaticArray[I32, 4] = [10, 20, 30, 40]
+  buf[1] += 5
+  total = sum_slice(buf.as_slice)
+
+  with_arena(512) do |scratch|
+    sl = scratch.alloc_slice[I32](3)
+    sl[0] = 3
+    sl[1] = 6
+    sl[2] = 9
+    sub = sl.slice(1, 3)
+    total += sum_slice(sub)
+  end
+
+  msg = "hello world"
+  word = msg.slice(6, 11)
+  printf("nogc sum=%d slice=%.*s len=%zu\n", total, word.len.to_i32, word.ptr, word.len)
+  total
+end
+
+def main() -> I32
+  _ = nogc_collections()
+
+  nums = [1, 2, 3]
+  nums.push(4)
+  nums.push(5)
+  last = nums.pop() ?? -1
+  nums[0] = 10
+
+  sum = 0
+  i = 0
+  while i < nums.len.to_i64
+    sum += nums[i]
+    i += 1
+  end
+
+  empty = Array[I64].new()
+  ep = empty.pop() ?? -99
+
+  greeting = "Hello, " + "H!"
+  sub_str = greeting.slice(7, 9).to_string
+  puts("arr_sum=#{sum}, last=#{last}, empty_pop=#{ep}, sub=#{sub_str}")
+  0
+end

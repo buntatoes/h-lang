@@ -173,6 +173,10 @@ pub const Lexer = struct {
             return self.lexString(start, line, col);
         }
 
+        if (ch == '\'') {
+            return self.lexChar(start, line, col);
+        }
+
         if (ch == '@') {
             if (self.peek(0) == '[') {
                 _ = self.advance();
@@ -248,6 +252,8 @@ pub const Lexer = struct {
             ':' => .colon,
             ';' => .semicolon,
             '%' => .percent,
+            '^' => .caret,
+            '~' => .tilde,
             '.' => blk: {
                 if (self.peek(0) == '*') {
                     _ = self.advance();
@@ -300,6 +306,10 @@ pub const Lexer = struct {
                 break :blk .eq;
             },
             '<' => blk: {
+                if (self.peek(0) == '<') {
+                    _ = self.advance();
+                    break :blk .shl;
+                }
                 if (self.peek(0) == '=') {
                     _ = self.advance();
                     break :blk .lt_eq;
@@ -307,6 +317,10 @@ pub const Lexer = struct {
                 break :blk .lt;
             },
             '>' => blk: {
+                if (self.peek(0) == '>') {
+                    _ = self.advance();
+                    break :blk .shr;
+                }
                 if (self.peek(0) == '=') {
                     _ = self.advance();
                     break :blk .gt_eq;
@@ -461,6 +475,18 @@ pub const Lexer = struct {
         return self.fail(line, col, "unterminated interpolated string", error.UnterminatedString);
     }
 
+    fn lexChar(self: *Lexer, start: usize, line: u32, col: u32) LexError!Token {
+        const c = self.advance() orelse return self.fail(line, col, "unterminated char literal", error.UnterminatedString);
+        if (c == '\'' or c == '\n') return self.fail(line, col, "empty or invalid char literal", error.InvalidEscape);
+        const byte: u8 = if (c == '\\') try self.readEscape(line, col) else c;
+        if (self.advance() != '\'') {
+            return self.fail(line, col, "expected closing '\'' in char literal", error.UnterminatedString);
+        }
+        const buf = try self.allocator.alloc(u8, 1);
+        buf[0] = byte;
+        return .{ .kind = .char_lit, .lexeme = buf, .span = self.spanFrom(start, line, col) };
+    }
+
     fn readEscape(self: *Lexer, line: u32, col: u32) LexError!u8 {
         const esc = self.advance() orelse return self.fail(line, col, "unterminated escape", error.UnterminatedString);
         return switch (esc) {
@@ -469,6 +495,7 @@ pub const Lexer = struct {
             'r' => '\r',
             '\\' => '\\',
             '"' => '"',
+            '\'' => '\'',
             '0' => 0,
             '#' => '#',
             else => self.fail(line, col, "invalid string escape", error.InvalidEscape),

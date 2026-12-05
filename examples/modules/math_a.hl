@@ -1,0 +1,20 @@
+@[repr(C)]
+struct Point
+  x: I64
+  y: I64
+
+  @[nogc]
+  def manhattan() -> I64
+    @x + @y
+  end
+end
+
+@[nogc]
+def double(n: I64) -> I64
+  n * 2
+end
+
+@[nogc]
+def transform(n: I64) -> I64
+  n + 10
+end

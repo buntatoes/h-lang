@@ -1,0 +1,56 @@
+extern "C" def llvm_context_create() -> Ptr[Void] = "LLVMContextCreate"
+extern "C" def llvm_context_dispose(ctx: Ptr[Void]) -> Void = "LLVMContextDispose"
+extern "C" def llvm_module_create(name: Ptr[U8], ctx: Ptr[Void]) -> Ptr[Void] = "LLVMModuleCreateWithNameInContext"
+extern "C" def llvm_dispose_module(mod: Ptr[Void]) -> Void = "LLVMDisposeModule"
+extern "C" def llvm_create_builder(ctx: Ptr[Void]) -> Ptr[Void] = "LLVMCreateBuilderInContext"
+extern "C" def llvm_dispose_builder(b: Ptr[Void]) -> Void = "LLVMDisposeBuilder"
+extern "C" def llvm_int64_type(ctx: Ptr[Void]) -> Ptr[Void] = "LLVMInt64TypeInContext"
+extern "C" def llvm_function_type(ret: Ptr[Void], params: Ptr[Ptr[Void]], count: U32, is_vararg: I32) -> Ptr[Void] = "LLVMFunctionType"
+extern "C" def llvm_add_function(mod: Ptr[Void], name: Ptr[U8], fn_ty: Ptr[Void]) -> Ptr[Void] = "LLVMAddFunction"
+extern "C" def llvm_append_bb(ctx: Ptr[Void], fn_val: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMAppendBasicBlockInContext"
+extern "C" def llvm_position_builder(b: Ptr[Void], bb: Ptr[Void]) -> Void = "LLVMPositionBuilderAtEnd"
+extern "C" def llvm_get_param(fn_val: Ptr[Void], idx: U32) -> Ptr[Void] = "LLVMGetParam"
+extern "C" def llvm_build_add(b: Ptr[Void], lhs: Ptr[Void], rhs: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildAdd"
+extern "C" def llvm_build_ret(b: Ptr[Void], val: Ptr[Void]) -> Ptr[Void] = "LLVMBuildRet"
+extern "C" def llvm_print_module(mod: Ptr[Void]) -> Ptr[U8] = "LLVMPrintModuleToString"
+extern "C" def llvm_dispose_message(msg: Ptr[U8]) -> Void = "LLVMDisposeMessage"
+extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+
+@[nogc]
+def emit_add_ir() -> I32
+  ctx = llvm_context_create()
+  defer llvm_context_dispose(ctx)
+
+  mod = llvm_module_create("self_host_demo", ctx)
+  defer llvm_dispose_module(mod)
+
+  builder = llvm_create_builder(ctx)
+  defer llvm_dispose_builder(builder)
+
+  i64_ty = llvm_int64_type(ctx)
+
+  with_arena(256) do |scratch|
+    params = scratch.alloc_slice[Ptr[Void]](2)
+    params[0] = i64_ty
+    params[1] = i64_ty
+
+    fn_ty = llvm_function_type(i64_ty, params.ptr, 2, 0)
+    add_fn = llvm_add_function(mod, "add", fn_ty)
+    entry = llvm_append_bb(ctx, add_fn, "entry")
+    llvm_position_builder(builder, entry)
+
+    lhs = llvm_get_param(add_fn, 0)
+    rhs = llvm_get_param(add_fn, 1)
+    sum = llvm_build_add(builder, lhs, rhs, "sum")
+    _ = llvm_build_ret(builder, sum)
+  end
+
+  ir = llvm_print_module(mod)
+  defer llvm_dispose_message(ir)
+  _ = printf("%s", ir)
+  0
+end
+
+def main() -> I32
+  emit_add_ir()
+end

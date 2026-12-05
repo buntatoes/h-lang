@@ -16,6 +16,7 @@ pub const TokenKind = enum {
     type_ident, // [A-Z][A-Za-z0-9_]*
     ivar, // @[a-z][A-Za-z0-9_]*
     int_lit,
+    char_lit, // 'a', '\n' -> U8
     float_lit,
     string_lit, // non-interpolated "..."
     str_part, // "...#{"
@@ -46,6 +47,13 @@ pub const TokenKind = enum {
     kw_with_arena,
     kw_defer,
     kw_fn,
+    kw_yield,
+    kw_import,
+    kw_enum,
+    kw_match,
+    kw_when,
+    kw_break,
+    kw_next,
 
     // Attributes, delimiters & operators
     attr_open, // @[
@@ -63,6 +71,10 @@ pub const TokenKind = enum {
     ellipsis, // ...
     pipe, // |
     amp, // &
+    caret, // ^
+    tilde, // ~
+    shl, // <<
+    shr, // >>
     question, // ?
     qq, // ??
     or_or, // ||
@@ -117,6 +129,13 @@ pub fn keywordLookup(word: []const u8) ?TokenKind {
         .{ "with_arena", .kw_with_arena },
         .{ "defer", .kw_defer },
         .{ "fn", .kw_fn },
+        .{ "yield", .kw_yield },
+        .{ "import", .kw_import },
+        .{ "enum", .kw_enum },
+        .{ "match", .kw_match },
+        .{ "when", .kw_when },
+        .{ "break", .kw_break },
+        .{ "next", .kw_next },
     });
     return map.get(word);
 }

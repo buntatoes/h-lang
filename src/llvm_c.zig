@@ -110,12 +110,14 @@ pub extern "c" fn LLVMFunctionType(ret: TypeRef, params: ?[*]TypeRef, param_coun
 pub extern "c" fn LLVMStructTypeInContext(c: ContextRef, elems: ?[*]TypeRef, elem_count: c_uint, packed_flag: Bool) TypeRef;
 pub extern "c" fn LLVMStructCreateNamed(c: ContextRef, name: [*:0]const u8) TypeRef;
 pub extern "c" fn LLVMStructSetBody(struct_ty: TypeRef, elems: ?[*]TypeRef, elem_count: c_uint, packed_flag: Bool) void;
+pub extern "c" fn LLVMArrayType2(elem_ty: TypeRef, elem_count: u64) TypeRef;
 
 pub extern "c" fn LLVMConstNull(ty: TypeRef) ValueRef;
 pub extern "c" fn LLVMGetUndef(ty: TypeRef) ValueRef;
 pub extern "c" fn LLVMConstInt(int_ty: TypeRef, n: c_ulonglong, sign_extend: Bool) ValueRef;
 pub extern "c" fn LLVMConstReal(real_ty: TypeRef, n: f64) ValueRef;
 pub extern "c" fn LLVMAddFunction(m: ModuleRef, name: [*:0]const u8, fn_ty: TypeRef) ValueRef;
+pub extern "c" fn LLVMGetNamedFunction(m: ModuleRef, name: [*:0]const u8) ?ValueRef;
 pub extern "c" fn LLVMGetParam(fn_val: ValueRef, index: c_uint) ValueRef;
 pub extern "c" fn LLVMAppendBasicBlockInContext(c: ContextRef, fn_val: ValueRef, name: [*:0]const u8) BasicBlockRef;
 
@@ -130,6 +132,8 @@ pub extern "c" fn LLVMBuildAlloca(b: BuilderRef, ty: TypeRef, name: [*:0]const u
 pub extern "c" fn LLVMBuildLoad2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildStore(b: BuilderRef, val: ValueRef, ptr: ValueRef) ValueRef;
 pub extern "c" fn LLVMBuildStructGEP2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildGEP2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, indices: [*]ValueRef, num_indices: c_uint, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildInBoundsGEP2(b: BuilderRef, ty: TypeRef, ptr: ValueRef, indices: [*]ValueRef, num_indices: c_uint, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildExtractValue(b: BuilderRef, agg: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildInsertValue(b: BuilderRef, agg: ValueRef, elt: ValueRef, idx: c_uint, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildGlobalStringPtr(b: BuilderRef, str: [*:0]const u8, name: [*:0]const u8) ValueRef;
@@ -145,6 +149,12 @@ pub extern "c" fn LLVMBuildSDiv(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, nam
 pub extern "c" fn LLVMBuildUDiv(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildSRem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildURem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildAnd(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildOr(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildXor(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildShl(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildLShr(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildAShr(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 
 pub extern "c" fn LLVMBuildFAdd(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildFSub(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, name: [*:0]const u8) ValueRef;

@@ -17,11 +17,26 @@ typedef struct HlArena {
     size_t default_block_size;
 } HlArena;
 
+typedef struct HlArray {
+    void *data;
+    size_t len;
+    size_t cap;
+} HlArray;
+
 void hl_init(void);
 
 /* GC-managed allocations (Boehm GC) */
 void *hl_gc_alloc(size_t size);
 void *hl_gc_alloc_atomic(size_t size);
+
+/* GC-managed growable Array[T] helpers */
+HlArray *hl_array_new(size_t elem_size, size_t init_len);
+void *hl_array_push_slot(HlArray *arr, size_t elem_size);
+void *hl_array_pop_slot(HlArray *arr, size_t elem_size);
+
+/* Runtime bounds and slice range checks */
+void hl_bounds_check(size_t index, size_t len);
+void hl_slice_check(size_t start, size_t stop, size_t len);
 
 /* Manual heap allocation */
 void *hl_manual_alloc(size_t size);
@@ -44,6 +59,7 @@ const char *hl_i64_to_str_len(int64_t val, size_t *out_len);
 const char *hl_u64_to_str_len(uint64_t val, size_t *out_len);
 const char *hl_f64_to_str_len(double val, size_t *out_len);
 const char *hl_bool_to_str_len(bool val, size_t *out_len);
+const char *hl_str_from_bytes(const char *ptr, size_t len);
 bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len);
 
 int32_t hl_puts(const char *cstr);

@@ -14,8 +14,8 @@ fn eprint(comptime fmt: []const u8, args: anytype) void {
 fn printUsage() void {
     eprint(
         \\Usage:
-        \\  hlc <file.hl> [-o <out>] [--run|-r] [--emit-llvm] [-O0|-O1|-O2|-O3]
-        \\  hlc run <file.hl>
+        \\  hlc <file.hl> [-o <out>] [-l<lib>...] [--run|-r] [--emit-llvm] [-O0|-O1|-O2|-O3]
+        \\  hlc run <file.hl> [-l<lib>...]
         \\
     , .{});
 }
@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init) !u8 {
     var emit_llvm = false;
     var run_after = false;
     var opt: compiler.OptLevel = .o2;
+    var extra_libs: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
     if (i < args.len and std.mem.eql(u8, args[i], "run")) {
@@ -83,6 +84,17 @@ pub fn main(init: std.process.Init) !u8 {
             opt = .o2;
         } else if (std.mem.eql(u8, arg, "-O3")) {
             opt = .o3;
+        } else if (std.mem.startsWith(u8, arg, "-l") and arg.len > 2) {
+            try extra_libs.append(allocator, arg);
+        } else if (std.mem.eql(u8, arg, "-l")) {
+            i += 1;
+            if (i >= args.len) {
+                eprint("hlc: missing library name after -l\n", .{});
+                return 1;
+            }
+            try extra_libs.append(allocator, try std.fmt.allocPrint(allocator, "-l{s}", .{args[i]}));
+        } else if (std.mem.startsWith(u8, arg, "-L") and arg.len > 2) {
+            try extra_libs.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             printUsage();
             return 0;
@@ -100,20 +112,14 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
 
-    const source = std.Io.Dir.cwd().readFileAlloc(init.io, src_path, allocator, .limited(16 * 1024 * 1024)) catch |err| {
-        eprint("hlc: cannot read '{s}': {s}\n", .{ src_path, @errorName(err) });
-        return 1;
-    };
-    const mod_name = try allocator.dupeSentinel(u8, src_path, 0);
-
     if (emit_llvm) {
-        switch (compiler.compile(allocator, mod_name, source, null, opt)) {
+        switch (compiler.compileFile(allocator, init.io, src_path, null, opt)) {
             .ok_ir => |ir| {
                 try std.Io.File.stdout().writeStreamingAll(init.io, ir);
                 return 0;
             },
             .err => |d| {
-                eprint("{s}:{d}:{d}: {s} error: {s}\n", .{ src_path, d.line, d.col, d.stage, d.message });
+                eprint("{s}:{d}:{d}: {s} error: {s}\n", .{ d.file orelse src_path, d.line, d.col, d.stage, d.message });
                 return 1;
             },
             .ok_obj => unreachable,
@@ -130,10 +136,10 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const obj_path = try std.fmt.allocPrintSentinel(allocator, "{s}.o", .{final_out}, 0);
-    switch (compiler.compile(allocator, mod_name, source, obj_path, opt)) {
+    switch (compiler.compileFile(allocator, init.io, src_path, obj_path, opt)) {
         .ok_obj => {},
         .err => |d| {
-            eprint("{s}:{d}:{d}: {s} error: {s}\n", .{ src_path, d.line, d.col, d.stage, d.message });
+            eprint("{s}:{d}:{d}: {s} error: {s}\n", .{ d.file orelse src_path, d.line, d.col, d.stage, d.message });
             return 1;
         },
         .ok_ir => unreachable,
@@ -151,7 +157,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
 
-    compiler.linkExecutable(allocator, init.io, obj_path, rt_lib, final_out) catch |err| {
+    compiler.linkExecutableWithLibs(allocator, init.io, obj_path, rt_lib, final_out, extra_libs.items) catch |err| {
         eprint("hlc: link failed: {s}\n", .{@errorName(err)});
         return 1;
     };
