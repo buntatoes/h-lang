@@ -1,4 +1,7 @@
 # H (`.hl`)
+
+<img src="logo.png" alt="H" width="128">
+
 **The H Programming language**
 
 A fast, compiled programming language with Ruby-style syntax, C/C++ native speed, both garbage collection and manual memory control, and direct interop with C, C++, Objective-C, D, V, C#, and F#.
