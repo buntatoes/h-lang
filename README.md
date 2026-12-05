@@ -40,3 +40,7 @@ zig build test
 zig build
 ./zig-out/bin/hlc examples/hello.hl -o hello && ./hello
 ```
+
+## License
+
+Copyright 2026 buntatoes. Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
