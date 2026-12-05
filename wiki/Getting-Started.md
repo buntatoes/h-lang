@@ -1,13 +1,13 @@
 # Getting Started
 
-This guide covers building the **H** toolchain from source, installing it standalone with `scripts/install.sh`, running tests, and configuring projects with `h.toml`.
+This guide covers building the **H** toolchain from source on **Linux x86_64** (the only platform developed and tested so far), installing it standalone with `scripts/install.sh`, running tests, and configuring projects with `h.toml`.
 
 ## Prerequisites
 
 ### Core Toolchain (Required)
 
-- **Zig 0.17.1+** — builds the frozen bootstrap seed compiler (`hlc`) and C seed runtime (`libhl_runtime.a`)
-- **LLVM 19–23** (`libLLVM-19` through `libLLVM-23`, or `libLLVM`) — native IR verification, optimization (`LLVMRunPasses`), DWARF debug generation, and object emission. `build.zig` auto-detects the installed LLVM via `llvm-config-23`..`llvm-config-19` or `llvm-config`, and accepts explicit overrides `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`
+- **Zig 0.17.1** — builds the frozen bootstrap seed compiler (`hlc`) and C seed runtime (`libhl_runtime.a`)
+- **LLVM 19+** (`llvm-config` and shared `libLLVM`, tested on **LLVM 20** and **LLVM 23**) — native IR verification, optimization (`LLVMRunPasses`), DWARF debug records (`LLVMDIBuilderInsertDeclareRecordAtEnd`, introduced in LLVM 19), and object emission. `build.zig` auto-detects installed LLVM by probing `llvm-config-23`..`llvm-config-19` and `llvm-config`, and accepts explicit overrides `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`
 - **GCC** (`gcc`) — links emitted `.o` object files with the runtime and system libraries
 - **Boehm GC** (`libgc`), standard math (`libm`), and POSIX threads (`libpthread`)
 
@@ -17,7 +17,7 @@ Only required if you build and run the corresponding interop examples or project
 
 - **C++ (`g++` with C++17 & `libstdc++`)** — for `hl-bindgen-cpp` shims (`examples/cpp_interop/`)
 - **LDC (`ldc2`, `libdruntime-ldc-shared`, `libphobos2-ldc-shared`)** — for GC-enabled D modules (`examples/d_interop/`)
-- **Objective-C runtime (`libobjc` / GNUstep `libobjc2`)** — for `std/interop/objc` (`examples/objc_interop/`)
+- **GCC / GNUstep Objective-C runtime (`libobjc` providing `objc_msg_lookup`)** — for `std/interop/objc` on Linux (`examples/objc_interop/`)
 - **.NET SDK + `libhostfxr`** — for CoreCLR C# and F# hosting (`examples/dotnet_interop/`)
 
 ## Building from Source
@@ -140,7 +140,7 @@ hlc hello.hl -o hello
 ./hello
 ```
 
-Inspect the generated LLVM IR without linking:
+Inspect the generated unoptimized LLVM IR without linking:
 
 ```bash
 hlc --emit-llvm hello.hl
@@ -229,7 +229,7 @@ hlc build -g -O0 -o myapp_dbg
 
 ## Editor Setup
 
-Ready-to-use editor configurations are provided under `editors/` for **VS Code** (`editors/vscode/`) and **Neovim** (`editors/neovim/h.lua`), integrating `.hl` syntax highlighting, `hlfmt`, and live semantic diagnostics from `hl-lsp`. See [Tooling and LSP](Tooling-and-LSP.md#6-standalone-installation--editor-integrations) for installation steps.
+Ready-to-use editor configurations are provided under `editors/` for **VS Code** (`editors/vscode/`) and **Neovim** (`editors/neovim/h.lua`), integrating `.hl` syntax highlighting, `hlfmt`, and `hl-lsp` (multi-file semantic diagnostics plus single-file hover/definition/symbols/completions). See [Tooling and LSP](Tooling-and-LSP.md#6-standalone-installation--editor-integrations) for installation steps.
 
 ---
 

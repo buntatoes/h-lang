@@ -25,10 +25,10 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 | :--- | :--- |
 | `-o <path>` | Output executable or object file path (defaults to stripping `.hl` from entry path, or `name` from `h.toml`) |
 | `-c` | Emit a native object file (`.o`) without invoking the linker (used to compile `runtime/hl_runtime.hl`) |
-| `-g` | Emit DWARF v4 debug info via LLVM `DIBuilder` and pass `-g` to `gcc`; defaults optimization level to `-O0` (skipping `LLVMRunPasses`) unless `-O*` is explicitly supplied |
+| `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to `gcc`; defaults optimization level to `-O0` (skipping `LLVMRunPasses`) unless `-O*` is explicitly supplied |
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
 | `-I <dir>` / `-I<dir>` | Adds an extra module import search directory (repeatable) |
-| `--emit-llvm` | Verify the LLVM module and print textual LLVM IR to stdout without emitting an object file |
+| `--emit-llvm` | Verify the LLVM module and print unoptimized textual LLVM IR to stdout without running `LLVMRunPasses` or emitting an object file |
 | `--runtime <path>` | Explicit path to runtime object/archive. By default, `hlc` auto-detects `libhl_runtime_h.o` relative to `$H_HOME` / `/proc/self/exe` before falling back to `zig-out/lib/libhl_runtime.a` |
 | `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.a` | Forwarded to the `gcc` link step (which always links `-lgc -lm -lpthread`) |
 | `-h`, `--help` | Print usage text and exit `0` |
@@ -51,8 +51,8 @@ Passing `-g` activates `Codegen.enable_debug()`:
 - Creates a `DICompileUnit` (producer `"hlc"`) and a `DIFile` per loaded module.
 - Attaches a `DISubprogram` to every emitted H function and method.
 - Updates the builder's current `DILocation` (`LLVMSetCurrentDebugLocation2`) as statements are emitted.
-- Registers function parameters (`LLVMDIBuilderCreateParameterVariable`) and local variables (`LLVMDIBuilderCreateAutoVariable`) via `LLVMDIBuilderInsertDeclareRecordAtEnd`.
-- Defaults to `-O0` (skipping `LLVMRunPasses`) and passes `-g` to `gcc` when linking so `gdb` and `lldb` resolve source file names, line numbers, stack frames, and local values cleanly:
+- Registers function parameters (`LLVMDIBuilderCreateParameterVariable`) and local variables (`LLVMDIBuilderCreateAutoVariable`) via `LLVMDIBuilderInsertDeclareRecordAtEnd` (requires LLVM 19+). Currently emits basic scalar and pointer DWARF types (`I64`, `I32`, `U8`, `F64`, `Bool`, `Ptr`); composite struct/class DWARF types are not emitted yet.
+- Defaults to `-O0` (skipping `LLVMRunPasses`) and passes `-g` to `gcc` when linking so `gdb` and `lldb` resolve source file names, line numbers, stack frames, and basic local variables:
 
 ```bash
 hlc -g examples/chaining_fn.hl -o chaining_fn
@@ -104,18 +104,20 @@ hlfmt --check compiler/*.hl std/*.hl
 
 ## 5. Zero-LLVM Semantic Language Server (`hl-lsp`)
 
-`tools/hl_lsp.hl` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing). Because `compiler/typecheck.hl` is written in pure H with **zero LLVM dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hl`, `compiler/lexer.hl`, `compiler/ast.hl`, `compiler/parser.hl`, and `compiler/typecheck.hl`) while linking **zero `libLLVM`** (~218 KB standalone binary).
+`tools/hl_lsp.hl` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing). Because `compiler/typecheck.hl` is written in pure H with **zero `libLLVM` dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hl`, `compiler/lexer.hl`, `compiler/ast.hl`, `compiler/parser.hl`, and `compiler/typecheck.hl`) while linking **zero `libLLVM`**.
 
-### Advertised Capabilities & Supported Requests
+### Current Scope & Supported Requests
+
+Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`). Go-to-definition, hover, outline symbols, and completions are currently single-file AST name lookups (not yet cross-file or expression-type-aware).
 
 | Method | Behavior |
 | :--- | :--- |
 | `initialize` | Advertises `textDocumentSync: 1` (full sync), `documentSymbolProvider`, `definitionProvider`, `hoverProvider`, `completionProvider` (trigger character `.`), and server info `hl-lsp 0.1.0` |
-| `textDocument/didOpen`, `didChange`, `didClose` | Maintains an in-memory document map (`StrMap`), loads imported modules via `LspLoader` (supporting relative paths, `std/`, and `$H_HOME/std/`), runs `TypeChecker.check_modules`, and publishes **multi-diagnostic semantic and type errors** (type mismatches, nil safety & `Bool?`, `@[nogc]` violations, `match` exhaustiveness, interface bounds, missing fields/methods) alongside lexer/parser errors via `textDocument/publishDiagnostics` |
-| `textDocument/documentSymbol` | Returns outline symbols for `interface`, `enum`, `struct`, `class`, `Type.method`, and top-level `def` declarations |
-| `textDocument/definition` | Jumps to the declaration line of top-level functions, structs/classes, methods, enums, and interfaces in the open document |
-| `textDocument/hover` | Displays formatted Markdown `h` signatures (`@[nogc]`, `mut def`, generic type parameters & bounds, parameter types, return type) and field/method/variant counts |
-| `textDocument/completion` | Suggests H keywords, built-in types, and all functions, structs, classes, enums, and interfaces parsed from the current document |
+| `textDocument/didOpen`, `didChange`, `didClose` | Maintains an in-memory document map (`StrMap`), loads imported modules via `LspLoader` (supporting relative paths, `std/`, and `$H_HOME/std/`), runs `TypeChecker.check_modules`, and publishes multi-diagnostic semantic/type errors alongside lexer/parser errors via `textDocument/publishDiagnostics` |
+| `textDocument/documentSymbol` | Returns outline symbols for `interface`, `enum`, `struct`, `class`, `Type.method`, and top-level `def` declarations in the open file |
+| `textDocument/definition` | Jumps to the declaration line of matching top-level functions, structs/classes, methods, enums, and interfaces in the open document (single-file name match) |
+| `textDocument/hover` | Displays formatted Markdown signatures (`@[nogc]`, `mut def`, generic type parameters & bounds, parameter types, return type) and field/method/variant counts for declarations in the open document |
+| `textDocument/completion` | Suggests H keywords, built-in types, and top-level functions, structs, classes, enums, and interfaces parsed from the open document |
 | `shutdown`, `exit` | Clean protocol shutdown (`exit` returns `0` after `shutdown`, `1` otherwise) |
 
 ---
@@ -166,7 +168,7 @@ See [Foreign Interop](Foreign-Interop.md#2-c-interop-hl-bindgen-cpp) for details
 
 ## 8. `build.zig` Build Targets & LLVM Auto-Detection
 
-`build.zig` automatically probes `llvm-config-23`, `llvm-config-22`, `llvm-config-21`, `llvm-config-20`, `llvm-config-19`, and `llvm-config` to discover the installed LLVM major version and library directory. Override manually with `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`.
+`build.zig` automatically probes `llvm-config-23`, `llvm-config-22`, `llvm-config-21`, `llvm-config-20`, `llvm-config-19`, and `llvm-config` to discover the installed LLVM major version and library directory (LLVM 19+ required; tested on LLVM 20 and 23). Override manually with `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`.
 
 | Command | Dependencies | Outputs / Action |
 | :--- | :--- | :--- |

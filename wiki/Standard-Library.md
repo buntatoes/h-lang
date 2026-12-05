@@ -20,20 +20,20 @@ For foreign runtime bridges (`std/interop/druntime`, `std/interop/objc`, `std/in
 | Module | Purpose |
 | :--- | :--- |
 | `std/math` | C `libm` floating-point math plus `@[nogc]` integer/float helpers (`pow_i64`, `gcd`, `lcm`, `clamp`) |
-| `std/str` | String inspection, trimming, splitting, joining, ASCII case conversion, and integer parsing |
+| `std/str` | ASCII string inspection, trimming, splitting, joining, case conversion, and integer parsing |
 | `std/path` | POSIX path manipulation (`dirname`, `basename`, `extension`, `stem`, `join`, `has_ext`) |
 | `std/fs` | Whole-file reading, writing, existence checks, and removal |
 | `std/process` | Process arguments (`argc`, `argv`, `args`), command execution, PID, and stderr logging |
-| `std/map` | Hash maps (`StrIntMap`, `StrMap`, `StrKeyMap[V]`), generic `Map[K, V]`, `Set[T]`, and `fnv1a` |
+| `std/map` | FNV-1a string hash maps (`StrIntMap`, `StrMap`, `StrKeyMap[V]`), small linear-scan generic `Map[K, V]` / `Set[T]`, and `fnv1a` |
 | `std/result` | Generic `Result[T, E]` enum and combinators (`is_ok`, `is_err`, `unwrap_or`) |
 | `std/test` | Native unit-test assertion library integrated with `hlc test` |
 | `std/env` | Environment variables (`get`, `get_or`, `set`, `unset`), working directory (`cwd`), and `args` |
 | `std/time` | `@[nogc]` wall-clock and monotonic nanosecond/millisecond timers, `sleep_ms`, and `Stopwatch` |
 | `std/args` | Command-line flag, option, and positional argument parser (`ArgParser`) |
 | `std/json` | Recursive-descent JSON parser (`JsonValue`, `parse`) and serializer (`stringify`) |
-| `std/net` | IPv4 TCP (`TcpListener`, `TcpStream`) and UDP (`UdpSocket`) networking over POSIX sockets |
-| `std/http` | HTTP/1.1 request/response parser, response helpers, single-threaded server, and client on `std/net` + `std/json` |
-| `std/thread` | Boehm-GC-aware OS threads (`GC_pthread_create`), `Mutex`, `CondVar`, and generic `Channel[T]` |
+| `std/net` | IPv4 literal-address TCP (`TcpListener`, `TcpStream`) and UDP (`UdpSocket`) over Linux POSIX sockets (no DNS/IPv6/TLS yet) |
+| `std/http` | Minimal single-threaded HTTP/1.1 subset (`Content-Length`, `Connection: close`) built on `std/net` + `std/json` |
+| `std/thread` | Boehm-GC-aware OS threads (`GC_pthread_create`), `Mutex`, `CondVar`, and generic `Channel[T]` (Linux x86_64 pthreads) |
 
 ---
 
@@ -135,7 +135,7 @@ Wraps the runtime file I/O primitives (`hl_read_file`, `hl_write_file`, `hl_remo
 
 ### Generic Equality-Based Collections
 
-For arbitrary `==`-comparable types without requiring a hash interface:
+For arbitrary `==`-comparable types without requiring a hash interface (intended for small collections — lookups and removals are `O(n)` linear scans):
 
 - `class Map[K, V]` — parallel-array associative map (`new()`, `len() -> Usize`, `is_empty() -> Bool`, `set(key, val)`, `get(key) -> V?`, `has(key) -> Bool`, `remove(key) -> Bool`)
 - `class Set[T]` — unordered unique set with swap-remove (`new()`, `len() -> Usize`, `has(val) -> Bool`, `add(val) -> Bool`, `remove(val) -> Bool`)
@@ -224,7 +224,7 @@ Wraps POSIX `clock_gettime` and `nanosleep` with a `@[repr(C)] struct Timespec`:
 
 ## `std/json`
 
-Full recursive-descent JSON parser and compact serializer built on `Result[T, String]`:
+Recursive-descent JSON parser and compact serializer built on `Result[T, String]` (numbers are stored as `F64`, and `\uXXXX` escapes currently decode ASCII codepoints):
 
 ### Data Model
 
@@ -266,7 +266,7 @@ end
 
 ## `std/net`
 
-IPv4 TCP and UDP networking built directly on POSIX sockets (`AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, `SO_REUSEADDR`) with `@[repr(C)] struct SockAddrIn`:
+IPv4 literal-address TCP and UDP networking built directly on Linux POSIX sockets (`AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, Linux `SOL_SOCKET = 1`, `SO_REUSEADDR = 2`) with `@[repr(C)] struct SockAddrIn`. Does not yet include DNS hostname resolution (`getaddrinfo`), IPv6, timeouts, or TLS:
 
 ### Byte-Order & Address Helpers
 
@@ -301,7 +301,7 @@ Pair open listeners, streams, and sockets with `defer conn.close()`.
 
 ## `std/http`
 
-HTTP/1.1 request/response parser, response helpers, single-threaded server, and client built directly on `std/net`, `std/json`, and `std/map` (demonstrated end to end in `examples/http_json_api.hl`).
+Minimal HTTP/1.1 request/response parser, response helpers, single-threaded server, and client built on `std/net`, `std/json`, and `std/map` (demonstrated end to end in `examples/http_json_api.hl`). Supports `Content-Length` framing and `Connection: close`; does not yet support chunked transfer encoding, keep-alive, or HTTPS/TLS.
 
 ### Request & Response Types
 
@@ -355,7 +355,7 @@ end
 
 ## `std/thread`
 
-GC-safe multithreading and synchronization built on Boehm GC's `GC_pthread_create` / `GC_pthread_join` and POSIX `pthread_mutex_t` / `pthread_cond_t`.
+GC-safe multithreading and synchronization on Linux x86_64 built on Boehm GC's `GC_pthread_create` / `GC_pthread_join` and POSIX `pthread_mutex_t` / `pthread_cond_t` (allocated as 64-byte heap blocks).
 
 ### How GC-Safe Thread Spawning Works
 

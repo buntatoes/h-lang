@@ -26,7 +26,7 @@ for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-con
   fi
 done
 if [ -z "$LLVM_CFG" ]; then
-  echo "error: llvm-config not found (install LLVM 19-23 development package)" >&2
+  echo "error: llvm-config not found (install LLVM 19+ development package)" >&2
   exit 1
 fi
 

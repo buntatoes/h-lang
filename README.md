@@ -2,21 +2,21 @@
 
 <img src="logo.png" alt="H" width="128">
 
-**The H Programming language**
+**The H Programming Language** — [h-lang.dev](https://h-lang.dev)
 
-A compiled programming language that reads like Ruby, compiles to native machine code through LLVM, lets you mix garbage collection with manual memory control, and connects directly to C, C++, Objective-C, D, C#, and F#.
+An early-stage, compiled programming language on Linux x86_64 that pairs Ruby-inspired syntax with LLVM ahead-of-time code generation, Boehm GC alongside `@[nogc]` arenas and value structs, compile-time `nil` safety, direct C ABI interop, and helper bridges for C++, D, Objective-C, C#, and F#.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
 
-## Why H?
+## Overview
 
-- **Easy to read:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and dot-chaining (`value.step_one.step_two`) without noisy boilerplate.
-- **Safe about `nil`:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler makes sure you check or unwrap them with `??` or `?.`-style `&.`.
-- **Fast native binaries:** H compiles straight to native code with LLVM optimizations — no virtual machine or interpreter at runtime.
-- **Choose your memory style:** Use garbage-collected classes when convenience matters, or use stack-allocated structs, arenas, manual allocation, and `@[nogc]` functions when you want zero GC pauses.
-- **Built to talk to other languages:** Call C libraries directly with `extern "C"`, generate C++ wrappers with `hl-bindgen-cpp`, or connect to D, Objective-C, C#, and F#.
-- **Self-hosted:** The H compiler, runtime, formatter, and language server are written in H itself. A small Zig seed compiler is kept only to bootstrap H from scratch on a fresh machine.
+- **Readable syntax:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and UFCS dot-chaining (`value.step_one.step_two`) with uppercase-only type names so parsing stays unambiguous.
+- **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler enforces checks, supports flow narrowing, and provides `??`, `&.`, `match`, and `Result[T, E]` with `?`.
+- **Ahead-of-time via LLVM:** Compiles `.hl` modules to native x86_64 object files through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) and links with `gcc` — no VM or interpreter at runtime. Default collections are bounds-checked and GC-managed; `@[nogc]` functions can avoid GC allocations on hot paths.
+- **Hybrid memory control:** Uses Boehm GC (`libgc`, initialized at startup) for `class` instances, `Array[T]`, and dynamic strings, while offering stack `struct` values, inline `StaticArray[T, N]`, scoped `with_arena` buffers, manual `Heap.alloc`/`Heap.free`, and compiler-verified `@[nogc]` functions.
+- **C ABI & foreign bridges:** Calls C directly via `extern "C"`, includes a lightweight line-oriented C++ shim generator (`hl-bindgen-cpp`) for straightforward headers, and provides thin `std/interop/` bridges for GC-enabled D (`druntime`), GNUstep/GCC Objective-C (`libobjc`), and .NET CoreCLR (`hostfxr` for C# and F#).
+- **Self-hosted toolchain:** The compiler, runtime, standard library, formatter, and language server are written in H itself and pass bit-for-bit fixed-point verification. A frozen Zig seed compiler is kept only to bootstrap from source on a machine without `hlc`.
 
 ## Quick Taste
 
@@ -49,12 +49,12 @@ end
 
 ## Getting Started
 
-H is currently developed and tested on **Linux x86_64**.
+H is currently developed and tested only on **Linux x86_64**.
 
 ### Requirements
 
-- **Zig 0.17.1** (only needed once to bootstrap the compiler from source)
-- **LLVM 19–23** (`llvm-config` and shared `libLLVM`)
+- **Zig 0.17.1** (only needed once to bootstrap the frozen seed compiler from source)
+- **LLVM 19+** (`llvm-config` and shared `libLLVM`; tested on LLVM 20 and 23, auto-detected by `build.zig`)
 - **GCC** and **Boehm GC** (`libgc`)
 
 ### Build & Install
@@ -87,29 +87,29 @@ zig build fixed-point
 zig build htest
 ```
 
-## Benchmarks
+## Microbenchmarks
 
-Measured on Linux x86_64 with `benchmarks/run.sh` (`hlc -O3` vs `gcc -O3` and Ruby, verified against identical outputs):
+Single-machine measurements on Linux x86_64 via `benchmarks/run.sh` (`hlc -O3` via LLVM vs `gcc -O3` and MRI Ruby, verified against identical outputs). These are three small microbenchmarks, not a claim of universal parity with C:
 
-| Benchmark | H (`-O3`) | C (`gcc -O3`) | Ruby |
+| Benchmark | H (`-O3`) | C (`gcc -O3`) | Ruby (MRI) |
 | :--- | :---: | :---: | :---: |
-| Prime Sieve (10M) | 13.75 ms | 11.21 ms | 585.97 ms |
+| Prime Sieve (10M, `@[nogc]`) | 13.75 ms | 11.21 ms | 585.97 ms |
 | N-Body Simulation (2M steps, `@[nogc]`) | 75.37 ms | 76.00 ms | — |
-| JSON Parse + Stringify (20k) | 40.29 ms | — | — |
+| JSON Parse + Stringify (20k, GC) | 40.29 ms | — | — |
 
-See [wiki/Benchmarks.md](wiki/Benchmarks.md) for methodology, source code, and full notes.
+See [wiki/Benchmarks.md](wiki/Benchmarks.md) for source code, methodology, and caveats.
 
 ## What's Included
 
-- **Language features:** Generics, interfaces, tagged enums with exhaustive `match`, `Result[T, E]` with `?` error propagation, closures and `do |x| ... end` blocks, `for ... in` ranges and collections, operator overloading, default parameter values, and `defer`.
-- **Standard library (`std/`):** Strings, math, paths, files, processes, generic `Map` and `Set`, `Result`, environment variables, CLI args, timers, JSON, TCP/UDP sockets, HTTP server/client (`std/http`), threads/channels, and a built-in test runner (`hlc test`).
-- **Tools & editors:** Code formatter (`hlfmt`), editor language server (`hl-lsp`), C++ wrapper generator (`hl-bindgen-cpp`), project manifests (`h.toml` with local dependencies), plus VS Code and Neovim configs in [editors/](editors/).
-- **Examples:** Ready-to-run programs in [examples/](examples/), including a JSON HTTP API ([examples/http_json_api.hl](examples/http_json_api.hl)) and C / C++ / D / Objective-C / .NET interop demos.
+- **Language features:** Monomorphized generics, static `interface` bounds, tagged enums with exhaustive `match`, `Result[T, E]` with `?` error propagation, closures and `do |x| ... end` blocks, `for ... in` ranges and collections, operator overloading, default parameter values, and `defer`.
+- **Standard library (`std/`):** Small pure-H library covering ASCII strings, math, POSIX paths, whole-file I/O, processes, FNV-1a string hash maps plus small linear-scan generic `Map`/`Set`, `Result`, env vars, CLI args, monotonic/wall timers, JSON, IPv4 literal-address TCP/UDP sockets, a minimal single-threaded HTTP/1.1 subset (`std/http`), pthreads/channels, and `std/test`.
+- **Tools & editors:** Formatter (`hlfmt`), zero-`libLLVM` language server (`hl-lsp` with multi-file type diagnostics and single-file hover/definition/symbols/completions), lightweight C++ shim generator (`hl-bindgen-cpp`), basic `-g` DWARF debug info, `h.toml` local path dependencies, plus VS Code and Neovim configs in [editors/](editors/).
+- **Examples:** Working programs in [examples/](examples/), including a loopback HTTP JSON example ([examples/http_json_api.hl](examples/http_json_api.hl)) and C / C++ / D / GNUstep Objective-C / .NET CoreCLR interop demos.
 
 ## Documentation
 
-- **Wiki ([wiki/Home.md](wiki/Home.md)):** Full guides covering installation, language features, memory management, generics, the standard library, calling other languages, editor setup, compiler architecture, and benchmarks.
-- **Language Specification ([SPEC.md](SPEC.md)):** Concise reference of H's grammar, type rules, memory model, and tooling.
+- **Wiki ([wiki/Home.md](wiki/Home.md)):** Guides covering installation, language features, memory management, generics, the standard library, foreign interop, editor setup, compiler architecture, and benchmarks.
+- **Language Specification ([SPEC.md](SPEC.md)):** Reference of H's grammar, type rules, memory model, ABI notes, and tooling.
 
 ## License
 
