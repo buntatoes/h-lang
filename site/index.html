@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>H — a compiled language</title>
-  <meta name="description" content="H is an early compiled language for Linux. It reads a little like Ruby, checks nil at compile time, and can mark a function so it is not allowed to allocate.">
+  <meta name="description" content="H is an early compiled language for Linux and Windows x86_64. It reads a little like Ruby, checks nil at compile time, and can mark a function so it is not allowed to allocate.">
   <meta name="theme-color" content="#7c1231">
   <link rel="canonical" href="https://h-lang.dev/">
   <link rel="icon" type="image/png" href="logo.png">
@@ -63,7 +63,7 @@
     <section class="hero" id="top">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow">Early. Linux x86_64.</p>
+          <p class="eyebrow">Early. Linux and Windows, x86_64.</p>
           <h1>Write the program in H. Compile it to a binary.</h1>
           <p class="lede">H looks closer to Ruby than to C. The compiler checks types and <code>nil</code> before it runs. Mark a function <code>@[nogc]</code> and it is rejected if that function allocates.</p>
           <div class="hero-actions">
@@ -112,7 +112,7 @@ end</code></pre>
           <article>
             <p class="rule-kicker">03</p>
             <h3>Allocation is allowed until you say otherwise.</h3>
-            <p>Classes and strings live on the Boehm collector. Structs, arenas, and <code>@[nogc]</code> are how a hot function stays off that heap. The process still links the collector.</p>
+            <p>Classes and strings live on H's own collector. Structs, arenas, and <code>@[nogc]</code> are how a hot function stays off that heap. The process still includes the collector.</p>
           </article>
         </div>
       </div>
@@ -146,20 +146,20 @@ end</code></pre>
         <h2>What you can build with it today.</h2>
         <ul class="today-list">
           <li>
-            <strong>A Linux program</strong>
-            <span>x86_64 only. One file or a small <code>h.toml</code> project.</span>
+            <strong>A Linux or Windows program</strong>
+            <span>x86_64. One file or a small <code>h.toml</code> project. GitHub builds both.</span>
           </li>
           <li>
             <strong>Files, JSON, processes</strong>
             <span>Read a file, list a directory, parse JSON, start another program.</span>
           </li>
           <li>
-            <strong>C, and a few bridges</strong>
-            <span><code>extern "C"</code> is the real interop. C++, D, Objective-C, C#, and F# have small Linux bridges.</span>
+            <strong>C, and a C-shaped edge</strong>
+            <span><code>extern "C"</code> is a normal call. A tool writes the C++ wrapper from a header, and another tool writes the C# and F# edge from a JSON file. The call itself stays a native function call.</span>
           </li>
           <li>
             <strong>Not yet</strong>
-            <span>No package manager. No DNS. No TLS. No Windows executable. Zig is still required the first time you build <code>hlc</code>.</span>
+            <span>No package manager. No DNS. No TLS. No versioned release. A <code>@[nogc]</code> function does not remove the collector from the program.</span>
           </li>
         </ul>
       </div>
@@ -169,8 +169,8 @@ end</code></pre>
       <div class="container install-grid">
         <div>
           <p class="eyebrow">From source</p>
-          <h2>Zig once. Then H builds H.</h2>
-          <p class="lede">The first build uses Zig 0.17.1, LLVM 19 or newer, GCC, and Boehm GC. After <code>hlc</code> exists, <code>scripts/build-self.sh</code> rebuilds the compiler without Zig.</p>
+          <h2>GCC, LLVM, and the C copy of the compiler.</h2>
+          <p class="lede">A new machine builds <code>hlc</code> from <code>bootstrap/hlc_seed.c</code> with GCC or Clang and LLVM 19 or newer. Zig is not required. The collector is H's, not a separate library.</p>
           <p class="fine">The language guide lives in the <a href="https://github.com/buntatoes/h-lang/blob/main/wiki/Home.md">wiki</a>. The rules live in <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a>.</p>
         </div>
         <figure class="code-card">
@@ -180,8 +180,8 @@ end</code></pre>
           </figcaption>
           <pre id="sample-install"><code>git clone https://github.com/buntatoes/h-lang.git
 cd h-lang
-zig build self-host
-zig build tools
+make bootstrap
+make test
 ./scripts/install.sh
 hlc run examples/hello.hl</code></pre>
         </figure>

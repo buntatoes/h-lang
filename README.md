@@ -8,23 +8,23 @@
 
 The language is **H**. `h-lang` is the name of this repository.
 
-An early-stage, compiled programming language on Linux x86_64 that pairs Ruby-inspired syntax with LLVM ahead-of-time code generation, Boehm GC alongside `@[nogc]` arenas and value structs, compile-time `nil` safety, direct C ABI interop, and helper bridges for C++, D, Objective-C, C#, and F#.
+An early-stage compiled language for Linux and Windows x86_64. The syntax is Ruby-inspired. It compiles ahead of time through LLVM, checks `nil` before the program runs, and collects classes and strings with its own collector. A function marked `@[nogc]` is rejected if it allocates. C is a direct call. C++, D, Objective-C, C#, and F# are reached through a C-shaped edge.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
 
 ## Current limits
 
-H is developed and tested on **Linux x86_64** only. Zig is required once, to build `hlc` on a machine that does not have it yet. After that build, the H compiler can rebuild itself. There is no package manager. `std/net` speaks IPv4 numeric addresses only: no DNS and no TLS. The `.hl` extension is also used by Haxe's HashLink for bytecode, which is a different format.
+H is developed on **Linux x86_64**. GitHub also builds and runs it on **Windows x86_64**. A new machine needs GCC or Clang, LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/`. Zig is not required. There is no package manager and no tagged release. `std/net` speaks IPv4 numeric addresses only: no DNS and no TLS. The `.hl` extension is also used by Haxe's HashLink for bytecode, which is a different format.
 
 ## Overview
 
 - **Readable syntax:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and UFCS dot-chaining (`value.step_one.step_two`) with uppercase-only type names so parsing stays unambiguous.
 - **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler enforces checks, supports flow narrowing, and provides `??`, `&.`, `match`, and `Result[T, E]` with `?`.
 - **Ahead-of-time via LLVM:** Compiles `.hl` modules to native x86_64 object files through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) and links with `gcc` — no VM or interpreter at runtime. Default collections are bounds-checked and GC-managed; `@[nogc]` functions can avoid GC allocations on hot paths.
-- **Hybrid memory control:** Uses Boehm GC (`libgc`, initialized at startup) for `class` instances, `Array[T]`, and dynamic strings, while offering stack `struct` values, inline `StaticArray[T, N]`, scoped `with_arena` buffers, manual `Heap.alloc`/`Heap.free`, and compiler-verified `@[nogc]` functions.
-- **C ABI & foreign bridges:** Calls C directly via `extern "C"`, includes a lightweight line-oriented C++ shim generator (`hl-bindgen-cpp`) for straightforward headers, and provides thin `std/interop/` bridges for GC-enabled D (`druntime`), GNUstep/GCC Objective-C (`libobjc`), and .NET CoreCLR (`hostfxr` for C# and F#).
-- **Self-hosted toolchain:** The compiler, standard library, formatter, and language server are written in H. The runtime is H that calls Boehm GC and libc. Zig is only required for the first build: `src/` is still a full compiler for the older language, and it does not implement generics or interfaces. `zig build fixed-point` checks that a second compile of `hlc` matches the first byte for byte.
+- **Hybrid memory control:** Classes, arrays, and strings are collected by `runtime/hl_gc.hl`, a conservative mark-and-sweep collector written in H. Structs, inline `StaticArray[T, N]`, `with_arena`, and `Heap.alloc`/`Heap.free` stay available, and `@[nogc]` rejects allocation inside that function. The collector is still part of the program.
+- **C ABI and foreign bridges:** `extern "C"` is a normal native call. `hl-bindgen-cpp` writes a C wrapper from a C++ header. It is tested on `examples/cpp_real_header/ledger.hpp`, and a C++ exception stops at the wrapper. `hl-bindgen-dotnet` reads a JSON file and writes the C# exports, the F# union mapping, and the H declarations. Those calls go through a function pointer from `hostfxr`. `std/interop/druntime` starts the D runtime and pins pointers. `std/interop/objc` sends messages through GNUstep `libobjc` on Linux.
+- **Self-hosted toolchain:** The compiler, standard library, formatter, and language server are written in H. `make bootstrap` compiles `bootstrap/hlc_seed.c` with GCC or Clang, then that program builds `hlc`. `make bootstrap` also checks that a second compile matches the first byte for byte, and that `hlc --emit-c` regenerates the same C file.
 
 ## Quick Taste
 
@@ -57,43 +57,36 @@ end
 
 ## Getting Started
 
-H is currently developed and tested only on **Linux x86_64**.
+Day-to-day development is on **Linux x86_64**. The GitHub workflow also runs the Windows job on `windows-latest`.
 
 ### Requirements
 
-- **Zig 0.17.1** (only needed once, to compile `compiler/main.hl` on a machine that has no `hlc`)
-- **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`). `build.zig` probes `llvm-config-23` down through `llvm-config-19`. This tree is developed with LLVM 23.
-- **GCC** and **Boehm GC** (`libgc`)
+- **GCC or Clang**, and **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`). The bootstrap script probes `llvm-config-23` down through `llvm-config-19`. This tree is developed with LLVM 23.
+- No Zig. No Boehm GC.
 
 ### Build & Install
 
 ```bash
-# Build the self-hosted H compiler, the H runtime object, and tools
-zig build self-host
-zig build tools
+# gcc compiles bootstrap/hlc_seed.c, then that compiler builds hlc and the tools
+make bootstrap
 
-# Install hlc, hlfmt, hl-lsp, hl-bindgen-cpp, and std/ to ~/.local
+# Install hlc, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, and hlrun to ~/.local
 ./scripts/install.sh
 
 # Run your first H program from any directory
 hlc run examples/hello.hl
 
-# Once hlc is installed, rebuild H, its runtime, and tools without Zig
+# Rebuild the compiler from an installed hlc
 ./scripts/build-self.sh
 ```
 
 ### Run Tests & Verification
 
 ```bash
-# Run bootstrap, self-hosting, and interop tests
-zig build test
-
-# Verify the self-hosted compiler reproduces itself bit-for-bit
-zig build fixed-point
-
-# Run the H standard library and language test suite
-zig build htest
+make test
 ```
+
+`make test` runs the H test suites, the example programs, the negative spec checks, and the C++, D, Objective-C, and .NET examples when those compilers are installed. `make windows` cross-builds Windows executables with MinGW. Wine can smoke-test those executables. The Windows job on GitHub is the run that uses Microsoft's compiler and Windows .NET.
 
 ## Microbenchmarks
 
@@ -103,15 +96,15 @@ zig build htest
 | :--- | :---: | :---: | :---: |
 | Prime Sieve (10M, `@[nogc]`, raw pointer) | 13.75 ms | 11.21 ms | 585.97 ms |
 | N-Body (2M steps, `@[nogc]`, value structs) | 75.37 ms | 76.00 ms | — |
-| JSON parse + stringify (20k, Boehm GC) | 40.29 ms | — | — |
+| JSON parse + stringify (20k, previous collector) | 40.29 ms | — | — |
 
-See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program does and what these numbers do not show.
+See [wiki/Benchmarks.md](wiki/Benchmarks.md). Those three samples were timed before the current collector. They are not a result for the collector in this tree.
 
 ## What's Included
 
 - **Language features:** Monomorphized generics, static `interface` bounds, tagged enums with exhaustive `match`, `Result[T, E]` with `?` error propagation, closures and `do |x| ... end` blocks, `for ... in` ranges and collections, operator overloading, default parameter values, and `defer`.
 - **Standard library (`std/`):** Small library written in H: ASCII strings, math, POSIX paths, whole-file I/O, processes, an FNV-1a string map plus a small linear-scan generic `Map`/`Set`, `Result`, env vars, CLI args, timers, JSON, IPv4 numeric-address TCP/UDP (no DNS, no TLS), a single-threaded HTTP/1.1 subset (`std/http`), pthreads and channels, and `std/test`.
-- **Tools & editors:** Formatter (`hlfmt`), zero-`libLLVM` language server (`hl-lsp` with multi-file type diagnostics and single-file hover/definition/symbols/completions), lightweight C++ shim generator (`hl-bindgen-cpp`), basic `-g` DWARF debug info, `h.toml` local path dependencies, plus VS Code and Neovim configs in [editors/](editors/).
+- **Tools & editors:** Formatter (`hlfmt`), zero-`libLLVM` language server (`hl-lsp` with multi-file type diagnostics and single-file hover/definition/symbols/completions), C++ header wrapper (`hl-bindgen-cpp`), JSON C# and F# generator (`hl-bindgen-dotnet`), basic `-g` DWARF debug info, `h.toml` local path dependencies, plus VS Code and Neovim configs in [editors/](editors/).
 - **Examples:** Working programs in [examples/](examples/), including a loopback HTTP JSON example ([examples/http_json_api.hl](examples/http_json_api.hl)) and C / C++ / D / GNUstep Objective-C / .NET CoreCLR interop demos.
 
 ## Documentation

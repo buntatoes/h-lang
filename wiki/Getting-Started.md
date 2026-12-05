@@ -1,15 +1,16 @@
 # Getting Started
 
-This guide covers building the **H** toolchain from source on **Linux x86_64** (the only platform developed and tested so far), installing it standalone with `scripts/install.sh`, running tests, and configuring projects with `h.toml`.
+This guide covers building the **H** toolchain from source, installing it with `scripts/install.sh`, running tests, and configuring projects with `h.toml`. Day-to-day development is **Linux x86_64**. GitHub also runs the **Windows x86_64** job.
 
 ## Prerequisites
 
 ### Core Toolchain (Required)
 
-- **Zig 0.17.1** — builds the bootstrap compiler (`hlc`) and the C runtime archive (`libhl_runtime.a`). Needed once, on a machine that has no `hlc`.
-- **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`) — `LLVMRunPasses`, object emission, and `-g` via `LLVMDIBuilderInsertDeclareRecordAtEnd`. `build.zig` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23. Overrides: `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`
-- **GCC** (`gcc`) — links emitted `.o` object files with the runtime and system libraries
-- **Boehm GC** (`libgc`), standard math (`libm`), and POSIX threads (`libpthread`)
+- **GCC or Clang** — compiles `bootstrap/hlc_seed.c` and links the object files `hlc` emits
+- **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`) — `LLVMRunPasses`, object emission, and `-g`. `scripts/bootstrap.sh` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23.
+- **pthread** and **libm**, which a normal C toolchain already provides
+
+Zig is not used. Boehm GC is not used. The collector is `runtime/hl_gc.hl`.
 
 ### Optional Foreign-Interop Toolchains
 
@@ -22,81 +23,42 @@ Only required if you build and run the corresponding interop examples or project
 
 ## Building from Source
 
-Clone the repository and use `build.zig` to drive the bootstrap and self-hosting builds:
-
 ```bash
 git clone https://github.com/buntatoes/h-lang.git
 cd h-lang
+make bootstrap
+make test
 ```
 
-### 1. Build the Bootstrap Seed & Run Core Tests
+`make bootstrap` does five things:
 
-```bash
-zig build test
-```
+1. Compiles `bootstrap/hlc_seed.c` with the small C runtime into `build/seed/hlc-seed`.
+2. Uses that seed to compile `runtime/hl_gc.hl`, `runtime/hl_runtime.hl`, and `runtime/hl_os.c` into `build/lib/libhl_runtime_h.o`.
+3. Uses the seed to compile `compiler/` into `build/bin/hlc`.
+4. Compiles the compiler twice more and checks that the three binaries match, and that `hlc --emit-c` regenerates `bootstrap/hlc_seed.c`.
+5. Builds `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` in `build/bin/`.
 
-This builds the Zig bootstrap compiler (`zig-out/bin/hlc`) and the C runtime archive (`zig-out/lib/libhl_runtime.a`), then runs `src/tests.zig`: the self-host check, example programs, negative checks, and the interop examples.
+`make test` runs the H test suites, the example programs, the negative spec checks, and the interop examples this machine can build.
 
-To target a non-default LLVM installation explicitly:
-
-```bash
-zig build self-host -Dllvm-lib=LLVM-20 -Dllvm-libdir=/usr/lib/llvm-20/lib
-```
-
-### 2. Build the Self-Hosted Compiler & Pure-H Runtime
-
-```bash
-zig build self-host
-```
-
-This executes the self-hosting sequence:
-
-1. Compiles `compiler/main.hl` with `./zig-out/bin/hlc` (linked against the detected LLVM shared library) into `zig-out/bin/hlc-self`.
-2. Compiles `runtime/hl_runtime.hl` with `./zig-out/bin/hlc-self -c` into `zig-out/lib/libhl_runtime_h.o`. That object still calls Boehm and libc.
-3. Compiles `compiler/` with `./zig-out/bin/hlc-self` against `zig-out/lib/libhl_runtime_h.o` into `zig-out/bin/hlc-pure`.
-
-### 3. Verify Bit-for-Bit Fixed-Point Compilation
-
-```bash
-zig build fixed-point
-```
-
-Compiles `compiler/` a second time using `zig-out/bin/hlc-pure` to produce `zig-out/bin/hlc-pure2` and runs `cmp zig-out/bin/hlc-pure zig-out/bin/hlc-pure2` to verify bit-for-bit identical ELF output.
-
-### 4. Build Pure-H Developer Tools
-
-```bash
-zig build tools
-```
-
-Compiles the three tools in `tools/` with `hlc-pure` and `libhl_runtime_h.o`:
-
-- `zig-out/bin/hl-bindgen-cpp` — C++ header shim and H binding generator
-- `zig-out/bin/hlfmt` — canonical H source formatter
-- `zig-out/bin/hl-lsp` — zero-LLVM Language Server Protocol server over stdio
-
-### 5. Run the Native Pure-H Test Suite
-
-```bash
-zig build htest
-```
-
-Executes `./zig-out/bin/hlc-pure test tests/ --runtime zig-out/lib/libhl_runtime_h.o` to run all `*_test.hl` test suites (`tests/core_lang_test.hl`, `tests/stdlib_full_test.hl`, and `tests/http_and_ergonomics_test.hl`).
+`make windows` cross-builds Windows executables with MinGW. Wine can run those executables. That is a smoke test. The `windows-x86_64` GitHub job is the build that uses `cl.exe` and Windows .NET.
 
 ## Standalone Installation
 
-Use `scripts/install.sh` to install the self-hosted H toolchain so `hlc`, `hlfmt`, `hl-lsp`, and `hl-bindgen-cpp` work from any directory:
+Use `scripts/install.sh` to install the self-hosted H toolchain so `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, and `hl-bindgen-dotnet` work from any directory:
 
 ```bash
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
 ```
 
-By default `PREFIX` is `$HOME/.local`. Unless `--no-build` is passed, the script builds `zig build self-host && zig build tools` automatically if the binaries are missing, then installs:
+By default `PREFIX` is `$HOME/.local`. Unless `--no-build` is passed, the script runs `scripts/bootstrap.sh` when `build/bin/hlc` is missing, then installs:
 
-- `$PREFIX/bin/hlc` (installed from `zig-out/bin/hlc-pure`)
+- `$PREFIX/bin/hlc` (from `build/bin/hlc`)
 - `$PREFIX/bin/hlfmt`
 - `$PREFIX/bin/hl-lsp`
 - `$PREFIX/bin/hl-bindgen-cpp`
+- `$PREFIX/bin/hl-bindgen-dotnet`
+- `$PREFIX/bin/hlcheck`
+- `$PREFIX/bin/hlrun`
 - `$PREFIX/share/h/libhl_runtime_h.o`
 - `$PREFIX/share/h/std/` (all standard library modules and `std/interop/`)
 
@@ -109,7 +71,7 @@ Ensure `$PREFIX/bin` is on your `PATH`.
 1. `$H_HOME` environment variable (if it contains `std/math.hl` or `libhl_runtime_h.o`)
 2. Relative to the running binary's own path via `/proc/self/exe`:
    - `<exe_dir>/../share/h` (installed layout from `install.sh`)
-   - `<exe_dir>/../..` (repository checkout layout `zig-out/bin/hlc-pure`)
+   - `<exe_dir>/../..` (a `build/bin/hlc` checkout layout)
    - `<exe_dir>`
 3. Current working directory (`.`)
 
@@ -127,7 +89,7 @@ def main() -> I32
 end
 ```
 
-Compile and run immediately (using installed `hlc`, or `./zig-out/bin/hlc-pure` from a repo checkout):
+Compile and run immediately (using installed `hlc`, or `./build/bin/hlc` from a repo checkout):
 
 ```bash
 hlc run hello.hl

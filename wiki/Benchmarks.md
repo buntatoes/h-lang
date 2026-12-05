@@ -1,20 +1,20 @@
 # Benchmarks
 
-`benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` and runs each binary once. The times below are that one `CLOCK_MONOTONIC` sample from inside the process. The script does not warm up, repeat, or take a median, so a few milliseconds of movement is noise and these figures are not a stable result.
+`benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` and runs each binary once. The times below are one old `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median.
 
-H is compiled with `hlc -O3`, which runs LLVM `LLVMRunPasses("default<O3>")`. The C programs are compiled with `gcc -O3`. Sieve and n-body are `@[nogc]` loops over raw pointers and value structs. They are not the default path (`class`, `Array[T]`, `String`, Boehm GC). JSON is that default path, and it has no C or Ruby program next to it.
+Those samples were measured with the previous Boehm collector. They are not a measurement of `runtime/hl_gc.hl`. Sieve and n-body are `@[nogc]` loops. JSON allocates classes, arrays, and strings, and it has no C or Ruby program next to it.
 
 ---
 
 ## Running the Benchmarks
 
-From the repository root (after `zig build self-host`):
+From the repository root (after `make bootstrap`):
 
 ```bash
 ./benchmarks/run.sh
 ```
 
-`benchmarks/run.sh` compiles with `hlc-pure -O3 --runtime zig-out/lib/libhl_runtime_h.o` and `gcc -O3`, runs the binaries in order, prints each program's own timing line, and deletes the binaries.
+`benchmarks/run.sh` compiles with `build/bin/hlc -O3` and the H runtime object, and with `gcc -O3`. It runs the binaries in order, prints each program's own timing line, and deletes the binaries.
 
 ---
 
@@ -75,7 +75,7 @@ The Ruby program is MRI walking a 10-million-element `Array`. It printed 585.97 
 
 ### 3. JSON
 
-`json_bench.hl` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values on the Boehm heap. This sample printed 40.29 ms. There is no C or Ruby twin, so the number is only a self-timing.
+`json_bench.hl` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values. The old sample printed 40.29 ms on Boehm. There is no C or Ruby twin, and that number is not a result for the current collector.
 
 ---
 

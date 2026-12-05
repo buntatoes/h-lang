@@ -1,6 +1,6 @@
 # Foreign Interop
 
-**H** provides direct C-ABI interoperability (`extern "C"`), a lightweight C++ shim generator (`hl-bindgen-cpp`), and thin runtime helper modules in `std/interop/` for GC-enabled D (`druntime`), GCC / GNUstep Objective-C (`libobjc`), and .NET (C# and F# via CoreCLR `hostfxr` or NativeAOT) on Linux x86_64.
+**H** calls C directly with `extern "C"`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper. A C++ exception stops at that wrapper. The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, an overload, an `enum class`, and `std::string`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the F# union mapping, and the matching H declarations. The call is still a function pointer from `libhostfxr` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. An earlier GitHub Windows job passed the first C++ shim and the hand-written C#/F# example. The job that builds `ledger.hpp` and the JSON generator is the one to watch for this commit.
 
 ---
 
@@ -38,17 +38,17 @@ All `extern "C"` functions are callable inside `@[nogc]` H functions without tri
 
 ### Linking Foreign Objects & Libraries
 
-Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>`), and shared/static libraries (`-l<lib>`) directly to `hlc-pure` (or via `libs` in `h.toml`):
+Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>`), and shared/static libraries (`-l<lib>`) directly to `hlc` (or via `libs` in `h.toml`):
 
 ```bash
-./zig-out/bin/hlc-pure main.hl my_c_lib.o -L/usr/local/lib -lz -o app
+./build/bin/hlc main.hl my_c_lib.o -L/usr/local/lib -lz -o app
 ```
 
 ---
 
 ## 2. C++ Interop (`hl-bindgen-cpp`)
 
-C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) is a lightweight, line-oriented parser for straightforward C++ headers — it is **not** a full `libclang`-based C++ parser (namespaces, inheritance, overloads, multi-line signatures, references, and STL container types are not handled). For supported headers, it generates:
+C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) reads a C++ header and writes the wrapper. It is not a full C++ compiler. The header it is tested against, `examples/cpp_real_header/ledger.hpp`, uses a namespace, a class, an overload, an `enum class`, `std::string`, and an exception. Inheritance and arbitrary standard-library types are outside that test. For a supported header, it generates:
 
 1. A C++17 `extern "C"` shim (`.cpp`) wrapping constructors, destructors, simple public methods, and explicitly annotated single-parameter template functions inside `try`/`catch` guards.
 2. An H binding module (`.hl`) with `extern "C"` declarations, error inspection helpers, and wrapper `class`es.
@@ -82,13 +82,13 @@ private:
 Generate the shim and bindings, compile the C++ shim, and link with `-lstdc++`:
 
 ```bash
-./zig-out/bin/hl-bindgen-cpp examples/cpp_interop/counter.hpp \
+./build/bin/hl-bindgen-cpp examples/cpp_interop/counter.hpp \
   --out-cpp counter_shim.cpp \
   --out-hl examples/cpp_interop/counter_bind.hl
 
 g++ -std=c++17 -O2 -I. -c counter_shim.cpp -o counter_shim.o
 
-./zig-out/bin/hlc-pure run examples/cpp_interop/main.hl counter_shim.o -lstdc++
+./build/bin/hlc run examples/cpp_interop/main.hl counter_shim.o -lstdc++
 ```
 
 ### Exception Boundary Architecture
@@ -118,7 +118,7 @@ Every generated `extern "C"` C++ wrapper clears a `thread_local std::string g_hl
 
 ## 3. Full D Runtime Bridge (`std/interop/druntime`)
 
-D code compiled with `-betterC` links directly via `extern "C"`. When linking **GC-enabled D modules** that allocate D classes, slices, or `std.conv` strings, H and D run separate garbage collectors (Boehm GC and D's `druntime` GC). `std/interop/druntime` coordinates their lifecycles and prevents the D GC from collecting D objects referenced only from H.
+D code compiled with `-betterC` links directly via `extern "C"`. When linking **GC-enabled D modules**, H and D each have a collector. `std/interop/druntime` starts the D runtime and can pin a pointer so the D collector leaves it alone.
 
 ### API (`std/interop/druntime.hl`)
 
@@ -160,7 +160,7 @@ Compile and link with LDC (`ldc2`):
 
 ```bash
 ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of=greeter.o
-./zig-out/bin/hlc-pure run examples/d_interop/main.hl greeter.o \
+./build/bin/hlc run examples/d_interop/main.hl greeter.o \
   -lphobos2-ldc-shared -ldruntime-ldc-shared
 ```
 
@@ -198,7 +198,7 @@ Registering a `@[nogc]` H function as an Objective-C `IMP` uses `(&imp_fn).as_pt
 Build and run:
 
 ```bash
-./zig-out/bin/hlc-pure run examples/objc_interop/main.hl -lobjc
+./build/bin/hlc run examples/objc_interop/main.hl -lobjc
 ```
 
 ---
@@ -231,7 +231,7 @@ end
 
 ### F# Discriminated Union Projection
 
-F# discriminated unions project cleanly across the C ABI using a sequential struct (`[<Struct; StructLayout(LayoutKind.Sequential)>]`) paired with an identical `@[repr(C)] struct` and payload `enum` in H (see `examples/dotnet_interop/FSharpBridge.fs` and `examples/dotnet_interop/main.hl`):
+An F# union crosses as a hand-written sequential struct. The example pairs that struct with an `@[repr(C)] struct` and a payload `enum` in H (`examples/dotnet_interop/FSharpBridge.fs`, `examples/dotnet_interop/main.hl`). Nothing generates that mapping yet:
 
 ```ruby
 @[repr(C)]
@@ -247,10 +247,10 @@ enum Shape
 end
 ```
 
-Link the H host executable against `-lhostfxr`:
+The H program loads `hostfxr` when it runs. It does not link `-lhostfxr`:
 
 ```bash
-./zig-out/bin/hlc-pure examples/dotnet_interop/main.hl -lhostfxr -o dotnet_demo
+./build/bin/hlc examples/dotnet_interop/main.hl -o dotnet_demo
 ./dotnet_demo examples/dotnet_interop/hl_dotnet.runtimeconfig.json CSharpLib.dll FSharpBridge.dll
 ```
 

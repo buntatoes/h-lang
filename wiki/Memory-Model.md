@@ -1,12 +1,12 @@
 # Memory Model
 
-**H** uses Boehm GC for `class`, `Array[T]`, and strings. Program entry calls `GC_init()` from `hl_init_args`. A function can be marked `@[nogc]`, and the compiler then rejects GC allocation inside that function. Structs, `StaticArray`, arenas, and `Heap.alloc` are available in that function. The process still links `libgc` unless a whole-program check is added later. There is no such check now.
+**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hl`, for `class`, `Array[T]`, and strings. Program entry calls `hl_gc_init()` from `hl_init_args`. A function can be marked `@[nogc]`, and the compiler then rejects H allocation inside that function. Structs, `StaticArray`, arenas, and `Heap.alloc` are available in that function. The collector stays in the process. There is no whole-program mode that omits it.
 
 ---
 
 ## 1. LLVM ABI & Memory Layout Reference
 
-The following table documents the LLVM IR representation emitted by `hlc` on 64-bit Linux x86_64 (the currently tested target):
+The following table documents the LLVM IR representation emitted by `hlc` on 64-bit x86_64. Linux is the day-to-day target. Windows x86_64 is built on GitHub.
 
 | H Type | LLVM IR Type | Size (64-bit) | Storage / Semantics |
 | :--- | :--- | :--- | :--- |
@@ -17,14 +17,14 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 | `I64`, `U64`, `Usize` | `i64` | 8 bytes | Value |
 | `F32` | `float` | 4 bytes | Value |
 | `F64` | `double` | 8 bytes | Value |
-| `String` | `{ ptr, i64 }` | 16 bytes | Immutable value; `ptr` points to base of `.rodata` or `GC_malloc_atomic(len + 1)` buffer |
+| `String` | `{ ptr, i64 }` | 16 bytes | Immutable value; `ptr` points to base of `.rodata` or an atomic `hl_gc_alloc_atomic(len + 1)` buffer |
 | `Slice[T]` | `{ ptr, i64 }` | 16 bytes | Non-owning view `{ ptr, len }` |
 | `Array[T]` | `ptr` | 8 bytes | Pointer to 24-byte GC-allocated `HlArray { data: ptr, len: i64, cap: i64 }` |
 | `StaticArray[T, N]` | `[N x T]` | `N * sizeof(T)` | Inline unboxed fixed-size array |
 | `Ptr[T]` | `ptr` | 8 bytes | Non-nullable raw pointer |
 | `Arena` | `ptr` | 8 bytes | Pointer to `HlArena` bump allocator header |
 | `struct S` | `%S = type { ... }` | Sum of aligned fields | Unboxed inline value (`@[repr(C)]` preserves C field order) |
-| `class C` | `ptr` | 8 bytes | Pointer to GC-allocated `%C = type { ... }` object (`GC_malloc`) |
+| `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc` |
 | Simple `enum` | `i32` | 4 bytes | 0-based variant tag |
 | Payload `enum` | `{ i32, [W x i64] }` | `8 + W * 8` bytes | `i32` tag plus 8-byte-aligned payload storage sized to largest variant |
 | `@[nogc] Fn(...) -> R` | `ptr` | 8 bytes | Direct C-ABI function pointer |
@@ -38,7 +38,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 
 ### Garbage-Collected `class`
 
-- Instances are allocated on the Boehm GC heap via `hl_gc_alloc(sizeof(C))` (`GC_malloc`).
+- Instances are allocated by `hl_gc_alloc(sizeof(C))` in `runtime/hl_gc.hl`.
 - Values of type `C` are 8-byte reference pointers; passing or assigning a `class` copies the pointer without cloning fields.
 - Methods always receive `self` as a pointer and may mutate `@field` directly without `mut def`.
 - Because allocating a `class` invokes the GC, `MyClass.new(...)` is rejected inside `@[nogc]` functions.
@@ -50,7 +50,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 - Adding `@[repr(C)]` guarantees C-compatible field order and padding for FFI structs.
 - **Immutability by default:** `struct` parameters and non-`mut` methods cannot assign to `@field`.
 - **In-place mutation (`mut def`):** Declaring a method `mut def scale(factor: F64) -> Void` passes `self` as a hidden `Ptr[Vec2]` pointing to the caller's storage. Calling a `mut def` method on a `const` binding or temporary rvalue (such as `Vec2.new(1.0, 2.0).scale(2.0)`) is a compile-time error.
-- **Parameter passing ABI:** In the self-hosted compiler (`compiler/codegen.hl`), immutable `struct`, `StaticArray`, and `enum` parameters pass directly as LLVM aggregate values (leaving register/stack ABI lowering to LLVM). In the Zig bootstrap (`src/codegen.zig`), values `<= 16` bytes pass by value and larger values (`> 16` bytes) pass via hidden const-pointer.
+- **Parameter passing ABI:** Immutable `struct`, `StaticArray`, and `enum` parameters pass as LLVM aggregate values. LLVM chooses the register and stack lowering. There is no second compiler with a different struct rule.
 
 ```ruby
 @[repr(C)]
@@ -82,7 +82,7 @@ end
 Every `String.ptr` obeys two invariants:
 
 1. **Base address only:** `ptr` always points to byte 0 of either a static `.rodata` literal or a GC allocation — never an interior pointer offset.
-2. **Pointer-free NUL-terminated buffer:** Runtime-created strings are allocated via `hl_gc_alloc_atomic(len + 1)` (`GC_malloc_atomic` + zero-fill) with `ptr[len] == 0`. Because atomic GC blocks are never scanned for pointers and `ptr` is never offset into the interior of a block, Boehm GC retention stays precise and scanning overhead is avoided.
+2. **Pointer-free NUL-terminated buffer:** Runtime-created strings are allocated via `hl_gc_alloc_atomic(len + 1)` with `ptr[len] == 0`. Atomic blocks are marked as containing no GC pointers.
 
 ### Zero-Copy Substrings (`Slice[U8]`)
 
@@ -93,7 +93,7 @@ Because `String.ptr` must remain a base pointer, `s.slice(start, stop)` validate
 | Form | Storage | Allowed in `@[nogc]`? | Passing to C `Ptr[U8]` |
 | :--- | :--- | :--- | :--- |
 | Plain literal `"hello\n"` | Static `.rodata` (`LLVMBuildGlobalStringPtr`) | Yes | Implicitly coerces to `Ptr[U8]` at compile time |
-| Interpolated `"x=#{x}"` or `a + b` | GC atomic heap (`GC_malloc_atomic`) | No | Explicit `s.cstr` (`O(1)` extraction of `s.ptr`) |
+| Interpolated `"x=#{x}"` or `a + b` | H collector, atomic allocation | No | Explicit `s.cstr` (`O(1)` extraction of `s.ptr`) |
 | `String.from_cstr(p)` / `String.from_bytes(p, n)` | GC atomic heap | No | Explicit `s.cstr` |
 
 When passing `s.cstr` to a C function, `s` must remain live for the duration of the C call.
@@ -205,7 +205,7 @@ end
 
 ## 8. `@[nogc]` Compile-Time Verification Rules
 
-Functions and methods annotated with `@[nogc]` are statically checked during compilation to prevent Boehm GC allocations inside that function or its callees. (Note: compiled binaries still link `libgc` and call `GC_init()` at process startup; `@[nogc]` prevents GC allocation within the annotated call tree.) Inside any `@[nogc]` function or method, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. The program still contains `runtime/hl_gc.hl` and still calls `hl_gc_init()` at startup. Inside any `@[nogc]` function or method, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

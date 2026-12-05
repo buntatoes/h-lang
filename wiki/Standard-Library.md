@@ -31,9 +31,9 @@ For foreign runtime bridges (`std/interop/druntime`, `std/interop/objc`, `std/in
 | `std/time` | `@[nogc]` wall-clock and monotonic nanosecond/millisecond timers, `sleep_ms`, and `Stopwatch` |
 | `std/args` | Command-line flag, option, and positional argument parser (`ArgParser`) |
 | `std/json` | Recursive-descent JSON parser (`JsonValue`, `parse`) and serializer (`stringify`) |
-| `std/net` | IPv4 literal-address TCP (`TcpListener`, `TcpStream`) and UDP (`UdpSocket`) over Linux POSIX sockets (no DNS/IPv6/TLS yet) |
+| `std/net` | IPv4 numeric-address TCP and UDP. Linux uses POSIX sockets. Windows uses Winsock. No DNS, no IPv6, and no TLS |
 | `std/http` | Minimal single-threaded HTTP/1.1 subset (`Content-Length`, `Connection: close`) built on `std/net` + `std/json` |
-| `std/thread` | Boehm-GC-aware OS threads (`GC_pthread_create`), `Mutex`, `CondVar`, and generic `Channel[T]` (Linux x86_64 pthreads) |
+| `std/thread` | OS threads registered with the H collector, plus `Mutex`, `CondVar`, and generic `Channel[T]` |
 
 ---
 
@@ -355,18 +355,18 @@ end
 
 ## `std/thread`
 
-GC-safe multithreading and synchronization on Linux x86_64 built on Boehm GC's `GC_pthread_create` / `GC_pthread_join` and POSIX `pthread_mutex_t` / `pthread_cond_t` (allocated as 64-byte heap blocks).
+Threads, mutexes, and condition variables go through `hl_thread_spawn`, `hl_mutex_*`, and `hl_cond_*`. A spawned thread is registered with the H collector so a collection can stop it.
 
 ### How GC-Safe Thread Spawning Works
 
-- `spawn(task: Fn() -> Void) -> Thread` stores the 16-byte fat closure `{ fn_ptr, env_ptr }` inside a GC-allocated `TaskSlot` (kept alive on `Thread.slot_keepalive` until `join()`) and spawns the OS thread via `GC_pthread_create` using a `@[nogc]` C-ABI trampoline (`hl_thread_trampoline`).
-- Because `GC_pthread_create` registers the new thread's stack with Boehm GC, spawned threads can freely allocate GC `class` objects, `Array`s, and interpolated `String`s and exchange them over `Channel[T]`.
+- `spawn(task: Fn() -> Void) -> Thread` keeps the task alive until `join()` and starts it through `hl_thread_spawn`.
+- Spawned threads can allocate classes, arrays, and strings, and can pass them through `Channel[T]`, because the collector knows about those threads.
 
 ### Types & Functions
 
 - `spawn(task: Fn() -> Void) -> Thread`
 - `class Thread`:
-  - `join() -> Bool` — joins via `GC_pthread_join` (idempotent if already joined) and releases `slot_keepalive`
+  - `join() -> Bool` — joins the thread and then drops the kept-alive task
 - `class Mutex` (backed by 64-byte `Heap.alloc[StaticArray[U64, 8]]()`):
   - `Mutex.new()`
   - `@[nogc] lock() -> Void`, `@[nogc] unlock() -> Void`, `@[nogc] destroy() -> Void`
