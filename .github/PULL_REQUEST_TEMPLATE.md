@@ -2,9 +2,9 @@
 
 ## Test
 
-- [ ] `zig build test`
-- [ ] `zig build fixed-point`
-- [ ] `zig build htest`
+- [ ] `make bootstrap`
+- [ ] `make test`
+- [ ] `./scripts/build-self.sh`
 
 Say which of these you ran.
 

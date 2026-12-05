@@ -47,19 +47,127 @@ class InstSpec
   end
 end
 
-def cpp_type_to_h(raw: String) -> String
-  t = str.trim(raw)
+def is_ident_byte(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+end
+
+def strip_declspecs(s: String) -> String
+  out = ""
+  i: Usize = 0
+  needle = "__declspec"
+  while i < s.len
+    if i + needle.len <= s.len and s.slice(i, i + needle.len).to_string == needle
+      j = i + needle.len
+      while j < s.len and (s[j] == ' ' or s[j] == '\t')
+        j += 1
+      end
+      if j < s.len and s[j] == '('
+        depth: I64 = 0
+        while j < s.len
+          if s[j] == '('
+            depth += 1
+          elsif s[j] == ')'
+            depth -= 1
+            if depth == 0
+              j += 1
+              break
+            end
+          end
+          j += 1
+        end
+        i = j
+        next
+      end
+    end
+    out = out + s.slice(i, i + 1).to_string
+    i += 1
+  end
+  str.trim(out)
+end
+
+def strip_keyword_token(s: String, kw: String) -> String
+  out = ""
+  i: Usize = 0
+  while i < s.len
+    if i + kw.len <= s.len and s.slice(i, i + kw.len).to_string == kw
+      left_ok = (i == 0) or !is_ident_byte(s[i - 1])
+      right_ok = (i + kw.len == s.len) or !is_ident_byte(s[i + kw.len])
+      if left_ok and right_ok
+        i += kw.len
+        next
+      end
+    end
+    out = out + s.slice(i, i + 1).to_string
+    i += 1
+  end
+  str.trim(out)
+end
+
+def collapse_spaces(s: String) -> String
+  out = ""
+  in_sp = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == ' ' or c == '\t'
+      if !in_sp and out.len > 0
+        out = out + " "
+        in_sp = true
+      end
+    else
+      out = out + s.slice(i, i + 1).to_string
+      in_sp = false
+    end
+    i += 1
+  end
+  str.trim(out)
+end
+
+def strip_msvc_and_qualifiers(raw: String) -> String
+  s = strip_declspecs(raw)
+  s = strip_keyword_token(s, "__cdecl")
+  s = strip_keyword_token(s, "__stdcall")
+  s = strip_keyword_token(s, "__fastcall")
+  s = strip_keyword_token(s, "__vectorcall")
+  s = strip_keyword_token(s, "__thiscall")
+  s = strip_keyword_token(s, "explicit")
+  s = strip_keyword_token(s, "inline")
+  s = strip_keyword_token(s, "virtual")
+  s = strip_keyword_token(s, "constexpr")
+  collapse_spaces(s)
+end
+
+def cpp_type_to_h(raw: String, is_msvc: Bool) -> String
+  t = collapse_spaces(strip_declspecs(raw))
   if t == "void"
     return "Void"
   elsif t == "bool"
     return "Bool"
-  elsif t == "int32_t" or t == "int"
+  elsif t == "int8_t" or t == "signed char" or t == "__int8"
+    return "I8"
+  elsif t == "uint8_t" or t == "unsigned char" or t == "unsigned __int8"
+    return "U8"
+  elsif t == "int16_t" or t == "short" or t == "signed short" or t == "__int16"
+    return "I16"
+  elsif t == "uint16_t" or t == "unsigned short" or t == "unsigned __int16"
+    return "U16"
+  elsif t == "int32_t" or t == "int" or t == "signed int" or t == "__int32"
     return "I32"
-  elsif t == "int64_t" or t == "long long" or t == "long"
-    return "I64"
-  elsif t == "uint32_t" or t == "unsigned int"
+  elsif t == "uint32_t" or t == "unsigned int" or t == "unsigned" or t == "unsigned __int32"
     return "U32"
-  elsif t == "uint64_t" or t == "size_t"
+  elsif t == "long" or t == "signed long"
+    if is_msvc
+      return "I32"
+    end
+    return "I64"
+  elsif t == "unsigned long"
+    if is_msvc
+      return "U32"
+    end
+    return "U64"
+  elsif t == "int64_t" or t == "long long" or t == "signed long long" or t == "__int64"
+    return "I64"
+  elsif t == "uint64_t" or t == "unsigned long long" or t == "unsigned __int64" or t == "size_t"
     return "U64"
   elsif t == "float"
     return "F32"
@@ -71,15 +179,33 @@ def cpp_type_to_h(raw: String) -> String
   "Ptr[Void]"
 end
 
-def cpp_type_suffix(raw: String) -> String
-  t = str.trim(raw)
-  if t == "int32_t" or t == "int"
+def cpp_type_suffix(raw: String, is_msvc: Bool) -> String
+  t = collapse_spaces(strip_declspecs(raw))
+  if t == "int8_t" or t == "signed char" or t == "__int8"
+    return "i8"
+  elsif t == "uint8_t" or t == "unsigned char" or t == "unsigned __int8"
+    return "u8"
+  elsif t == "int16_t" or t == "short" or t == "signed short" or t == "__int16"
+    return "i16"
+  elsif t == "uint16_t" or t == "unsigned short" or t == "unsigned __int16"
+    return "u16"
+  elsif t == "int32_t" or t == "int" or t == "signed int" or t == "__int32"
     return "i32"
-  elsif t == "int64_t" or t == "long long" or t == "long"
-    return "i64"
-  elsif t == "uint32_t"
+  elsif t == "uint32_t" or t == "unsigned int" or t == "unsigned" or t == "unsigned __int32"
     return "u32"
-  elsif t == "uint64_t" or t == "size_t"
+  elsif t == "long" or t == "signed long"
+    if is_msvc
+      return "i32"
+    end
+    return "i64"
+  elsif t == "unsigned long"
+    if is_msvc
+      return "u32"
+    end
+    return "u64"
+  elsif t == "int64_t" or t == "long long" or t == "signed long long" or t == "__int64"
+    return "i64"
+  elsif t == "uint64_t" or t == "unsigned long long" or t == "unsigned __int64" or t == "size_t"
     return "u64"
   elsif t == "float"
     return "f32"
@@ -92,14 +218,14 @@ def cpp_type_suffix(raw: String) -> String
 end
 
 def cpp_zero_ret(raw: String) -> String
-  t = str.trim(raw)
+  t = collapse_spaces(strip_declspecs(raw))
   if t == "void"
     return ""
   elsif t == "bool"
     return "false"
   elsif t == "float" or t == "double"
     return "0.0"
-  elsif t == "const char*" or t == "const char *" or t == "char*" or t == "void*"
+  elsif t == "const char*" or t == "const char *" or t == "char*" or t == "char *" or t == "void*" or t == "void *"
     return "nullptr"
   end
   "0"
@@ -144,7 +270,7 @@ def parse_cpp_params(raw: String) -> Array[CppParam]
   parts = str.split(cleaned, ',')
   i: Usize = 0
   while i < parts.len
-    item = str.trim(parts[i])
+    item = collapse_spaces(strip_declspecs(parts[i]))
     if item.len > 0
       sp = rfind_space_or_star(item)
       if sp >= 0
@@ -173,13 +299,14 @@ def parse_cpp_params(raw: String) -> Array[CppParam]
   out
 end
 
-def parse_sig_line(line: String, cls_name: String) -> CppMethod?
+def parse_sig_line(raw_line: String, cls_name: String) -> CppMethod?
+  line = strip_declspecs(raw_line)
   lp = find_char(line, '(')
   rp = find_char(line, ')')
   if lp < 0 or rp < 0 or rp < lp
     return nil
   end
-  head = str.trim(line.slice(0, lp.to_usize).to_string)
+  head = strip_msvc_and_qualifiers(line.slice(0, lp.to_usize).to_string)
   param_str = line.slice(lp.to_usize + 1, rp.to_usize).to_string
   params = parse_cpp_params(param_str)
 
@@ -206,15 +333,6 @@ def parse_sig_line(line: String, cls_name: String) -> CppMethod?
   end
   if ret_ty.len == 0 or mname.len == 0
     return nil
-  end
-  if str.starts_with(ret_ty, "explicit ")
-    ret_ty = str.trim(ret_ty.slice(9, ret_ty.len).to_string)
-  end
-  if str.starts_with(ret_ty, "inline ")
-    ret_ty = str.trim(ret_ty.slice(7, ret_ty.len).to_string)
-  end
-  if str.starts_with(ret_ty, "virtual ")
-    ret_ty = str.trim(ret_ty.slice(8, ret_ty.len).to_string)
   end
   CppMethod.new(mname, ret_ty, params, false)
 end
@@ -295,16 +413,19 @@ def parse_header(
       end
 
       if str.starts_with(line, "class ")
-        rest = str.trim(line.slice(6, line.len).to_string)
-        cname = rest
+        rest = strip_declspecs(str.trim(line.slice(6, line.len).to_string))
         sp = find_char(rest, ' ')
         ob = find_char(rest, 123)
+        col = find_char(rest, ':')
         cut = rest.len.to_i64
         if sp >= 0 and sp < cut
           cut = sp
         end
         if ob >= 0 and ob < cut
           cut = ob
+        end
+        if col >= 0 and col < cut
+          cut = col
         end
         cname = str.trim(rest.slice(0, cut.to_usize).to_string)
         cls = CppClass.new(cname, Array[CppMethod].new())
@@ -347,23 +468,33 @@ def generate_cpp_shim(
   header_path: String,
   classes: Array[CppClass],
   templates: Array[CppTemplateFn],
-  insts: Array[InstSpec]
+  insts: Array[InstSpec],
+  is_msvc: Bool,
+  dll_export: Bool
 ) -> String
   out = "#include \"#{header_path}\"\n"
   out = out + "#include <cstdint>\n#include <exception>\n#include <string>\n\n"
+  if dll_export
+    out = out + "#ifndef HL_CPP_DLL\n#define HL_CPP_DLL 1\n#endif\n"
+  end
+  out = out + "#if defined(_WIN32) && defined(HL_CPP_DLL)\n"
+  out = out + "#define HL_CPP_API __declspec(dllexport)\n"
+  out = out + "#else\n"
+  out = out + "#define HL_CPP_API\n"
+  out = out + "#endif\n\n"
   out = out + "static thread_local std::string g_hl_cpp_err;\n\n"
   out = out + "extern \"C\" {\n\n"
-  out = out + "const char* hl_cpp_last_error() {\n"
+  out = out + "HL_CPP_API const char* hl_cpp_last_error() {\n"
   out = out + "  return g_hl_cpp_err.empty() ? nullptr : g_hl_cpp_err.c_str();\n"
   out = out + "}\n\n"
-  out = out + "void hl_cpp_clear_error() {\n"
+  out = out + "HL_CPP_API void hl_cpp_clear_error() {\n"
   out = out + "  g_hl_cpp_err.clear();\n"
   out = out + "}\n\n"
 
   ci: Usize = 0
   while ci < classes.len
     cls = classes[ci]
-    out = out + "void #{cls.name}_delete(void* self) {\n"
+    out = out + "HL_CPP_API void #{cls.name}_delete(void* self) {\n"
     out = out + "  delete static_cast<#{cls.name}*>(self);\n"
     out = out + "}\n\n"
 
@@ -385,12 +516,15 @@ def generate_cpp_shim(
       end
 
       if m.is_ctor
-        out = out + "void* #{cls.name}_new(#{p_sig}) {\n"
+        out = out + "HL_CPP_API void* #{cls.name}_new(#{p_sig}) {\n"
         out = out + "  g_hl_cpp_err.clear();\n"
         out = out + "  try {\n"
         out = out + "    return static_cast<void*>(new #{cls.name}(#{p_call}));\n"
         out = out + "  } catch (const std::exception& e) {\n"
         out = out + "    g_hl_cpp_err = e.what();\n"
+        out = out + "    return nullptr;\n"
+        out = out + "  } catch (...) {\n"
+        out = out + "    g_hl_cpp_err = \"unknown C++ exception\";\n"
         out = out + "    return nullptr;\n"
         out = out + "  }\n}\n\n"
       else
@@ -398,18 +532,23 @@ def generate_cpp_shim(
         if p_sig.len > 0
           full_params = full_params + ", " + p_sig
         end
-        out = out + "#{m.ret_ty} #{cls.name}_#{m.name}(#{full_params}) {\n"
+        out = out + "HL_CPP_API #{m.ret_ty} #{cls.name}_#{m.name}(#{full_params}) {\n"
         out = out + "  g_hl_cpp_err.clear();\n"
         out = out + "  try {\n"
         if str.trim(m.ret_ty) == "void"
           out = out + "    static_cast<#{cls.name}*>(self)->#{m.name}(#{p_call});\n"
           out = out + "  } catch (const std::exception& e) {\n"
           out = out + "    g_hl_cpp_err = e.what();\n"
+          out = out + "  } catch (...) {\n"
+          out = out + "    g_hl_cpp_err = \"unknown C++ exception\";\n"
           out = out + "  }\n}\n\n"
         else
           out = out + "    return static_cast<#{cls.name}*>(self)->#{m.name}(#{p_call});\n"
           out = out + "  } catch (const std::exception& e) {\n"
           out = out + "    g_hl_cpp_err = e.what();\n"
+          out = out + "    return #{cpp_zero_ret(m.ret_ty)};\n"
+          out = out + "  } catch (...) {\n"
+          out = out + "    g_hl_cpp_err = \"unknown C++ exception\";\n"
           out = out + "    return #{cpp_zero_ret(m.ret_ty)};\n"
           out = out + "  }\n}\n\n"
         end
@@ -426,7 +565,7 @@ def generate_cpp_shim(
     while ti < templates.len
       tf = templates[ti]
       if tf.name == ins.fn_name
-        suf = cpp_type_suffix(ins.cpp_ty)
+        suf = cpp_type_suffix(ins.cpp_ty, is_msvc)
         rty = subst_type(tf.ret_ty, tf.tparam, ins.cpp_ty)
         p_sig = ""
         p_call = ""
@@ -442,12 +581,15 @@ def generate_cpp_shim(
           p_call = p_call + p.name
           pi += 1
         end
-        out = out + "#{rty} #{tf.name}_#{suf}(#{p_sig}) {\n"
+        out = out + "HL_CPP_API #{rty} #{tf.name}_#{suf}(#{p_sig}) {\n"
         out = out + "  g_hl_cpp_err.clear();\n"
         out = out + "  try {\n"
         out = out + "    return #{tf.name}<#{ins.cpp_ty}>(#{p_call});\n"
         out = out + "  } catch (const std::exception& e) {\n"
         out = out + "    g_hl_cpp_err = e.what();\n"
+        out = out + "    return #{cpp_zero_ret(rty)};\n"
+        out = out + "  } catch (...) {\n"
+        out = out + "    g_hl_cpp_err = \"unknown C++ exception\";\n"
         out = out + "    return #{cpp_zero_ret(rty)};\n"
         out = out + "  }\n}\n\n"
       end
@@ -463,7 +605,8 @@ end
 def generate_hl_bindings(
   classes: Array[CppClass],
   templates: Array[CppTemplateFn],
-  insts: Array[InstSpec]
+  insts: Array[InstSpec],
+  is_msvc: Bool
 ) -> String
   out = "# Generated H bindings for C++ header.\n\n"
   out = out + "extern \"C\" def c_last_error() -> Ptr[U8]? = \"hl_cpp_last_error\"\n"
@@ -493,7 +636,7 @@ def generate_hl_bindings(
         if pi > 0
           p_sig = p_sig + ", "
         end
-        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty)}"
+        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty, is_msvc)}"
         pi += 1
       end
       if m.is_ctor
@@ -503,7 +646,7 @@ def generate_hl_bindings(
         if p_sig.len > 0
           full_p = full_p + ", " + p_sig
         end
-        out = out + "extern \"C\" def c_#{cls.name}_#{m.name}(#{full_p}) -> #{cpp_type_to_h(m.ret_ty)} = \"#{cls.name}_#{m.name}\"\n"
+        out = out + "extern \"C\" def c_#{cls.name}_#{m.name}(#{full_p}) -> #{cpp_type_to_h(m.ret_ty, is_msvc)} = \"#{cls.name}_#{m.name}\"\n"
       end
       mi += 1
     end
@@ -524,7 +667,7 @@ def generate_hl_bindings(
           p_sig = p_sig + ", "
           p_call = p_call + ", "
         end
-        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty)}"
+        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty, is_msvc)}"
         p_call = p_call + p.name
         pi += 1
       end
@@ -537,7 +680,7 @@ def generate_hl_bindings(
         if p_call.len > 0
           call_args = call_args + ", " + p_call
         end
-        out = out + "  def #{m.name}(#{p_sig}) -> #{cpp_type_to_h(m.ret_ty)}\n"
+        out = out + "  def #{m.name}(#{p_sig}) -> #{cpp_type_to_h(m.ret_ty, is_msvc)}\n"
         out = out + "    c_#{cls.name}_#{m.name}(#{call_args})\n"
         out = out + "  end\n\n"
       end
@@ -557,13 +700,13 @@ def generate_hl_bindings(
     while ti < templates.len
       tf = templates[ti]
       if tf.name == ins.fn_name
-        suf = cpp_type_suffix(ins.cpp_ty)
-        rty = cpp_type_to_h(subst_type(tf.ret_ty, tf.tparam, ins.cpp_ty))
+        suf = cpp_type_suffix(ins.cpp_ty, is_msvc)
+        rty = cpp_type_to_h(subst_type(tf.ret_ty, tf.tparam, ins.cpp_ty), is_msvc)
         p_sig = ""
         pi: Usize = 0
         while pi < tf.params.len
           p = tf.params[pi]
-          pty = cpp_type_to_h(subst_type(p.cpp_ty, tf.tparam, ins.cpp_ty))
+          pty = cpp_type_to_h(subst_type(p.cpp_ty, tf.tparam, ins.cpp_ty), is_msvc)
           if pi > 0
             p_sig = p_sig + ", "
           end
@@ -583,13 +726,15 @@ end
 def main() -> I32
   n = process.argc()
   if n < 2
-    process.eputs("Usage: hl-bindgen-cpp <header.hpp> --out-cpp <shim.cpp> --out-hl <bindings.hl> [--inst <fn>:<cpp_type>]")
+    process.eputs("Usage: hl-bindgen-cpp <header.hpp> --out-cpp <shim.cpp> --out-hl <bindings.hl> [--abi <itanium|msvc>] [--dll] [--inst <fn>:<cpp_type>]")
     return 1
   end
 
   header_path = ""
   out_cpp = ""
   out_hl = ""
+  abi = "itanium"
+  dll_export = false
   insts = Array[InstSpec].new()
 
   i: I32 = 1
@@ -601,6 +746,11 @@ def main() -> I32
     elsif arg == "--out-hl" and i + 1 < n
       i += 1
       out_hl = process.argv(i)
+    elsif arg == "--abi" and i + 1 < n
+      i += 1
+      abi = process.argv(i)
+    elsif arg == "--dll"
+      dll_export = true
     elsif arg == "--inst" and i + 1 < n
       i += 1
       sp = process.argv(i)
@@ -615,6 +765,12 @@ def main() -> I32
     end
     i += 1
   end
+
+  if abi != "itanium" and abi != "msvc"
+    process.eputs("hl-bindgen-cpp: unsupported --abi '#{abi}' (expected 'itanium' or 'msvc')")
+    return 1
+  end
+  is_msvc = (abi == "msvc")
 
   if header_path.len == 0 or out_cpp.len == 0 or out_hl.len == 0
     process.eputs("hl-bindgen-cpp: require <header.hpp>, --out-cpp, and --out-hl")
@@ -632,8 +788,8 @@ def main() -> I32
     templates = Array[CppTemplateFn].new()
     parse_header(src, classes, templates, insts)
 
-    cpp_code = generate_cpp_shim(header_path, classes, templates, insts)
-    hl_code = generate_hl_bindings(classes, templates, insts)
+    cpp_code = generate_cpp_shim(header_path, classes, templates, insts, is_msvc, dll_export)
+    hl_code = generate_hl_bindings(classes, templates, insts, is_msvc)
 
     if !fs.write_file(out_cpp, cpp_code)
       process.eputs("hl-bindgen-cpp: failed to write '#{out_cpp}'")

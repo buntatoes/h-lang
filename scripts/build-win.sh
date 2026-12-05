@@ -9,17 +9,20 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build-win}"
 TARGET="${TARGET:-x86_64-pc-windows-gnu}"
 MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
+MINGW_CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 MINGW_AR="${MINGW_AR:-x86_64-w64-mingw32-ar}"
 MINGW_OBJDUMP="${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}"
 
+trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl"' EXIT
+
 if [ -n "${HLC:-}" ]; then
   SEED_HLC="$HLC"
-elif [ -x "$REPO_ROOT/zig-out/bin/hlc-pure" ]; then
-  SEED_HLC="$REPO_ROOT/zig-out/bin/hlc-pure"
+elif [ -x "$REPO_ROOT/build/bin/hlc" ]; then
+  SEED_HLC="$REPO_ROOT/build/bin/hlc"
 elif command -v hlc >/dev/null 2>&1; then
   SEED_HLC="$(command -v hlc)"
 else
-  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or build zig-out/bin/hlc-pure)" >&2
+  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or run './scripts/bootstrap.sh')" >&2
   exit 1
 fi
 
@@ -35,13 +38,15 @@ echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC =
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.obj"
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os_win32.c -o "$OUT_DIR/lib/hl_os_win32.obj"
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr_win32.obj"
 rm -f "$OUT_DIR/lib/libhl_runtime_win.a"
 "$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_win.a" \
   "$OUT_DIR/lib/hl_gc.obj" \
   "$OUT_DIR/lib/hl_runtime_core.obj" \
-  "$OUT_DIR/lib/hl_os_win32.obj"
+  "$OUT_DIR/lib/hl_os_win32.obj" \
+  "$OUT_DIR/lib/hl_hostfxr_win32.obj"
 
-for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj"; do
+for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
   if ! file "$obj" | grep -qi "COFF"; then
     echo "error: expected COFF object for $obj, got: $(file "$obj")" >&2
     exit 1
@@ -59,6 +64,20 @@ echo "=== Compiling Windows x86_64 .exe binaries (zero Zig, zero libgc) ==="
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hl -o "$OUT_DIR/bin/http_json_api.exe"
 "$SEED_HLC" build apps/hlcheck --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlcheck.exe"
 "$SEED_HLC" build apps/hlrun --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlrun.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_interop/main.hl -o "$OUT_DIR/bin/dotnet_interop.exe"
+
+# Cross-compile C++ interop shim + H caller for Windows (static libstdc++ for standalone Wine run)
+BINDGEN="${BINDGEN:-$REPO_ROOT/build/bin/hl-bindgen-cpp}"
+if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
+  "$BINDGEN" examples/cpp_interop/counter.hpp --abi msvc \
+    --out-cpp "$OUT_DIR/tmp/counter_win_shim.cpp" \
+    --out-hl examples/cpp_interop/counter_bind.hl
+  "$MINGW_CXX" -std=c++17 -O2 -I. -c "$OUT_DIR/tmp/counter_win_shim.cpp" -o "$OUT_DIR/tmp/counter_win_shim.obj"
+  "$SEED_HLC" -c --target "$TARGET" examples/cpp_interop/main.hl -o "$OUT_DIR/tmp/cpp_interop.obj"
+  "$MINGW_CXX" "$OUT_DIR/tmp/cpp_interop.obj" "$OUT_DIR/tmp/counter_win_shim.obj" "$RT_WIN" \
+    -static -lws2_32 -lm \
+    -o "$OUT_DIR/bin/cpp_interop.exe"
+fi
 
 # Compile C extern "C" interop helper + H caller for Windows
 cat << 'EOF' > "$OUT_DIR/tmp/win_c_helper.c"
@@ -177,6 +196,9 @@ run_wine_expect "$OUT_DIR/bin/collections.exe" "$(printf 'nogc sum=120 slice=wor
 run_wine_expect "$OUT_DIR/bin/stdlib_demo.exe" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok"
 run_wine_expect "$OUT_DIR/bin/http_json_api.exe" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
 run_wine_expect "$OUT_DIR/bin/win_c_interop.exe" "win_c_interop=52"
+if [ -f "$OUT_DIR/bin/cpp_interop.exe" ]; then
+  run_wine_expect "$OUT_DIR/bin/cpp_interop.exe" "cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0"
+fi
 
 gc_out="$(run_wine "$OUT_DIR/bin/win_gc_runner.exe" | tr -d '\r')"
 echo "  $gc_out"

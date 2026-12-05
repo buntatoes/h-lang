@@ -1,49 +1,35 @@
-# .NET CoreCLR hosting (hostfxr) & NativeAOT interop bridge for C# and F#.
-# Links against -lhostfxr for dynamic CoreCLR hosting, or directly against
-# NativeAOT shared/static libraries exporting [UnmanagedCallersOnly] symbols.
+# Cross-platform .NET CoreCLR hosting (hostfxr) & NativeAOT interop bridge for C# and F#.
+# Dynamically loads libhostfxr.so (UTF-8 on POSIX) or hostfxr.dll (UTF-16LE on Win32)
+# via runtime/hl_hostfxr.c with no -lhostfxr link flag required.
 
-@[repr(C)]
-struct HostfxrInitParams
-  size: Usize
-  host_path: Ptr[U8]?
-  dotnet_root: Ptr[U8]?
-end
-
-extern "C" def c_hostfxr_init_config(
+extern "C" def c_hl_dotnet_open(
   config_path: Ptr[U8],
-  params: Ptr[HostfxrInitParams]?,
-  out_handle: Ptr[Ptr[Void]?]
-) -> I32 = "hostfxr_initialize_for_runtime_config"
+  dotnet_root: Ptr[U8]?
+) -> Ptr[Void]? = "hl_dotnet_open"
 
-extern "C" def c_hostfxr_get_delegate(
-  handle: Ptr[Void],
-  delegate_type: I32,
-  out_delegate: Ptr[Ptr[Void]?]
-) -> I32 = "hostfxr_get_runtime_delegate"
+extern "C" def c_hl_dotnet_get_fn(
+  host: Ptr[Void],
+  assembly_path: Ptr[U8],
+  type_name: Ptr[U8],
+  method_name: Ptr[U8],
+  delegate_type_name: Ptr[U8]?
+) -> Ptr[Void]? = "hl_dotnet_get_fn"
 
-extern "C" def c_hostfxr_close(handle: Ptr[Void]) -> I32 = "hostfxr_close"
+extern "C" def c_hl_dotnet_close(host: Ptr[Void]) -> Void = "hl_dotnet_close"
 
 class DotNetHost
   handle: Ptr[Void]
-  load_fn_ptr: Ptr[Void]
   closed: Bool
 
-  def initialize(@handle: Ptr[Void], @load_fn_ptr: Ptr[Void])
+  def initialize(@handle: Ptr[Void])
     @closed = false
   end
 
   def get_unmanaged_fn(assembly_path: String, type_name: String, method_name: String) -> Ptr[Void]?
-    with_arena(64) do |a|
-      out_fn = a.alloc[Ptr[Void]?]()
-      out_fn.* = nil
-      loader = @load_fn_ptr.as_fn[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8], Ptr[U8], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32]()
-      unmanaged_sentinel = (-1).to_u64.as_ptr[U8]()
-      rc = loader(assembly_path.cstr, type_name.cstr, method_name.cstr, unmanaged_sentinel, nil, out_fn)
-      if rc == 0
-        return out_fn.*
-      end
+    if @closed
+      return nil
     end
-    nil
+    c_hl_dotnet_get_fn(@handle, assembly_path.cstr, type_name.cstr, method_name.cstr, nil)
   end
 
   def get_delegate_fn(
@@ -52,66 +38,32 @@ class DotNetHost
     method_name: String,
     delegate_type_name: String
   ) -> Ptr[Void]?
-    with_arena(64) do |a|
-      out_fn = a.alloc[Ptr[Void]?]()
-      out_fn.* = nil
-      loader = @load_fn_ptr.as_fn[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8], Ptr[U8], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32]()
-      rc = loader(assembly_path.cstr, type_name.cstr, method_name.cstr, delegate_type_name.cstr, nil, out_fn)
-      if rc == 0
-        return out_fn.*
-      end
+    if @closed
+      return nil
     end
-    nil
+    c_hl_dotnet_get_fn(@handle, assembly_path.cstr, type_name.cstr, method_name.cstr, delegate_type_name.cstr)
   end
 
   def close() -> Void
     if !@closed
-      _ = c_hostfxr_close(@handle)
+      c_hl_dotnet_close(@handle)
       @closed = true
     end
   end
 end
 
 def open_with_root(runtime_config_path: String, dotnet_root: String?) -> DotNetHost?
-  with_arena(128) do |a|
-    h_slot = a.alloc[Ptr[Void]?]()
-    h_slot.* = nil
-    p_slot: Ptr[HostfxrInitParams]? = nil
-    if dotnet_root != nil
-      ps = a.alloc[HostfxrInitParams]()
-      ps.size = 24
-      ps.host_path = nil
-      ps.dotnet_root = dotnet_root.cstr
-      p_slot = ps
-    end
-    rc = c_hostfxr_init_config(runtime_config_path.cstr, p_slot, h_slot)
-    if rc < 0
-      return nil
-    end
-    h = h_slot.*
-    if h != nil
-      del_slot = a.alloc[Ptr[Void]?]()
-      del_slot.* = nil
-      # hdt_load_assembly_and_get_function_pointer = 5
-      drc = c_hostfxr_get_delegate(h, 5, del_slot)
-      if drc < 0
-        _ = c_hostfxr_close(h)
-        return nil
-      end
-      df = del_slot.*
-      if df != nil
-        return DotNetHost.new(h, df)
-      end
-      _ = c_hostfxr_close(h)
-    end
+  root_ptr: Ptr[U8]? = nil
+  if dotnet_root != nil
+    root_ptr = dotnet_root.cstr
+  end
+  h = c_hl_dotnet_open(runtime_config_path.cstr, root_ptr)
+  if h != nil
+    return DotNetHost.new(h)
   end
   nil
 end
 
 def open(runtime_config_path: String) -> DotNetHost?
-  h = open_with_root(runtime_config_path, "/usr/share/dotnet")
-  if h != nil
-    return h
-  end
   open_with_root(runtime_config_path, nil)
 end

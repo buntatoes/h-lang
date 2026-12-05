@@ -9,12 +9,12 @@ OUT_DIR="${OUT_DIR:-$REPO_ROOT/build-self}"
 
 if [ -n "${HLC:-}" ]; then
   SEED_HLC="$HLC"
-elif [ -x "$REPO_ROOT/zig-out/bin/hlc-pure" ]; then
-  SEED_HLC="$REPO_ROOT/zig-out/bin/hlc-pure"
+elif [ -x "$REPO_ROOT/build/bin/hlc" ]; then
+  SEED_HLC="$REPO_ROOT/build/bin/hlc"
 elif command -v hlc >/dev/null 2>&1; then
   SEED_HLC="$(command -v hlc)"
 else
-  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or bootstrap once with 'zig build self-host')" >&2
+  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or bootstrap once with './scripts/bootstrap.sh')" >&2
   exit 1
 fi
 
@@ -41,12 +41,13 @@ esac
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
-echo "Building H GC + runtime + POSIX OS layer with $SEED_HLC..."
+echo "Building H GC + runtime + POSIX OS + hostfxr bridge with $SEED_HLC..."
 "$SEED_HLC" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
 "$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
-gcc -std=c11 -O2 -Wall -Wextra -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
-gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
-rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
+gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o"
 
 echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 # shellcheck disable=SC2086

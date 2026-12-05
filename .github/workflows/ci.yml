@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
+  linux-x86_64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,42 +25,199 @@ jobs:
           echo "Installing $LLVM_PKG"
           sudo apt-get install -y gcc g++ "$LLVM_PKG" ldc libphobos2-ldc-shared-dev gobjc
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - name: Cold-start C bootstrap, standalone H runtime, fixed-point, and tools
+        run: make bootstrap
 
-      - name: Build and test bootstrap seed and self-hosting
-        run: zig build test --summary all
+      - name: Run full verification suite (tests, examples, SPEC checks, interop)
+        run: make test
 
-      - name: Build self-hosted compiler, runtime, and tools
-        run: |
-          zig build self-host
-          zig build tools
-
-      - name: Verify self-hosted bit-for-bit fixed-point
-        run: zig build fixed-point
-
-      - name: Verify zero libgc dependency and zero LLVM on hl-lsp
-        run: |
-          for bin in zig-out/bin/hlc-pure zig-out/bin/hlfmt zig-out/bin/hl-lsp zig-out/bin/hlcheck zig-out/bin/hlrun; do
-            if ldd "$bin" | grep -q 'libgc\.so'; then
-              echo "ERROR: $bin unexpectedly links libgc.so"
-              exit 1
-            fi
-          done
-          if ldd zig-out/bin/hl-lsp | grep -qi libLLVM; then
-            echo "ERROR: hl-lsp unexpectedly links libLLVM"
-            exit 1
-          fi
-
-      - name: Run pure-H test suites and dogfood hlrun + hlcheck
-        run: |
-          zig build htest
-          ./zig-out/bin/hlrun zig-out/bin hlcheck -- compiler/ std/ tools/ apps/hlcheck/ apps/hlrun/ examples/ tests/
-
-      - name: Verify standalone install and zero-Zig self-rebuild
+      - name: Verify standalone install and self-hosted rebuild
         run: |
           ./scripts/install.sh --prefix=/tmp/hl_ci_install --no-build
           (cd /tmp && /tmp/hl_ci_install/bin/hlc run "$GITHUB_WORKSPACE/examples/hello.hl")
           HLC=/tmp/hl_ci_install/bin/hlc OUT_DIR=/tmp/hl_ci_self ./scripts/build-self.sh
+
+      - name: Emit Windows x86_64 MSVC COFF objects for native Windows CI
+        run: |
+          mkdir -p win-objs
+          HLC=./build/bin/hlc
+          TGT=x86_64-pc-windows-msvc
+          "$HLC" -c --target "$TGT" runtime/hl_gc.hl -o win-objs/hl_gc.obj
+          "$HLC" -c --target "$TGT" runtime/hl_runtime.hl -o win-objs/hl_runtime_core.obj
+          "$HLC" -c --target "$TGT" examples/hello.hl -o win-objs/hello.obj
+          "$HLC" -c --target "$TGT" examples/arena_printf.hl -o win-objs/arena_printf.obj
+          "$HLC" -c --target "$TGT" examples/collections.hl -o win-objs/collections.obj
+          "$HLC" -c --target "$TGT" examples/http_json_api.hl -o win-objs/http_json_api.obj
+          "$HLC" -c --target "$TGT" apps/hlcheck/main.hl -o win-objs/hlcheck.obj
+          "$HLC" -c --target "$TGT" apps/hlrun/main.hl -o win-objs/hlrun.obj
+          "$HLC" -c --target "$TGT" examples/dotnet_interop/main.hl -o win-objs/dotnet_interop.obj
+
+          ./build/bin/hl-bindgen-cpp examples/cpp_interop/counter.hpp --abi msvc \
+            --out-cpp win-objs/counter_msvc_shim.cpp \
+            --out-hl examples/cpp_interop/counter_bind.hl
+          "$HLC" -c --target "$TGT" examples/cpp_interop/main.hl -o win-objs/cpp_interop.obj
+          rm -f examples/cpp_interop/counter_bind.hl
+
+          cat << 'EOF' > win-objs/win_gc_runner.hl
+          import "std/test" as t
+          import "std/env" as env
+          import "std/time" as time
+          import "std/net" as net
+          import "std/result" as result
+          import "tests/gc_test" as gc
+
+          def main() -> I32
+            gc.test_gc_reclaims_dead_garbage()
+            gc.test_gc_retains_live_objects()
+            gc.test_gc_interior_slice_survival()
+            gc.test_gc_global_root_survival()
+            gc.test_gc_deep_object_graph()
+            gc.test_gc_multithread_stw_stress()
+            t.assert(env.set("HL_WIN_TEST_ENV", "win_ok"), "win env.set")
+            t.assert_eq_str(env.get("HL_WIN_TEST_ENV") ?? "", "win_ok", "win env.get")
+            t.assert(env.unset("HL_WIN_TEST_ENV"), "win env.unset")
+            t.assert(env.cwd().len > 0, "win env.cwd")
+            t.assert(time.now_ms() > 1000000000000, "win wall clock ms")
+            sw = Stopwatch.new()
+            time.sleep_ms(15)
+            t.assert(sw.elapsed_ms() >= 8, "win stopwatch elapsed")
+            udp_r = net.udp_bind("127.0.0.1", 0)
+            t.assert(result.is_ok(udp_r), "win udp_bind")
+            match udp_r
+            when .ok(sock)
+              port = sock.local_port()
+              t.assert(port > 0, "win udp local_port")
+              _ = sock.send_to("127.0.0.1", port, "win-udp-ping")
+              got = sock.recv(64)
+              match got
+              when .ok(msg)
+                t.assert_eq_str(msg, "win-udp-ping", "win udp loopback")
+              when .err(e)
+                t.fail("win udp recv: #{e}")
+              end
+              sock.close()
+            when .err(e)
+              t.fail("win udp bind: #{e}")
+            end
+            if t.fail_count() > 0
+              puts("win_gc_runner: FAILED")
+              return 1
+            end
+            puts("win_gc_runner: PASS (#{t.check_count()} checks)")
+            0
+          end
+          EOF
+          "$HLC" -c --target "$TGT" win-objs/win_gc_runner.hl -o win-objs/win_gc_runner.obj
+          rm -f win-objs/win_gc_runner.hl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-msvc-objs
+          path: win-objs/
+
+  windows-x86_64:
+    needs: linux-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-msvc-objs
+          path: win-objs
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Compile Win32 runtime, hostfxr, and MSVC C++ shim with cl.exe and link native .exe binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-objs\hl_os_win32.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_hostfxr.c /Fo:win-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          lib.exe /nologo /OUT:win-objs\libhl_runtime_win.lib `
+            win-objs\hl_gc.obj `
+            win-objs\hl_runtime_core.obj `
+            win-objs\hl_os_win32.obj `
+            win-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl.exe /nologo /std:c++17 /EHsc /O2 /MT /I. /c win-objs\counter_msvc_shim.cpp /Fo:win-objs\counter_msvc_shim.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
+          foreach ($name in @('hello', 'arena_printf', 'collections', 'http_json_api', 'win_gc_runner', 'hlcheck', 'hlrun', 'dotnet_interop')) {
+            & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-objs\$name.obj" win-objs\libhl_runtime_win.lib @sysLibs "/OUT:win-objs\$name.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-objs\cpp_interop.obj win-objs\counter_msvc_shim.obj win-objs\libhl_runtime_win.lib @sysLibs /OUT:win-objs\cpp_interop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native Windows binaries (C, GC/STW, Winsock2, hlcheck, hlrun, Visual C++)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Assert-WinExe {
+            param([string]$Exe, [string]$Expected, [string[]]$Args = @())
+            $out = (& $Exe @Args) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "$Exe exited with $LASTEXITCODE" }
+            if ($out -ne $Expected) { throw "FAIL $Exe`n  expected: $Expected`n  actual  : $out" }
+            Write-Host "  PASS $Exe"
+          }
+
+          Assert-WinExe '.\win-objs\hello.exe' 'Hello from H! 6 * 7 = 42'
+          Assert-WinExe '.\win-objs\arena_printf.exe' 'packet id=7 score=98.5'
+          Assert-WinExe '.\win-objs\collections.exe' "nogc sum=120 slice=world len=5`narr_sum=19, last=5, empty_pop=-99, sub=H!"
+          Assert-WinExe '.\win-objs\http_json_api.exe' "GET /health -> 200 {`"status`":`"ok`",`"lang`":`"H`"}`nPOST /double -> 200 {`"input`":21,`"result`":42}`nGET /missing -> 404 route /missing not found"
+          Assert-WinExe '.\win-objs\cpp_interop.exe' 'cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0'
+
+          $gcOut = (& .\win-objs\win_gc_runner.exe) -join "`n"
+          Write-Host "  $gcOut"
+          if ($LASTEXITCODE -ne 0 -or $gcOut -notlike 'win_gc_runner: PASS (*') { throw "FAIL win_gc_runner.exe: $gcOut" }
+
+          $hcOut = (& .\win-objs\hlcheck.exe apps\hlcheck) -join "`n"
+          Write-Host "  $hcOut"
+          if ($LASTEXITCODE -ne 0 -or $hcOut -notlike '*0 issue(s)*') { throw "FAIL hlcheck.exe: $hcOut" }
+
+          $hrOut = (& .\win-objs\hlrun.exe --capture --json win-objs hlcheck.exe -- apps\hlrun) -join "`n"
+          Write-Host "  $hrOut"
+          if ($LASTEXITCODE -ne 0 -or $hrOut -notlike '*"status":0*' -or $hrOut -notlike '*0 issue(s)*') { throw "FAIL hlrun.exe: $hrOut" }
+
+      - name: Run native Windows C# and F# interop via hostfxr.dll (UTF-16LE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path win-objs\dotnet | Out-Null
+
+          $dotnetExe = (Get-Command dotnet).Source
+          $dotnetRoot = Split-Path -Parent $dotnetExe
+          $env:DOTNET_ROOT = $dotnetRoot
+
+          $refDir = (Get-ChildItem -Directory "$dotnetRoot\packs\Microsoft.NETCore.App.Ref\10.*" | Select-Object -First 1).FullName + "\ref\net10.0"
+          $sdkDir = (Get-ChildItem -Directory "$dotnetRoot\sdk\10.*" | Select-Object -First 1).FullName
+
+          Get-ChildItem "$refDir\*.dll" | ForEach-Object { "-r:$($_.FullName)" } | Set-Content -Encoding ascii win-objs\dotnet\refs.rsp
+
+          & dotnet "$sdkDir\Roslyn\bincore\csc.dll" -nologo -target:library -out:win-objs\dotnet\CSharpLib.dll '@win-objs\dotnet\refs.rsp' examples\dotnet_interop\CSharpLib.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & dotnet "$sdkDir\FSharp\fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:win-objs\dotnet\FSharpBridge.dll '@win-objs\dotnet\refs.rsp' "-r:$sdkDir\FSharp\FSharp.Core.dll" examples\dotnet_interop\FSharpBridge.fs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item "$sdkDir\FSharp\FSharp.Core.dll" win-objs\dotnet\
+
+          $dnOut = (& .\win-objs\dotnet_interop.exe examples\dotnet_interop\hl_dotnet.runtimeconfig.json win-objs\dotnet\CSharpLib.dll win-objs\dotnet\FSharpBridge.dll) -join "`n"
+          Write-Host "  $dnOut"
+          if ($LASTEXITCODE -ne 0 -or $dnOut -ne 'dotnet cs=42,fib=55 fs=Rect(5x8):40,Circle(4):48') {
+            throw "FAIL dotnet_interop.exe: $dnOut"
+          }
