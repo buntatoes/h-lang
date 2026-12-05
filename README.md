@@ -4,7 +4,7 @@
 
 **The H Programming language**
 
-A fast, compiled programming language with Ruby-style syntax, C/C++ native speed, both garbage collection and manual memory control, and direct interop with C, C++, Objective-C, D, V, C#, and F#.
+A fast, compiled programming language with Ruby-style syntax, C/C++ native (ish) speed, both garbage collection and manual memory control, and direct interop with C, C++, Objective-C, D, V, C#, and F#.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
