@@ -1,3 +1,8 @@
+// Frozen bootstrap seed typechecker.
+// Exists solely to compile the self-hosted H compiler (compiler/main.hl) on a
+// machine without an existing H binary. All language rules and new features
+// belong exclusively in compiler/typecheck.hl.
+
 const std = @import("std");
 const ast = @import("ast.zig");
 const token = @import("token.zig");
@@ -34,11 +39,6 @@ pub const FnTypeInfo = struct {
     }
 };
 
-pub const StaticArrayInfo = struct {
-    elem: *const Type,
-    len: u64,
-};
-
 pub const Type = union(enum) {
     void_ty,
     bool_ty,
@@ -62,7 +62,6 @@ pub const Type = union(enum) {
     fn_ty: *const FnTypeInfo,
     array_ty: *const Type, // GC-managed growable Array[T]
     slice_ty: *const Type, // { ptr: Ptr[T], len: Usize } view
-    static_array: StaticArrayInfo, // Inline unboxed StaticArray[T, N]
     ptr: *const Type,
     optional: *const Type,
 
@@ -75,7 +74,6 @@ pub const Type = union(enum) {
             .fn_ty => |fa| fa.is_nogc == b.fn_ty.is_nogc and fa.sameSignature(b.fn_ty.*),
             .array_ty => |ea| ea.eql(b.array_ty.*),
             .slice_ty => |sa| sa.eql(b.slice_ty.*),
-            .static_array => |sa| sa.len == b.static_array.len and sa.elem.eql(b.static_array.elem.*),
             .ptr => |pa| pa.eql(b.ptr.*),
             .optional => |oa| oa.eql(b.optional.*),
             else => true,
@@ -208,7 +206,6 @@ pub const HStmt = union(enum) {
     while_stmt: struct {
         cond: *const HExpr,
         body: []const HStmt,
-        step: []const HStmt = &.{},
     },
     with_arena: struct {
         arena_slot: u32,
@@ -242,7 +239,6 @@ pub const HExpr = struct {
         float_lit: f64,
         bool_lit: bool,
         nil_lit,
-        zero_init,
         rodata_cstr: []const u8,
         string_lit: []const u8,
         string_interp: []const HStringPart,
@@ -251,7 +247,6 @@ pub const HExpr = struct {
             rhs: *const HExpr,
         },
         array_lit: []const *const HExpr,
-        static_array_lit: []const *const HExpr,
         local_ref: u32,
         fn_ref: []const u8,
         box_fn: struct {
@@ -266,10 +261,6 @@ pub const HExpr = struct {
         capture_read: struct {
             env_agg_id: AggregateId,
             field_idx: u32,
-        },
-        block_expr: struct {
-            stmts: []const HStmt,
-            result: ?*const HExpr,
         },
         construct_enum: struct {
             enum_id: EnumId,
@@ -290,13 +281,6 @@ pub const HExpr = struct {
             else_result: ?*const HExpr,
         },
         deref: *const HExpr,
-        ptr_cast: *const HExpr,
-        int_to_ptr: *const HExpr,
-        ptr_offset: struct {
-            ptr_expr: *const HExpr,
-            offset: *const HExpr,
-            elem_ty: Type,
-        },
         index_read: struct {
             target: *const HExpr,
             is_ptr: bool,
@@ -319,22 +303,12 @@ pub const HExpr = struct {
         },
         slice_to_string: *const HExpr,
         array_len: *const HExpr,
-        array_cap: *const HExpr,
         array_as_slice: *const HExpr,
         array_push: struct {
             arr: *const HExpr,
             value: *const HExpr,
         },
         array_pop: *const HExpr,
-        static_array_len: struct {
-            recv: *const HExpr,
-            len: u64,
-        },
-        static_array_as_slice: struct {
-            target: *const HExpr,
-            is_ptr: bool,
-            len: u64,
-        },
         construct_struct: struct {
             agg_id: AggregateId,
             args: []const *const HExpr,
@@ -350,11 +324,6 @@ pub const HExpr = struct {
             agg_id: AggregateId,
             field_idx: u32,
         },
-        safe_nav: struct {
-            recv_opt: *const HExpr,
-            unwrapped_slot: u32,
-            body: *const HExpr,
-        },
         arena_alloc: struct {
             arena_expr: *const HExpr,
             elem_ty: Type,
@@ -364,10 +333,6 @@ pub const HExpr = struct {
             elem_ty: Type,
             count: *const HExpr,
         },
-        heap_alloc: struct {
-            elem_ty: Type,
-        },
-        heap_free: *const HExpr,
         cast: struct {
             expr: *const HExpr,
             to_ty: Type,
@@ -410,7 +375,6 @@ const MethodSig = struct {
     owner_mod: u32,
     is_mut: bool,
     is_nogc: bool,
-    uses_yield: bool,
     params: []const Type,
     ret_ty: Type,
     ast_decl: ast.FnDecl,
@@ -447,7 +411,6 @@ const FnSig = struct {
     owner_mod: u32,
     is_entry_main: bool,
     is_nogc: bool,
-    uses_yield: bool,
     params: []const Type,
     ret_ty: Type,
     ast_decl: ast.FnDecl,
@@ -476,15 +439,6 @@ const OuterClosureFrame = struct {
     env_agg_id: ?AggregateId,
 };
 
-const ActiveYield = struct {
-    block: ast.DoBlock,
-    caller_mod: u32,
-    caller_vars: []const ScopedVar,
-    caller_agg: ?AggregateId,
-    caller_is_mut: bool,
-    caller_yield: ?*const ActiveYield,
-};
-
 pub const TypeChecker = struct {
     allocator: std.mem.Allocator,
     modules: []const ast.Module = &.{},
@@ -511,8 +465,6 @@ pub const TypeChecker = struct {
     outer_frame: ?*OuterClosureFrame = null,
     active_captures: ?*std.ArrayList(CaptureItem) = null,
     active_env_agg_id: ?AggregateId = null,
-    active_yield: ?*const ActiveYield = null,
-    inline_depth: u32 = 0,
     loop_depth: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) TypeChecker {
@@ -651,7 +603,6 @@ pub const TypeChecker = struct {
                             .owner_mod = mod.id,
                             .is_entry_main = is_entry_main,
                             .is_nogc = f.is_nogc,
-                            .uses_yield = stmtsContainYield(f.body),
                             .params = params,
                             .ret_ty = ret,
                             .ast_decl = f,
@@ -661,17 +612,15 @@ pub const TypeChecker = struct {
             }
         }
 
-        // Pass 2: check all non-yield top-level functions and struct/class methods.
+        // Pass 2: check all top-level functions and struct/class methods.
         var hir_fns: std.ArrayList(FnInfo) = .empty;
         for (self.fn_sigs.items) |sig| {
-            if (sig.uses_yield) continue;
             try hir_fns.append(self.allocator, try self.checkTopFn(sig));
         }
         const user_agg_count = self.aggregates.items.len;
         for (0..user_agg_count) |ai| {
             const ag = self.aggregates.items[ai];
             for (ag.methods.items) |msig| {
-                if (msig.uses_yield) continue;
                 try hir_fns.append(self.allocator, try self.checkAggregateMethod(ag, msig));
             }
         }
@@ -810,7 +759,6 @@ pub const TypeChecker = struct {
                 .owner_mod = mod.id,
                 .is_mut = m.is_mut,
                 .is_nogc = m.is_nogc,
-                .uses_yield = stmtsContainYield(m.body),
                 .params = params,
                 .ret_ty = ret,
                 .ast_decl = m,
@@ -904,7 +852,6 @@ pub const TypeChecker = struct {
         self.outer_frame = null;
         self.active_captures = null;
         self.active_env_agg_id = null;
-        self.active_yield = null;
         self.loop_depth = 0;
     }
 
@@ -1098,22 +1045,12 @@ pub const TypeChecker = struct {
             },
             .index_assign => |ia| return self.checkIndexAssign(ia),
             .if_stmt => |ifs| return self.lowerIfChain(ifs.cond, ifs.then_body, ifs.elsifs, ifs.else_body, ifs.span),
-            .unless_stmt => |u| {
-                const cond_res = try self.checkCondition(u.cond, u.span);
-                const neg_cond = try self.boxExpr(.{ .ty = .bool_ty, .kind = .{ .unary = .{ .op = .not, .operand = cond_res.expr } } });
-                const then_body = try self.checkBlockWithNarrow(u.then_body, cond_res.narrow_else);
-                const else_body = if (u.else_body) |eb|
-                    try self.checkBlockWithNarrow(eb, cond_res.narrow_then)
-                else
-                    &[_]HStmt{};
-                return .{ .if_stmt = .{ .cond = neg_cond, .then_body = then_body, .else_body = else_body } };
-            },
             .while_stmt => |w| {
                 const cond_res = try self.checkCondition(w.cond, w.span);
                 self.loop_depth += 1;
                 defer self.loop_depth -= 1;
                 const body = try self.checkBlockWithNarrow(w.body, cond_res.narrow_then);
-                return .{ .while_stmt = .{ .cond = cond_res.expr, .body = body, .step = &.{} } };
+                return .{ .while_stmt = .{ .cond = cond_res.expr, .body = body } };
             },
             .with_arena => |wa| {
                 const sz = try self.checkIndexToUsize(wa.size_expr, wa.span);
@@ -1130,7 +1067,6 @@ pub const TypeChecker = struct {
                 } };
             },
             .defer_stmt => |d| return .{ .defer_stmt = try self.checkExpr(d.expr) },
-            .yield_stmt => |ys| return self.checkYieldStmt(ys),
             .break_stmt => |bs| {
                 if (self.loop_depth == 0) {
                     return self.fail(bs.span, "'break' used outside of a loop", error.UnsupportedFeature);
@@ -1160,53 +1096,6 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn checkYieldStmt(self: *TypeChecker, ys: anytype) SemaError!HStmt {
-        const ay = self.active_yield orelse {
-            return self.fail(ys.span, "'yield' used outside of a block-accepting call", error.UnsupportedFeature);
-        };
-        if (ys.args.len != ay.block.params.len) {
-            return self.fail(ys.span, "wrong number of arguments passed to 'yield' for do |...| block", error.InvalidArgCount);
-        }
-
-        var eval_args = try self.allocator.alloc(*const HExpr, ys.args.len);
-        for (ys.args, 0..) |a, i| eval_args[i] = try self.checkExpr(a);
-
-        const saved_vars = self.scoped_vars;
-        const saved_mod = self.current_mod;
-        const saved_agg = self.current_agg;
-        const saved_mut = self.current_is_mut_method;
-        const saved_yield = self.active_yield;
-
-        var block_scope: std.ArrayList(ScopedVar) = .empty;
-        try block_scope.appendSlice(self.allocator, ay.caller_vars);
-        self.scoped_vars = block_scope;
-        self.current_mod = ay.caller_mod;
-        self.current_agg = ay.caller_agg;
-        self.current_is_mut_method = ay.caller_is_mut;
-        self.active_yield = ay.caller_yield;
-        defer {
-            self.scoped_vars = saved_vars;
-            self.current_mod = saved_mod;
-            self.current_agg = saved_agg;
-            self.current_is_mut_method = saved_mut;
-            self.active_yield = saved_yield;
-        }
-
-        var stmts: std.ArrayList(HStmt) = .empty;
-        for (ay.block.params, eval_args) |pname, aval| {
-            const pslot = try self.addLocal(pname, aval.ty, false, true);
-            try stmts.append(self.allocator, .{ .assign = .{ .slot = pslot, .value = aval } });
-        }
-        const checked_block = try self.checkBlock(ay.block.body);
-        try stmts.appendSlice(self.allocator, checked_block);
-
-        const blk_ex = try self.boxExpr(.{ .ty = .void_ty, .kind = .{ .block_expr = .{
-            .stmts = try stmts.toOwnedSlice(self.allocator),
-            .result = null,
-        } } });
-        return .{ .expr_stmt = blk_ex };
-    }
-
     fn checkIndexAssign(self: *TypeChecker, ia: anytype) SemaError!HStmt {
         const target = try self.checkExpr(ia.target);
         const idx = try self.checkIndexToUsize(ia.index, ia.span);
@@ -1228,57 +1117,15 @@ pub const TypeChecker = struct {
                 const val = try self.checkExprExpected(ia.value, elem_ty.*);
                 return .{ .index_store = .{ .target = target, .is_ptr = false, .index = idx, .value = val } };
             },
-            .static_array => |sa| {
-                if (!self.isMutableAddressable(ia.target, target)) {
-                    return self.fail(ia.span, "cannot mutate element of immutable or temporary StaticArray", error.ImmutableMutation);
-                }
-                const val = try self.checkExprExpected(ia.value, sa.elem.*);
-                return .{ .index_store = .{ .target = target, .is_ptr = false, .index = idx, .value = val } };
-            },
             .ptr => |inner| {
-                if (inner.* == .static_array) {
-                    const val = try self.checkExprExpected(ia.value, inner.static_array.elem.*);
-                    return .{ .index_store = .{ .target = target, .is_ptr = true, .index = idx, .value = val } };
-                }
                 if (inner.* != .void_ty) {
                     const val = try self.checkExprExpected(ia.value, inner.*);
                     return .{ .index_store = .{ .target = target, .is_ptr = true, .index = idx, .value = val } };
                 }
-                return self.fail(ia.span, "cannot index Ptr[Void] (cast with '.as_ptr[T]()' first)", error.TypeMismatch);
+                return self.fail(ia.span, "cannot index Ptr[Void]", error.TypeMismatch);
             },
-            else => return self.fail(ia.span, "index assignment requires Array[T], Slice[T], mutable StaticArray[T, N], or Ptr[T]", error.TypeMismatch),
+            else => return self.fail(ia.span, "index assignment requires Array[T], Slice[T], or Ptr[T]", error.TypeMismatch),
         }
-    }
-
-    fn isMutableAddressable(self: *const TypeChecker, expr_ast: *const ast.Expr, hir: *const HExpr) bool {
-        return switch (hir.kind) {
-            .local_ref => if (expr_ast.* == .ident) blk: {
-                const v = self.findVar(expr_ast.ident.name) orelse break :blk false;
-                break :blk !v.is_const;
-            } else false,
-            .deref => true,
-            .field_read => |fr| blk: {
-                if (fr.is_ptr) {
-                    if (expr_ast.* == .ivar) break :blk self.current_is_mut_method;
-                    break :blk true;
-                }
-                if (expr_ast.* == .chain_call) break :blk self.isMutableAddressable(expr_ast.chain_call.receiver, fr.receiver);
-                break :blk false;
-            },
-            .index_read => |ir| blk: {
-                if (ir.is_ptr or ir.target.ty == .slice_ty or ir.target.ty == .array_ty) break :blk true;
-                if (expr_ast.* == .index) break :blk self.isMutableAddressable(expr_ast.index.target, ir.target);
-                break :blk false;
-            },
-            else => false,
-        };
-    }
-
-    fn isAddressable(hir: *const HExpr) bool {
-        return switch (hir.kind) {
-            .local_ref, .deref, .field_read, .index_read => true,
-            else => false,
-        };
     }
 
     fn checkIndexToUsize(self: *TypeChecker, expr_ast: *const ast.Expr, span: token.Span) SemaError!*const HExpr {
@@ -1407,21 +1254,8 @@ pub const TypeChecker = struct {
 
         if (expr_ast.* == .array_lit) {
             const al = expr_ast.array_lit;
-            if (inner_target == .static_array) {
-                const sa = inner_target.static_array;
-                if (al.elems.len != sa.len) {
-                    return self.fail(al.span, "StaticArray literal length does not match declared size N", error.InvalidArgCount);
-                }
-                var elems = try self.allocator.alloc(*const HExpr, al.elems.len);
-                for (al.elems, 0..) |e, i| elems[i] = try self.checkExprExpected(e, sa.elem.*);
-                const base = try self.boxExpr(.{ .ty = inner_target, .kind = .{ .static_array_lit = elems } });
-                return if (expected == .optional)
-                    self.boxExpr(.{ .ty = expected, .kind = .{ .wrap_opt = base } })
-                else
-                    base;
-            }
             if (inner_target == .array_ty) {
-                try self.markGcOp(al.span, "GC Array literal allocates on the GC heap and is forbidden in @[nogc] (use StaticArray[T, N] or arena.alloc_slice[T](n))");
+                try self.markGcOp(al.span, "GC Array literal allocates on the GC heap and is forbidden in @[nogc]");
                 var elems = try self.allocator.alloc(*const HExpr, al.elems.len);
                 for (al.elems, 0..) |e, i| elems[i] = try self.checkExprExpected(e, inner_target.array_ty.*);
                 const base = try self.boxExpr(.{ .ty = inner_target, .kind = .{ .array_lit = elems } });
@@ -1628,14 +1462,11 @@ pub const TypeChecker = struct {
                     .string_ty => self.boxExpr(.{ .ty = .u8_ty, .kind = .{ .index_read = .{ .target = target, .is_ptr = false, .index = idx } } }),
                     .slice_ty => |et| self.boxExpr(.{ .ty = et.*, .kind = .{ .index_read = .{ .target = target, .is_ptr = false, .index = idx } } }),
                     .array_ty => |et| self.boxExpr(.{ .ty = et.*, .kind = .{ .index_read = .{ .target = target, .is_ptr = false, .index = idx } } }),
-                    .static_array => |sa| self.boxExpr(.{ .ty = sa.elem.*, .kind = .{ .index_read = .{ .target = target, .is_ptr = false, .index = idx } } }),
-                    .ptr => |inner| if (inner.* == .static_array)
-                        self.boxExpr(.{ .ty = inner.static_array.elem.*, .kind = .{ .index_read = .{ .target = target, .is_ptr = true, .index = idx } } })
-                    else if (inner.* != .void_ty)
+                    .ptr => |inner| if (inner.* != .void_ty)
                         self.boxExpr(.{ .ty = inner.*, .kind = .{ .index_read = .{ .target = target, .is_ptr = true, .index = idx } } })
                     else
-                        self.fail(ix.span, "cannot index Ptr[Void] (cast with '.as_ptr[T]()' first)", error.TypeMismatch),
-                    else => self.fail(ix.span, "indexing '[i]' requires Array[T], Slice[T], StaticArray[T, N], String, or Ptr[T]", error.TypeMismatch),
+                        self.fail(ix.span, "cannot index Ptr[Void]", error.TypeMismatch),
+                    else => self.fail(ix.span, "indexing '[i]' requires Array[T], Slice[T], String, or Ptr[T]", error.TypeMismatch),
                 };
             },
             .unary => |u| {
@@ -1656,7 +1487,7 @@ pub const TypeChecker = struct {
                 }
             },
             .binary => |b| return self.checkBinary(b.op, b.lhs, b.rhs, b.span),
-            .call => |c| return self.checkCall(c.callee, c.args, c.block, c.span),
+            .call => |c| return self.checkCall(c.callee, c.args, c.span),
             .type_call => |tc_ast| return self.checkTypeCall(tc_ast),
             .chain_call => |cc| return self.checkChainCall(cc),
         }
@@ -1884,16 +1715,10 @@ pub const TypeChecker = struct {
             const sig = self.findFnInMod(target_mod, name) orelse {
                 return self.fail(span, "undefined function in imported module", error.UndefinedSymbol);
             };
-            if (sig.uses_yield) {
-                return self.fail(span, "cannot take '&' reference to a block-accepting 'yield' function", error.TypeMismatch);
-            }
             return self.makeFnRefExpr(sig.mangled, sig.params, sig.ret_ty, sig.is_nogc or raw_for_c);
         }
 
         if (try self.findVisibleFn(name, span)) |sig| {
-            if (sig.uses_yield) {
-                return self.fail(span, "cannot take '&' reference to a block-accepting 'yield' function", error.TypeMismatch);
-            }
             return self.makeFnRefExpr(sig.mangled, sig.params, sig.ret_ty, sig.is_nogc or raw_for_c);
         }
 
@@ -1902,7 +1727,7 @@ pub const TypeChecker = struct {
                 return self.fail(span, "cannot take '&' reference to variadic extern function", error.TypeMismatch);
             }
             for (ext.params) |pt| {
-                if (pt == .struct_ty or pt == .static_array) {
+                if (pt == .struct_ty) {
                     return self.fail(span, "cannot take '&' reference to extern function with by-value aggregate parameter", error.UnsupportedFeature);
                 }
             }
@@ -1973,7 +1798,6 @@ pub const TypeChecker = struct {
         const saved_outer = self.outer_frame;
         const saved_caps = self.active_captures;
         const saved_env = self.active_env_agg_id;
-        const saved_yield = self.active_yield;
         const saved_loop = self.loop_depth;
 
         self.scoped_vars = .empty;
@@ -1987,7 +1811,6 @@ pub const TypeChecker = struct {
         self.outer_frame = &parent_frame;
         self.active_captures = &captures;
         self.active_env_agg_id = env_agg_id;
-        self.active_yield = null;
         self.loop_depth = 0;
 
         var out_saw_gc = saved_saw_gc;
@@ -2003,7 +1826,6 @@ pub const TypeChecker = struct {
             self.outer_frame = saved_outer;
             self.active_captures = saved_caps;
             self.active_env_agg_id = saved_env;
-            self.active_yield = saved_yield;
             self.loop_depth = saved_loop;
         }
 
@@ -2170,13 +1992,6 @@ pub const TypeChecker = struct {
             if (tc_ast.type_arg != null) {
                 return self.fail(tc_ast.span, "unexpected extra '[Type]' on static method call", error.TypeMismatch);
             }
-            if (resolved == .static_array) {
-                if (std.mem.eql(u8, tc_ast.method, "zero")) {
-                    if (tc_ast.args.len != 0) return self.fail(tc_ast.span, "StaticArray[T, N].zero() expects 0 arguments", error.InvalidArgCount);
-                    return self.boxExpr(.{ .ty = resolved, .kind = .zero_init });
-                }
-                return self.fail(tc_ast.span, "unknown static method on StaticArray (expected '.zero()')", error.UndefinedSymbol);
-            }
             if (resolved == .array_ty) {
                 if (std.mem.eql(u8, tc_ast.method, "new")) {
                     try self.markGcOp(tc_ast.span, "Array[T].new() allocates on the GC heap and is forbidden in @[nogc]");
@@ -2207,25 +2022,6 @@ pub const TypeChecker = struct {
                 return self.boxExpr(.{ .ty = .string_ty, .kind = .{ .str_from_bytes = .{ .ptr = p, .len = len } } });
             }
             return self.fail(tc_ast.span, "unknown static method on String (expected 'from_cstr' or 'from_bytes')", error.UndefinedSymbol);
-        }
-
-        if (std.mem.eql(u8, tc_ast.type_name, "Heap")) {
-            if (!tc_ast.has_parens) return self.fail(tc_ast.span, "expected '()' on Heap static call", error.TypeMismatch);
-            if (std.mem.eql(u8, tc_ast.method, "alloc")) {
-                const ta = tc_ast.type_arg orelse return self.fail(tc_ast.span, "Heap.alloc[T]() requires a '[Type]' argument", error.TypeMismatch);
-                if (tc_ast.args.len != 0) return self.fail(tc_ast.span, "Heap.alloc[T]() expects 0 arguments", error.InvalidArgCount);
-                const elem_ty = try self.resolveType(ta);
-                const ptr_ty: Type = .{ .ptr = try self.boxType(elem_ty) };
-                return self.boxExpr(.{ .ty = ptr_ty, .kind = .{ .heap_alloc = .{ .elem_ty = elem_ty } } });
-            }
-            if (std.mem.eql(u8, tc_ast.method, "free")) {
-                if (tc_ast.type_arg != null) return self.fail(tc_ast.span, "Heap.free(ptr) does not take a type argument", error.TypeMismatch);
-                if (tc_ast.args.len != 1) return self.fail(tc_ast.span, "Heap.free(ptr) expects 1 argument", error.InvalidArgCount);
-                const pexpr = try self.checkExpr(tc_ast.args[0]);
-                if (pexpr.ty != .ptr) return self.fail(tc_ast.span, "Heap.free expects Ptr[T]", error.TypeMismatch);
-                return self.boxExpr(.{ .ty = .void_ty, .kind = .{ .heap_free = pexpr } });
-            }
-            return self.fail(tc_ast.span, "unknown static method on Heap", error.UndefinedSymbol);
         }
 
         // Enum variant construction: `EnumType.variant` or `EnumType.variant(arg1, ...)`
@@ -2377,7 +2173,7 @@ pub const TypeChecker = struct {
                 if (lhs.ty == .enum_ty and self.enums.items[lhs.ty.enum_ty].has_payload) {
                     return self.fail(span, "use 'match' to compare enums that carry payloads", error.TypeMismatch);
                 }
-                if (lhs.ty == .struct_ty or lhs.ty == .static_array or lhs.ty == .slice_ty or lhs.ty == .optional or (lhs.ty == .fn_ty and !lhs.ty.fn_ty.is_nogc)) {
+                if (lhs.ty == .struct_ty or lhs.ty == .slice_ty or lhs.ty == .optional or (lhs.ty == .fn_ty and !lhs.ty.fn_ty.is_nogc)) {
                     return self.fail(span, "direct '=='/'!=' is not supported on value aggregates, slices, fat closures, or un-narrowed optionals", error.TypeMismatch);
                 }
                 return self.boxExpr(.{ .ty = .bool_ty, .kind = .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } } });
@@ -2392,17 +2188,15 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn checkCall(self: *TypeChecker, callee: []const u8, args_ast: []const *const ast.Expr, block_opt: ?ast.DoBlock, span: token.Span) SemaError!*const HExpr {
+    fn checkCall(self: *TypeChecker, callee: []const u8, args_ast: []const *const ast.Expr, span: token.Span) SemaError!*const HExpr {
         if (self.findVar(callee)) |v| {
-            if (block_opt != null) return self.fail(span, "Fn variable call does not accept a 'do' block", error.TypeMismatch);
             const callee_expr = try self.loadScopedVar(v);
             if (callee_expr.ty != .fn_ty) {
-                return self.fail(span, "local variable is not a callable Fn(...) -> R (unwrap nullable Fn? before calling)", error.TypeMismatch);
+                return self.fail(span, "local variable is not a callable Fn(...) -> R", error.TypeMismatch);
             }
             return self.buildIndirectCall(callee_expr, callee_expr.ty.fn_ty, args_ast, span);
         }
         if (try self.captureFromOuter(callee)) |cap_expr| {
-            if (block_opt != null) return self.fail(span, "Fn variable call does not accept a 'do' block", error.TypeMismatch);
             if (cap_expr.ty != .fn_ty) {
                 return self.fail(span, "captured variable is not a callable Fn(...) -> R", error.TypeMismatch);
             }
@@ -2410,7 +2204,6 @@ pub const TypeChecker = struct {
         }
 
         if (std.mem.eql(u8, callee, "puts")) {
-            if (block_opt != null) return self.fail(span, "puts does not accept a 'do' block", error.TypeMismatch);
             if (args_ast.len != 1) return self.fail(span, "puts expects 1 argument", error.InvalidArgCount);
             const arg = try self.checkExpr(args_ast[0]);
             if (arg.ty != .string_ty and !(arg.ty == .ptr and arg.ty.ptr.* == .u8_ty)) {
@@ -2420,34 +2213,21 @@ pub const TypeChecker = struct {
         }
 
         if (try self.findVisibleFn(callee, span)) |sig| {
-            return self.invokeFnSig(sig, args_ast, block_opt, span);
+            return self.invokeFnSig(sig, args_ast, span);
         }
 
         if (self.findVisibleExtern(callee)) |ext| {
-            if (block_opt != null) return self.fail(span, "extern \"C\" call does not accept a 'do' block", error.TypeMismatch);
             return self.invokeExternFn(ext, args_ast, span);
         }
 
         return self.fail(span, "undefined function", error.UndefinedSymbol);
     }
 
-    fn invokeFnSig(self: *TypeChecker, sig: FnSig, args_ast: []const *const ast.Expr, block_opt: ?ast.DoBlock, span: token.Span) SemaError!*const HExpr {
+    fn invokeFnSig(self: *TypeChecker, sig: FnSig, args_ast: []const *const ast.Expr, span: token.Span) SemaError!*const HExpr {
         if (!sig.is_nogc) {
             try self.markGcOp(span, "@[nogc] function cannot call non-@[nogc] function");
         }
         if (args_ast.len != sig.params.len) return self.fail(span, "wrong number of arguments", error.InvalidArgCount);
-
-        if (sig.uses_yield) {
-            const blk = block_opt orelse {
-                return self.fail(span, "function contains 'yield' and requires a 'do |...| ... end' block", error.TypeMismatch);
-            };
-            var args = try self.allocator.alloc(*const HExpr, args_ast.len);
-            for (args_ast, sig.params, 0..) |a, pty, i| args[i] = try self.checkExprExpected(a, pty);
-            return self.inlineYieldFn(sig.owner_mod, null, false, null, sig.ast_decl, sig.params, sig.ret_ty, args, blk, span);
-        }
-        if (block_opt != null) {
-            return self.fail(span, "unexpected 'do' block passed to function without 'yield'", error.TypeMismatch);
-        }
 
         var args = try self.allocator.alloc(*const HExpr, args_ast.len);
         for (args_ast, sig.params, 0..) |a, pty, i| args[i] = try self.checkExprExpected(a, pty);
@@ -2490,83 +2270,6 @@ pub const TypeChecker = struct {
         } } });
     }
 
-    fn inlineYieldFn(
-        self: *TypeChecker,
-        callee_mod: u32,
-        callee_agg: ?AggregateId,
-        callee_can_mut: bool,
-        self_arg: ?*const HExpr,
-        fn_decl: ast.FnDecl,
-        param_tys: []const Type,
-        ret_ty: Type,
-        arg_exprs: []const *const HExpr,
-        block: ast.DoBlock,
-        span: token.Span,
-    ) SemaError!*const HExpr {
-        if (self.inline_depth >= 16) {
-            return self.fail(span, "maximum block inlining depth exceeded (recursive yield)", error.UnsupportedFeature);
-        }
-        self.inline_depth += 1;
-        defer self.inline_depth -= 1;
-
-        const caller_vars = try self.allocator.dupe(ScopedVar, self.scoped_vars.items);
-        const yield_ctx = ActiveYield{
-            .block = block,
-            .caller_mod = self.current_mod,
-            .caller_vars = caller_vars,
-            .caller_agg = self.current_agg,
-            .caller_is_mut = self.current_is_mut_method,
-            .caller_yield = self.active_yield,
-        };
-
-        const saved_vars = self.scoped_vars;
-        const saved_mod = self.current_mod;
-        const saved_agg = self.current_agg;
-        const saved_mut = self.current_is_mut_method;
-        const saved_yield = self.active_yield;
-
-        self.scoped_vars = .empty;
-        self.current_mod = callee_mod;
-        self.current_agg = callee_agg;
-        self.current_is_mut_method = callee_can_mut;
-        self.active_yield = &yield_ctx;
-        defer {
-            self.scoped_vars = saved_vars;
-            self.current_mod = saved_mod;
-            self.current_agg = saved_agg;
-            self.current_is_mut_method = saved_mut;
-            self.active_yield = saved_yield;
-        }
-
-        var stmts: std.ArrayList(HStmt) = .empty;
-        if (self_arg) |sa| {
-            const sslot = try self.addLocal("self", sa.ty, false, !callee_can_mut);
-            try stmts.append(self.allocator, .{ .assign = .{ .slot = sslot, .value = sa } });
-        }
-        for (fn_decl.params, param_tys, arg_exprs) |p, pty, aval| {
-            const pslot = try self.addLocal(p.name, pty, false, true);
-            try stmts.append(self.allocator, .{ .assign = .{ .slot = pslot, .value = aval } });
-        }
-
-        const checked_body = try self.checkBlock(fn_decl.body);
-        var result: ?*const HExpr = null;
-
-        if (!ret_ty.eql(.void_ty)) {
-            if (checked_body.len == 0 or checked_body[checked_body.len - 1] != .expr_stmt) {
-                return self.fail(span, "non-Void yield function must end with a result expression", error.TypeMismatch);
-            }
-            try stmts.appendSlice(self.allocator, checked_body[0 .. checked_body.len - 1]);
-            result = try self.coerceValueToType(checked_body[checked_body.len - 1].expr_stmt, ret_ty, span);
-        } else {
-            try stmts.appendSlice(self.allocator, checked_body);
-        }
-
-        return self.boxExpr(.{ .ty = ret_ty, .kind = .{ .block_expr = .{
-            .stmts = try stmts.toOwnedSlice(self.allocator),
-            .result = result,
-        } } });
-    }
-
     fn buildIndirectCall(
         self: *TypeChecker,
         callee_expr: *const HExpr,
@@ -2592,16 +2295,15 @@ pub const TypeChecker = struct {
     }
 
     fn checkChainCall(self: *TypeChecker, cc: anytype) SemaError!*const HExpr {
-        if (!cc.safe_nav and cc.receiver.* == .ident and self.findVar(cc.receiver.ident.name) == null and !self.findVarInOuterFrames(cc.receiver.ident.name)) {
+        if (cc.receiver.* == .ident and self.findVar(cc.receiver.ident.name) == null and !self.findVarInOuterFrames(cc.receiver.ident.name)) {
             if (self.findImportByAlias(cc.receiver.ident.name)) |target_mod| {
                 if (cc.type_arg != null) {
                     return self.fail(cc.span, "unexpected '[Type]' on module function call", error.TypeMismatch);
                 }
                 if (self.findFnInMod(target_mod, cc.name)) |sig| {
-                    return self.invokeFnSig(sig, cc.args, cc.block, cc.span);
+                    return self.invokeFnSig(sig, cc.args, cc.span);
                 }
                 if (self.findExternInMod(target_mod, cc.name)) |ext| {
-                    if (cc.block != null) return self.fail(cc.span, "extern \"C\" call does not accept a 'do' block", error.TypeMismatch);
                     return self.invokeExternFn(ext, cc.args, cc.span);
                 }
                 return self.fail(cc.span, "undefined function in imported module", error.UndefinedSymbol);
@@ -2609,25 +2311,6 @@ pub const TypeChecker = struct {
         }
 
         const recv = try self.checkExpr(cc.receiver);
-
-        if (cc.safe_nav) {
-            const inner_ty = recv.ty.unwrapOptional() orelse {
-                return self.fail(cc.span, "'&.' safe navigation requires a nullable 'T?' receiver", error.TypeMismatch);
-            };
-            const unwrapped_slot = try self.addTempLocal(inner_ty);
-            const unwrapped_recv = try self.boxExpr(.{ .ty = inner_ty, .kind = .{ .local_ref = unwrapped_slot } });
-            const body = try self.resolveChainOnReceiver(unwrapped_recv, null, cc);
-            const out_ty: Type = if (body.ty.eql(.void_ty) or body.ty == .optional)
-                body.ty
-            else
-                .{ .optional = try self.boxType(body.ty) };
-            return self.boxExpr(.{ .ty = out_ty, .kind = .{ .safe_nav = .{
-                .recv_opt = recv,
-                .unwrapped_slot = unwrapped_slot,
-                .body = body,
-            } } });
-        }
-
         return self.resolveChainOnReceiver(recv, cc.receiver, cc);
     }
 
@@ -2637,22 +2320,8 @@ pub const TypeChecker = struct {
         orig_receiver_ast: ?*const ast.Expr,
         cc: anytype,
     ) SemaError!*const HExpr {
-        // 0. Built-in inlined `do |...| ... end` iterators
-        if (cc.block) |blk| {
-            if (std.mem.eql(u8, cc.name, "times") and recv.ty.isInt() and cc.args.len == 0) {
-                return self.lowerTimesBlock(recv, blk, cc.span);
-            }
-            if ((std.mem.eql(u8, cc.name, "each") or std.mem.eql(u8, cc.name, "each_with_index")) and cc.args.len == 0) {
-                const with_idx = std.mem.eql(u8, cc.name, "each_with_index");
-                if (recv.ty == .array_ty or recv.ty == .slice_ty or recv.ty == .static_array or (recv.ty == .ptr and recv.ty.ptr.* == .static_array)) {
-                    return self.lowerEachBlock(recv, blk, with_idx, cc.span);
-                }
-            }
-        }
-
         // 1a. Arena.alloc[T]() and Arena.alloc_slice[T](n)
         if (recv.ty == .arena_ty) {
-            if (cc.block != null) return self.fail(cc.span, "Arena methods do not accept a 'do' block", error.TypeMismatch);
             if (std.mem.eql(u8, cc.name, "alloc")) {
                 const ta = cc.type_arg orelse return self.fail(cc.span, "arena.alloc[T]() requires '[Type]'", error.TypeMismatch);
                 if (cc.args.len != 0) return self.fail(cc.span, "arena.alloc[T]() expects 0 arguments", error.InvalidArgCount);
@@ -2675,60 +2344,12 @@ pub const TypeChecker = struct {
             return self.fail(cc.span, "Arena supports '.alloc[T]()' and '.alloc_slice[T](n)'", error.UndefinedSymbol);
         }
 
-        // 1a2. Ptr[T] C interop helpers: `.as_ptr[U]()` and `.offset(n)`
-        if (recv.ty == .ptr and cc.block == null) {
-            if (std.mem.eql(u8, cc.name, "as_ptr")) {
-                const ta = cc.type_arg orelse return self.fail(cc.span, "ptr.as_ptr[T]() requires '[Type]'", error.TypeMismatch);
-                if (cc.args.len != 0) return self.fail(cc.span, "ptr.as_ptr[T]() expects 0 arguments", error.InvalidArgCount);
-                const to_inner = try self.resolveType(ta);
-                const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
-                return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .ptr_cast = recv } });
-            }
-            if (std.mem.eql(u8, cc.name, "as_fn")) {
-                const ta = cc.type_arg orelse return self.fail(cc.span, "ptr.as_fn[@[nogc] Fn(...)]() requires '[Type]'", error.TypeMismatch);
-                if (cc.args.len != 0) return self.fail(cc.span, "ptr.as_fn[T]() expects 0 arguments", error.InvalidArgCount);
-                const to_fn = try self.resolveType(ta);
-                if (to_fn != .fn_ty or !to_fn.fn_ty.is_nogc) {
-                    return self.fail(cc.span, "ptr.as_fn requires '@[nogc] Fn(...) -> R'", error.TypeMismatch);
-                }
-                return self.boxExpr(.{ .ty = to_fn, .kind = .{ .ptr_cast = recv } });
-            }
-            if (std.mem.eql(u8, cc.name, "offset") and cc.type_arg == null) {
-                if (recv.ty.ptr.* == .void_ty) {
-                    return self.fail(cc.span, "cannot compute '.offset' on Ptr[Void] (cast with '.as_ptr[T]()' first)", error.TypeMismatch);
-                }
-                if (cc.args.len != 1) return self.fail(cc.span, "ptr.offset(n) expects 1 integer argument", error.InvalidArgCount);
-                const off = try self.checkExprExpected(cc.args[0], .i64_ty);
-                return self.boxExpr(.{ .ty = recv.ty, .kind = .{ .ptr_offset = .{
-                    .ptr_expr = recv,
-                    .offset = off,
-                    .elem_ty = recv.ty.ptr.*,
-                } } });
-            }
-        }
-
-        if (recv.ty == .fn_ty and recv.ty.fn_ty.is_nogc and cc.block == null and std.mem.eql(u8, cc.name, "as_ptr")) {
-            const ta = cc.type_arg orelse return self.fail(cc.span, "fn.as_ptr[T]() requires '[Type]'", error.TypeMismatch);
-            if (cc.args.len != 0) return self.fail(cc.span, "fn.as_ptr[T]() expects 0 arguments", error.InvalidArgCount);
-            const to_inner = try self.resolveType(ta);
-            const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
-            return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .ptr_cast = recv } });
-        }
-
-        if (recv.ty.isInt() and cc.block == null and std.mem.eql(u8, cc.name, "as_ptr")) {
-            const ta = cc.type_arg orelse return self.fail(cc.span, "int.as_ptr[T]() requires '[Type]'", error.TypeMismatch);
-            if (cc.args.len != 0) return self.fail(cc.span, "int.as_ptr[T]() expects 0 arguments", error.InvalidArgCount);
-            const to_inner = try self.resolveType(ta);
-            const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
-            return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .int_to_ptr = recv } });
-        }
-
         if (cc.type_arg != null) {
             return self.fail(cc.span, "unexpected '[Type]' on non-generic call", error.TypeMismatch);
         }
 
         // 1b. String builtin members
-        if (recv.ty == .string_ty and cc.block == null) {
+        if (recv.ty == .string_ty) {
             if (cc.args.len == 0) {
                 if (std.mem.eql(u8, cc.name, "len")) return self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .str_len = recv } });
                 if (std.mem.eql(u8, cc.name, "cstr")) {
@@ -2751,7 +2372,7 @@ pub const TypeChecker = struct {
         }
 
         // 1c. Slice[T] builtin members
-        if (recv.ty == .slice_ty and cc.block == null) {
+        if (recv.ty == .slice_ty) {
             const elem_ty = recv.ty.slice_ty.*;
             if (cc.args.len == 0) {
                 if (std.mem.eql(u8, cc.name, "len")) return self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .slice_len = recv } });
@@ -2778,25 +2399,15 @@ pub const TypeChecker = struct {
         }
 
         // 1d. Array[T] builtin members
-        if (recv.ty == .array_ty and cc.block == null) {
+        if (recv.ty == .array_ty) {
             const elem_ty = recv.ty.array_ty.*;
             if (cc.args.len == 0) {
                 if (std.mem.eql(u8, cc.name, "len")) return self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .array_len = recv } });
-                if (std.mem.eql(u8, cc.name, "cap")) return self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .array_cap = recv } });
                 if (std.mem.eql(u8, cc.name, "as_slice")) {
                     const sl_ty: Type = .{ .slice_ty = recv.ty.array_ty };
                     return self.boxExpr(.{ .ty = sl_ty, .kind = .{ .array_as_slice = recv } });
                 }
                 if (std.mem.eql(u8, cc.name, "pop")) {
-                    if (orig_receiver_ast) |orig| {
-                        if (orig.* == .ident) {
-                            if (self.findVar(orig.ident.name)) |v| {
-                                if (v.is_const and !v.is_param) {
-                                    return self.fail(cc.span, "cannot call 'pop' on 'const' Array binding", error.ImmutableMutation);
-                                }
-                            }
-                        }
-                    }
                     const opt_ty: Type = if (elem_ty == .optional) elem_ty else .{ .optional = recv.ty.array_ty };
                     return self.boxExpr(.{ .ty = opt_ty, .kind = .{ .array_pop = recv } });
                 }
@@ -2818,34 +2429,8 @@ pub const TypeChecker = struct {
             }
         }
 
-        // 1e. StaticArray[T, N] builtin members
-        const sa_target: ?struct { sa: StaticArrayInfo, is_ptr: bool } = if (recv.ty == .static_array)
-            .{ .sa = recv.ty.static_array, .is_ptr = false }
-        else if (recv.ty == .ptr and recv.ty.ptr.* == .static_array)
-            .{ .sa = recv.ty.ptr.static_array, .is_ptr = true }
-        else
-            null;
-        if (sa_target) |sat| {
-            if (cc.args.len == 0 and cc.block == null) {
-                if (std.mem.eql(u8, cc.name, "len")) {
-                    return self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .static_array_len = .{ .recv = recv, .len = sat.sa.len } } });
-                }
-                if (std.mem.eql(u8, cc.name, "as_slice")) {
-                    if (!sat.is_ptr and !isAddressable(recv)) {
-                        return self.fail(cc.span, "cannot take '.as_slice' of a temporary StaticArray rvalue", error.ImmutableMutation);
-                    }
-                    const sl_ty: Type = .{ .slice_ty = sat.sa.elem };
-                    return self.boxExpr(.{ .ty = sl_ty, .kind = .{ .static_array_as_slice = .{
-                        .target = recv,
-                        .is_ptr = sat.is_ptr,
-                        .len = sat.sa.len,
-                    } } });
-                }
-            }
-        }
-
-        // 1f. Numeric casts
-        if (recv.ty.isNumeric() and cc.args.len == 0 and cc.block == null) {
+        // 1e. Numeric casts
+        if (recv.ty.isNumeric() and cc.args.len == 0) {
             const conv_map = std.StaticStringMap(Type).initComptime(.{
                 .{ "to_i8", .i8_ty },
                 .{ "to_i16", .i16_ty },
@@ -2889,10 +2474,10 @@ pub const TypeChecker = struct {
                     .agg_id = at.aid,
                     .field_idx = fld.index,
                 } } });
-                if (!cc.has_parens and cc.args.len == 0 and cc.block == null) {
+                if (!cc.has_parens and cc.args.len == 0) {
                     return fld_expr;
                 }
-                if (cc.has_parens and fld.ty == .fn_ty and cc.block == null) {
+                if (cc.has_parens and fld.ty == .fn_ty) {
                     return self.buildIndirectCall(fld_expr, fld.ty.fn_ty, cc.args, cc.span);
                 }
             }
@@ -2922,14 +2507,6 @@ pub const TypeChecker = struct {
                         try self.boxExpr(.{ .ty = .{ .struct_ty = at.aid }, .kind = .{ .deref = at.recv_expr } })
                     else
                         at.recv_expr;
-
-                    if (m.uses_yield) {
-                        const blk = cc.block orelse return self.fail(cc.span, "method contains 'yield' and requires a 'do' block", error.TypeMismatch);
-                        var m_args = try self.allocator.alloc(*const HExpr, m.params.len);
-                        for (cc.args, m.params, 0..) |a, pty, i| m_args[i] = try self.checkExprExpected(a, pty);
-                        return self.inlineYieldFn(m.owner_mod, at.aid, m.is_mut or at.is_class, self_arg, m.ast_decl, m.params, m.ret_ty, m_args, blk, cc.span);
-                    }
-                    if (cc.block != null) return self.fail(cc.span, "unexpected 'do' block on method without 'yield'", error.TypeMismatch);
 
                     var call_args = try self.allocator.alloc(*const HExpr, m.params.len + 1);
                     call_args[0] = self_arg;
@@ -2966,11 +2543,6 @@ pub const TypeChecker = struct {
             for (cc.args, sig.params[1..], 0..) |a, pty, i| {
                 args[i + 1] = try self.checkExprExpected(a, pty);
             }
-            if (sig.uses_yield) {
-                const blk = cc.block orelse return self.fail(cc.span, "function contains 'yield' and requires a 'do' block", error.TypeMismatch);
-                return self.inlineYieldFn(sig.owner_mod, null, false, null, sig.ast_decl, sig.params, sig.ret_ty, args, blk, cc.span);
-            }
-            if (cc.block != null) return self.fail(cc.span, "unexpected 'do' block on function without 'yield'", error.TypeMismatch);
             return self.boxExpr(.{ .ty = sig.ret_ty, .kind = .{ .call_fn = .{
                 .name = sig.mangled,
                 .is_extern = false,
@@ -2980,146 +2552,9 @@ pub const TypeChecker = struct {
         }
 
         if (recv.ty == .optional) {
-            return self.fail(cc.span, "cannot access member with '.' on nullable 'T?' value; unwrap first or use '&.'", error.TypeMismatch);
+            return self.fail(cc.span, "cannot access member with '.' on nullable 'T?' value", error.TypeMismatch);
         }
         return self.fail(cc.span, "undefined field, method, or chained function", error.UndefinedSymbol);
-    }
-
-    fn lowerTimesBlock(self: *TypeChecker, count_expr: *const HExpr, blk: ast.DoBlock, span: token.Span) SemaError!*const HExpr {
-        if (blk.params.len > 1) {
-            return self.fail(span, "'times' do block accepts at most 1 parameter (|i|)", error.InvalidArgCount);
-        }
-        const int_ty = count_expr.ty;
-        const limit_slot = try self.addTempLocal(int_ty);
-        const idx_slot = try self.addTempLocal(int_ty);
-
-        const limit_ref = try self.boxExpr(.{ .ty = int_ty, .kind = .{ .local_ref = limit_slot } });
-        const idx_ref = try self.boxExpr(.{ .ty = int_ty, .kind = .{ .local_ref = idx_slot } });
-        const zero = try self.boxExpr(.{ .ty = int_ty, .kind = .{ .int_lit = 0 } });
-        const one = try self.boxExpr(.{ .ty = int_ty, .kind = .{ .int_lit = 1 } });
-        const cond = try self.boxExpr(.{ .ty = .bool_ty, .kind = .{ .binary = .{ .op = .lt, .lhs = idx_ref, .rhs = limit_ref } } });
-
-        const saved = self.scoped_vars.items.len;
-        defer self.scoped_vars.shrinkRetainingCapacity(saved);
-
-        self.loop_depth += 1;
-        defer self.loop_depth -= 1;
-
-        var loop_stmts: std.ArrayList(HStmt) = .empty;
-        if (blk.params.len == 1) {
-            const pslot = try self.addLocal(blk.params[0], int_ty, false, true);
-            try loop_stmts.append(self.allocator, .{ .assign = .{ .slot = pslot, .value = idx_ref } });
-        }
-        const user_stmts = try self.checkBlock(blk.body);
-        try loop_stmts.appendSlice(self.allocator, user_stmts);
-
-        const inc = try self.boxExpr(.{ .ty = int_ty, .kind = .{ .binary = .{ .op = .add, .lhs = idx_ref, .rhs = one } } });
-        var step_stmts = try self.allocator.alloc(HStmt, 1);
-        step_stmts[0] = .{ .assign = .{ .slot = idx_slot, .value = inc } };
-
-        var stmts = try self.allocator.alloc(HStmt, 3);
-        stmts[0] = .{ .assign = .{ .slot = limit_slot, .value = count_expr } };
-        stmts[1] = .{ .assign = .{ .slot = idx_slot, .value = zero } };
-        stmts[2] = .{ .while_stmt = .{ .cond = cond, .body = try loop_stmts.toOwnedSlice(self.allocator), .step = step_stmts } };
-        return self.boxExpr(.{ .ty = .void_ty, .kind = .{ .block_expr = .{ .stmts = stmts, .result = null } } });
-    }
-
-    fn lowerEachBlock(self: *TypeChecker, recv: *const HExpr, blk: ast.DoBlock, with_idx: bool, span: token.Span) SemaError!*const HExpr {
-        const expected_params: usize = if (with_idx) 2 else 1;
-        if (blk.params.len != expected_params) {
-            return self.fail(span, if (with_idx) "'each_with_index' requires 2 block parameters (|elem, i|)" else "'each' requires 1 block parameter (|elem|)", error.InvalidArgCount);
-        }
-
-        var setup_stmts: std.ArrayList(HStmt) = .empty;
-        var target_expr: *const HExpr = undefined;
-        var is_ptr = false;
-        var elem_ty: Type = undefined;
-        var len_expr: *const HExpr = undefined;
-
-        switch (recv.ty) {
-            .array_ty => |et| {
-                const rslot = try self.addTempLocal(recv.ty);
-                try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = rslot, .value = recv } });
-                target_expr = try self.boxExpr(.{ .ty = recv.ty, .kind = .{ .local_ref = rslot } });
-                elem_ty = et.*;
-                len_expr = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .array_len = target_expr } });
-            },
-            .slice_ty => |et| {
-                const rslot = try self.addTempLocal(recv.ty);
-                try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = rslot, .value = recv } });
-                target_expr = try self.boxExpr(.{ .ty = recv.ty, .kind = .{ .local_ref = rslot } });
-                elem_ty = et.*;
-                len_expr = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .slice_len = target_expr } });
-            },
-            .static_array => |sa| {
-                if (recv.kind == .local_ref) {
-                    target_expr = recv;
-                } else {
-                    const rslot = try self.addTempLocal(recv.ty);
-                    try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = rslot, .value = recv } });
-                    target_expr = try self.boxExpr(.{ .ty = recv.ty, .kind = .{ .local_ref = rslot } });
-                }
-                elem_ty = sa.elem.*;
-                len_expr = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .int_lit = @intCast(sa.len) } });
-            },
-            .ptr => |inner| {
-                const sa = inner.static_array;
-                const rslot = try self.addTempLocal(recv.ty);
-                try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = rslot, .value = recv } });
-                target_expr = try self.boxExpr(.{ .ty = recv.ty, .kind = .{ .local_ref = rslot } });
-                is_ptr = true;
-                elem_ty = sa.elem.*;
-                len_expr = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .int_lit = @intCast(sa.len) } });
-            },
-            else => unreachable,
-        }
-
-        const idx_slot = try self.addTempLocal(.usize_ty);
-        const len_slot = try self.addTempLocal(.usize_ty);
-        const idx_ref = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .local_ref = idx_slot } });
-        const len_ref = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .local_ref = len_slot } });
-        const zero = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .int_lit = 0 } });
-        const one = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .int_lit = 1 } });
-
-        try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = len_slot, .value = len_expr } });
-        try setup_stmts.append(self.allocator, .{ .assign = .{ .slot = idx_slot, .value = zero } });
-
-        const cond = try self.boxExpr(.{ .ty = .bool_ty, .kind = .{ .binary = .{ .op = .lt, .lhs = idx_ref, .rhs = len_ref } } });
-        const elt_expr = try self.boxExpr(.{ .ty = elem_ty, .kind = .{ .index_read = .{
-            .target = target_expr,
-            .is_ptr = is_ptr,
-            .index = idx_ref,
-        } } });
-
-        const saved = self.scoped_vars.items.len;
-        defer self.scoped_vars.shrinkRetainingCapacity(saved);
-
-        self.loop_depth += 1;
-        defer self.loop_depth -= 1;
-
-        var loop_stmts: std.ArrayList(HStmt) = .empty;
-        const elem_slot = try self.addLocal(blk.params[0], elem_ty, false, true);
-        try loop_stmts.append(self.allocator, .{ .assign = .{ .slot = elem_slot, .value = elt_expr } });
-        if (with_idx) {
-            const p_idx_slot = try self.addLocal(blk.params[1], .usize_ty, false, true);
-            try loop_stmts.append(self.allocator, .{ .assign = .{ .slot = p_idx_slot, .value = idx_ref } });
-        }
-        const user_stmts = try self.checkBlock(blk.body);
-        try loop_stmts.appendSlice(self.allocator, user_stmts);
-
-        const inc = try self.boxExpr(.{ .ty = .usize_ty, .kind = .{ .binary = .{ .op = .add, .lhs = idx_ref, .rhs = one } } });
-        var step_stmts = try self.allocator.alloc(HStmt, 1);
-        step_stmts[0] = .{ .assign = .{ .slot = idx_slot, .value = inc } };
-
-        try setup_stmts.append(self.allocator, .{ .while_stmt = .{
-            .cond = cond,
-            .body = try loop_stmts.toOwnedSlice(self.allocator),
-            .step = step_stmts,
-        } });
-        return self.boxExpr(.{ .ty = .void_ty, .kind = .{ .block_expr = .{
-            .stmts = try setup_stmts.toOwnedSlice(self.allocator),
-            .result = null,
-        } } });
     }
 
     fn resolveType(self: *TypeChecker, te: *const ast.TypeExpr) SemaError!Type {
@@ -3166,16 +2601,6 @@ pub const TypeChecker = struct {
                     return .{ .slice_ty = try self.boxType(inner) };
                 }
                 return self.fail(g.span, "unsupported generic type", error.UnsupportedFeature);
-            },
-            .static_array => |sa| {
-                const n_i64 = parseInt(sa.len_raw) catch {
-                    return self.fail(sa.span, "invalid StaticArray length", error.TypeMismatch);
-                };
-                if (n_i64 < 0) {
-                    return self.fail(sa.span, "StaticArray length must be non-negative", error.TypeMismatch);
-                }
-                const elem = try self.resolveType(sa.elem);
-                return .{ .static_array = .{ .elem = try self.boxType(elem), .len = @intCast(n_i64) } };
             },
             .optional => |o| {
                 const inner = try self.resolveType(o.inner);
@@ -3383,27 +2808,6 @@ pub const TypeChecker = struct {
         const p = try self.allocator.create(HStmt);
         p.* = st;
         return p;
-    }
-
-    fn stmtsContainYield(stmts: []const ast.Stmt) bool {
-        for (stmts) |s| {
-            switch (s) {
-                .yield_stmt => return true,
-                .if_stmt => |ifs| {
-                    if (stmtsContainYield(ifs.then_body)) return true;
-                    for (ifs.elsifs) |e| if (stmtsContainYield(e.body)) return true;
-                    if (ifs.else_body) |eb| if (stmtsContainYield(eb)) return true;
-                },
-                .unless_stmt => |u| {
-                    if (stmtsContainYield(u.then_body)) return true;
-                    if (u.else_body) |eb| if (stmtsContainYield(eb)) return true;
-                },
-                .while_stmt => |w| if (stmtsContainYield(w.body)) return true,
-                .with_arena => |wa| if (stmtsContainYield(wa.body)) return true,
-                else => {},
-            }
-        }
-        return false;
     }
 
     fn isPlainNumLit(e: *const ast.Expr) bool {

@@ -1,0 +1,72 @@
+# End-to-end HTTP/1.1 JSON REST API dogfood example written in pure H.
+
+import http
+import json
+import thread
+import result
+
+def handle_api(req: HttpRequest) -> HttpResponse
+  if req.method == "GET" and req.path == "/health"
+    return http.ok_json(json.j_obj([
+      JsonField.new("status", json.j_str("ok")),
+      JsonField.new("lang", json.j_str("H"))
+    ]))
+  end
+  if req.method == "POST" and req.path == "/double"
+    parsed = json.parse(req.body)
+    match parsed
+    when .ok(v)
+      n = json.obj_get_i64(v, "value") ?? 0
+      return http.ok_json(json.j_obj([
+        JsonField.new("input", json.j_int(n)),
+        JsonField.new("result", json.j_int(n * 2))
+      ]))
+    when .err(e)
+      return http.bad_request("invalid json: #{e}")
+    end
+  end
+  http.not_found("route #{req.path} not found")
+end
+
+def main() -> I32
+  sres = http.http_listen("127.0.0.1", 0)
+  match sres
+  when .err(e)
+    puts("listen error: #{e}")
+    return 1
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    worker = thread.spawn(fn() -> Void do
+      for _ in 0..3
+        _ = srv.serve_one(&handle_api)
+      end
+    end)
+
+    r1 = http.http_get("127.0.0.1", port, "/health")
+    r2 = http.http_post_json("127.0.0.1", port, "/double", json.j_obj([JsonField.new("value", json.j_int(21))]))
+    r3 = http.http_get("127.0.0.1", port, "/missing")
+    _ = worker.join()
+
+    match r1
+    when .ok(res1)
+      puts("GET /health -> #{res1.status} #{res1.body}")
+    when .err(e)
+      puts("r1 err: #{e}")
+    end
+    match r2
+    when .ok(res2)
+      puts("POST /double -> #{res2.status} #{res2.body}")
+    when .err(e)
+      puts("r2 err: #{e}")
+    end
+    match r3
+    when .ok(res3)
+      puts("GET /missing -> #{res3.status} #{res3.body}")
+    when .err(e)
+      puts("r3 err: #{e}")
+    end
+  end
+  0
+end

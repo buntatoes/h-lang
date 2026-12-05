@@ -8,13 +8,16 @@
 
 ## 1. Compiler Architecture & Interop Scope
 
-- **Bootstrap Compiler (`hlc` in Zig + LLVM-C):** Core Ruby-style syntax, static type inference, compile-time nil safety, hybrid memory (`class` GC + `struct` stack/value + `Arena` + `Heap` + `@[nogc]`), Ruby/D-style `.` function chaining, and **`extern "C"` ABI** (providing immediate native interop with C, Zig, D `-betterC`, V `@[export]`, and Rust `extern "C"`).
-- **Self-Hosted Compiler (`.hl`):** `hlc` implemented in H itself on top of `extern "C"` bindings to `LLVM-C` so H compiles itself without Zig.
-- **Managed & Non-C Runtime Bridges:**
-  - **C++ Interop:** Header shim generator (`hl-bindgen-cpp`) wrapping templates, classes, and C++ exceptions behind `extern "C"`, plus direct Itanium/MSVC ABI calls where practical.
-  - **Objective-C Interop:** Cross-platform `libobjc` message lowering (`libobjc.A.dylib` on macOS, GNUstep `libobjc2` on Linux and Windows).
-  - **.NET Interop (C# & F#):** Both `.NET NativeAOT` (`[UnmanagedCallersOnly]` static/shared libraries) and dynamic CoreCLR hosting (`hostfxr`), including F# discriminated union projections.
-  - **Full D Runtime Bridge:** Optional `druntime` root pinning when linking GC-enabled D modules.
+- **Frozen Bootstrap Seed (`src/*.zig`):** Minimal Zig + LLVM-C seed compiler kept strictly so a machine without an existing H binary can compile `compiler/main.hl` once. All new language features and semantic rules live exclusively in the H compiler (`compiler/`).
+- **Self-Hosted Compiler (`compiler/*.hl`) & Pure-H Runtime (`runtime/hl_runtime.hl`):**
+  - **Single Typechecker (`compiler/typecheck.hl`):** Pure-H static typechecker and semantic verifier with zero LLVM dependency, shared verbatim by both `hlc` and `hl-lsp`.
+  - **Trusted LLVM Backend (`compiler/codegen.hl`):** Emits LLVM IR and DWARF debug info (`-g`) for programs already accepted by `compiler/typecheck.hl`, and runs LLVM's `default<O1|O2|O3>` optimization pipeline via `LLVMRunPasses` (`LLVM-C` 19–23).
+- **Native & Managed Runtime Bridges:**
+  - **`extern "C"` ABI:** Direct zero-overhead interop with C, Zig, D `-betterC`, V `@[export]`, and Rust `extern "C"`.
+  - **C++ Interop:** Pure-H header shim generator (`hl-bindgen-cpp`) wrapping C++ classes, methods, and exceptions behind `extern "C"`.
+  - **Objective-C Interop:** `libobjc` dynamic class registration and message dispatch (`std/interop/objc`).
+  - **.NET Interop (C# & F#):** CoreCLR `hostfxr` bridge (`std/interop/dotnet`) calling C# `[UnmanagedCallersOnly]` exports and F# discriminated union projections.
+  - **Full D Runtime Bridge:** `druntime` initialization and GC root pinning (`std/interop/druntime`) for GC-enabled D modules.
 
 ---
 
@@ -39,7 +42,7 @@ Because only types begin with `[A-Z]` and all value identifiers/constants begin 
 
 ### 2.4 Comments, Blocks & Line Continuation
 - **Comments:** `#` starts a single-line comment.
-- **Blocks:** `def ... end`, `mut def ... end`, `struct ... end`, `class ... end`, `if ... elsif ... else ... end`, `unless ... end`, `while ... end`, `do |x| ... end`.
+- **Blocks:** `def ... end`, `mut def ... end`, `struct ... end`, `class ... end`, `enum ... end`, `interface ... end`, `match ... end`, `if ... elsif ... else ... end`, `unless ... end`, `while ... end`, `for ... in ... end`, `do |x| ... end`.
 - **Implicit Return:** The final expression in a non-`Void` function is returned automatically (or early via `return`).
 - **Multi-Line Chains & `\` Continuation:**
   - Any line starting with `.` or `&.` automatically continues the expression from the previous line.
@@ -115,11 +118,20 @@ A function or method marked `@[nogc]` is statically verified at compile time to 
   - Applying postfix `?` to a `Result[T, E]` value inside a function returning `Result[U, E]` unwraps `.ok(v)` to `v: T` or runs pending `defer` / `with_arena` cleanups and returns `.err(e)`.
   - Applying postfix `?` to a nullable `T?` inside a function returning `U?` unwraps non-nil values or runs pending cleanups and returns `nil`.
 
-### 3.8 Tooling, Debugging & Project Manifests
+### 3.8 Loops, Operator Overloading & Default Parameters
+- **`for ... in` Loops & Ranges:**
+  - Integer ranges: `for i in start..stop` (exclusive upper bound) and `for i in start..=stop` (inclusive upper bound). Plain numeric literal bounds adapt to the opposite bound's integer type (e.g., `for i in 0..arr.len`).
+  - Collection iteration: `for x in expr` iterates `Array[T]`, `Slice[T]`, `StaticArray[T, N]` (yielding `T`), and `String` (yielding `U8` bytes).
+  - All `for ... in` forms lower to indexed loops with zero GC allocation (`@[nogc]`-safe) and support `break`, `next`, and `defer`.
+- **Operator Overloading:** `struct` and `class` types may define operator methods `def +`, `-`, `*`, `/`, `%`, `==`, `<`, `<=`, `>`, `>=`, `def [](key)`, and `mut def []=(key, val)` (supporting arbitrary key types such as `String`). When `==` is defined on a type, `!=` is derived automatically by negating `==`. Operators work inside `@[nogc]` when marked `@[nogc]`.
+- **Default Parameter Values:** Functions, methods, and `initialize` constructors accept trailing default expressions (`def connect(host: String, port: I64 = 8080)`). Omitted trailing arguments are filled in at call sites during type checking and code generation.
+
+### 3.9 Tooling, Debugging, Installs & Project Manifests
 - **DWARF Debug Info (`-g`):** Emits DWARF compile unit, file/line tables, subprograms, parameter variables, and local variables via LLVM `DIBuilder`.
 - **Native Test Runner (`hlc test`):** Discovers `*_test.hl` files and `def test_*()` functions, compiles them with `std/test`, and reports per-test `PASS` / `FAIL` status.
-- **Project Manifest (`h.toml`):** `hlc build` and `hlc run` read `h.toml` (`name`, `entry`, `opt`, `debug`, `libs`) when invoked in a project directory.
-- **Developer Tools (`tools/`):** Pure-H source formatter (`hlfmt`), JSON-RPC 2.0 Language Server (`hl-lsp`), and C++ shim/wrapper generator (`hl-bindgen-cpp`).
+- **Project Manifest (`h.toml`):** `hlc build` and `hlc run` read `h.toml` (`name`, `entry`, `opt`, `debug`, `libs`, and `[dependencies]` mapping package names to local directory paths).
+- **Standalone Installation & Import Resolution:** `hlc` resolves `std/` and `libhl_runtime_h.o` relative to its own executable location (`/proc/self/exe`), via `$H_HOME`, or via `-I <dir>`. `scripts/install.sh` installs the self-hosted toolchain (`hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `std/`, and `libhl_runtime_h.o`) to `$PREFIX` (default `$HOME/.local`).
+- **Developer Tools (`tools/` & `editors/`):** Pure-H source formatter (`hlfmt`), zero-LLVM JSON-RPC 2.0 Language Server (`hl-lsp`, sharing `compiler/typecheck.hl`), C++ shim/wrapper generator (`hl-bindgen-cpp`), plus VS Code and Neovim editor configs under `editors/`.
 
 ---
 

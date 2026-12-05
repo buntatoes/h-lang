@@ -1,0 +1,22 @@
+# Pure-H std/json parse + stringify throughput benchmark (20,000 iterations).
+
+import json
+import time
+import result
+
+def main() -> I32
+  sample = "{\"id\":42,\"name\":\"widget\",\"active\":true,\"tags\":[\"fast\",\"compiled\",\"native\"],\"metrics\":{\"lat\":1.25,\"ok\":99}}"
+  t0 = time.monotonic_ns()
+  total_len: Usize = 0
+  for _ in 0..20000
+    r = json.parse(sample)
+    match r
+    when .ok(v)
+      total_len += json.stringify(v).len
+    when .err(_)
+    end
+  end
+  dt_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+  puts("H json(20k): bytes=#{total_len} time_ms=#{dt_ms}")
+  0
+end

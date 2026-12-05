@@ -4,10 +4,11 @@ import token
 import lexer
 import ast
 import parser
+import typecheck
 import codegen
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o>] [--runtime <path>]")
 end
 
 def has_prefix(s: String, pre: String) -> Bool
@@ -75,10 +76,56 @@ def resolve_entry_path(raw: String) -> String
     return cleaned
   end
   cand = "#{cleaned}/main.hl"
-  if os.read_file(cand) != nil
+  if os.file_exists(cand)
     return cand
   end
   cleaned
+end
+
+def detect_h_home() -> String
+  env_home = os.getenv("H_HOME")
+  if env_home != nil
+    eh = strip_trailing_slash(env_home)
+    if os.file_exists("#{eh}/std/math.hl") or os.file_exists("#{eh}/libhl_runtime_h.o")
+      return eh
+    end
+  end
+  ep = os.exe_path()
+  if ep.len > 0
+    exe_dir = path_dirname(ep)
+    parent = path_dirname(exe_dir)
+    share_h = "#{parent}/share/h"
+    if os.file_exists("#{share_h}/std/math.hl") or os.file_exists("#{share_h}/libhl_runtime_h.o")
+      return share_h
+    end
+    grandparent = path_dirname(parent)
+    if os.file_exists("#{grandparent}/std/math.hl")
+      return grandparent
+    end
+    if os.file_exists("#{exe_dir}/std/math.hl")
+      return exe_dir
+    end
+  end
+  "."
+end
+
+def detect_runtime_path(h_home: String) -> String
+  cands = [
+    "#{h_home}/libhl_runtime_h.o",
+    "#{h_home}/lib/libhl_runtime_h.o",
+    "#{h_home}/zig-out/lib/libhl_runtime_h.o",
+    "zig-out/lib/libhl_runtime_h.o",
+    "#{h_home}/zig-out/lib/libhl_runtime.a",
+    "zig-out/lib/libhl_runtime.a"
+  ]
+  i: Usize = 0
+  while i < cands.len
+    if os.file_exists(cands[i])
+      return cands[i]
+    end
+    i += 1
+  end
+  "zig-out/lib/libhl_runtime.a"
 end
 
 class ModuleLoader
@@ -86,6 +133,10 @@ class ModuleLoader
   loaded_paths: Array[String]
   loaded_ids: Array[I32]
   visiting: Array[String]
+  search_dirs: Array[String]
+  dep_names: Array[String]
+  dep_dirs: Array[String]
+  h_home: String
   err_msg: String?
 
   def initialize()
@@ -93,7 +144,20 @@ class ModuleLoader
     @loaded_paths = Array[String].new()
     @loaded_ids = Array[I32].new()
     @visiting = Array[String].new()
+    @search_dirs = Array[String].new()
+    @dep_names = Array[String].new()
+    @dep_dirs = Array[String].new()
+    @h_home = detect_h_home()
     @err_msg = nil
+  end
+
+  def add_search_dir(dir: String) -> Void
+    @search_dirs.push(strip_trailing_slash(dir))
+  end
+
+  def add_dep(name: String, dir: String) -> Void
+    @dep_names.push(name)
+    @dep_dirs.push(strip_trailing_slash(dir))
   end
 
   def has_err() -> Bool
@@ -133,18 +197,68 @@ class ModuleLoader
     if !has_suffix(imp_path, ".hl")
       with_ext = "#{imp_path}.hl"
     end
+    # 1. Explicit [dependencies] from h.toml
+    di: Usize = 0
+    while di < @dep_names.len
+      dn = @dep_names[di]
+      dd = @dep_dirs[di]
+      if imp_path == dn
+        cand_lib = "#{dd}/lib.hl"
+        if os.file_exists(cand_lib)
+          return cand_lib
+        end
+        cand_mod = "#{dd}/#{dn}.hl"
+        if os.file_exists(cand_mod)
+          return cand_mod
+        end
+        cand_main = "#{dd}/main.hl"
+        if os.file_exists(cand_main)
+          return cand_main
+        end
+      elsif has_prefix(imp_path, "#{dn}/")
+        sub = with_ext.slice(dn.len + 1, with_ext.len).to_string
+        cand_sub = "#{dd}/#{sub}"
+        if os.file_exists(cand_sub)
+          return cand_sub
+        end
+      end
+      di += 1
+    end
+    # 2. Relative to importing file's directory
     if parent_dir != "."
       cand = "#{parent_dir}/#{with_ext}"
-      if os.read_file(cand) != nil
+      if os.file_exists(cand)
         return cand
       end
     end
-    if os.read_file(with_ext) != nil
+    # 3. Relative to current working directory or absolute path
+    if os.file_exists(with_ext)
       return with_ext
     end
+    # 4. Extra -I search dirs
+    si: Usize = 0
+    while si < @search_dirs.len
+      cand_s = "#{@search_dirs[si]}/#{with_ext}"
+      if os.file_exists(cand_s)
+        return cand_s
+      end
+      si += 1
+    end
+    # 5. Local std/ directory
     std_cand = "std/#{with_ext}"
-    if os.read_file(std_cand) != nil
+    if os.file_exists(std_cand)
       return std_cand
+    end
+    # 6. Installed H_HOME std/ directory (and direct H_HOME/std/foo.hl for `import "std/..."`)
+    if @h_home.len > 0 and @h_home != "."
+      h_std = "#{@h_home}/std/#{with_ext}"
+      if os.file_exists(h_std)
+        return h_std
+      end
+      h_rel = "#{@h_home}/#{with_ext}"
+      if os.file_exists(h_rel)
+        return h_rel
+      end
     end
     with_ext
   end
@@ -329,6 +443,18 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: String, opt_l
     return false
   end
 
+  tc = TypeChecker.new()
+  tc.check_modules(loader.mods)
+  if tc.has_err()
+    di: Usize = 0
+    while di < tc.diags.len
+      os.eputs(tc.diags[di].formatted)
+      di += 1
+    end
+    _ = os.remove_file(harness_path)
+    return false
+  end
+
   cg = Codegen.new(tfile)
   defer cg.dispose()
   if debug_info
@@ -440,6 +566,8 @@ class ManifestConfig
   opt: I32
   debug: Bool
   libs: String
+  dep_names: Array[String]
+  dep_dirs: Array[String]
 
   def initialize()
     @found = false
@@ -448,6 +576,8 @@ class ManifestConfig
     @opt = -1
     @debug = false
     @libs = ""
+    @dep_names = Array[String].new()
+    @dep_dirs = Array[String].new()
   end
 end
 
@@ -463,11 +593,17 @@ def load_manifest(dir_path: String) -> ManifestConfig
   end
   cfg.found = true
   if src != nil
+    section = ""
     lines = split_lines_nonempty(src)
     i: Usize = 0
     while i < lines.len
       ln = trim_ws(lines[i])
-      if ln.len == 0 or ln[0] == '#' or ln[0] == '['
+      if ln.len == 0 or ln[0] == '#'
+        i += 1
+        next
+      end
+      if ln[0] == '[' and ln[ln.len - 1] == ']'
+        section = trim_ws(ln.slice(1, ln.len - 1).to_string)
         i += 1
         next
       end
@@ -483,7 +619,14 @@ def load_manifest(dir_path: String) -> ManifestConfig
       if eq_idx > 0
         k = trim_ws(ln.slice(0, eq_idx.to_usize).to_string)
         v = unquote_toml(ln.slice(eq_idx.to_usize + 1, ln.len).to_string)
-        if k == "name"
+        if section == "dependencies"
+          dep_p = v
+          if dir_path.len > 0 and dir_path != "." and !(v.len > 0 and v[0] == '/')
+            dep_p = "#{strip_trailing_slash(dir_path)}/#{v}"
+          end
+          cfg.dep_names.push(k)
+          cfg.dep_dirs.push(dep_p)
+        elsif k == "name"
           cfg.name = v
         elsif k == "entry"
           if dir_path.len > 0 and dir_path != "."
@@ -525,6 +668,9 @@ def main() -> I32
   runtime_path = "zig-out/lib/libhl_runtime.a"
   runtime_explicit = false
   extra_link = ""
+  inc_dirs = Array[String].new()
+  dep_names = Array[String].new()
+  dep_dirs = Array[String].new()
   opt_level: I32 = 2
   opt_explicit = false
   debug_info = false
@@ -575,7 +721,16 @@ def main() -> I32
       i += 1
       runtime_path = os.argv(i)
       runtime_explicit = true
-    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_suffix(arg, ".o") or has_suffix(arg, ".a")
+    elsif arg == "-I"
+      if i + 1 >= n
+        os.eputs("hlc: expected include directory after '-I'")
+        return 1
+      end
+      i += 1
+      inc_dirs.push(os.argv(i))
+    elsif has_prefix(arg, "-I") and arg.len > 2
+      inc_dirs.push(arg.slice(2, arg.len).to_string)
+    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".a")
       extra_link = extra_link + " " + arg
     elsif arg == "-h" or arg == "--help"
       print_usage()
@@ -589,10 +744,9 @@ def main() -> I32
     i += 1
   end
 
+  h_home = detect_h_home()
   if !runtime_explicit
-    if os.read_file("zig-out/lib/libhl_runtime_h.o") != nil
-      runtime_path = "zig-out/lib/libhl_runtime_h.o"
-    end
+    runtime_path = detect_runtime_path(h_home)
   end
 
   if debug_info and !opt_explicit
@@ -603,7 +757,7 @@ def main() -> I32
     return run_test_suite(input_path, runtime_path, extra_link, opt_level, debug_info)
   end
 
-  if input_path.len == 0 or (!has_suffix(input_path, ".hl") and os.read_file("#{strip_trailing_slash(input_path)}/h.toml") != nil)
+  if input_path.len == 0 or (!has_suffix(input_path, ".hl") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
     mcfg = load_manifest(input_path)
     if mcfg.found
       if mcfg.entry.len > 0
@@ -618,6 +772,12 @@ def main() -> I32
       end
       if !debug_info and mcfg.debug
         debug_info = true
+      end
+      di: Usize = 0
+      while di < mcfg.dep_names.len
+        dep_names.push(mcfg.dep_names[di])
+        dep_dirs.push(mcfg.dep_dirs[di])
+        di += 1
       end
       if mcfg.libs.len > 0
         # Split space-separated library names into -l<name> flags
@@ -653,6 +813,16 @@ def main() -> I32
   entry_path = resolve_entry_path(input_path)
 
   loader = ModuleLoader.new()
+  ii: Usize = 0
+  while ii < inc_dirs.len
+    loader.add_search_dir(inc_dirs[ii])
+    ii += 1
+  end
+  di2: Usize = 0
+  while di2 < dep_names.len
+    loader.add_dep(dep_names[di2], dep_dirs[di2])
+    di2 += 1
+  end
   entry_id = loader.load_file(entry_path, true)
   lerr = loader.err_msg
   if entry_id < 0 or lerr != nil
@@ -664,6 +834,17 @@ def main() -> I32
 
   if debug_info and !opt_explicit
     opt_level = 0
+  end
+
+  tc = TypeChecker.new()
+  tc.check_modules(loader.mods)
+  if tc.has_err()
+    di: Usize = 0
+    while di < tc.diags.len
+      os.eputs(tc.diags[di].formatted)
+      di += 1
+    end
+    return 1
   end
 
   cg = Codegen.new(entry_path)

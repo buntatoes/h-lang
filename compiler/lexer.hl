@@ -383,6 +383,15 @@ class Lexer
         _ = self.advance()
         return Token.new(TokenKind.ellipsis, "...", ln, cl)
       end
+      if self.peek(0) == '.' and self.peek(1) == '='
+        _ = self.advance()
+        _ = self.advance()
+        return Token.new(TokenKind.dot_dot_eq, "..=", ln, cl)
+      end
+      if self.peek(0) == '.'
+        _ = self.advance()
+        return Token.new(TokenKind.dot_dot, "..", ln, cl)
+      end
       Token.new(TokenKind.dot, ".", ln, cl)
     when '&'
       if self.peek(0) == '.'

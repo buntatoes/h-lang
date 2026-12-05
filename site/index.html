@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H — The H Programming Language</title>
+  <meta name="description" content="H (.hl) is a compiled programming language with Ruby-style readability, native LLVM speed, optional garbage collection, compile-time nil safety, and direct interop with C, C++, D, Objective-C, C#, and F#.">
+  <meta name="theme-color" content="#a7173c">
+  <link rel="canonical" href="https://h-lang.dev/">
+  <link rel="icon" type="image/png" href="logo.png">
+  <link rel="apple-touch-icon" href="logo.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://h-lang.dev/">
+  <meta property="og:title" content="H — The H Programming Language">
+  <meta property="og:description" content="Ruby-style readability. Native LLVM speed. GC when you want it, manual control when you don't.">
+  <meta property="og:image" content="https://h-lang.dev/logo.png">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="H — The H Programming Language">
+  <meta name="twitter:description" content="Ruby-style readability. Native LLVM speed. GC when you want it, manual control when you don't.">
+  <meta name="twitter:image" content="https://h-lang.dev/logo.png">
+
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("h-site-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="H Programming Language Home">
+        <img class="brand-logo" src="logo.png" alt="H logo" width="28" height="28">
+        <span>H</span>
+        <span class="brand-ext">.hl</span>
+      </a>
+
+      <nav class="site-nav" id="site-nav" aria-label="Primary navigation">
+        <a href="#examples">Examples</a>
+        <a href="#why-h">Why H</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#tooling">Stdlib &amp; Tools</a>
+        <a href="#install">Install</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/buntatoes/h-lang/wiki" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+          </svg>
+          <span class="header-label">Wiki</span>
+        </a>
+
+        <a class="icon-btn" href="https://github.com/buntatoes/h-lang" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73 0.5 0.09 0.68-0.22 0.68-0.49 0-0.24-0.01-0.88-0.01-1.72-2.78 0.62-3.37-1.37-3.37-1.37-0.45-1.18-1.11-1.5-1.11-1.5-0.91-0.64 0.07-0.63 0.07-0.63 1 0.07 1.53 1.06 1.53 1.06 0.89 1.56 2.34 1.11 2.91 0.85 0.09-0.66 0.35-1.11 0.63-1.37-2.22-0.26-4.56-1.14-4.56-5.08 0-1.12 0.39-2.04 1.03-2.76-0.1-0.26-0.45-1.31 0.1-2.73 0 0 0.84-0.27 2.75 1.05A9.36 9.36 0 0 1 12 6.84c0.85 0 1.71 0.12 2.51 0.35 1.91-1.32 2.75-1.05 2.75-1.05 0.55 1.42 0.2 2.47 0.1 2.73 0.64 0.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07 0.36 0.32 0.68 0.94 0.68 1.9 0 1.37-0.01 2.48-0.01 2.82 0 0.27 0.18 0.59 0.69 0.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"></path>
+          </svg>
+          <span class="header-label">GitHub</span>
+        </a>
+
+        <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch to light theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+
+        <button class="icon-btn menu-toggle" id="menu-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="site-nav">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16"></path>
+            <path d="M4 12h16"></path>
+            <path d="M4 17h16"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero" id="top">
+      <div class="container hero-inner">
+        <div class="hero-badge">
+          <span class="hero-badge-dot" aria-hidden="true"></span>
+          <span>Self-hosted &middot; Native LLVM &middot; Linux x86_64</span>
+        </div>
+
+        <div class="hero-logo-wrap">
+          <img class="hero-logo" src="logo.png" alt="H Programming Language" width="72" height="72">
+        </div>
+
+        <h1 class="hero-title">The <span class="hero-title-accent">H</span> Programming Language</h1>
+
+        <p class="hero-tagline">
+          Ruby-style readability. Native LLVM speed. GC when you want it, manual control when you don't.
+        </p>
+
+        <p class="hero-sub">
+          H (<code>.hl</code>) compiles straight to native machine code, checks <code>nil</code> and types before your program runs, lets you opt into zero-GC arenas per function, and connects directly to C, C++, Objective-C, D, C#, and F#.
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">
+            <span>Get Started</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14"></path>
+              <path d="m12 5 7 7-7 7"></path>
+            </svg>
+          </a>
+
+          <a class="btn btn-secondary" href="https://github.com/buntatoes/h-lang" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73 0.5 0.09 0.68-0.22 0.68-0.49 0-0.24-0.01-0.88-0.01-1.72-2.78 0.62-3.37-1.37-3.37-1.37-0.45-1.18-1.11-1.5-1.11-1.5-0.91-0.64 0.07-0.63 0.07-0.63 1 0.07 1.53 1.06 1.53 1.06 0.89 1.56 2.34 1.11 2.91 0.85 0.09-0.66 0.35-1.11 0.63-1.37-2.22-0.26-4.56-1.14-4.56-5.08 0-1.12 0.39-2.04 1.03-2.76-0.1-0.26-0.45-1.31 0.1-2.73 0 0 0.84-0.27 2.75 1.05A9.36 9.36 0 0 1 12 6.84c0.85 0 1.71 0.12 2.51 0.35 1.91-1.32 2.75-1.05 2.75-1.05 0.55 1.42 0.2 2.47 0.1 2.73 0.64 0.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07 0.36 0.32 0.68 0.94 0.68 1.9 0 1.37-0.01 2.48-0.01 2.82 0 0.27 0.18 0.59 0.69 0.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"></path>
+            </svg>
+            <span>GitHub</span>
+          </a>
+
+          <a class="btn btn-secondary" href="https://github.com/buntatoes/h-lang/wiki" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+            </svg>
+            <span>Wiki</span>
+          </a>
+        </div>
+
+        <div class="hero-install">
+          <div class="snippet-bar">
+            <span class="snippet-label">
+              <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span>Quick install &mdash; Linux x86_64</span>
+            </span>
+            <button class="copy-btn" type="button" data-copy-target="hero-install-cmd" aria-label="Copy install commands">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+          <pre id="hero-install-cmd" data-copy-text="git clone https://github.com/buntatoes/h-lang.git
+cd h-lang
+zig build self-host && zig build tools && ./scripts/install.sh
+hlc run examples/hello.hl"><span class="shell-prompt">$ </span>git clone https://github.com/buntatoes/h-lang.git &amp;&amp; cd h-lang
+<span class="shell-prompt">$ </span>zig build self-host &amp;&amp; zig build tools &amp;&amp; ./scripts/install.sh
+<span class="shell-prompt">$ </span>hlc run examples/hello.hl</pre>
+        </div>
+
+        <div class="trust-strip" aria-label="Key highlights">
+          <div class="trust-item">
+            <div class="trust-title">Self-Hosted</div>
+            <div class="trust-desc">Compiler, runtime, stdlib, formatter, and LSP are written in H.</div>
+          </div>
+          <div class="trust-item">
+            <div class="trust-title">Zero-LLVM LSP</div>
+            <div class="trust-desc"><code>hl-lsp</code> shares the pure-H typechecker with zero LLVM dependency.</div>
+          </div>
+          <div class="trust-item">
+            <div class="trust-title">6 Foreign Languages</div>
+            <div class="trust-desc">Connect cleanly to C, C++, Objective-C, D, C#, and F#.</div>
+          </div>
+          <div class="trust-item">
+            <div class="trust-title">Apache 2.0</div>
+            <div class="trust-desc">Open source and reproducible from source on Linux x86_64.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Code Showcase -->
+    <section class="section section-alt" id="examples">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Code Showcase</span>
+          <h2 class="section-title">Write high-level code. Drop low-level when it counts.</h2>
+          <p class="section-lead">
+            Explore real H programs &mdash; from everyday structs and safe error handling to zero-GC arenas, HTTP JSON routes, and multi-language interop.
+          </p>
+        </div>
+
+        <div class="showcase-tabs" role="tablist" aria-label="H code examples">
+          <button class="showcase-tab" role="tab" id="tab-everyday" aria-selected="true" aria-controls="panel-everyday" tabindex="0" data-filename="vec2.hl" type="button">
+            <span class="tab-index">01</span> Everyday H
+          </button>
+          <button class="showcase-tab" role="tab" id="tab-safety" aria-selected="false" aria-controls="panel-safety" tabindex="-1" data-filename="nil_and_result.hl" type="button">
+            <span class="tab-index">02</span> Nil Safety &amp; Result
+          </button>
+          <button class="showcase-tab" role="tab" id="tab-nogc" aria-selected="false" aria-controls="panel-nogc" tabindex="-1" data-filename="arena_printf.hl" type="button">
+            <span class="tab-index">03</span> Zero-GC Systems
+          </button>
+          <button class="showcase-tab" role="tab" id="tab-http" aria-selected="false" aria-controls="panel-http" tabindex="-1" data-filename="http_json_api.hl" type="button">
+            <span class="tab-index">04</span> HTTP &amp; JSON
+          </button>
+          <button class="showcase-tab" role="tab" id="tab-interop" aria-selected="false" aria-controls="panel-interop" tabindex="-1" data-filename="interop.hl" type="button">
+            <span class="tab-index">05</span> Multi-Language Interop
+          </button>
+        </div>
+
+        <div class="code-window">
+          <div class="snippet-bar">
+            <span class="snippet-label">
+              <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span id="showcase-filename">vec2.hl</span>
+            </span>
+            <button class="copy-btn" type="button" data-copy-active-tab aria-label="Copy current code example">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+              </svg>
+              <span class="copy-label">Copy code</span>
+            </button>
+          </div>
+
+          <!-- Tab 1: Everyday H -->
+          <div class="code-panel is-active" id="panel-everyday" role="tabpanel" aria-labelledby="tab-everyday">
+            <pre><code data-lang="h">struct Vec2
+  x: F64
+  y: F64
+
+  @[nogc]
+  def +(other: Vec2) -&gt; Vec2
+    Vec2.new(@x + other.x, @y + other.y)
+  end
+
+  @[nogc]
+  def length_sq() -&gt; F64
+    @x * @x + @y * @y
+  end
+end
+
+def main() -&gt; I32
+  pos = Vec2.new(3.0, 4.0) + Vec2.new(1.0, -1.0)
+  total = 0
+  for i in 1..=5
+    total += i
+  end
+  puts("pos=(#{pos.x}, #{pos.y}) len2=#{pos.length_sq} sum=#{total}")
+  0
+end</code></pre>
+            <div class="code-meta">
+              <p class="code-caption">Stack-allocated <code>struct</code> values, overloaded operators, inclusive <code>1..=5</code> ranges, and Ruby-style string interpolation.</p>
+              <span class="code-output">pos=(4, 3) len2=25 sum=15</span>
+            </div>
+          </div>
+
+          <!-- Tab 2: Nil Safety & Result -->
+          <div class="code-panel" id="panel-safety" role="tabpanel" aria-labelledby="tab-safety" hidden>
+            <pre><code data-lang="h">import result
+
+class User
+  name: String
+  mentor: User?
+
+  def initialize(@name: String, @mentor: User? = nil)
+  end
+end
+
+def checked_div(a: I64, b: I64) -&gt; Result[I64, String]
+  if b == 0
+    return Result[I64, String].err("division by zero")
+  end
+  Result[I64, String].ok(a / b)
+end
+
+def ratio(a: I64, b: I64, scale: I64) -&gt; Result[I64, String]
+  q = checked_div(a, b)?
+  Result[I64, String].ok(q * scale)
+end
+
+def main() -&gt; I32
+  ada: User? = User.new("Ada")
+  lin: User? = User.new("Lin", ada)
+
+  # Safe navigation (&amp;.) + nil-coalescing (??)
+  mentor_name = lin&amp;.mentor&amp;.name ?? "none"
+  puts("mentor=#{mentor_name}")
+
+  # Exhaustive match on Result[I64, String]
+  match ratio(42, 7, 3)
+  when .ok(val)
+    puts("ratio=#{val}")
+  when .err(msg)
+    puts("error=#{msg}")
+  end
+  0
+end</code></pre>
+            <div class="code-meta">
+              <p class="code-caption">Non-nullable by default: opt into <code>T?</code>, chain safely with <code>&amp;.</code> and <code>??</code>, propagate errors with <code>?</code>, and handle every case in <code>match</code>.</p>
+              <span class="code-output">mentor=Ada &middot; ratio=18</span>
+            </div>
+          </div>
+
+          <!-- Tab 3: Zero-GC Systems -->
+          <div class="code-panel" id="panel-nogc" role="tabpanel" aria-labelledby="tab-nogc" hidden>
+            <pre><code data-lang="h">extern "C" def printf(fmt: Ptr[U8], ...) -&gt; I32
+
+@[repr(C)]
+struct Packet
+  id: I32
+  score: F64
+end
+
+@[nogc]
+def log_packet() -&gt; I32
+  with_arena(1024) do |scratch|
+    pkt = scratch.alloc[Packet]()   # Ptr[Packet], auto-dereferenced by '.'
+    pkt.id = 7
+    pkt.score = 98.5
+    # Plain literal coerces to NUL-terminated Ptr[U8] at compile time:
+    printf("packet id=%d score=%.1f\n", pkt.id, pkt.score)
+  end
+  0
+end
+
+def main() -&gt; I32
+  log_packet()
+end</code></pre>
+            <div class="code-meta">
+              <p class="code-caption"><code>@[nogc]</code> is verified by the compiler: no GC allocations allowed inside, scoped <code>with_arena</code> cleanup, and direct C calls.</p>
+              <span class="code-output">packet id=7 score=98.5</span>
+            </div>
+          </div>
+
+          <!-- Tab 4: HTTP & JSON -->
+          <div class="code-panel" id="panel-http" role="tabpanel" aria-labelledby="tab-http" hidden>
+            <pre><code data-lang="h">import http
+import json
+
+def handle_api(req: HttpRequest) -&gt; HttpResponse
+  if req.method == "GET" and req.path == "/health"
+    return http.ok_json(json.j_obj([
+      JsonField.new("status", json.j_str("ok")),
+      JsonField.new("lang", json.j_str("H"))
+    ]))
+  end
+  if req.method == "POST" and req.path == "/double"
+    parsed = json.parse(req.body)
+    match parsed
+    when .ok(v)
+      n = json.obj_get_i64(v, "value") ?? 0
+      return http.ok_json(json.j_obj([
+        JsonField.new("input", json.j_int(n)),
+        JsonField.new("result", json.j_int(n * 2))
+      ]))
+    when .err(e)
+      return http.bad_request("invalid json: #{e}")
+    end
+  end
+  http.not_found("route #{req.path} not found")
+end</code></pre>
+            <div class="code-meta">
+              <p class="code-caption">Excerpt from <code>examples/http_json_api.hl</code> using pure-H <code>std/http</code> and <code>std/json</code> modules built on POSIX sockets.</p>
+              <span class="code-output">200 {"input":21,"result":42}</span>
+            </div>
+          </div>
+
+          <!-- Tab 5: Multi-Language Interop -->
+          <div class="code-panel" id="panel-interop" role="tabpanel" aria-labelledby="tab-interop" hidden>
+            <pre><code data-lang="h"># Direct C ABI (also works with Zig, Rust, V, and D -betterC)
+extern "C" def c_strlen(s: Ptr[U8]) -&gt; Usize = "strlen"
+
+# C++ classes, templates, and exceptions wrapped by hl-bindgen-cpp
+import counter_bind
+
+# Managed runtime bridges in std/interop/
+import "std/interop/druntime" as druntime   # GC-enabled D
+import "std/interop/objc" as objc           # Objective-C libobjc
+import "std/interop/dotnet" as dotnet       # C# &amp; F# via CoreCLR hostfxr
+
+def run_bridges(cfg: String, cs_dll: String) -&gt; Void
+  c = Counter.new(10)
+  defer c.destroy()
+  puts("cpp=#{c.add(32)} clamp=#{counter_bind.cpp_clamp_i64(150, 0, 100)}")
+
+  host = dotnet.open(cfg)
+  if host != nil
+    defer host.close()
+    p = host.get_unmanaged_fn(cs_dll, "HlDotNet.MathOps, CSharpLib", "AddMul")
+    if p != nil
+      add_mul = p.as_fn[@[nogc] Fn(I64, I64, I64) -&gt; I64]()
+      puts("csharp=#{add_mul(3, 4, 6)}")
+    end
+  end
+end</code></pre>
+            <div class="interop-pills" aria-label="Supported foreign language bridges">
+              <span class="interop-pill"><strong>C</strong> extern "C"</span>
+              <span class="interop-pill"><strong>C++</strong> hl-bindgen-cpp</span>
+              <span class="interop-pill"><strong>D</strong> std/interop/druntime</span>
+              <span class="interop-pill"><strong>Objective-C</strong> std/interop/objc</span>
+              <span class="interop-pill"><strong>C# &amp; F#</strong> std/interop/dotnet</span>
+            </div>
+            <div class="code-meta">
+              <p class="code-caption">Call C directly, generate exception-safe C++ shims with <code>hl-bindgen-cpp</code>, or bridge into D, Objective-C, C#, and F#.</p>
+              <span class="code-output">cpp=42 clamp=100 &middot; csharp=42</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why H -->
+    <section class="section" id="why-h">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Why H</span>
+          <h2 class="section-title">Designed to feel clean without hiding the machine.</h2>
+          <p class="section-lead">
+            H aims for a practical middle ground: readable enough for everyday apps and tools, predictable enough for tight loops and native libraries.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="16 18 22 12 16 6"></polyline>
+                <polyline points="8 6 2 12 8 18"></polyline>
+              </svg>
+            </div>
+            <h3>Easy to read</h3>
+            <p>Clean <code>def ... end</code> blocks, <code>for ... in</code> loops, string interpolation (<code>"hello #{name}"</code>), and dot-chaining without noisy boilerplate.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <path d="m9 12 2 2 4-4"></path>
+              </svg>
+            </div>
+            <h3>Safe about <code>nil</code></h3>
+            <p>Values cannot be <code>nil</code> unless their type ends in <code>?</code> (like <code>User?</code>). The compiler checks your branches and gives you <code>??</code>, <code>&amp;.</code>, and <code>Result[T, E]</code> with <code>?</code>.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+            </div>
+            <h3>Fast native binaries</h3>
+            <p>H compiles ahead of time to native machine code using LLVM optimizations (<code>-O1</code> through <code>-O3</code>) &mdash; no virtual machine or interpreter at runtime.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+                <rect x="9" y="9" width="6" height="6"></rect>
+                <path d="M9 1v3"></path>
+                <path d="M15 1v3"></path>
+                <path d="M9 20v3"></path>
+                <path d="M15 20v3"></path>
+                <path d="M20 9h3"></path>
+                <path d="M20 14h3"></path>
+                <path d="M1 9h3"></path>
+                <path d="M1 14h3"></path>
+              </svg>
+            </div>
+            <h3>Choose your memory style</h3>
+            <p>Use garbage-collected classes when convenience matters, or switch to stack structs, scoped <code>with_arena</code> buffers, manual <code>Heap</code> allocation, and verified <code>@[nogc]</code> functions when you want zero pauses.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="18" cy="5" r="3"></circle>
+                <circle cx="6" cy="12" r="3"></circle>
+                <circle cx="18" cy="19" r="3"></circle>
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+              </svg>
+            </div>
+            <h3>Built to talk to other languages</h3>
+            <p>Call C libraries directly with <code>extern "C"</code>, generate C++ wrappers with <code>hl-bindgen-cpp</code>, or connect to D, Objective-C, C#, and F# through built-in runtime bridges.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+            </div>
+            <h3>Self-hosted toolchain</h3>
+            <p>The H compiler, runtime, standard library, formatter, and language server are written in H itself and pass bit-for-bit fixed-point verification. A small Zig seed exists only to bootstrap on a new machine.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Honest Benchmarks -->
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Honest Benchmarks</span>
+          <h2 class="section-title">Real measurements, with the trade-offs explained.</h2>
+          <p class="section-lead">
+            Measured on Linux x86_64 via <code>benchmarks/run.sh</code> at <code>-O3</code> against C (<code>gcc -O3</code>) and Ruby, checking identical output checksums on every run. Lower is faster.
+          </p>
+        </div>
+
+        <div class="bench-toolbar">
+          <span class="bench-env">Command: ./benchmarks/run.sh &middot; hlc -O3 vs gcc -O3 &amp; Ruby &middot; CLOCK_MONOTONIC</span>
+          <div class="scale-toggle" role="group" aria-label="Prime Sieve chart scale">
+            <button class="scale-btn is-active" type="button" data-bench-scale="linear" aria-pressed="true">Sieve: Full Scale</button>
+            <button class="scale-btn" type="button" data-bench-scale="zoom" aria-pressed="false">Sieve: Zoom H vs C</button>
+          </div>
+        </div>
+
+        <div class="bench-grid">
+          <!-- Prime Sieve -->
+          <article class="bench-card">
+            <div class="bench-head">
+              <h3>Prime Sieve (10M)</h3>
+              <span class="bench-badge">~43x vs Ruby</span>
+            </div>
+            <p class="bench-sub">Sieve of Eratosthenes &middot; <code>count = 664,579</code></p>
+
+            <div class="bench-bars">
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">C (<code>gcc -O3</code>)</span>
+                  <span class="bar-val">11.21 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-c" data-width="1.91%" data-width-zoom="74.7%"></div>
+                </div>
+              </div>
+
+              <div class="bar-row is-h">
+                <div class="bar-meta">
+                  <span class="bar-name">H (<code>hlc -O3</code>, <code>@[nogc]</code>)</span>
+                  <span class="bar-val">13.75 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-h" data-width="2.35%" data-width-zoom="91.7%"></div>
+                </div>
+              </div>
+
+              <div class="bar-row" id="sieve-ruby-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Ruby (MRI)</span>
+                  <span class="bar-val" id="sieve-ruby-val">585.97 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-ruby" data-width="100%" data-width-zoom="100%"></div>
+                </div>
+              </div>
+            </div>
+
+            <p class="bench-note">
+              About 1.23x C and ~42.6x faster than Ruby. The ~2.5 ms gap to C comes from H's arena eagerly zeroing the 10 MB buffer while C's <code>calloc</code> requests zeroed OS pages directly.
+            </p>
+          </article>
+
+          <!-- N-Body Simulation -->
+          <article class="bench-card">
+            <div class="bench-head">
+              <h3>N-Body (2M steps)</h3>
+              <span class="bench-badge">Matches gcc -O3</span>
+            </div>
+            <p class="bench-sub">5-body gravitational &middot; <code>@[nogc]</code> value structs</p>
+
+            <div class="bench-bars">
+              <div class="bar-row is-h">
+                <div class="bar-meta">
+                  <span class="bar-name">H (<code>hlc -O3</code>, <code>@[nogc]</code>)</span>
+                  <span class="bar-val">75.37 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-h" data-width="94.2%"></div>
+                </div>
+              </div>
+
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">C (<code>gcc -O3</code>)</span>
+                  <span class="bar-val">76.00 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-c" data-width="95.0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <p class="bench-note">
+              Written idiomatically in H with <code>struct Vec3</code> and overloaded <code>+</code>, <code>-</code>, and <code>*</code> operators inside <code>with_arena</code>. LLVM inlines the operators and keeps fields in registers.
+            </p>
+          </article>
+
+          <!-- JSON Parse + Stringify -->
+          <article class="bench-card">
+            <div class="bench-head">
+              <h3>JSON Roundtrip (20k)</h3>
+              <span class="bench-badge">~2.0 &mu;s / op</span>
+            </div>
+            <p class="bench-sub">Parse + stringify &middot; pure-H <code>std/json</code> (GC)</p>
+
+            <div class="bench-bars">
+              <div class="bar-row is-h">
+                <div class="bar-meta">
+                  <span class="bar-name">H (<code>hlc -O3</code>, default GC)</span>
+                  <span class="bar-val">40.29 ms</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill fill-h" data-width="100%"></div>
+                </div>
+              </div>
+            </div>
+
+            <p class="bench-note">
+              Parses a nested JSON document into GC-managed objects and serializes it back 20,000 times using only pure-H <code>std/json</code> &mdash; no C JSON library underneath.
+            </p>
+          </article>
+        </div>
+
+        <p class="bench-footer">
+          Inspect the exact benchmark source files in
+          <a href="https://github.com/buntatoes/h-lang/tree/main/benchmarks" target="_blank" rel="noopener noreferrer">benchmarks/</a>
+          or read the full methodology in
+          <a href="https://github.com/buntatoes/h-lang/wiki/Benchmarks" target="_blank" rel="noopener noreferrer">wiki/Benchmarks</a>.
+        </p>
+      </div>
+    </section>
+
+    <!-- Standard Library & Tooling -->
+    <section class="section" id="tooling">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Standard Library &amp; Tooling</span>
+          <h2 class="section-title">Everything you need to build, format, test, and edit H.</h2>
+          <p class="section-lead">
+            The toolchain ships with a native compiler, canonical formatter, lightweight editor language server, C++ wrapper generator, test runner, and batteries-included standard library.
+          </p>
+        </div>
+
+        <div class="tooling-grid">
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">hlc</span>
+              <span class="tool-tag">Compiler</span>
+            </div>
+            <p>Compiles <code>.hl</code> files and <code>h.toml</code> projects to native binaries via LLVM, supports <code>hlc run</code>, and emits <code>-g</code> DWARF debug info for <code>gdb</code> and <code>lldb</code>.</p>
+          </article>
+
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">hl-lsp</span>
+              <span class="tool-tag">Zero LLVM</span>
+            </div>
+            <p>Provides real-time type diagnostics, hover signatures, go-to-definition, outline symbols, and completions by sharing H's pure-H typechecker with zero <code>libLLVM</code> dependency.</p>
+          </article>
+
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">hlfmt</span>
+              <span class="tool-tag">Formatter</span>
+            </div>
+            <p>Formats H code into one clean 2-space style with <code>--write</code> for local editing and <code>--check</code> for CI pipelines.</p>
+          </article>
+
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">hl-bindgen-cpp</span>
+              <span class="tool-tag">C++ Bridge</span>
+            </div>
+            <p>Reads C++ headers and generates exception-safe <code>extern "C"</code> shims alongside idiomatic H wrapper classes and template bindings.</p>
+          </article>
+
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">hlc test</span>
+              <span class="tool-tag">Test Runner</span>
+            </div>
+            <p>Discovers <code>*_test.hl</code> files and <code>def test_*()</code> functions, builds a native test binary with <code>std/test</code>, and reports pass/fail status.</p>
+          </article>
+
+          <article class="tool-card">
+            <div class="tool-head">
+              <span class="tool-name">VS Code &amp; Neovim</span>
+              <span class="tool-tag">Editors</span>
+            </div>
+            <p>Ready-to-use TextMate grammar, block folding, Neovim filetype setup, automatic <code>hl-lsp</code> attachment, and <code>:HFormat</code> included in <code>editors/</code>.</p>
+          </article>
+        </div>
+
+        <div class="stdlib-box">
+          <div class="stdlib-header">
+            <h3>Standard Library (<code>std/</code>)</h3>
+            <a href="https://github.com/buntatoes/h-lang/wiki/Standard-Library" target="_blank" rel="noopener noreferrer">Browse module reference &rarr;</a>
+          </div>
+
+          <div class="stdlib-groups">
+            <div class="stdlib-group">
+              <h4>Core &amp; Data</h4>
+              <div class="module-list">
+                <span class="module-chip"><code>std/str</code> strings</span>
+                <span class="module-chip"><code>std/math</code> math</span>
+                <span class="module-chip"><code>std/map</code> Map &amp; Set</span>
+                <span class="module-chip"><code>std/result</code> Result</span>
+                <span class="module-chip"><code>std/json</code> JSON</span>
+              </div>
+            </div>
+
+            <div class="stdlib-group">
+              <h4>System &amp; CLI</h4>
+              <div class="module-list">
+                <span class="module-chip"><code>std/fs</code> files</span>
+                <span class="module-chip"><code>std/path</code> paths</span>
+                <span class="module-chip"><code>std/env</code> env vars</span>
+                <span class="module-chip"><code>std/args</code> CLI flags</span>
+                <span class="module-chip"><code>std/process</code> processes</span>
+                <span class="module-chip"><code>std/time</code> timers</span>
+              </div>
+            </div>
+
+            <div class="stdlib-group">
+              <h4>Networking &amp; Concurrency</h4>
+              <div class="module-list">
+                <span class="module-chip"><code>std/net</code> TCP &amp; UDP</span>
+                <span class="module-chip"><code>std/http</code> HTTP/1.1</span>
+                <span class="module-chip"><code>std/thread</code> threads &amp; channels</span>
+              </div>
+            </div>
+
+            <div class="stdlib-group">
+              <h4>Testing &amp; Foreign Runtimes</h4>
+              <div class="module-list">
+                <span class="module-chip"><code>std/test</code> assertions</span>
+                <span class="module-chip"><code>std/interop/druntime</code> D GC</span>
+                <span class="module-chip"><code>std/interop/objc</code> libobjc</span>
+                <span class="module-chip"><code>std/interop/dotnet</code> CoreCLR</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install & Build -->
+    <section class="section section-alt" id="install">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Install &amp; Build</span>
+          <h2 class="section-title">Build H from source in minutes.</h2>
+          <p class="section-lead">
+            Bootstrap the self-hosted compiler once with Zig, install the standalone binaries to <code>~/.local</code>, and run <code>hlc</code> from any folder.
+          </p>
+        </div>
+
+        <div class="install-layout">
+          <aside class="req-card">
+            <h3>Requirements</h3>
+            <p class="req-platform">Currently developed and tested on <strong>Linux x86_64</strong>.</p>
+            <ul class="req-list">
+              <li>
+                <strong>Zig 0.17.1</strong>
+                <span>Only needed once to build the small bootstrap seed from source.</span>
+              </li>
+              <li>
+                <strong>LLVM 19&ndash;23</strong>
+                <span><code>llvm-config</code> and shared <code>libLLVM</code> (auto-detected by <code>build.zig</code>).</span>
+              </li>
+              <li>
+                <strong>GCC &amp; Boehm GC</strong>
+                <span><code>gcc</code> linker and <code>libgc</code> development headers (<code>libgc-dev</code>).</span>
+              </li>
+            </ul>
+            <p class="install-note">
+              Need distro package commands or editor setup? See the
+              <a href="https://github.com/buntatoes/h-lang/wiki/Getting-Started" target="_blank" rel="noopener noreferrer">Getting Started guide</a>.
+            </p>
+          </aside>
+
+          <div class="install-steps">
+            <div class="install-block">
+              <div class="snippet-bar">
+                <span class="snippet-label">1. Build &amp; install to ~/.local</span>
+                <button class="copy-btn" type="button" data-copy-target="install-build-cmd" aria-label="Copy build and install commands">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+                    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+                  </svg>
+                  <span class="copy-label">Copy</span>
+                </button>
+              </div>
+              <pre id="install-build-cmd" data-copy-text="git clone https://github.com/buntatoes/h-lang.git
+cd h-lang
+zig build self-host
+zig build tools
+./scripts/install.sh"><span class="shell-prompt">$ </span>git clone https://github.com/buntatoes/h-lang.git
+<span class="shell-prompt">$ </span>cd h-lang
+<span class="shell-comment"># Build the self-hosted H compiler, pure-H runtime, and tools</span>
+<span class="shell-prompt">$ </span>zig build self-host
+<span class="shell-prompt">$ </span>zig build tools
+<span class="shell-comment"># Install hlc, hlfmt, hl-lsp, hl-bindgen-cpp, and std/ to ~/.local</span>
+<span class="shell-prompt">$ </span>./scripts/install.sh</pre>
+            </div>
+
+            <div class="install-block">
+              <div class="snippet-bar">
+                <span class="snippet-label">2. Run your first program</span>
+                <button class="copy-btn" type="button" data-copy-target="install-run-cmd" aria-label="Copy run command">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+                    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+                  </svg>
+                  <span class="copy-label">Copy</span>
+                </button>
+              </div>
+              <pre id="install-run-cmd" data-copy-text="hlc run examples/hello.hl"><span class="shell-comment"># Ensure ~/.local/bin is in your PATH</span>
+<span class="shell-prompt">$ </span>hlc run examples/hello.hl</pre>
+            </div>
+
+            <div class="install-block">
+              <div class="snippet-bar">
+                <span class="snippet-label">3. Run tests &amp; fixed-point verification</span>
+                <button class="copy-btn" type="button" data-copy-target="install-test-cmd" aria-label="Copy test commands">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+                    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+                  </svg>
+                  <span class="copy-label">Copy</span>
+                </button>
+              </div>
+              <pre id="install-test-cmd" data-copy-text="zig build test
+zig build fixed-point
+zig build htest"><span class="shell-comment"># Bootstrap, self-hosting, and interop tests</span>
+<span class="shell-prompt">$ </span>zig build test
+<span class="shell-comment"># Verify the self-hosted compiler reproduces itself bit-for-bit</span>
+<span class="shell-prompt">$ </span>zig build fixed-point
+<span class="shell-comment"># Run the pure-H standard library and language test suite</span>
+<span class="shell-prompt">$ </span>zig build htest</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="footer-brand-row">
+          <img src="logo.png" alt="H logo" width="22" height="22">
+          <span>The H Programming Language</span>
+        </div>
+        <p class="footer-copy">Copyright 2026 buntatoes &middot; Licensed under the Apache License, Version 2.0.</p>
+      </div>
+
+      <nav class="footer-links" aria-label="Footer links">
+        <a href="https://github.com/buntatoes/h-lang" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/buntatoes/h-lang/wiki" target="_blank" rel="noopener noreferrer">Wiki</a>
+        <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener noreferrer">SPEC.md</a>
+        <a href="https://github.com/buntatoes/h-lang/tree/main/examples" target="_blank" rel="noopener noreferrer">Examples</a>
+        <a href="https://github.com/buntatoes/h-lang/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache 2.0</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

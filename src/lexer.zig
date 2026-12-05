@@ -267,10 +267,6 @@ pub const Lexer = struct {
                 break :blk .dot;
             },
             '&' => blk: {
-                if (self.peek(0) == '.') {
-                    _ = self.advance();
-                    break :blk .safe_dot;
-                }
                 if (self.peek(0) == '&') {
                     _ = self.advance();
                     break :blk .and_and;

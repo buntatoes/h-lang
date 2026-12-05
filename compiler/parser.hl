@@ -279,7 +279,7 @@ class Parser
         m_mut = true
       end
       _ = self.expect(TokenKind.kw_def, "expected 'def' inside interface")
-      mname = self.expect(TokenKind.ident, "expected method name in interface").lexeme
+      mname = self.parse_fn_or_op_name()
       params = Array[Param].new()
       if self.cur().kind == TokenKind.lparen
         _ = self.advance()
@@ -614,10 +614,71 @@ class Parser
     ad
   end
 
+  def parse_fn_or_op_name() -> String
+    k = self.cur().kind
+    if k == TokenKind.ident
+      return self.advance().lexeme
+    end
+    if k == TokenKind.plus
+      _ = self.advance()
+      return "__op_add"
+    end
+    if k == TokenKind.minus
+      _ = self.advance()
+      return "__op_sub"
+    end
+    if k == TokenKind.star
+      _ = self.advance()
+      return "__op_mul"
+    end
+    if k == TokenKind.slash
+      _ = self.advance()
+      return "__op_div"
+    end
+    if k == TokenKind.percent
+      _ = self.advance()
+      return "__op_mod"
+    end
+    if k == TokenKind.eq_eq
+      _ = self.advance()
+      return "__op_eq"
+    end
+    if k == TokenKind.bang_eq
+      _ = self.advance()
+      return "__op_neq"
+    end
+    if k == TokenKind.lt
+      _ = self.advance()
+      return "__op_lt"
+    end
+    if k == TokenKind.lt_eq
+      _ = self.advance()
+      return "__op_lte"
+    end
+    if k == TokenKind.gt
+      _ = self.advance()
+      return "__op_gt"
+    end
+    if k == TokenKind.gt_eq
+      _ = self.advance()
+      return "__op_gte"
+    end
+    if k == TokenKind.lbracket and self.peek(1).kind == TokenKind.rbracket
+      _ = self.advance()
+      _ = self.advance()
+      if self.cur().kind == TokenKind.eq
+        _ = self.advance()
+        return "__op_index_set"
+      end
+      return "__op_index"
+    end
+    self.expect(TokenKind.ident, "expected function or operator name").lexeme
+  end
+
   def parse_fn(is_nogc: Bool, is_mut: Bool) -> FnDecl
     ln = self.cur().line
     _ = self.expect(TokenKind.kw_def, "expected 'def'")
-    name = self.expect(TokenKind.ident, "expected function name").lexeme
+    name = self.parse_fn_or_op_name()
     tps = self.parse_type_params()
 
     params = Array[Param].new()
@@ -640,7 +701,12 @@ class Parser
         elsif !is_ivar
           self.set_err("expected ':' and type annotation on parameter")
         end
-        params.push(Param.new(pname, pty, is_ivar))
+        pobj = Param.new(pname, pty, is_ivar)
+        if self.cur().kind == TokenKind.eq
+          _ = self.advance()
+          pobj.default_val = self.parse_expr()
+        end
+        params.push(pobj)
         self.skip_newlines()
         if self.cur().kind == TokenKind.comma
           _ = self.advance()
@@ -751,6 +817,17 @@ class Parser
       body = self.parse_block_until_end()
       _ = self.expect(TokenKind.kw_end, "expected 'end' after 'while'")
       return ast.stmt_while(cond, body, ln)
+    end
+
+    if t.kind == TokenKind.kw_for
+      _ = self.advance()
+      vname = self.expect(TokenKind.ident, "expected loop variable name after 'for'").lexeme
+      _ = self.expect(TokenKind.kw_in, "expected 'in' after 'for' variable")
+      iter_ex = self.parse_expr()
+      self.skip_seps()
+      body = self.parse_block_until_end()
+      _ = self.expect(TokenKind.kw_end, "expected 'end' after 'for'")
+      return ast.stmt_for(vname, iter_ex, body, ln)
     end
 
     if t.kind == TokenKind.kw_with_arena
@@ -998,12 +1075,23 @@ class Parser
   end
 
   def parse_coalesce() -> Expr
-    lhs = self.parse_or()
+    lhs = self.parse_range()
     if self.cur().kind == TokenKind.qq
       ln = self.cur().line
       _ = self.advance()
       rhs = self.parse_coalesce()
       return ast.expr_binary(BinOp.coalesce, lhs, rhs, ln)
+    end
+    lhs
+  end
+
+  def parse_range() -> Expr
+    lhs = self.parse_or()
+    if self.cur().kind == TokenKind.dot_dot or self.cur().kind == TokenKind.dot_dot_eq
+      ln = self.cur().line
+      incl = (self.advance().kind == TokenKind.dot_dot_eq)
+      rhs = self.parse_or()
+      return ast.expr_range(lhs, rhs, incl, ln)
     end
     lhs
   end

@@ -4,10 +4,13 @@ import json
 import map
 import result
 import str
+import fs
+import env
 import "../compiler/token" as token
 import "../compiler/lexer" as lexer
 import "../compiler/ast" as ast
 import "../compiler/parser" as parser
+import "../compiler/typecheck" as typecheck
 
 extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "read"
 extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
@@ -177,6 +180,161 @@ def parse_doc_ast(uri: String, text: String) -> ModuleAst?
   m
 end
 
+def uri_to_path(uri: String) -> String
+  if str.starts_with(uri, "file://")
+    return uri.slice(7, uri.len).to_string
+  end
+  uri
+end
+
+def path_dir_lsp(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      if i == 0
+        return "/"
+      end
+      return path.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def path_stem_lsp(path: String) -> String
+  start: Usize = 0
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      start = i + 1
+      break
+    end
+  end
+  base = path.slice(start, path.len).to_string
+  if str.ends_with(base, ".hl") and base.len > 3
+    return base.slice(0, base.len - 3).to_string
+  end
+  base
+end
+
+class LspLoader
+  mods: Array[ModuleAst]
+  loaded_paths: Array[String]
+  loaded_ids: Array[I32]
+  visiting: Array[String]
+  h_home: String
+  ok: Bool
+
+  def initialize()
+    @mods = Array[ModuleAst].new()
+    @loaded_paths = Array[String].new()
+    @loaded_ids = Array[I32].new()
+    @visiting = Array[String].new()
+    @h_home = env.get_or("H_HOME", ".")
+    @ok = true
+  end
+
+  def find_loaded(path: String) -> I32
+    i: Usize = 0
+    while i < @loaded_paths.len
+      if @loaded_paths[i] == path
+        return @loaded_ids[i]
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def resolve_imp(parent_dir: String, imp_path: String) -> String
+    w = imp_path
+    if !str.ends_with(imp_path, ".hl")
+      w = "#{imp_path}.hl"
+    end
+    if parent_dir != "."
+      c1 = "#{parent_dir}/#{w}"
+      if fs.exists(c1)
+        return c1
+      end
+    end
+    if fs.exists(w)
+      return w
+    end
+    c_std = "std/#{w}"
+    if fs.exists(c_std)
+      return c_std
+    end
+    if @h_home != "."
+      c_hs = "#{@h_home}/std/#{w}"
+      if fs.exists(c_hs)
+        return c_hs
+      end
+    end
+    w
+  end
+
+  def load_text(file_path: String, text: String, is_entry: Bool) -> I32
+    ex = self.find_loaded(file_path)
+    if ex >= 0
+      return ex
+    end
+    vi: Usize = 0
+    while vi < @visiting.len
+      if @visiting[vi] == file_path
+        @ok = false
+        return -1
+      end
+      vi += 1
+    end
+    @visiting.push(file_path)
+    lex = Lexer.new(text)
+    toks = lex.tokenize_all()
+    if lex.err_msg != nil
+      @ok = false
+      _ = @visiting.pop
+      return -1
+    end
+    mname = "main"
+    if !is_entry
+      mname = path_stem_lsp(file_path)
+    end
+    p = Parser.new(toks)
+    m = p.parse_module(-1, mname, file_path, is_entry)
+    m.source = text
+    if p.err_msg != nil
+      @ok = false
+      _ = @visiting.pop
+      return -1
+    end
+    pdir = path_dir_lsp(file_path)
+    ii: Usize = 0
+    while ii < m.imports.len
+      cp = self.resolve_imp(pdir, m.imports[ii].path)
+      csrc = fs.read_file(cp)
+      if csrc == nil
+        @ok = false
+        _ = @visiting.pop
+        return -1
+      end
+      cid = self.load_text(cp, csrc, false)
+      if cid < 0
+        @ok = false
+        _ = @visiting.pop
+        return -1
+      end
+      m.import_ids.push(cid)
+      ii += 1
+    end
+    _ = @visiting.pop
+    mid = @mods.len.to_i32
+    m.id = mid
+    @mods.push(m)
+    @loaded_paths.push(file_path)
+    @loaded_ids.push(mid)
+    mid
+  end
+end
+
 def publish_diagnostics(uri: String, text: String) -> Void
   diags = Array[JsonValue].new()
   lex = Lexer.new(text)
@@ -202,6 +360,32 @@ def publish_diagnostics(uri: String, text: String) -> Void
         JsonField.new("message", json.j_str(perr))
       ])
       diags.push(d)
+    else
+      fpath = uri_to_path(uri)
+      ldr = LspLoader.new()
+      eid = ldr.load_text(fpath, text, true)
+      if eid >= 0 and ldr.ok
+        tc = TypeChecker.new()
+        tc.check_modules(ldr.mods)
+        ti: Usize = 0
+        while ti < tc.diags.len
+          td = tc.diags[ti]
+          if td.file_path == fpath
+            ln0 = td.line - 1
+            if ln0 < 0
+              ln0 = 0
+            end
+            d = json.j_obj([
+              JsonField.new("range", make_range(ln0, 0, 80)),
+              JsonField.new("severity", json.j_int(1)),
+              JsonField.new("source", json.j_str("hlc")),
+              JsonField.new("message", json.j_str(td.msg))
+            ])
+            diags.push(d)
+          end
+          ti += 1
+        end
+      end
     end
   end
 

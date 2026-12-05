@@ -405,8 +405,10 @@ class Param
   name: String
   ty: TypeRef?
   is_ivar: Bool
+  default_val: Expr?
 
   def initialize(@name: String, @ty: TypeRef?, @is_ivar: Bool)
+    @default_val = nil
   end
 end
 
@@ -525,6 +527,7 @@ enum StmtKind
   index_assign
   if_s
   while_s
+  for_s
   with_arena_s
   defer_s
   yield_s
@@ -613,6 +616,7 @@ enum ExprKind
   chain
   match_e
   try_op
+  range_e
 end
 
 class Expr
@@ -756,6 +760,10 @@ def expr_try(operand: Expr, line: I64) -> Expr
   Expr.new(ExprKind.try_op, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, operand, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
 end
 
+def expr_range(start_e: Expr, stop_e: Expr, inclusive: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.range_e, "", "", 0, 0.0, inclusive, UnaryOp.neg, BinOp.add, start_e, stop_e, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
 def stmt_var_assign(name: String, is_const: Bool, ann: TypeRef?, val: Expr, line: I64) -> Stmt
   Stmt.new(StmtKind.var_assign, name, is_const, ann, nil, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
 end
@@ -782,6 +790,10 @@ end
 
 def stmt_while(cond: Expr, body: Array[Stmt], line: I64) -> Stmt
   Stmt.new(StmtKind.while_s, "", false, nil, nil, nil, cond, Array[Expr].new(), body, Array[Stmt].new(), line)
+end
+
+def stmt_for(var_name: String, iter_ex: Expr, body: Array[Stmt], line: I64) -> Stmt
+  Stmt.new(StmtKind.for_s, var_name, false, nil, nil, nil, iter_ex, Array[Expr].new(), body, Array[Stmt].new(), line)
 end
 
 def stmt_with_arena(binding: String, size_expr: Expr, body: Array[Stmt], line: I64) -> Stmt

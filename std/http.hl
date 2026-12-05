@@ -1,0 +1,227 @@
+# HTTP/1.1 server and client built on std/net, std/json, and std/map.
+
+import net
+import map
+import str
+import json
+import result
+
+class HttpRequest
+  method: String
+  path: String
+  query: String
+  headers: StrMap
+  body: String
+
+  def initialize(@method: String, @path: String, @query: String, @headers: StrMap, @body: String)
+  end
+
+  def header(name: String) -> String?
+    @headers.get(str.to_lower(name))
+  end
+end
+
+class HttpResponse
+  status: I32
+  reason: String
+  content_type: String
+  body: String
+
+  def initialize(@status: I32, @reason: String, @content_type: String, @body: String)
+  end
+end
+
+def ok_text(body: String) -> HttpResponse
+  HttpResponse.new(200, "OK", "text/plain; charset=utf-8", body)
+end
+
+def ok_json(val: JsonValue) -> HttpResponse
+  HttpResponse.new(200, "OK", "application/json", json.stringify(val))
+end
+
+def bad_request(msg: String = "bad request") -> HttpResponse
+  HttpResponse.new(400, "Bad Request", "text/plain; charset=utf-8", msg)
+end
+
+def not_found(msg: String = "not found") -> HttpResponse
+  HttpResponse.new(404, "Not Found", "text/plain; charset=utf-8", msg)
+end
+
+def find_crlf_crlf(s: String) -> I64
+  if s.len < 4
+    return -1
+  end
+  for i in 0..s.len - 3
+    if s[i] == '\r' and s[i + 1] == '\n' and s[i + 2] == '\r' and s[i + 3] == '\n'
+      return i.to_i64
+    end
+  end
+  -1
+end
+
+def parse_request(raw: String) -> Result[HttpRequest, String]
+  sep = find_crlf_crlf(raw)
+  head = raw
+  body = ""
+  if sep >= 0
+    head = raw.slice(0, sep.to_usize).to_string
+    body = raw.slice(sep.to_usize + 4, raw.len).to_string
+  end
+  lines = str.split(head, '\n')
+  if lines.len == 0
+    return Result[HttpRequest, String].err("empty HTTP request")
+  end
+  req_line = str.trim(lines[0])
+  parts = str.split(req_line, ' ')
+  if parts.len < 2
+    return Result[HttpRequest, String].err("malformed HTTP request line")
+  end
+  method = parts[0]
+  target = parts[1]
+  path = target
+  query = ""
+  qpos = str.index_of(target, "?")
+  if qpos != nil
+    path = target.slice(0, qpos).to_string
+    query = target.slice(qpos + 1, target.len).to_string
+  end
+  hdrs = StrMap.new()
+  for i in 1..lines.len
+    ln = str.trim(lines[i])
+    cpos = str.index_of(ln, ":")
+    if cpos != nil and cpos > 0
+      k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+      v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
+      hdrs.set(k, v)
+    end
+  end
+  Result[HttpRequest, String].ok(HttpRequest.new(method, path, query, hdrs, body))
+end
+
+def format_response(resp: HttpResponse) -> String
+  "HTTP/1.1 #{resp.status} #{resp.reason}\r\nContent-Type: #{resp.content_type}\r\nContent-Length: #{resp.body.len}\r\nConnection: close\r\n\r\n#{resp.body}"
+end
+
+def parse_response(raw: String) -> Result[HttpResponse, String]
+  sep = find_crlf_crlf(raw)
+  head = raw
+  body = ""
+  if sep >= 0
+    head = raw.slice(0, sep.to_usize).to_string
+    body = raw.slice(sep.to_usize + 4, raw.len).to_string
+  end
+  lines = str.split(head, '\n')
+  if lines.len == 0
+    return Result[HttpResponse, String].err("empty HTTP response")
+  end
+  status_line = str.trim(lines[0])
+  parts = str.split(status_line, ' ')
+  if parts.len < 2
+    return Result[HttpResponse, String].err("malformed HTTP status line")
+  end
+  code = (str.parse_i64(parts[1]) ?? 0).to_i32
+  reason = ""
+  if parts.len >= 3
+    reason = parts[2]
+  end
+  ctype = "text/plain"
+  for i in 1..lines.len
+    ln = str.trim(lines[i])
+    cpos = str.index_of(ln, ":")
+    if cpos != nil and cpos > 0
+      k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+      v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
+      if k == "content-type"
+        ctype = v
+      end
+    end
+  end
+  Result[HttpResponse, String].ok(HttpResponse.new(code, reason, ctype, body))
+end
+
+def read_http_stream(stream: TcpStream) -> Result[String, String]
+  acc = ""
+  while true
+    chunk = stream.read_str(4096)?
+    if chunk.len == 0
+      break
+    end
+    acc = acc + chunk
+    sep = find_crlf_crlf(acc)
+    if sep >= 0
+      head = acc.slice(0, sep.to_usize).to_string
+      body_len = acc.len - (sep.to_usize + 4)
+      lines = str.split(head, '\n')
+      need: Usize = 0
+      for i in 1..lines.len
+        ln = str.trim(lines[i])
+        cpos = str.index_of(ln, ":")
+        if cpos != nil and cpos > 0
+          k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+          if k == "content-length"
+            v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
+            need = (str.parse_i64(v) ?? 0).to_usize
+          end
+        end
+      end
+      if body_len >= need
+        break
+      end
+    end
+  end
+  Result[String, String].ok(acc)
+end
+
+class HttpServer
+  listener: TcpListener
+
+  def initialize(@listener: TcpListener)
+  end
+
+  def local_port() -> U16
+    @listener.local_port()
+  end
+
+  def serve_one(handler: Fn(HttpRequest) -> HttpResponse) -> Result[Bool, String]
+    conn = @listener.accept()?
+    defer conn.close()
+    raw = read_http_stream(conn)?
+    req = parse_request(raw)?
+    resp = handler(req)
+    _ = conn.write_str(format_response(resp))?
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    @listener.close()
+  end
+end
+
+def http_listen(host: String = "127.0.0.1", port: U16 = 0) -> Result[HttpServer, String]
+  ln = net.tcp_listen(host, port)?
+  Result[HttpServer, String].ok(HttpServer.new(ln))
+end
+
+def http_request(
+  host: String,
+  port: U16,
+  method: String,
+  path: String,
+  body: String = "",
+  content_type: String = "text/plain"
+) -> Result[HttpResponse, String]
+  conn = net.tcp_connect(host, port)?
+  defer conn.close()
+  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n\r\n#{body}"
+  _ = conn.write_str(req)?
+  raw = read_http_stream(conn)?
+  parse_response(raw)
+end
+
+def http_get(host: String, port: U16, path: String) -> Result[HttpResponse, String]
+  http_request(host, port, "GET", path)
+end
+
+def http_post_json(host: String, port: U16, path: String, payload: JsonValue) -> Result[HttpResponse, String]
+  http_request(host, port, "POST", path, json.stringify(payload), "application/json")
+end

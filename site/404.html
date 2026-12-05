@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>404 — H Programming Language</title>
+  <meta name="theme-color" content="#a7173c">
+  <link rel="icon" type="image/png" href="/logo.png">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("h-site-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/logo.png" alt="H logo" width="28" height="28">
+        <span>H</span>
+        <span class="brand-ext">.hl</span>
+      </a>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/buntatoes/h-lang" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="not-found">
+    <div class="not-found-card">
+      <p class="not-found-code">404</p>
+      <h1 class="section-title">Page not found</h1>
+      <p class="section-lead" style="margin-bottom: 1.75rem;">
+        That route does not exist on <code>h-lang.dev</code>. Head back to the homepage or browse the documentation on GitHub.
+      </p>
+      <div class="hero-actions" style="margin-bottom: 0;">
+        <a class="btn btn-primary" href="/">Back to Home</a>
+        <a class="btn btn-secondary" href="https://github.com/buntatoes/h-lang/wiki" target="_blank" rel="noopener noreferrer">Open Wiki</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <p class="footer-copy">Copyright 2026 buntatoes &middot; Apache License 2.0</p>
+      </div>
+      <nav class="footer-links" aria-label="Footer links">
+        <a href="/">Home</a>
+        <a href="https://github.com/buntatoes/h-lang" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/buntatoes/h-lang/wiki" target="_blank" rel="noopener noreferrer">Wiki</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

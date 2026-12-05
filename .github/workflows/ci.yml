@@ -15,14 +15,22 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ libgc-dev llvm-dev
+          if apt-cache show llvm-20-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-20-dev"
+          elif apt-cache show llvm-19-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-19-dev"
+          else
+            LLVM_PKG="llvm-dev"
+          fi
+          echo "Installing $LLVM_PKG"
+          sudo apt-get install -y gcc g++ libgc-dev "$LLVM_PKG" ldc libphobos2-ldc-shared-dev gobjc
 
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
 
-      - name: Build and test bootstrap compiler
+      - name: Build and test bootstrap seed and self-hosting
         run: zig build test --summary all
 
       - name: Build self-hosted compiler, runtime, and tools
@@ -30,10 +38,21 @@ jobs:
           zig build self-host
           zig build tools
 
-      - name: Verify self-hosted fixed-point
+      - name: Verify self-hosted bit-for-bit fixed-point
+        run: zig build fixed-point
+
+      - name: Verify hl-lsp has zero LLVM dependency
         run: |
-          ./zig-out/bin/hlc-pure compiler/ -lLLVM-23 --runtime zig-out/lib/libhl_runtime_h.o -o zig-out/bin/hlc-pure2
-          cmp zig-out/bin/hlc-pure zig-out/bin/hlc-pure2
+          if ldd zig-out/bin/hl-lsp | grep -qi libLLVM; then
+            echo "ERROR: hl-lsp unexpectedly links libLLVM"
+            exit 1
+          fi
 
       - name: Run pure-H test suite
         run: zig build htest
+
+      - name: Verify standalone install and zero-Zig self-rebuild
+        run: |
+          ./scripts/install.sh --prefix=/tmp/hl_ci_install --no-build
+          (cd /tmp && /tmp/hl_ci_install/bin/hlc run "$GITHUB_WORKSPACE/examples/hello.hl")
+          HLC=/tmp/hl_ci_install/bin/hlc OUT_DIR=/tmp/hl_ci_self ./scripts/build-self.sh

@@ -1,4 +1,4 @@
-# Direct LLVM-C 23 bindings for the self-hosted H compiler (hlc).
+# Direct LLVM-C (LLVM 19+) bindings for the self-hosted H compiler (hlc).
 
 extern "C" def init_x86_target_info() -> Void = "LLVMInitializeX86TargetInfo"
 extern "C" def init_x86_target() -> Void = "LLVMInitializeX86Target"
@@ -115,6 +115,10 @@ extern "C" def create_target_data_layout(tm: Ptr[Void]) -> Ptr[Void] = "LLVMCrea
 extern "C" def copy_string_rep_of_target_data(td: Ptr[Void]) -> Ptr[U8] = "LLVMCopyStringRepOfTargetData"
 extern "C" def dispose_target_data(td: Ptr[Void]) -> Void = "LLVMDisposeTargetData"
 extern "C" def emit_to_file(tm: Ptr[Void], m: Ptr[Void], filename: Ptr[U8], file_type: I32, out_err: Ptr[Ptr[U8]?]) -> I32 = "LLVMTargetMachineEmitToFile"
+extern "C" def create_pass_builder_options() -> Ptr[Void] = "LLVMCreatePassBuilderOptions"
+extern "C" def dispose_pass_builder_options(opts: Ptr[Void]) -> Void = "LLVMDisposePassBuilderOptions"
+extern "C" def run_passes(m: Ptr[Void], passes: Ptr[U8], tm: Ptr[Void], opts: Ptr[Void]) -> Ptr[Void]? = "LLVMRunPasses"
+extern "C" def consume_error(err: Ptr[Void]) -> Void = "LLVMConsumeError"
 
 extern "C" def add_module_flag(m: Ptr[Void], behavior: I32, key: Ptr[U8], key_len: Usize, val: Ptr[Void]) -> Void = "LLVMAddModuleFlag"
 extern "C" def value_as_metadata(v: Ptr[Void]) -> Ptr[Void] = "LLVMValueAsMetadata"
