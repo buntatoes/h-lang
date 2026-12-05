@@ -1,6 +1,6 @@
 # Tooling and LSP
 
-The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner and DWARF debug support), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a C++ binding generator (`hl-bindgen-cpp`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
+The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner and DWARF debug support), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a C++ binding generator (`hl-bindgen-cpp`), a JSON C# and F# generator (`hl-bindgen-dotnet`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
 
 ---
 
@@ -29,7 +29,7 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
 | `-I <dir>` / `-I<dir>` | Adds an extra module import search directory (repeatable) |
 | `--emit-llvm` | Verify the LLVM module and print unoptimized textual LLVM IR to stdout without running `LLVMRunPasses` or emitting an object file |
-| `--runtime <path>` | Explicit path to runtime object/archive. By default, `hlc` auto-detects `libhl_runtime_h.o` relative to `$H_HOME` / `/proc/self/exe` before falling back to `zig-out/lib/libhl_runtime.a` |
+| `--runtime <path>` | Explicit path to the runtime object. By default, `hlc` looks for `libhl_runtime_h.o` next to `$H_HOME` or the running binary, then `build/lib/libhl_runtime_h.o` |
 | `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.a` | Forwarded to the `gcc` link step (which always links `-lgc -lm -lpthread`) |
 | `-h`, `--help` | Print usage text and exit `0` |
 
@@ -39,7 +39,7 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 
 ### Frozen Bootstrap Seed CLI Note
 
-The Zig compiler (`zig-out/bin/hlc`) accepts the flags it needs to compile `compiler/main.hl` once (`<file.hl>`, `run`, `-o`, `--runtime`, `--emit-llvm`, `-O0` through `-O3`, `-l`, `-L`). It is still a full compiler for the older language. Generics, interfaces, `-g`, `-c`, `-I`, and `h.toml` live in the H compiler (`hlc-pure`).
+`build/bin/hlc` is the H compiler. It accepts generics, interfaces, `-g`, `-c`, `-I`, `--target`, `--emit-c`, and `h.toml`. The checked-in C file `bootstrap/hlc_seed.c` exists only to build that compiler the first time.
 
 ---
 
@@ -166,18 +166,18 @@ See [Foreign Interop](Foreign-Interop.md#2-c-interop-hl-bindgen-cpp) for details
 
 ---
 
-## 8. `build.zig` Build Targets & LLVM Auto-Detection
+## 8. Makefile Targets & LLVM Detection
 
-`build.zig` probes `llvm-config-23`, `llvm-config-22`, `llvm-config-21`, `llvm-config-20`, `llvm-config-19`, and `llvm-config`. This tree is developed with LLVM 23. Override with `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`.
+`scripts/bootstrap.sh` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23.
 
-| Command | Dependencies | Outputs / Action |
-| :--- | :--- | :--- |
-| `zig build` | — | Builds `zig-out/bin/hlc` (Zig bootstrap compiler) and `zig-out/lib/libhl_runtime.a` (C runtime archive) |
-| `zig build test` | `zig build` | Runs `src/tests.zig`: bootstrap, example programs, the byte-for-byte self-host check, the H runtime object, and the C++/D/Objective-C/.NET examples |
-| `zig build self-host` | `zig build` | Builds `zig-out/bin/hlc-self`, compiles `runtime/hl_runtime.hl` -> `zig-out/lib/libhl_runtime_h.o`, and builds `zig-out/bin/hlc-pure` |
-| `zig build fixed-point` | `zig build self-host` | Compiles `compiler/` with `hlc-pure` into `zig-out/bin/hlc-pure2` and verifies bit-for-bit equality via `cmp` |
-| `zig build tools` | `zig build self-host` | Compiles `zig-out/bin/hl-bindgen-cpp`, `zig-out/bin/hlfmt`, and `zig-out/bin/hl-lsp` (zero LLVM) using `hlc-pure` + `libhl_runtime_h.o` |
-| `zig build htest` | `zig build self-host` | Runs `./zig-out/bin/hlc-pure test tests/ --runtime zig-out/lib/libhl_runtime_h.o` |
+| Command | What it does |
+| :--- | :--- |
+| `make bootstrap` | Compiles `bootstrap/hlc_seed.c`, builds `build/bin/hlc` and the tools, and checks the fixed point and the C snapshot |
+| `make test` | Runs `scripts/test-all.sh`: H tests, examples, spec checks, and interop |
+| `make self` | Rebuilds from an existing `build/bin/hlc` |
+| `make snapshot` | Regenerates `bootstrap/hlc_seed.c` with `hlc --emit-c` |
+| `make windows` | Cross-builds Windows executables with MinGW |
+| `make install` | Runs `scripts/install.sh` |
 
 ---
 

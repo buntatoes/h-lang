@@ -1,22 +1,22 @@
 # Compiler Architecture
 
-**H** is an early-stage ahead-of-time compiler for **Linux x86_64**. It emits LLVM IR through LLVM-C and links with `gcc`. `build.zig` probes `llvm-config` from 23 down through 19. This tree is developed with LLVM 23.
+**H** is an early-stage ahead-of-time compiler for **Linux x86_64** and **Windows x86_64**. It emits LLVM IR through LLVM-C and links with the system C compiler. `scripts/bootstrap.sh` probes `llvm-config` from 23 down through 19. This tree is developed with LLVM 23.
 
-`hlc` runs `compiler/typecheck.hl` (no LLVM) and then `compiler/codegen.hl`. `hl-lsp` uses the same `TypeChecker`. `codegen.hl` still resolves types and can reject a program itself, so the type rules are not only in `typecheck.hl` yet. The runtime source is `runtime/hl_runtime.hl`. Those functions are marked `@[nogc]` and call Boehm GC and libc. The Zig sources in `src/` compile `compiler/main.hl` once on a machine that has no `hlc`.
+`hlc` runs `compiler/typecheck.hl` (no LLVM) and then `compiler/codegen.hl`. `hl-lsp` uses the same `TypeChecker`. `codegen.hl` emits LLVM for a program the typechecker has accepted. The collector is `runtime/hl_gc.hl`. The runtime beside it is `runtime/hl_runtime.hl`. A machine with no `hlc` builds the first one from `bootstrap/hlc_seed.c`.
 
 ---
 
-## 1. Frozen Bootstrap Seed vs. Self-Hosted Compiler
+## 1. C Snapshot vs. Self-Hosted Compiler
 
-| Component | Frozen Bootstrap Seed (`src/`, `runtime/hl_runtime.c`) | Self-Hosted Toolchain (`compiler/`, `runtime/hl_runtime.hl`) |
+| Component | C snapshot (`bootstrap/hlc_seed.c`, `runtime/hl_runtime.c`) | Self-hosted toolchain (`compiler/`, `runtime/*.hl`) |
 | :--- | :--- | :--- |
-| Implementation language | Zig 0.17.1 and C11 | H (`.hl`) |
-| Role | Compiles `compiler/main.hl` once, on a machine with no `hlc` | Compiler used after that (`hlc-pure`), runtime object (`libhl_runtime_h.o`), and tools (`hlfmt`, `hl-lsp`, `hl-bindgen-cpp`) |
-| Language coverage | Full checker for the older language. No generics or interfaces | Generics, interfaces, and the current language rules |
-| Semantic analysis | `src/typecheck.zig` | `compiler/typecheck.hl`, then `compiler/codegen.hl` still does its own type resolution |
-| LLVM integration | `src/llvm_c.zig` (`LLVMRunPasses` and object emit) | `compiler/llvm_c.hl` (`LLVMRunPasses`, `DIBuilder`, target machine emit) |
+| Implementation language | C11 emitted by `hlc --emit-c` | H (`.hl`) |
+| Role | Builds the first `hlc` on a machine that has GCC or Clang and LLVM, and no `hlc` | The compiler, the collector, the runtime object, and the tools |
+| Language coverage | Whatever subset `compiler/` itself is written in | The current language, including generics and interfaces |
+| Semantic analysis | The emitted copy of `compiler/typecheck.hl` | `compiler/typecheck.hl`, then `compiler/codegen.hl` emits LLVM |
+| LLVM integration | The same LLVM-C calls, written out as C prototypes | `compiler/llvm_c.hl` |
 
-`build.zig` probes `llvm-config-23` through `llvm-config-19`, then `llvm-config`, and accepts `-Dllvm-lib=` and `-Dllvm-libdir=`. `-g` calls `LLVMDIBuilderInsertDeclareRecordAtEnd`, which this tree treats as an LLVM 19 baseline.
+`scripts/bootstrap.sh` probes `llvm-config-23` through `llvm-config-19`, then `llvm-config`. `-g` uses LLVM debug info, and this tree treats LLVM 19 as the oldest probe.
 
 ---
 
@@ -29,7 +29,7 @@ flowchart LR
     Lex --> Parse["Parser (compiler/parser.hl)"]
     Parse --> TC["Typechecker (compiler/typecheck.hl)<br/>H, no LLVM"]
     TC -->|"diagnostics, no libLLVM"| LSP["hl-lsp<br/>JSON-RPC 2.0 stdio"]
-    TC -->|"then"| CG["Codegen (compiler/codegen.hl)<br/>still resolves types; emits LLVM IR"]
+    TC -->|"accepted program"| CG["Codegen (compiler/codegen.hl)<br/>emits LLVM IR"]
     CG --> Opt["LLVMRunPasses<br/>default&lt;O1|O2|O3&gt;<br/>(skipped at -O0 / -g)"]
     Opt --> Obj["TargetMachine Emit (.o) + gcc Link"]
 ```
@@ -40,31 +40,26 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Seed["Zig bootstrap + libhl_runtime.a"] -->|"compile compiler/main.hl"| Self1["First self-compiled hlc (C runtime archive)"]
-    Self1 -->|"hlc -c runtime/hl_runtime.hl"| RtH["H runtime object (libhl_runtime_h.o)"]
-    Self1 -->|"compile compiler/ with libhl_runtime_h.o"| PureA["hlc-pure (Build A)"]
-    RtH --> PureA
-    PureA -->|"compile compiler/ with libhl_runtime_h.o"| PureB["hlc-pure2 (Build B)"]
-    RtH --> PureB
-    PureA --> Check{"cmp: Bit-for-Bit ELF Equality"}
-    PureB --> Check
+    Seed["gcc + bootstrap/hlc_seed.c"] -->|"compile runtime and compiler/"| Hlc["build/bin/hlc"]
+    Hlc -->|"compile compiler/ again"| Hlc2["hlc2"]
+    Hlc2 -->|"compile compiler/ again"| Hlc3["hlc3"]
+    Hlc --> Check{"cmp: the three binaries match"}
+    Hlc2 --> Check
+    Hlc3 --> Check
 ```
 
-Fixed-point determinism is verified in two places:
-
-- **`zig build fixed-point`:** Recompiles `compiler/` with `zig-out/bin/hlc-pure` against `zig-out/lib/libhl_runtime_h.o` to produce `zig-out/bin/hlc-pure2` and asserts byte-for-byte ELF identity with `cmp`.
-- **`zig build test` (`src/tests.zig`):** Checks byte-for-byte equality of two self-compiles, once linked with the C runtime archive and once with `libhl_runtime_h.o`, then runs the example programs, the negative checks, and the C++/D/Objective-C/.NET examples.
+`make bootstrap` runs that comparison. It also checks that `hlc --emit-c compiler/` writes the same bytes as `bootstrap/hlc_seed.c`. `make test` then runs the example programs, the negative checks, and the interop examples this machine can build.
 
 ---
 
 ## 4. Runtime (`runtime/hl_runtime.hl`)
 
-`runtime/hl_runtime.hl` exports the C ABI in `runtime/hl_runtime.h`. The functions are marked `@[nogc]` and call `GC_init`, `GC_malloc`, `malloc`, and libc. `hlc -c` compiles it to `libhl_runtime_h.o`. Replacing `libhl_runtime.a` with that object removes the C runtime file from the link. It does not remove Boehm or libc. `runtime/hl_runtime.c` is still in the tree for the Zig bootstrap.
+`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`. Allocation goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc` can build the first seed before the H runtime exists. Programs built by `hlc` link `libhl_runtime_h.o` and do not link `libgc`.
 
 Exported symbol groups:
 
-- **Initialization & CLI args:** `hl_init`, `hl_init_args` (stores `g_hl_argc`/`g_hl_argv` and calls `GC_init`), `hl_argc`, `hl_argv`, `hl_getpid`.
-- **GC allocation:** `hl_gc_alloc` (`GC_malloc`, panicking on OOM) and `hl_gc_alloc_atomic` (`GC_malloc_atomic` + `memset` zero-fill for pointer-free string buffers).
+- **Initialization & CLI args:** `hl_init`, `hl_init_args` (stores `g_hl_argc`/`g_hl_argv` and calls `hl_gc_init`), `hl_argc`, `hl_argv`, `hl_getpid`.
+- **GC allocation:** `hl_gc_alloc` and `hl_gc_alloc_atomic` in `runtime/hl_gc.hl`. The atomic allocator is for pointer-free buffers such as strings.
 - **Growable `Array[T]`:** `hl_array_new`, `hl_array_push_slot` (2x geometric growth starting at capacity 4), `hl_array_pop_slot`, plus `hl_bounds_check` and `hl_slice_check`.
 - **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`), `hl_manual_free` (`free`).
 - **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_panic`.

@@ -6,17 +6,14 @@ The language is **H**. This repository is `h-lang`.
 
 ## Build
 
-H is developed on Linux x86_64. You need Zig 0.17.1 (once, if you do not already have `hlc`), LLVM 19 or newer, GCC, and Boehm GC (`libgc`).
+H is developed on Linux x86_64. You need GCC or Clang, and LLVM 19 or newer. Zig and Boehm GC are not required.
 
 ```bash
-zig build self-host
-zig build tools
-zig build test
-zig build fixed-point
-zig build htest
+make bootstrap
+make test
 ```
 
-`zig build test` builds the bootstrap compiler, checks that `hlc` can rebuild itself, and runs the example and interop programs. `zig build fixed-point` checks that a second compile of the compiler matches the first byte for byte. `zig build htest` runs the tests written in H.
+`make bootstrap` builds `hlc` from `bootstrap/hlc_seed.c` and checks that the compiler reproduces itself. `make test` runs the H tests, the examples, and the interop programs that this machine can build.
 
 ## Pull requests
 

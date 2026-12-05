@@ -483,7 +483,7 @@ def make_adder(offset: I64) -> Fn(I64) -> I64
 end
 ```
 
-Stateless closures whose body performs no GC operations automatically have type `@[nogc] Fn(...) -> R` and require zero heap allocation. Capturing closures allocate their captured environment on the Boehm GC heap and are rejected inside `@[nogc]` functions (and `@[nogc] fn(...)` closures reject any variable capture).
+Stateless closures whose body performs no GC operations automatically have type `@[nogc] Fn(...) -> R` and require zero heap allocation. Capturing closures allocate their environment with the H collector and are rejected inside `@[nogc]` functions (and `@[nogc] fn(...)` closures reject any variable capture).
 
 ---
 
