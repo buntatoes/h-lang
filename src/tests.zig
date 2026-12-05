@@ -845,3 +845,344 @@ test "end-to-end native: enum/match/bitwise/break/next and direct LLVM-C 23 IR e
     try std.testing.expect(std.mem.indexOf(u8, llvm_out.stdout, "define i64 @add(i64 %0, i64 %1)") != null);
     try std.testing.expect(std.mem.indexOf(u8, llvm_out.stdout, "%sum = add i64 %0, %1") != null);
 }
+
+test "end-to-end native: 3-stage fixed-point self-hosting bootstrap of H compiler (compiler/main.hl)" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const io = std.testing.io;
+
+    const obj_path: [:0]const u8 = "/tmp/hl_t_self_s1.o";
+    const hlc_s1 = "/tmp/hl_t_self_s1";
+    const hlc_s2 = "/tmp/hl_t_self_s2";
+    const hlc_s3 = "/tmp/hl_t_self_s3";
+    const custom_src_path = "/tmp/hl_t_self_custom.hl";
+    const custom_bin_path = "/tmp/hl_t_self_custom";
+    defer std.Io.Dir.deleteFileAbsolute(io, obj_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, hlc_s1) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, hlc_s2) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, hlc_s3) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, custom_src_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, custom_bin_path) catch {};
+
+    // Bootstrap build: seed compiler builds compiler/main.hl -> hlc_s1
+    switch (compiler.compileFile(arena, io, "compiler/main.hl", obj_path, .o2)) {
+        .ok_obj => {},
+        .err => |d| {
+            std.debug.print("stage-1 build failed [{s}] {s}:{d}:{d}: {s}\n", .{
+                d.stage,
+                d.file orelse "compiler/main.hl",
+                d.line,
+                d.col,
+                d.message,
+            });
+            return error.CompileFailed;
+        },
+        .ok_ir => unreachable,
+    }
+    try compiler.linkExecutableWithLibs(arena, io, obj_path, "zig-out/lib/libhl_runtime.a", hlc_s1, &.{"-lLLVM-23"});
+
+    // Self-hosted build: pure-H hlc_s1 compiles compiler/ -> hlc_s2
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s1, "compiler/", "-lLLVM-23", "-o", hlc_s2 },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("self-hosted stderr: {s}\n", .{res.stderr});
+        }
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    }
+
+    // Fixed-point rebuild: pure-H hlc_s2 compiles compiler/ -> hlc_s3
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s2, "compiler/", "-lLLVM-23", "-o", hlc_s3 },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("fixed-point stderr: {s}\n", .{res.stderr});
+        }
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    }
+
+    // Fixed-point verification: both self-compiled ELF binaries must be bit-for-bit identical
+    const s2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hlc_s2, std.testing.allocator, .limited(32 * 1024 * 1024));
+    defer std.testing.allocator.free(s2_bytes);
+    const s3_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hlc_s3, std.testing.allocator, .limited(32 * 1024 * 1024));
+    defer std.testing.allocator.free(s3_bytes);
+    try std.testing.expectEqualSlices(u8, s2_bytes, s3_bytes);
+
+    // Execute hlc_s3 on all 12 example programs (including stdlib_demo.hl)
+    const cases = [_]struct { file: []const u8, expected: []const u8 }{
+        .{ .file = "examples/hello.hl", .expected = "Hello from H! 6 * 7 = 42\n" },
+        .{ .file = "examples/vec2.hl", .expected = "a . b = 22\n" },
+        .{ .file = "examples/control_flow.hl", .expected = "chained=25\nfound=8\nfallback=-1, resolved_flag=false\n" },
+        .{ .file = "examples/arena_printf.hl", .expected = "packet id=7 score=98.5\n" },
+        .{ .file = "examples/chaining_fn.hl", .expected = "total=100, in_bounds=true\n" },
+        .{ .file = "examples/classes_safe_nav.hl", .expected = "active=Lin:115, missing=none, mentor=Ada, none=no-mentor, fast=42\n" },
+        .{ .file = "examples/collections.hl", .expected = "nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!\n" },
+        .{ .file = "examples/blocks_closures.hl", .expected = "fast=139, add7_twice=24, closure_sum=18\n" },
+        .{ .file = "examples/enum_match.hl", .expected = "c=2 same=true id(score) int(42) op(plus) bits=17\n" },
+        .{ .file = "examples/modules/main.hl", .expected = "manhattan=7, a=20, b=100, ref=60, acc=120\n" },
+        .{ .file = "examples/stdlib_demo.hl", .expected = "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok\n" },
+    };
+    for (cases) |tc| {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "run", tc.file },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("hlc_s3 failed on {s}: {s}\n", .{ tc.file, res.stderr });
+        }
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try std.testing.expectEqualStrings(tc.expected, res.stdout);
+    }
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "run", "examples/llvm_c_ir.hl", "-lLLVM-23" },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "define i64 @add(i64 %0, i64 %1)") != null);
+    }
+
+    // Verify negative SPEC.md enforcement in hlc_s3
+    const neg_cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{ .src = "@[nogc]\ndef main() -> I32\n  x = 5\n  s = \"x=#{x}\"\n  0\nend\n", .needle = "@[nogc]" },
+        .{ .src = "def main() -> I32\n  f: Bool? = false\n  if f\n    return 1\n  end\n  0\nend\n", .needle = "non-nullable Bool" },
+        .{ .src = "enum D\n  a\n  b\nend\ndef f(d: D) -> I64\n  match d\n  when .a\n    1\n  end\nend\ndef main() -> I32\n  0\nend\n", .needle = "non-exhaustive" },
+        .{ .src = "def main() -> I32\n  const x = 1\n  x = 2\n  0\nend\n", .needle = "immutable" },
+    };
+    for (neg_cases) |nc| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_src_path, .data = nc.src });
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, custom_src_path, "-o", custom_bin_path },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        try std.testing.expect(res.term != .exited or res.term.exited != 0);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, nc.needle) != null);
+    }
+
+    // Compile and execute a custom multi-feature H program with hlc_s3
+    const custom_src =
+        \\struct Box
+        \\  v: I64
+        \\  mut def bump(d: I64) -> Void
+        \\    @v += d
+        \\  end
+        \\end
+        \\
+        \\def main() -> I32
+        \\  sum = 0
+        \\  i = 0
+        \\  while i < 10
+        \\    i += 1
+        \\    if i == 3
+        \\      next
+        \\    elsif i == 7
+        \\      break
+        \\    end
+        \\    sum += i
+        \\  end
+        \\  bits = ((1 << 4) | 3) ^ 1
+        \\  b = Box.new(sum)
+        \\  b.v = b.v + 2
+        \\  b.bump(3)
+        \\  tag = "ok"
+        \\  unless tag == "no"
+        \\    msg = "H" + ":" + tag
+        \\    puts("#{msg} box=#{b.v} bits=#{bits}")
+        \\  end
+        \\  0
+        \\end
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_src_path, .data = custom_src });
+    {
+        const compile_res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, custom_src_path, "-o", custom_bin_path },
+        });
+        defer std.testing.allocator.free(compile_res.stdout);
+        defer std.testing.allocator.free(compile_res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, compile_res.term);
+
+        const run_res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{custom_bin_path},
+        });
+        defer std.testing.allocator.free(run_res.stdout);
+        defer std.testing.allocator.free(run_res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+        try std.testing.expectEqualStrings("H:ok box=23 bits=18\n", run_res.stdout);
+    }
+
+    // Pure-H runtime (runtime/hl_runtime.hl) compiled with -c + pure-H compiler fixed-point (zero C runtime)
+    const rt_h_obj = "/tmp/hl_t_rt_h.o";
+    const hlc_pure1 = "/tmp/hl_t_pure1";
+    const hlc_pure2 = "/tmp/hl_t_pure2";
+    const bindgen_bin = "/tmp/hl_t_bindgen_cpp";
+    const shim_cpp = "/tmp/hl_t_counter_shim.cpp";
+    const shim_obj = "/tmp/hl_t_counter_shim.o";
+    const bind_hl = "examples/cpp_interop/counter_bind.hl";
+    defer std.Io.Dir.deleteFileAbsolute(io, rt_h_obj) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, hlc_pure1) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, hlc_pure2) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, bindgen_bin) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, shim_cpp) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, shim_obj) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, bind_hl) catch {};
+
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "-c", "runtime/hl_runtime.hl", "-o", rt_h_obj },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("hl_runtime.hl build stderr: {s}\n", .{res.stderr});
+        }
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    }
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "compiler/", "--runtime", rt_h_obj, "-lLLVM-23", "-o", hlc_pure1 },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    }
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure1, "compiler/", "--runtime", rt_h_obj, "-lLLVM-23", "-o", hlc_pure2 },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    }
+    const p1_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hlc_pure1, std.testing.allocator, .limited(32 * 1024 * 1024));
+    defer std.testing.allocator.free(p1_bytes);
+    const p2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hlc_pure2, std.testing.allocator, .limited(32 * 1024 * 1024));
+    defer std.testing.allocator.free(p2_bytes);
+    try std.testing.expectEqualSlices(u8, p1_bytes, p2_bytes);
+
+    // Run stdlib_demo.hl using pure-H compiler + pure-H runtime
+    {
+        const res = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "run", "--runtime", rt_h_obj, "examples/stdlib_demo.hl" },
+        });
+        defer std.testing.allocator.free(res.stdout);
+        defer std.testing.allocator.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try std.testing.expectEqualStrings("math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok\n", res.stdout);
+    }
+
+    // Build tools/hl_bindgen_cpp.hl in pure H, generate C++ shim + bindings, compile and run C++ interop live
+    {
+        const bres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "tools/hl_bindgen_cpp.hl", "--runtime", rt_h_obj, "-o", bindgen_bin },
+        });
+        defer std.testing.allocator.free(bres.stdout);
+        defer std.testing.allocator.free(bres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, bres.term);
+
+        const gres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ bindgen_bin, "examples/cpp_interop/counter.hpp", "--out-cpp", shim_cpp, "--out-hl", bind_hl },
+        });
+        defer std.testing.allocator.free(gres.stdout);
+        defer std.testing.allocator.free(gres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, gres.term);
+
+        const cres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "g++", "-std=c++17", "-O2", "-I.", "-c", shim_cpp, "-o", shim_obj },
+        });
+        defer std.testing.allocator.free(cres.stdout);
+        defer std.testing.allocator.free(cres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cres.term);
+
+        const rres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "run", "--runtime", rt_h_obj, "examples/cpp_interop/main.hl", shim_obj, "-lstdc++" },
+        });
+        defer std.testing.allocator.free(rres.stdout);
+        defer std.testing.allocator.free(rres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rres.term);
+        try std.testing.expectEqualStrings("cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0\n", rres.stdout);
+    }
+
+    // Full D runtime bridge (GC-enabled D class + root pinning across gc_collect)
+    {
+        const d_obj = "/tmp/hl_t_d_greeter.o";
+        defer std.Io.Dir.deleteFileAbsolute(io, d_obj) catch {};
+        const dres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "ldc2", "-c", "-O2", "-relocation-model=pic", "examples/d_interop/greeter.d", "-of=/tmp/hl_t_d_greeter.o" },
+        });
+        defer std.testing.allocator.free(dres.stdout);
+        defer std.testing.allocator.free(dres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, dres.term);
+
+        const rres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "run", "--runtime", rt_h_obj, "examples/d_interop/main.hl", d_obj, "-lphobos2-ldc-shared", "-ldruntime-ldc-shared" },
+        });
+        defer std.testing.allocator.free(rres.stdout);
+        defer std.testing.allocator.free(rres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rres.term);
+        try std.testing.expectEqualStrings("d_interop bal=200 summary=Ada:200\n", rres.stdout);
+    }
+
+    // Objective-C runtime bridge (libobjc dynamic class registration & objc_msg_lookup dispatch)
+    {
+        const ores = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "run", "--runtime", rt_h_obj, "examples/objc_interop/main.hl", "-lobjc" },
+        });
+        defer std.testing.allocator.free(ores.stdout);
+        defer std.testing.allocator.free(ores.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ores.term);
+        try std.testing.expectEqualStrings("objc class=HlObjcCounter v1=42 v2=42\n", ores.stdout);
+    }
+
+    // .NET CoreCLR hostfxr bridge (C# [UnmanagedCallersOnly] + F# discriminated union projection)
+    {
+        const dn_cmd =
+            "mkdir -p /tmp/hl_t_dotnet && " ++
+            "REF=/usr/share/dotnet/packs/Microsoft.NETCore.App.Ref/10.0.14/ref/net10.0 && " ++
+            "for d in \"$REF\"/*.dll; do echo \"-r:$d\"; done > /tmp/hl_t_dotnet/refs.rsp && " ++
+            "dotnet /usr/share/dotnet/sdk/10.0.114/Roslyn/bincore/csc.dll -nologo -target:library -out:/tmp/hl_t_dotnet/CSharpLib.dll @/tmp/hl_t_dotnet/refs.rsp examples/dotnet_interop/CSharpLib.cs && " ++
+            "dotnet /usr/share/dotnet/sdk/10.0.114/FSharp/fsc.dll --nologo --target:library --targetprofile:netcore --noframework -o:/tmp/hl_t_dotnet/FSharpBridge.dll @/tmp/hl_t_dotnet/refs.rsp -r:/usr/share/dotnet/sdk/10.0.114/FSharp/FSharp.Core.dll examples/dotnet_interop/FSharpBridge.fs && " ++
+            "cp /usr/share/dotnet/sdk/10.0.114/FSharp/FSharp.Core.dll /tmp/hl_t_dotnet/";
+        defer {
+            const cl = std.process.run(std.testing.allocator, io, .{ .argv = &.{ "rm", "-rf", "/tmp/hl_t_dotnet" } }) catch null;
+            if (cl) |r| {
+                std.testing.allocator.free(r.stdout);
+                std.testing.allocator.free(r.stderr);
+            }
+        }
+        const bres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "bash", "-c", dn_cmd },
+        });
+        defer std.testing.allocator.free(bres.stdout);
+        defer std.testing.allocator.free(bres.stderr);
+        if (bres.term != .exited or bres.term.exited != 0) {
+            std.debug.print("dotnet build stderr: {s}\n", .{bres.stderr});
+        }
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, bres.term);
+
+        const dn_bin = "/tmp/hl_t_dotnet/dotnet_demo";
+        const cres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_pure2, "examples/dotnet_interop/main.hl", "--runtime", rt_h_obj, "-lhostfxr", "-o", dn_bin },
+        });
+        defer std.testing.allocator.free(cres.stdout);
+        defer std.testing.allocator.free(cres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cres.term);
+
+        const rres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ dn_bin, "examples/dotnet_interop/hl_dotnet.runtimeconfig.json", "/tmp/hl_t_dotnet/CSharpLib.dll", "/tmp/hl_t_dotnet/FSharpBridge.dll" },
+        });
+        defer std.testing.allocator.free(rres.stdout);
+        defer std.testing.allocator.free(rres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rres.term);
+        try std.testing.expectEqualStrings("dotnet cs=42,fib=55 fs=Rect(5x8):40,Circle(4):48\n", rres.stdout);
+    }
+}

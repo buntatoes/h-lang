@@ -1,0 +1,36 @@
+extern "C" def c_argc() -> I32 = "hl_argc"
+extern "C" def c_argv(idx: I32) -> Ptr[U8] = "hl_argv"
+extern "C" def c_run_cmd(cmd: Ptr[U8]) -> I32 = "hl_run_cmd"
+extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
+extern "C" def c_getpid() -> I32 = "hl_getpid"
+
+def argc() -> I32
+  c_argc()
+end
+
+def argv(idx: I32) -> String
+  String.from_cstr(c_argv(idx))
+end
+
+def args() -> Array[String]
+  out = Array[String].new()
+  n = c_argc()
+  i: I32 = 0
+  while i < n
+    out.push(String.from_cstr(c_argv(i)))
+    i += 1
+  end
+  out
+end
+
+def run(cmd: String) -> I32
+  c_run_cmd(cmd.cstr)
+end
+
+def pid() -> I32
+  c_getpid()
+end
+
+def eputs(msg: String) -> Void
+  c_eputs(msg.cstr)
+end

@@ -143,6 +143,7 @@ const ModuleLoader = struct {
         try self.modules.append(self.arena, .{
             .id = mod_id,
             .name = mod_name,
+            .file_path = file_path,
             .is_entry = is_entry,
             .imports = try resolved_imports.toOwnedSlice(self.arena),
             .decls = parsed.decls,
@@ -185,6 +186,8 @@ const ModuleLoader = struct {
         if (self.io) |io| {
             if (fileExists(io, rel_cand)) return rel_cand;
             if (fileExists(io, with_ext)) return with_ext;
+            const std_cand = try std.fmt.allocPrint(self.arena, "std/{s}", .{with_ext});
+            if (fileExists(io, std_cand)) return std_cand;
         }
 
         self.out_diag.* = .{
@@ -250,9 +253,11 @@ fn checkLoadedProgram(arena: std.mem.Allocator, prog: ast.Program, out_diag: *?D
     var tc = typecheck.TypeChecker.init(arena);
     return tc.check(prog) catch |err| {
         const sp = tc.diag_span;
+        const dfile = if (tc.diag_mod) |mid| (if (mid < prog.modules.len and prog.modules[mid].file_path.len > 0) prog.modules[mid].file_path else null) else null;
         out_diag.* = .{
             .stage = "typecheck",
             .message = tc.diag_msg orelse @errorName(err),
+            .file = dfile,
             .line = if (sp) |s| s.line else 0,
             .col = if (sp) |s| s.col else 0,
         };

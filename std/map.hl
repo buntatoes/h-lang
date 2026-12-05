@@ -1,0 +1,256 @@
+@[nogc]
+def fnv1a(s: String) -> U64
+  h: U64 = 14695981039346656037
+  i: Usize = 0
+  while i < s.len
+    h = (h ^ s[i].to_u64) * 1099511628211
+    i += 1
+  end
+  h
+end
+
+class StrIntMap
+  keys: Array[String]
+  vals: Array[I64]
+  states: Array[U8]
+  count: Usize
+  used: Usize
+
+  def initialize()
+    @keys = Array[String].new()
+    @vals = Array[I64].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    self.alloc_table(16)
+  end
+
+  def alloc_table(cap: Usize) -> Void
+    @keys = Array[String].new()
+    @vals = Array[I64].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    i: Usize = 0
+    while i < cap
+      @keys.push("")
+      @vals.push(0)
+      @states.push(0)
+      i += 1
+    end
+  end
+
+  def rehash(new_cap: Usize) -> Void
+    old_keys = @keys
+    old_vals = @vals
+    old_states = @states
+    self.alloc_table(new_cap)
+    i: Usize = 0
+    while i < old_states.len
+      if old_states[i] == 1
+        self.set(old_keys[i], old_vals[i])
+      end
+      i += 1
+    end
+  end
+
+  def set(key: String, val: I64) -> Void
+    if (@used + 1) * 10 >= @states.len * 7
+      self.rehash(@states.len * 2)
+    end
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    first_tomb: I64 = -1
+    while true
+      st = @states[idx]
+      if st == 0
+        target = idx
+        if first_tomb >= 0
+          target = first_tomb.to_usize
+        else
+          @used += 1
+        end
+        @keys[target] = key
+        @vals[target] = val
+        @states[target] = 1
+        @count += 1
+        return
+      elsif st == 1 and @keys[idx] == key
+        @vals[idx] = val
+        return
+      elsif st == 2 and first_tomb < 0
+        first_tomb = idx.to_i64
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+    end
+  end
+
+  def get(key: String) -> I64?
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    probes: Usize = 0
+    while probes < @states.len
+      st = @states[idx]
+      if st == 0
+        return nil
+      end
+      if st == 1 and @keys[idx] == key
+        return @vals[idx]
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+      probes += 1
+    end
+    nil
+  end
+
+  def has(key: String) -> Bool
+    self.get(key) != nil
+  end
+
+  def remove(key: String) -> Bool
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    probes: Usize = 0
+    while probes < @states.len
+      st = @states[idx]
+      if st == 0
+        return false
+      end
+      if st == 1 and @keys[idx] == key
+        @states[idx] = 2
+        @count -= 1
+        return true
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+      probes += 1
+    end
+    false
+  end
+
+  def len() -> Usize
+    @count
+  end
+end
+
+class StrMap
+  keys: Array[String]
+  vals: Array[String]
+  states: Array[U8]
+  count: Usize
+  used: Usize
+
+  def initialize()
+    @keys = Array[String].new()
+    @vals = Array[String].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    self.alloc_table(16)
+  end
+
+  def alloc_table(cap: Usize) -> Void
+    @keys = Array[String].new()
+    @vals = Array[String].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    i: Usize = 0
+    while i < cap
+      @keys.push("")
+      @vals.push("")
+      @states.push(0)
+      i += 1
+    end
+  end
+
+  def rehash(new_cap: Usize) -> Void
+    old_keys = @keys
+    old_vals = @vals
+    old_states = @states
+    self.alloc_table(new_cap)
+    i: Usize = 0
+    while i < old_states.len
+      if old_states[i] == 1
+        self.set(old_keys[i], old_vals[i])
+      end
+      i += 1
+    end
+  end
+
+  def set(key: String, val: String) -> Void
+    if (@used + 1) * 10 >= @states.len * 7
+      self.rehash(@states.len * 2)
+    end
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    first_tomb: I64 = -1
+    while true
+      st = @states[idx]
+      if st == 0
+        target = idx
+        if first_tomb >= 0
+          target = first_tomb.to_usize
+        else
+          @used += 1
+        end
+        @keys[target] = key
+        @vals[target] = val
+        @states[target] = 1
+        @count += 1
+        return
+      elsif st == 1 and @keys[idx] == key
+        @vals[idx] = val
+        return
+      elsif st == 2 and first_tomb < 0
+        first_tomb = idx.to_i64
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+    end
+  end
+
+  def get(key: String) -> String?
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    probes: Usize = 0
+    while probes < @states.len
+      st = @states[idx]
+      if st == 0
+        return nil
+      end
+      if st == 1 and @keys[idx] == key
+        return @vals[idx]
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+      probes += 1
+    end
+    nil
+  end
+
+  def has(key: String) -> Bool
+    self.get(key) != nil
+  end
+
+  def remove(key: String) -> Bool
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    probes: Usize = 0
+    while probes < @states.len
+      st = @states[idx]
+      if st == 0
+        return false
+      end
+      if st == 1 and @keys[idx] == key
+        @states[idx] = 2
+        @count -= 1
+        return true
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+      probes += 1
+    end
+    false
+  end
+
+  def len() -> Usize
+    @count
+  end
+end

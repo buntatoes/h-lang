@@ -1,0 +1,163 @@
+enum TokenKind
+  eof
+  newline
+  ident
+  type_ident
+  ivar
+  int_lit
+  char_lit
+  float_lit
+  string_lit
+  str_part
+  str_end
+  interp_end
+
+  kw_def
+  kw_mut
+  kw_end
+  kw_struct
+  kw_class
+  kw_enum
+  kw_const
+  kw_if
+  kw_elsif
+  kw_else
+  kw_unless
+  kw_while
+  kw_match
+  kw_when
+  kw_break
+  kw_next
+  kw_return
+  kw_extern
+  kw_import
+  kw_and
+  kw_or
+  kw_not
+  kw_true
+  kw_false
+  kw_nil
+  kw_do
+  kw_with_arena
+  kw_defer
+  kw_fn
+  kw_yield
+
+  attr_open
+  lparen
+  rparen
+  lbracket
+  rbracket
+  comma
+  colon
+  semicolon
+  dot
+  safe_dot
+  deref_star
+  arrow
+  ellipsis
+  pipe
+  amp
+  caret
+  tilde
+  shl
+  shr
+  question
+  qq
+  or_or
+  and_and
+  bang
+  eq
+  plus_eq
+  minus_eq
+  star_eq
+  slash_eq
+  eq_eq
+  bang_eq
+  lt
+  lt_eq
+  gt
+  gt_eq
+  plus
+  minus
+  star
+  slash
+  percent
+end
+
+class Token
+  kind: TokenKind
+  lexeme: String
+  line: I64
+  col: I64
+
+  def initialize(@kind: TokenKind, @lexeme: String, @line: I64, @col: I64)
+  end
+end
+
+def lookup_keyword(word: String) -> TokenKind
+  match word
+  when "def"
+    TokenKind.kw_def
+  when "mut"
+    TokenKind.kw_mut
+  when "end"
+    TokenKind.kw_end
+  when "struct"
+    TokenKind.kw_struct
+  when "class"
+    TokenKind.kw_class
+  when "enum"
+    TokenKind.kw_enum
+  when "const"
+    TokenKind.kw_const
+  when "if"
+    TokenKind.kw_if
+  when "elsif"
+    TokenKind.kw_elsif
+  when "else"
+    TokenKind.kw_else
+  when "unless"
+    TokenKind.kw_unless
+  when "while"
+    TokenKind.kw_while
+  when "match"
+    TokenKind.kw_match
+  when "when"
+    TokenKind.kw_when
+  when "break"
+    TokenKind.kw_break
+  when "next"
+    TokenKind.kw_next
+  when "return"
+    TokenKind.kw_return
+  when "extern"
+    TokenKind.kw_extern
+  when "import"
+    TokenKind.kw_import
+  when "and"
+    TokenKind.kw_and
+  when "or"
+    TokenKind.kw_or
+  when "not"
+    TokenKind.kw_not
+  when "true"
+    TokenKind.kw_true
+  when "false"
+    TokenKind.kw_false
+  when "nil"
+    TokenKind.kw_nil
+  when "do"
+    TokenKind.kw_do
+  when "with_arena"
+    TokenKind.kw_with_arena
+  when "defer"
+    TokenKind.kw_defer
+  when "fn"
+    TokenKind.kw_fn
+  when "yield"
+    TokenKind.kw_yield
+  else
+    TokenKind.ident
+  end
+end

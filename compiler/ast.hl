@@ -1,0 +1,618 @@
+enum TypeKind
+  void_t
+  bool_t
+  i8_t
+  i16_t
+  i32_t
+  i64_t
+  u8_t
+  u16_t
+  u32_t
+  u64_t
+  usize_t
+  f32_t
+  f64_t
+  string_t
+  arena_t
+  ptr_t
+  array_t
+  slice_t
+  static_array_t
+  fn_t
+  opt_t
+  named_t
+end
+
+class TypeRef
+  kind: TypeKind
+  name: String
+  inner: TypeRef?
+  arr_len: U64
+  fn_params: Array[TypeRef]
+  fn_ret: TypeRef?
+  fn_nogc: Bool
+
+  def initialize(
+    @kind: TypeKind,
+    @name: String,
+    @inner: TypeRef?,
+    @arr_len: U64,
+    @fn_params: Array[TypeRef],
+    @fn_ret: TypeRef?,
+    @fn_nogc: Bool
+  )
+  end
+end
+
+def type_simple(k: TypeKind) -> TypeRef
+  TypeRef.new(k, "", nil, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_named(name: String) -> TypeRef
+  TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_ptr(inner: TypeRef) -> TypeRef
+  TypeRef.new(TypeKind.ptr_t, "", inner, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_array(inner: TypeRef) -> TypeRef
+  TypeRef.new(TypeKind.array_t, "", inner, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_slice(inner: TypeRef) -> TypeRef
+  TypeRef.new(TypeKind.slice_t, "", inner, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_static_array(inner: TypeRef, n: U64) -> TypeRef
+  TypeRef.new(TypeKind.static_array_t, "", inner, n, Array[TypeRef].new(), nil, false)
+end
+
+def type_fn(params: Array[TypeRef], ret: TypeRef, is_nogc: Bool) -> TypeRef
+  TypeRef.new(TypeKind.fn_t, "", nil, 0, params, ret, is_nogc)
+end
+
+def type_opt(inner: TypeRef) -> TypeRef
+  TypeRef.new(TypeKind.opt_t, "", inner, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_eql(a: TypeRef, b: TypeRef) -> Bool
+  if a.kind != b.kind
+    return false
+  end
+  if a.kind == TypeKind.named_t
+    return a.name == b.name
+  end
+  if a.kind == TypeKind.static_array_t
+    if a.arr_len != b.arr_len
+      return false
+    end
+    ai = a.inner
+    bi = b.inner
+    if ai != nil
+      if bi != nil
+        return type_eql(ai, bi)
+      end
+    end
+    return false
+  end
+  if a.kind == TypeKind.fn_t
+    if a.fn_nogc != b.fn_nogc or a.fn_params.len != b.fn_params.len
+      return false
+    end
+    ar = a.fn_ret
+    br = b.fn_ret
+    if ar != nil
+      if br != nil
+        if !type_eql(ar, br)
+          return false
+        end
+      else
+        return false
+      end
+    elsif br != nil
+      return false
+    end
+    i: Usize = 0
+    while i < a.fn_params.len
+      if !type_eql(a.fn_params[i], b.fn_params[i])
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+  if a.kind == TypeKind.ptr_t or a.kind == TypeKind.opt_t or a.kind == TypeKind.array_t or a.kind == TypeKind.slice_t
+    ai = a.inner
+    bi = b.inner
+    if ai != nil
+      if bi != nil
+        return type_eql(ai, bi)
+      end
+    end
+    return false
+  end
+  true
+end
+
+def type_is_signed_int(t: TypeRef) -> Bool
+  match t.kind
+  when .i8_t, .i16_t, .i32_t, .i64_t
+    true
+  else
+    false
+  end
+end
+
+def type_is_unsigned_int(t: TypeRef) -> Bool
+  match t.kind
+  when .u8_t, .u16_t, .u32_t, .u64_t, .usize_t
+    true
+  else
+    false
+  end
+end
+
+def type_is_int(t: TypeRef) -> Bool
+  type_is_signed_int(t) or type_is_unsigned_int(t)
+end
+
+def type_is_float(t: TypeRef) -> Bool
+  t.kind == TypeKind.f32_t or t.kind == TypeKind.f64_t
+end
+
+def type_is_numeric(t: TypeRef) -> Bool
+  type_is_int(t) or type_is_float(t)
+end
+
+def type_bit_width(t: TypeRef) -> I32
+  match t.kind
+  when .i8_t, .u8_t
+    8
+  when .i16_t, .u16_t
+    16
+  when .i32_t, .u32_t
+    32
+  when .i64_t, .u64_t, .usize_t
+    64
+  else
+    0
+  end
+end
+
+class ImportDecl
+  path: String
+  alias: String
+  line: I64
+
+  def initialize(@path: String, @alias: String, @line: I64)
+  end
+end
+
+class Param
+  name: String
+  ty: TypeRef?
+  is_ivar: Bool
+
+  def initialize(@name: String, @ty: TypeRef?, @is_ivar: Bool)
+  end
+end
+
+class FieldDecl
+  name: String
+  ty: TypeRef
+
+  def initialize(@name: String, @ty: TypeRef)
+  end
+end
+
+class ExternDecl
+  name: String
+  link_name: String
+  params: Array[Param]
+  ret: TypeRef
+  is_variadic: Bool
+
+  def initialize(@name: String, @link_name: String, @params: Array[Param], @ret: TypeRef, @is_variadic: Bool)
+  end
+end
+
+class EnumVariantDecl
+  name: String
+  payload: Array[TypeRef]
+
+  def initialize(@name: String, @payload: Array[TypeRef])
+  end
+end
+
+class EnumDecl
+  name: String
+  variants: Array[EnumVariantDecl]
+
+  def initialize(@name: String, @variants: Array[EnumVariantDecl])
+  end
+end
+
+class FnDecl
+  name: String
+  params: Array[Param]
+  ret: TypeRef
+  body: Array[Stmt]
+  is_nogc: Bool
+  is_mut: Bool
+
+  def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @body: Array[Stmt], @is_nogc: Bool, @is_mut: Bool)
+  end
+end
+
+class AggDecl
+  name: String
+  is_class: Bool
+  repr_c: Bool
+  fields: Array[FieldDecl]
+  methods: Array[FnDecl]
+
+  def initialize(@name: String, @is_class: Bool, @repr_c: Bool, @fields: Array[FieldDecl], @methods: Array[FnDecl])
+  end
+end
+
+class MatchPat
+  is_enum_pat: Bool
+  enum_name: String
+  variant_name: String
+  bindings: Array[String]
+  expr: Expr?
+
+  def initialize(
+    @is_enum_pat: Bool,
+    @enum_name: String,
+    @variant_name: String,
+    @bindings: Array[String],
+    @expr: Expr?
+  )
+  end
+end
+
+class MatchArm
+  patterns: Array[MatchPat]
+  body: Array[Stmt]
+  line: I64
+
+  def initialize(@patterns: Array[MatchPat], @body: Array[Stmt], @line: I64)
+  end
+end
+
+class DoBlock
+  params: Array[String]
+  body: Array[Stmt]
+  line: I64
+
+  def initialize(@params: Array[String], @body: Array[Stmt], @line: I64)
+  end
+end
+
+enum StmtKind
+  var_assign
+  ivar_assign
+  field_assign
+  deref_assign
+  index_assign
+  if_s
+  while_s
+  with_arena_s
+  defer_s
+  yield_s
+  break_s
+  next_s
+  return_s
+  expr_s
+end
+
+class Stmt
+  kind: StmtKind
+  name: String
+  is_const: Bool
+  type_ann: TypeRef?
+  target: Expr?
+  index_expr: Expr?
+  expr: Expr?
+  args: Array[Expr]
+  then_body: Array[Stmt]
+  else_body: Array[Stmt]
+  line: I64
+
+  def initialize(
+    @kind: StmtKind,
+    @name: String,
+    @is_const: Bool,
+    @type_ann: TypeRef?,
+    @target: Expr?,
+    @index_expr: Expr?,
+    @expr: Expr?,
+    @args: Array[Expr],
+    @then_body: Array[Stmt],
+    @else_body: Array[Stmt],
+    @line: I64
+  )
+  end
+end
+
+enum UnaryOp
+  neg
+  not_op
+  bit_not
+end
+
+enum BinOp
+  add
+  sub
+  mul
+  div
+  mod
+  shl
+  shr
+  bit_and
+  bit_xor
+  bit_or
+  eq
+  neq
+  lt
+  lte
+  gt
+  gte
+  and_op
+  or_op
+  coalesce
+end
+
+enum ExprKind
+  int_lit
+  char_lit
+  float_lit
+  bool_lit
+  nil_lit
+  str_lit
+  str_interp
+  array_lit
+  ident
+  ivar
+  fn_ref
+  closure
+  deref
+  index
+  unary
+  binary
+  call
+  type_call
+  chain
+  match_e
+end
+
+class Expr
+  kind: ExprKind
+  text: String
+  aux: String
+  int_val: I64
+  float_val: F64
+  bool_val: Bool
+  uop: UnaryOp
+  bop: BinOp
+  lhs: Expr?
+  rhs: Expr?
+  args: Array[Expr]
+  recv_type: TypeRef?
+  type_arg: TypeRef?
+  arms: Array[MatchArm]
+  else_body: Array[Stmt]
+  has_else: Bool
+  has_parens: Bool
+  safe_nav: Bool
+  block: DoBlock?
+  cl_params: Array[Param]
+  cl_ret: TypeRef?
+  cl_body: Array[Stmt]
+  cl_nogc: Bool
+  line: I64
+
+  def initialize(
+    @kind: ExprKind,
+    @text: String,
+    @aux: String,
+    @int_val: I64,
+    @float_val: F64,
+    @bool_val: Bool,
+    @uop: UnaryOp,
+    @bop: BinOp,
+    @lhs: Expr?,
+    @rhs: Expr?,
+    @args: Array[Expr],
+    @recv_type: TypeRef?,
+    @type_arg: TypeRef?,
+    @arms: Array[MatchArm],
+    @else_body: Array[Stmt],
+    @has_else: Bool,
+    @has_parens: Bool,
+    @safe_nav: Bool,
+    @block: DoBlock?,
+    @cl_params: Array[Param],
+    @cl_ret: TypeRef?,
+    @cl_body: Array[Stmt],
+    @cl_nogc: Bool,
+    @line: I64
+  )
+  end
+end
+
+def expr_int(val: I64, line: I64) -> Expr
+  Expr.new(ExprKind.int_lit, "", "", val, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_char(val: I64, line: I64) -> Expr
+  Expr.new(ExprKind.char_lit, "", "", val, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_float(val: F64, line: I64) -> Expr
+  Expr.new(ExprKind.float_lit, "", "", 0, val, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_bool(val: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.bool_lit, "", "", 0, 0.0, val, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_nil(line: I64) -> Expr
+  Expr.new(ExprKind.nil_lit, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_str(text: String, line: I64) -> Expr
+  Expr.new(ExprKind.str_lit, text, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_interp(parts: Array[Expr], line: I64) -> Expr
+  Expr.new(ExprKind.str_interp, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, parts, nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_array_lit(elems: Array[Expr], line: I64) -> Expr
+  Expr.new(ExprKind.array_lit, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, elems, nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_ident(name: String, line: I64) -> Expr
+  Expr.new(ExprKind.ident, name, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_ivar(name: String, line: I64) -> Expr
+  Expr.new(ExprKind.ivar, name, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_fn_ref(mod_alias: String, name: String, line: I64) -> Expr
+  Expr.new(ExprKind.fn_ref, name, mod_alias, 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_closure(params: Array[Param], ret: TypeRef?, body: Array[Stmt], req_nogc: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.closure, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, params, ret, body, req_nogc, line)
+end
+
+def expr_deref(operand: Expr, line: I64) -> Expr
+  Expr.new(ExprKind.deref, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, operand, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_index(target: Expr, idx: Expr, line: I64) -> Expr
+  Expr.new(ExprKind.index, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, target, idx, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_unary(op: UnaryOp, operand: Expr, line: I64) -> Expr
+  Expr.new(ExprKind.unary, "", "", 0, 0.0, false, op, BinOp.add, operand, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_binary(op: BinOp, lhs: Expr, rhs: Expr, line: I64) -> Expr
+  Expr.new(ExprKind.binary, "", "", 0, 0.0, false, UnaryOp.neg, op, lhs, rhs, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_call(callee: String, args: Array[Expr], block: DoBlock?, line: I64) -> Expr
+  Expr.new(ExprKind.call, callee, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, args, nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, true, false, block, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_type_call(type_name: String, recv_ty: TypeRef?, method_name: String, type_arg: TypeRef?, args: Array[Expr], has_parens: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.type_call, type_name, method_name, 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, args, recv_ty, type_arg, Array[MatchArm].new(), Array[Stmt].new(), false, has_parens, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_chain(recv: Expr, name: String, safe_nav: Bool, type_arg: TypeRef?, args: Array[Expr], block: DoBlock?, has_parens: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.chain, name, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, recv, nil, args, nil, type_arg, Array[MatchArm].new(), Array[Stmt].new(), false, has_parens, safe_nav, block, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_match(scrut: Expr, arms: Array[MatchArm], else_b: Array[Stmt], has_else: Bool, line: I64) -> Expr
+  Expr.new(ExprKind.match_e, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, scrut, nil, Array[Expr].new(), nil, nil, arms, else_b, has_else, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def stmt_var_assign(name: String, is_const: Bool, ann: TypeRef?, val: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.var_assign, name, is_const, ann, nil, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_ivar_assign(field: String, val: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.ivar_assign, field, false, nil, nil, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_field_assign(target: Expr, field: String, val: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.field_assign, field, false, nil, target, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_deref_assign(ptr_expr: Expr, val: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.deref_assign, "", false, nil, ptr_expr, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_index_assign(target: Expr, idx: Expr, val: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.index_assign, "", false, nil, target, idx, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_if(cond: Expr, then_b: Array[Stmt], else_b: Array[Stmt], line: I64) -> Stmt
+  Stmt.new(StmtKind.if_s, "", false, nil, nil, nil, cond, Array[Expr].new(), then_b, else_b, line)
+end
+
+def stmt_while(cond: Expr, body: Array[Stmt], line: I64) -> Stmt
+  Stmt.new(StmtKind.while_s, "", false, nil, nil, nil, cond, Array[Expr].new(), body, Array[Stmt].new(), line)
+end
+
+def stmt_with_arena(binding: String, size_expr: Expr, body: Array[Stmt], line: I64) -> Stmt
+  Stmt.new(StmtKind.with_arena_s, binding, false, nil, nil, nil, size_expr, Array[Expr].new(), body, Array[Stmt].new(), line)
+end
+
+def stmt_defer(expr: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.defer_s, "", false, nil, nil, nil, expr, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_yield(args: Array[Expr], line: I64) -> Stmt
+  Stmt.new(StmtKind.yield_s, "", false, nil, nil, nil, nil, args, Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_break(line: I64) -> Stmt
+  Stmt.new(StmtKind.break_s, "", false, nil, nil, nil, nil, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_next(line: I64) -> Stmt
+  Stmt.new(StmtKind.next_s, "", false, nil, nil, nil, nil, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_return(val: Expr?, line: I64) -> Stmt
+  Stmt.new(StmtKind.return_s, "", false, nil, nil, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+def stmt_expr(e: Expr, line: I64) -> Stmt
+  Stmt.new(StmtKind.expr_s, "", false, nil, nil, nil, e, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
+end
+
+class GlobalDecl
+  name: String
+  ty: TypeRef
+  is_const: Bool
+
+  def initialize(@name: String, @ty: TypeRef, @is_const: Bool)
+  end
+end
+
+class ModuleAst
+  id: I32
+  name: String
+  file_path: String
+  is_entry: Bool
+  imports: Array[ImportDecl]
+  import_ids: Array[I32]
+  externs: Array[ExternDecl]
+  enums: Array[EnumDecl]
+  aggs: Array[AggDecl]
+  globals: Array[GlobalDecl]
+  fns: Array[FnDecl]
+
+  def initialize(
+    @id: I32,
+    @name: String,
+    @file_path: String,
+    @is_entry: Bool,
+    @imports: Array[ImportDecl],
+    @import_ids: Array[I32],
+    @externs: Array[ExternDecl],
+    @enums: Array[EnumDecl],
+    @aggs: Array[AggDecl],
+    @globals: Array[GlobalDecl],
+    @fns: Array[FnDecl]
+  )
+  end
+end

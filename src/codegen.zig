@@ -45,6 +45,8 @@ const EnumLayout = struct {
 const RuntimeDecls = struct {
     init_ty: llvm.TypeRef,
     init_fn: llvm.ValueRef,
+    cstr_len_ty: llvm.TypeRef,
+    cstr_len_fn: llvm.ValueRef,
     gc_alloc_ty: llvm.TypeRef,
     gc_alloc_fn: llvm.ValueRef,
     array_new_ty: llvm.TypeRef,
@@ -356,7 +358,11 @@ pub const Codegen = struct {
         const entry = llvm.LLVMAppendBasicBlockInContext(self.ctx, main_fn, "entry");
         llvm.LLVMPositionBuilderAtEnd(self.builder, entry);
 
-        _ = llvm.LLVMBuildCall2(self.builder, self.rt.init_ty, self.rt.init_fn, null, 0, "");
+        var init_args = [_]llvm.ValueRef{
+            llvm.LLVMGetParam(main_fn, 0),
+            llvm.LLVMGetParam(main_fn, 1),
+        };
+        _ = llvm.LLVMBuildCall2(self.builder, self.rt.init_ty, self.rt.init_fn, &init_args, 2, "");
         const umain = self.fns.get("main").?;
         const cname: [*:0]const u8 = if (user_ret.eql(.void_ty)) "" else "rc";
         const rc = llvm.LLVMBuildCall2(self.builder, umain.fn_ty, umain.fn_val, null, 0, cname);
@@ -896,6 +902,10 @@ pub const Codegen = struct {
                 return llvm.LLVMBuildLoad2(self.builder, self.toLlvmType(expr.ty), p, "deref");
             },
             .ptr_cast => |ptr_ex| return self.emitExpr(ptr_ex),
+            .int_to_ptr => |int_ex| {
+                const iv = try self.emitExpr(int_ex);
+                return llvm.LLVMBuildIntToPtr(self.builder, iv, self.toLlvmType(expr.ty), "inttoptr");
+            },
             .ptr_offset => |po| {
                 const p = try self.emitExpr(po.ptr_expr);
                 const off = try self.emitExpr(po.offset);
@@ -914,6 +924,21 @@ pub const Codegen = struct {
             .str_cstr, .slice_ptr => |sexpr| {
                 const sv = try self.emitExpr(sexpr);
                 return llvm.LLVMBuildExtractValue(self.builder, sv, 0, "v.ptr");
+            },
+            .str_from_cstr => |pexpr| {
+                const p = try self.emitExpr(pexpr);
+                var len_args = [_]llvm.ValueRef{p};
+                const len = llvm.LLVMBuildCall2(self.builder, self.rt.cstr_len_ty, self.rt.cstr_len_fn, &len_args, 1, "clen");
+                var args = [_]llvm.ValueRef{ p, len };
+                const new_ptr = llvm.LLVMBuildCall2(self.builder, self.rt.str_from_bytes_ty, self.rt.str_from_bytes_fn, &args, 2, "str.p");
+                return self.packFatView(new_ptr, len);
+            },
+            .str_from_bytes => |sfb| {
+                const p = try self.emitExpr(sfb.ptr);
+                const len = try self.emitExpr(sfb.len);
+                var args = [_]llvm.ValueRef{ p, len };
+                const new_ptr = llvm.LLVMBuildCall2(self.builder, self.rt.str_from_bytes_ty, self.rt.str_from_bytes_fn, &args, 2, "str.p");
+                return self.packFatView(new_ptr, len);
             },
             .slice_range => |sr| {
                 const sv = try self.emitExpr(sr.recv);
@@ -1502,8 +1527,13 @@ pub const Codegen = struct {
         const f64_ty = llvm.LLVMDoubleTypeInContext(self.ctx);
         const ptr_ty = llvm.LLVMPointerTypeInContext(self.ctx, 0);
 
-        self.rt.init_ty = llvm.LLVMFunctionType(void_ty, null, 0, 0);
-        self.rt.init_fn = llvm.LLVMAddFunction(self.mod, "hl_init", self.rt.init_ty);
+        var p_init = [_]llvm.TypeRef{ i32_ty, ptr_ty };
+        self.rt.init_ty = llvm.LLVMFunctionType(void_ty, &p_init, 2, 0);
+        self.rt.init_fn = llvm.LLVMAddFunction(self.mod, "hl_init_args", self.rt.init_ty);
+
+        var p_cstr_len = [_]llvm.TypeRef{ptr_ty};
+        self.rt.cstr_len_ty = llvm.LLVMFunctionType(i64_ty, &p_cstr_len, 1, 0);
+        self.rt.cstr_len_fn = llvm.LLVMAddFunction(self.mod, "hl_cstr_len", self.rt.cstr_len_ty);
 
         var p_size = [_]llvm.TypeRef{i64_ty};
         self.rt.gc_alloc_ty = llvm.LLVMFunctionType(ptr_ty, &p_size, 1, 0);

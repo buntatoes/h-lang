@@ -1,0 +1,23 @@
+import counter_bind
+
+def main() -> I32
+  c = Counter.new(10)
+  defer c.destroy()
+
+  v1 = c.add(5)
+  v2 = c.add(27)
+
+  # Trigger a C++ std::runtime_error safely across the extern "C" exception boundary
+  _ = c.add(-3)
+  err_msg = counter_bind.last_error() ?? "no-error"
+
+  v_after = c.value()
+  c.reset()
+  v_reset = c.value()
+
+  clamped_i = counter_bind.cpp_clamp_i64(150, 0, 100)
+  clamped_f = counter_bind.cpp_clamp_f64(-2.5, 0.0, 1.0)
+
+  puts("cpp v1=#{v1} v2=#{v2} err=#{err_msg} after=#{v_after} reset=#{v_reset} clamp=#{clamped_i},#{clamped_f}")
+  0
+end

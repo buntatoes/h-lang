@@ -1,0 +1,48 @@
+extern "C" def c_argc() -> I32 = "hl_argc"
+extern "C" def c_argv(idx: I32) -> Ptr[U8] = "hl_argv"
+extern "C" def c_read_file(path: Ptr[U8], out_len: Ptr[Usize]) -> Ptr[U8]? = "hl_read_file"
+extern "C" def c_write_file(path: Ptr[U8], data: Ptr[U8], len: Usize) -> I32 = "hl_write_file"
+extern "C" def c_run_cmd(cmd: Ptr[U8]) -> I32 = "hl_run_cmd"
+extern "C" def c_remove_file(path: Ptr[U8]) -> I32 = "hl_remove_file"
+extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
+extern "C" def c_getpid() -> I32 = "hl_getpid"
+extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+
+def argc() -> I32
+  c_argc()
+end
+
+def argv(idx: I32) -> String
+  String.from_cstr(c_argv(idx))
+end
+
+def read_file(path: String) -> String?
+  with_arena(64) do |a|
+    len_slot = a.alloc[Usize]()
+    raw = c_read_file(path.cstr, len_slot)
+    if raw != nil
+      return String.from_bytes(raw, len_slot.*)
+    end
+  end
+  nil
+end
+
+def write_file(path: String, text: String) -> I32
+  c_write_file(path.cstr, text.cstr, text.len)
+end
+
+def run_cmd(cmd: String) -> I32
+  c_run_cmd(cmd.cstr)
+end
+
+def remove_file(path: String) -> I32
+  c_remove_file(path.cstr)
+end
+
+def eputs(msg: String) -> Void
+  c_eputs(msg.cstr)
+end
+
+def getpid() -> I32
+  c_getpid()
+end

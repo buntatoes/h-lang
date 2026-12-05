@@ -5,9 +5,96 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int32_t g_hl_argc = 0;
+static char **g_hl_argv = NULL;
 
 void hl_init(void) {
     GC_INIT();
+}
+
+void hl_init_args(int32_t argc, char **argv) {
+    g_hl_argc = argc;
+    g_hl_argv = argv;
+    GC_INIT();
+}
+
+int32_t hl_argc(void) {
+    return g_hl_argc;
+}
+
+const char *hl_argv(int32_t idx) {
+    if (idx < 0 || idx >= g_hl_argc || !g_hl_argv || !g_hl_argv[idx]) return "";
+    return g_hl_argv[idx];
+}
+
+size_t hl_cstr_len(const char *s) {
+    return s ? strlen(s) : 0;
+}
+
+const char *hl_read_file(const char *path, size_t *out_len) {
+    if (!path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    size_t n = (size_t)sz;
+    char *buf = (char *)hl_gc_alloc_atomic(n + 1);
+    if (n > 0) {
+        size_t got = fread(buf, 1, n, f);
+        if (got != n) {
+            fclose(f);
+            return NULL;
+        }
+    }
+    buf[n] = '\0';
+    fclose(f);
+    if (out_len) *out_len = n;
+    return buf;
+}
+
+int32_t hl_write_file(const char *path, const char *data, size_t len) {
+    if (!path) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    if (len > 0 && data) {
+        if (fwrite(data, 1, len, f) != len) {
+            fclose(f);
+            return -1;
+        }
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+int32_t hl_run_cmd(const char *cmd) {
+    if (!cmd) return -1;
+    int status = system(cmd);
+    if (status == -1) return -1;
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    return 128;
+}
+
+int32_t hl_remove_file(const char *path) {
+    if (!path) return -1;
+    return remove(path) == 0 ? 0 : -1;
+}
+
+void hl_eputs(const char *msg) {
+    fprintf(stderr, "%s\n", msg ? msg : "");
+}
+
+int32_t hl_getpid(void) {
+    return (int32_t)getpid();
 }
 
 void *hl_gc_alloc(size_t size) {

@@ -1,0 +1,71 @@
+def dirname(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      if i == 0
+        return "/"
+      end
+      return path.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def basename(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      return path.slice(i + 1, path.len).to_string
+    end
+  end
+  path
+end
+
+def extension(path: String) -> String
+  base = basename(path)
+  i = base.len
+  while i > 0
+    i -= 1
+    if base[i] == '.'
+      if i == 0
+        return ""
+      end
+      return base.slice(i, base.len).to_string
+    end
+  end
+  ""
+end
+
+def stem(path: String) -> String
+  base = basename(path)
+  i = base.len
+  while i > 0
+    i -= 1
+    if base[i] == '.'
+      if i == 0
+        return base
+      end
+      return base.slice(0, i).to_string
+    end
+  end
+  base
+end
+
+def join(a: String, b: String) -> String
+  if a.len == 0 or a == "."
+    return b
+  end
+  if b.len == 0
+    return a
+  end
+  if a[a.len - 1] == '/'
+    return a + b
+  end
+  a + "/" + b
+end
+
+def has_ext(path: String, ext: String) -> Bool
+  extension(path) == ext
+end

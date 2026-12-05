@@ -291,6 +291,7 @@ pub const HExpr = struct {
         },
         deref: *const HExpr,
         ptr_cast: *const HExpr,
+        int_to_ptr: *const HExpr,
         ptr_offset: struct {
             ptr_expr: *const HExpr,
             offset: *const HExpr,
@@ -303,6 +304,11 @@ pub const HExpr = struct {
         },
         str_len: *const HExpr,
         str_cstr: *const HExpr,
+        str_from_cstr: *const HExpr,
+        str_from_bytes: struct {
+            ptr: *const HExpr,
+            len: *const HExpr,
+        },
         slice_len: *const HExpr,
         slice_ptr: *const HExpr,
         slice_range: struct {
@@ -490,6 +496,7 @@ pub const TypeChecker = struct {
     closure_counter: u32 = 0,
     diag_msg: ?[]const u8 = null,
     diag_span: ?token.Span = null,
+    diag_mod: ?u32 = null,
 
     // Per-function / per-module active state
     current_mod: u32 = 0,
@@ -519,6 +526,7 @@ pub const TypeChecker = struct {
         if (self.diag_msg == null) {
             self.diag_msg = msg;
             self.diag_span = span;
+            self.diag_mod = self.current_mod;
         }
         return err;
     }
@@ -941,6 +949,13 @@ pub const TypeChecker = struct {
     fn checkStmt(self: *TypeChecker, stmt: ast.Stmt) SemaError!HStmt {
         switch (stmt) {
             .var_assign => |va| {
+                if (std.mem.eql(u8, va.name, "_") and !va.is_const) {
+                    const val = if (va.type_ann) |ta|
+                        try self.checkExprExpected(va.value, try self.resolveType(ta))
+                    else
+                        try self.checkExpr(va.value);
+                    return .{ .expr_stmt = val };
+                }
                 if (va.is_const) {
                     if (self.findVar(va.name) != null) {
                         return self.fail(va.span, "cannot shadow or redefine variable with const", error.DuplicateSymbol);
@@ -1478,6 +1493,17 @@ pub const TypeChecker = struct {
                 self.boxExpr(.{ .ty = expected, .kind = .{ .wrap_opt = adapted } })
             else
                 adapted;
+        }
+        if (checked.kind == .unary and checked.kind.unary.op == .neg) {
+            const opd = checked.kind.unary.operand;
+            if ((opd.kind == .int_lit and inner_target.isInt()) or (opd.kind == .float_lit and inner_target.isFloat())) {
+                const adapted_opd = try self.boxExpr(.{ .ty = inner_target, .kind = opd.kind });
+                const adapted = try self.boxExpr(.{ .ty = inner_target, .kind = .{ .unary = .{ .op = .neg, .operand = adapted_opd } } });
+                return if (expected == .optional)
+                    self.boxExpr(.{ .ty = expected, .kind = .{ .wrap_opt = adapted } })
+                else
+                    adapted;
+            }
         }
 
         if (checked.ty == .fn_ty and inner_target == .fn_ty and checked.ty.fn_ty.sameSignature(inner_target.fn_ty.*)) {
@@ -2162,6 +2188,27 @@ pub const TypeChecker = struct {
             return self.fail(tc_ast.span, "unsupported static call on generic type", error.UnsupportedFeature);
         }
 
+        if (std.mem.eql(u8, tc_ast.type_name, "String")) {
+            if (!tc_ast.has_parens) return self.fail(tc_ast.span, "expected '()' on String static method", error.TypeMismatch);
+            if (tc_ast.type_arg != null) return self.fail(tc_ast.span, "String static methods do not accept '[Type]'", error.TypeMismatch);
+            if (std.mem.eql(u8, tc_ast.method, "from_cstr")) {
+                try self.markGcOp(tc_ast.span, "String.from_cstr allocates on the GC heap and is forbidden in @[nogc]");
+                if (tc_ast.args.len != 1) return self.fail(tc_ast.span, "String.from_cstr(ptr) expects 1 argument", error.InvalidArgCount);
+                const p_u8 = Type{ .ptr = try self.boxType(.u8_ty) };
+                const p = try self.checkExprExpected(tc_ast.args[0], p_u8);
+                return self.boxExpr(.{ .ty = .string_ty, .kind = .{ .str_from_cstr = p } });
+            }
+            if (std.mem.eql(u8, tc_ast.method, "from_bytes")) {
+                try self.markGcOp(tc_ast.span, "String.from_bytes allocates on the GC heap and is forbidden in @[nogc]");
+                if (tc_ast.args.len != 2) return self.fail(tc_ast.span, "String.from_bytes(ptr, len) expects 2 arguments", error.InvalidArgCount);
+                const p_u8 = Type{ .ptr = try self.boxType(.u8_ty) };
+                const p = try self.checkExprExpected(tc_ast.args[0], p_u8);
+                const len = try self.checkIndexToUsize(tc_ast.args[1], tc_ast.span);
+                return self.boxExpr(.{ .ty = .string_ty, .kind = .{ .str_from_bytes = .{ .ptr = p, .len = len } } });
+            }
+            return self.fail(tc_ast.span, "unknown static method on String (expected 'from_cstr' or 'from_bytes')", error.UndefinedSymbol);
+        }
+
         if (std.mem.eql(u8, tc_ast.type_name, "Heap")) {
             if (!tc_ast.has_parens) return self.fail(tc_ast.span, "expected '()' on Heap static call", error.TypeMismatch);
             if (std.mem.eql(u8, tc_ast.method, "alloc")) {
@@ -2637,6 +2684,15 @@ pub const TypeChecker = struct {
                 const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
                 return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .ptr_cast = recv } });
             }
+            if (std.mem.eql(u8, cc.name, "as_fn")) {
+                const ta = cc.type_arg orelse return self.fail(cc.span, "ptr.as_fn[@[nogc] Fn(...)]() requires '[Type]'", error.TypeMismatch);
+                if (cc.args.len != 0) return self.fail(cc.span, "ptr.as_fn[T]() expects 0 arguments", error.InvalidArgCount);
+                const to_fn = try self.resolveType(ta);
+                if (to_fn != .fn_ty or !to_fn.fn_ty.is_nogc) {
+                    return self.fail(cc.span, "ptr.as_fn requires '@[nogc] Fn(...) -> R'", error.TypeMismatch);
+                }
+                return self.boxExpr(.{ .ty = to_fn, .kind = .{ .ptr_cast = recv } });
+            }
             if (std.mem.eql(u8, cc.name, "offset") and cc.type_arg == null) {
                 if (recv.ty.ptr.* == .void_ty) {
                     return self.fail(cc.span, "cannot compute '.offset' on Ptr[Void] (cast with '.as_ptr[T]()' first)", error.TypeMismatch);
@@ -2649,6 +2705,22 @@ pub const TypeChecker = struct {
                     .elem_ty = recv.ty.ptr.*,
                 } } });
             }
+        }
+
+        if (recv.ty == .fn_ty and recv.ty.fn_ty.is_nogc and cc.block == null and std.mem.eql(u8, cc.name, "as_ptr")) {
+            const ta = cc.type_arg orelse return self.fail(cc.span, "fn.as_ptr[T]() requires '[Type]'", error.TypeMismatch);
+            if (cc.args.len != 0) return self.fail(cc.span, "fn.as_ptr[T]() expects 0 arguments", error.InvalidArgCount);
+            const to_inner = try self.resolveType(ta);
+            const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
+            return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .ptr_cast = recv } });
+        }
+
+        if (recv.ty.isInt() and cc.block == null and std.mem.eql(u8, cc.name, "as_ptr")) {
+            const ta = cc.type_arg orelse return self.fail(cc.span, "int.as_ptr[T]() requires '[Type]'", error.TypeMismatch);
+            if (cc.args.len != 0) return self.fail(cc.span, "int.as_ptr[T]() expects 0 arguments", error.InvalidArgCount);
+            const to_inner = try self.resolveType(ta);
+            const to_ptr: Type = .{ .ptr = try self.boxType(to_inner) };
+            return self.boxExpr(.{ .ty = to_ptr, .kind = .{ .int_to_ptr = recv } });
         }
 
         if (cc.type_arg != null) {
@@ -3347,7 +3419,8 @@ pub const TypeChecker = struct {
             clean[n] = c;
             n += 1;
         }
-        return std.fmt.parseInt(i64, clean[0..n], 0);
+        const u = try std.fmt.parseInt(u64, clean[0..n], 0);
+        return @bitCast(u);
     }
 
     fn parseFloat(raw: []const u8) !f64 {
