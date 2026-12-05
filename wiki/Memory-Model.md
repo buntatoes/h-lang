@@ -6,7 +6,7 @@
 
 ## 1. LLVM ABI & Memory Layout Reference
 
-The following table documents the exact LLVM IR representation emitted by `hlc` on 64-bit targets (x86-64 and AArch64):
+The following table documents the LLVM IR representation emitted by `hlc` on 64-bit Linux x86_64 (the currently tested target):
 
 | H Type | LLVM IR Type | Size (64-bit) | Storage / Semantics |
 | :--- | :--- | :--- | :--- |
@@ -50,7 +50,7 @@ The following table documents the exact LLVM IR representation emitted by `hlc` 
 - Adding `@[repr(C)]` guarantees C-compatible field order and padding for FFI structs.
 - **Immutability by default:** `struct` parameters and non-`mut` methods cannot assign to `@field`.
 - **In-place mutation (`mut def`):** Declaring a method `mut def scale(factor: F64) -> Void` passes `self` as a hidden `Ptr[Vec2]` pointing to the caller's storage. Calling a `mut def` method on a `const` binding or temporary rvalue (such as `Vec2.new(1.0, 2.0).scale(2.0)`) is a compile-time error.
-- **Parameter passing ABI:** In the bootstrap compiler (`src/codegen.zig`), immutable `struct`, `StaticArray`, and `enum` parameters `<= 16` bytes pass by value in registers while larger values (`> 16` bytes) pass via hidden const-pointer without copying.
+- **Parameter passing ABI:** In the self-hosted compiler (`compiler/codegen.hl`), immutable `struct`, `StaticArray`, and `enum` parameters pass directly as LLVM aggregate values (leaving register/stack ABI lowering to LLVM). In the frozen bootstrap seed (`src/codegen.zig`), values `<= 16` bytes pass by value and larger values (`> 16` bytes) pass via hidden const-pointer.
 
 ```ruby
 @[repr(C)]
@@ -205,7 +205,7 @@ end
 
 ## 8. `@[nogc]` Compile-Time Verification Rules
 
-Functions and methods annotated with `@[nogc]` are statically checked by `mark_gc_op` during compilation to guarantee zero Boehm GC allocations. Inside any `@[nogc]` function or method, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked during compilation to prevent Boehm GC allocations inside that function or its callees. (Note: compiled binaries still link `libgc` and call `GC_init()` at process startup; `@[nogc]` prevents GC allocation within the annotated call tree.) Inside any `@[nogc]` function or method, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

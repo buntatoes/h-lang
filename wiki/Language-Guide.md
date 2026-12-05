@@ -56,7 +56,7 @@ is_valid = score > high_score \
 | Category | Types | Notes |
 | :--- | :--- | :--- |
 | Signed integers | `I8`, `I16`, `I32`, `I64` | Two's complement |
-| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (64-bit on x86-64 / AArch64) |
+| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (64-bit on Linux x86_64) |
 | Floating point | `F32`, `F64` | IEEE-754 single and double precision |
 | Boolean & Void | `Bool`, `Void` | `true`, `false` |
 | Text | `String` | Immutable 16-byte `{ ptr, len }` NUL-terminated view |

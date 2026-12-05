@@ -2,7 +2,8 @@
 
 **File Extension:** `.hl`
 **Compiler Binary:** `hlc`
-**Compilation Model:** Ahead-of-time (AOT) native compilation via LLVM
+**Compilation Model:** Ahead-of-time (AOT) native compilation via LLVM-C (`LLVM 19+`)
+**Current Platform:** Linux x86_64 (only tested target so far)
 
 ---
 
@@ -11,12 +12,12 @@
 - **Frozen Bootstrap Seed (`src/*.zig`):** Minimal Zig + LLVM-C seed compiler kept strictly so a machine without an existing H binary can compile `compiler/main.hl` once. All new language features and semantic rules live exclusively in the H compiler (`compiler/`).
 - **Self-Hosted Compiler (`compiler/*.hl`) & Pure-H Runtime (`runtime/hl_runtime.hl`):**
   - **Single Typechecker (`compiler/typecheck.hl`):** Pure-H static typechecker and semantic verifier with zero LLVM dependency, shared verbatim by both `hlc` and `hl-lsp`.
-  - **Trusted LLVM Backend (`compiler/codegen.hl`):** Emits LLVM IR and DWARF debug info (`-g`) for programs already accepted by `compiler/typecheck.hl`, and runs LLVM's `default<O1|O2|O3>` optimization pipeline via `LLVMRunPasses` (`LLVM-C` 19–23).
+  - **Trusted LLVM Backend (`compiler/codegen.hl`):** Emits LLVM IR and basic DWARF debug info (`-g`) for programs already accepted by `compiler/typecheck.hl`, runs LLVM's `default<O1|O2|O3>` optimization pipeline via `LLVMRunPasses` when `opt_level > 0` (`LLVM-C 19+`, tested on LLVM 20 and 23), and links the emitted object file with `gcc`.
 - **Native & Managed Runtime Bridges:**
-  - **`extern "C"` ABI:** Direct zero-overhead interop with C, Zig, D `-betterC`, V `@[export]`, and Rust `extern "C"`.
-  - **C++ Interop:** Pure-H header shim generator (`hl-bindgen-cpp`) wrapping C++ classes, methods, and exceptions behind `extern "C"`.
-  - **Objective-C Interop:** `libobjc` dynamic class registration and message dispatch (`std/interop/objc`).
-  - **.NET Interop (C# & F#):** CoreCLR `hostfxr` bridge (`std/interop/dotnet`) calling C# `[UnmanagedCallersOnly]` exports and F# discriminated union projections.
+  - **`extern "C"` ABI:** Direct interop with C and C-ABI exports from Zig, D `-betterC`, V `@[export]`, and Rust `extern "C"`.
+  - **C++ Interop:** Lightweight line-oriented pure-H header shim generator (`hl-bindgen-cpp`) wrapping straightforward C++ classes, methods, exceptions, and explicitly annotated templates behind `extern "C"`.
+  - **Objective-C Interop:** GCC / GNUstep `libobjc` (`objc_msg_lookup`) dynamic class registration and message dispatch (`std/interop/objc`) on Linux.
+  - **.NET Interop (C# & F#):** CoreCLR `hostfxr` bridge (`std/interop/dotnet`) calling C# `[UnmanagedCallersOnly]` exports and managed delegate entry points over C-ABI types.
   - **Full D Runtime Bridge:** `druntime` initialization and GC root pinning (`std/interop/druntime`) for GC-enabled D modules.
 
 ---
@@ -70,7 +71,7 @@ Because only types begin with `[A-Z]` and all value identifiers/constants begin 
 
 ### 3.2 Mutability & Parameter Passing
 - **Local Bindings:** `x = 10` declares a mutable local variable by default (Ruby style); `const limit = 100` declares an immutable binding that cannot be reassigned or mutated.
-- **Struct Parameters:** Parameters of `struct` type (`other: Vec2`) are immutable by default. Small structs (`<= 16` bytes) pass in registers by value; larger structs pass by hidden const-pointer without copying.
+- **Struct Parameters:** Parameters of `struct` type (`other: Vec2`) are immutable by default. The self-hosted compiler (`compiler/codegen.hl`) passes immutable structs directly as LLVM aggregate values (leaving register/stack ABI lowering to LLVM); the frozen Zig bootstrap seed (`src/codegen.zig`) passes structs `<= 16` bytes by value and larger structs by hidden const-pointer.
 - **Mutating Struct Methods (`mut def`):**
   - `struct` methods cannot assign to `@field` unless declared `mut def reset()`.
   - `mut def` passes `self` as a hidden `Ptr[T]` and **cannot** be called on `const` bindings or temporary rvalues (e.g., `Vec2.new(1.0, 2.0).normalize()` is a compile-time error if `normalize` is `mut def`).
@@ -127,11 +128,11 @@ A function or method marked `@[nogc]` is statically verified at compile time to 
 - **Default Parameter Values:** Functions, methods, and `initialize` constructors accept trailing default expressions (`def connect(host: String, port: I64 = 8080)`). Omitted trailing arguments are filled in at call sites during type checking and code generation.
 
 ### 3.9 Tooling, Debugging, Installs & Project Manifests
-- **DWARF Debug Info (`-g`):** Emits DWARF compile unit, file/line tables, subprograms, parameter variables, and local variables via LLVM `DIBuilder`.
+- **DWARF Debug Info (`-g`):** Emits DWARF compile unit, file/line tables, subprograms, and scalar/pointer parameter and local variable records via LLVM `DIBuilder` (`LLVMDIBuilderInsertDeclareRecordAtEnd`, requiring LLVM 19+). Composite DWARF types for structs/classes are not emitted yet.
 - **Native Test Runner (`hlc test`):** Discovers `*_test.hl` files and `def test_*()` functions, compiles them with `std/test`, and reports per-test `PASS` / `FAIL` status.
 - **Project Manifest (`h.toml`):** `hlc build` and `hlc run` read `h.toml` (`name`, `entry`, `opt`, `debug`, `libs`, and `[dependencies]` mapping package names to local directory paths).
-- **Standalone Installation & Import Resolution:** `hlc` resolves `std/` and `libhl_runtime_h.o` relative to its own executable location (`/proc/self/exe`), via `$H_HOME`, or via `-I <dir>`. `scripts/install.sh` installs the self-hosted toolchain (`hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `std/`, and `libhl_runtime_h.o`) to `$PREFIX` (default `$HOME/.local`).
-- **Developer Tools (`tools/` & `editors/`):** Pure-H source formatter (`hlfmt`), zero-LLVM JSON-RPC 2.0 Language Server (`hl-lsp`, sharing `compiler/typecheck.hl`), C++ shim/wrapper generator (`hl-bindgen-cpp`), plus VS Code and Neovim editor configs under `editors/`.
+- **Standalone Installation & Import Resolution:** `hlc` resolves `std/` and `libhl_runtime_h.o` relative to its own executable location (`/proc/self/exe` on Linux), via `$H_HOME`, or via `-I <dir>`. `scripts/install.sh` installs the self-hosted toolchain (`hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `std/`, and `libhl_runtime_h.o`) to `$PREFIX` (default `$HOME/.local`).
+- **Developer Tools (`tools/` & `editors/`):** Pure-H source formatter (`hlfmt`), zero-`libLLVM` JSON-RPC 2.0 Language Server (`hl-lsp`, sharing `compiler/typecheck.hl` for multi-file diagnostics with single-file AST hover/definition/symbols/completions), lightweight C++ shim generator (`hl-bindgen-cpp`), plus VS Code and Neovim editor configs under `editors/`.
 
 ---
 

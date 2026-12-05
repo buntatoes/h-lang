@@ -1,5 +1,5 @@
-# Objective-C runtime (libobjc / GNUstep libobjc2) message-passing bridge.
-# Links against -lobjc on Linux/Windows (or -framework Foundation / -lobjc on macOS).
+# Objective-C runtime (GCC / GNUstep libobjc) message-passing bridge using objc_msg_lookup.
+# Links against -lobjc on Linux.
 
 extern "C" def c_objc_get_class(name: Ptr[U8]) -> Ptr[Void]? = "objc_getClass"
 extern "C" def c_objc_lookup_class(name: Ptr[U8]) -> Ptr[Void]? = "objc_lookUpClass"

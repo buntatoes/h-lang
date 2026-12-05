@@ -1,6 +1,6 @@
 # Foreign Interop
 
-**H** provides direct zero-overhead interoperability with C-ABI languages (`extern "C"`) and dedicated runtime bridges for C++, GC-enabled D (`druntime`), Objective-C (`libobjc`), and .NET (C# and F# via CoreCLR `hostfxr` or NativeAOT).
+**H** provides direct C-ABI interoperability (`extern "C"`), a lightweight C++ shim generator (`hl-bindgen-cpp`), and thin runtime helper modules in `std/interop/` for GC-enabled D (`druntime`), GCC / GNUstep Objective-C (`libobjc`), and .NET (C# and F# via CoreCLR `hostfxr` or NativeAOT) on Linux x86_64.
 
 ---
 
@@ -48,10 +48,10 @@ Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>
 
 ## 2. C++ Interop (`hl-bindgen-cpp`)
 
-C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The pure-H tool `tools/hl_bindgen_cpp.hl` (`zig-out/bin/hl-bindgen-cpp`) parses a C++ header and generates:
+C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The pure-H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) is a lightweight, line-oriented parser for straightforward C++ headers — it is **not** a full `libclang`-based C++ parser (namespaces, inheritance, overloads, multi-line signatures, references, and STL container types are not handled). For supported headers, it generates:
 
-1. A C++17 `extern "C"` shim (`.cpp`) wrapping constructors, destructors, public methods, and template instantiations inside exception-catching guards.
-2. An idiomatic H binding module (`.hl`) with `extern "C"` bindings, error inspection helpers, and wrapper `class`es.
+1. A C++17 `extern "C"` shim (`.cpp`) wrapping constructors, destructors, simple public methods, and explicitly annotated single-parameter template functions inside `try`/`catch` guards.
+2. An H binding module (`.hl`) with `extern "C"` declarations, error inspection helpers, and wrapper `class`es.
 
 ### Header Directives & CLI Usage
 
@@ -168,7 +168,7 @@ ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of=greeter.o
 
 ## 4. Objective-C Runtime Bridge (`std/interop/objc`)
 
-`std/interop/objc` binds directly to the cross-platform Objective-C runtime (`libobjc` / GNUstep `libobjc2` on Linux and Windows, `libobjc.A.dylib` on macOS). It supports both sending messages to existing Objective-C classes and registering new Objective-C classes whose method implementations (`IMP`) are `@[nogc]` H functions.
+`std/interop/objc` binds to the **GCC / GNUstep Objective-C runtime (`libobjc`)** on Linux using `objc_msg_lookup`. (Note: Apple's macOS `libobjc` dispatches with `objc_msgSend` rather than `objc_msg_lookup`, so this module currently targets Linux GCC/GNUstep `libobjc` only.) It supports sending messages to existing classes and registering new Objective-C classes whose method implementations (`IMP`) are `@[nogc]` H functions.
 
 ### API (`std/interop/objc.hl`)
 
@@ -205,7 +205,7 @@ Build and run:
 
 ## 5. .NET Interop — C# & F# (`std/interop/dotnet`)
 
-H supports two integration models for .NET assemblies:
+H supports two C-ABI integration models for .NET assemblies (passing C-ABI primitive types and sequential structs, not arbitrary managed object graphs):
 
 1. **NativeAOT (`[UnmanagedCallersOnly]`):** Compile a C# or F# library with .NET NativeAOT into a native shared/static library and call its exported symbols directly via `extern "C"`.
 2. **Dynamic CoreCLR Hosting (`std/interop/dotnet` + `-lhostfxr`):** Host the CoreCLR runtime inside an H process using `libhostfxr`, load `.dll` assemblies at runtime, and invoke both `[UnmanagedCallersOnly]` methods and managed delegate methods.

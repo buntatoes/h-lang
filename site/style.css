@@ -125,7 +125,8 @@ p code,
 li code,
 td code,
 .card code,
-.bench-note code {
+.bench-note code,
+.trust-desc code {
   font-size: 0.875em;
   padding: 0.14em 0.42em;
   border-radius: 5px;
@@ -179,39 +180,28 @@ td code,
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  height: 64px;
+  height: 60px;
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.65rem;
-  color: var(--text);
-  font-weight: 700;
-  font-size: 1.15rem;
-  letter-spacing: -0.02em;
+  justify-content: center;
+  padding: 0.25rem;
+  border-radius: var(--radius-sm);
+  transition: transform 0.15s ease, opacity 0.15s ease;
 }
 
 .brand:hover {
-  color: var(--text);
+  transform: translateY(-1px);
+  opacity: 0.92;
 }
 
 .brand-logo {
   width: 28px;
   height: 28px;
   display: block;
-  border-radius: 6px;
-}
-
-.brand-ext {
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  font-weight: 500;
-  color: var(--text-muted);
-  padding: 0.12rem 0.45rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border-radius: 5px;
 }
 
 .site-nav {
@@ -303,7 +293,7 @@ td code,
 
 .hero {
   position: relative;
-  padding: 5.5rem 0 4.5rem;
+  padding: 4rem 0 3.75rem;
   overflow: hidden;
 }
 
@@ -337,15 +327,15 @@ td code,
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  padding: 0.32rem 0.85rem;
+  padding: 0.3rem 0.8rem;
   border-radius: 999px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   font-weight: 600;
   letter-spacing: 0.01em;
-  margin-bottom: 1.75rem;
+  margin-bottom: 1.4rem;
 }
 
 .hero-badge-dot {
@@ -360,24 +350,24 @@ td code,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 104px;
-  height: 104px;
-  border-radius: 24px;
+  width: 88px;
+  height: 88px;
+  border-radius: 20px;
   background: var(--surface);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-lg), 0 0 0 1px rgba(209, 27, 72, 0.16);
-  margin-bottom: 1.5rem;
+  margin-bottom: 1.25rem;
 }
 
 .hero-logo {
-  width: 72px;
-  height: 72px;
+  width: 60px;
+  height: 60px;
   display: block;
 }
 
 .hero-title {
-  margin: 0 0 1rem;
-  font-size: clamp(2.35rem, 5vw, 3.6rem);
+  margin: 0 0 0.85rem;
+  font-size: clamp(2.2rem, 4.6vw, 3.35rem);
   font-weight: 800;
   letter-spacing: -0.035em;
   line-height: 1.1;
@@ -392,19 +382,19 @@ td code,
 }
 
 .hero-tagline {
-  margin: 0 0 0.85rem;
-  font-size: clamp(1.12rem, 2.2vw, 1.38rem);
+  margin: 0 0 0.8rem;
+  font-size: clamp(1.08rem, 2vw, 1.3rem);
   font-weight: 500;
   color: var(--text);
-  max-width: 44ch;
+  max-width: 48ch;
   line-height: 1.45;
 }
 
 .hero-sub {
-  margin: 0 0 2rem;
-  font-size: 1rem;
+  margin: 0 0 1.75rem;
+  font-size: 0.98rem;
   color: var(--text-secondary);
-  max-width: 60ch;
+  max-width: 62ch;
   line-height: 1.65;
 }
 
@@ -413,8 +403,8 @@ td code,
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 0.75rem;
-  margin-bottom: 2.25rem;
+  gap: 0.7rem;
+  margin-bottom: 2rem;
 }
 
 .btn {
@@ -471,11 +461,11 @@ td code,
   max-width: 680px;
   text-align: left;
   background: var(--code-bg);
-  border: 1px solid var(--border);
+  border: 1px solid #262c3d;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
-  margin-bottom: 2.75rem;
+  margin-bottom: 2.25rem;
 }
 
 .snippet-bar {
@@ -596,7 +586,7 @@ td code,
 /* Sections */
 
 .section {
-  padding: 5rem 0;
+  padding: 4.1rem 0;
   border-top: 1px solid var(--border);
 }
 
@@ -605,8 +595,8 @@ td code,
 }
 
 .section-header {
-  max-width: 680px;
-  margin-bottom: 2.5rem;
+  max-width: 700px;
+  margin-bottom: 2.1rem;
 }
 
 .section-eyebrow {
@@ -680,7 +670,7 @@ td code,
 
 .code-window {
   background: var(--code-bg);
-  border: 1px solid var(--border);
+  border: 1px solid #262c3d;
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
@@ -713,8 +703,14 @@ td code,
   padding: 0.9rem 1.35rem;
   background: #141822;
   border-top: 1px solid #242938;
-  font-size: 0.88rem;
+  font-size: 0.87rem;
   color: #a9b3c8;
+}
+
+.code-meta code {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #eef0f6;
 }
 
 .code-caption {
@@ -1182,7 +1178,7 @@ td code,
 
 .install-block {
   background: var(--code-bg);
-  border: 1px solid var(--border);
+  border: 1px solid #262c3d;
   border-radius: var(--radius-md);
   overflow: hidden;
 }
@@ -1309,7 +1305,7 @@ td code,
   .site-nav {
     display: none;
     position: absolute;
-    top: 64px;
+    top: 60px;
     left: 0;
     right: 0;
     flex-direction: column;

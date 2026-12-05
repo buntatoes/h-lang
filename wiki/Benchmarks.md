@@ -1,6 +1,8 @@
 # Benchmarks
 
-The `benchmarks/` directory contains reproducible native performance benchmarks comparing **H** (`hlc -O3`, running LLVM's `default<O3>` IR optimization pipeline via `LLVMRunPasses`) against C (`gcc -O3`) and Ruby, with exact output/checksum verification across implementations.
+The `benchmarks/` directory contains three small, reproducible microbenchmarks comparing **H** (`hlc -O3`, running LLVM's `default<O3>` IR optimization pipeline via `LLVMRunPasses`) against C (`gcc -O3`) and MRI Ruby, with exact output/checksum verification across implementations.
+
+> **Scope & Caveats:** These are single-machine microbenchmarks on Linux x86_64, not a claim of universal performance parity with C. Notice also that H compiles through LLVM (`default<O3>`) while the C baselines below use `gcc -O3` (different backends), and that Sieve and N-Body both use `@[nogc]` code with raw arena pointers rather than default GC objects or bounds-checked `Array[T]` / `Slice[T]` indexing.
 
 ---
 
@@ -20,15 +22,15 @@ From the repository root (after `zig build self-host`):
 
 | Benchmark | Workload & Checksum | H (`hlc -O3`) | C (`gcc -O3`) | Ruby | Relative Speed |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Sieve of Eratosthenes** | `N = 10,000,000`, `count = 664579` | **13.75 ms** | 11.21 ms | 585.97 ms | **~42.6x faster than Ruby**, ~1.23x C |
-| **N-Body Simulation** | 5-body gravitational, `2,000,000` steps, `energy = -0.169026286` | **75.37 ms** | 76.00 ms | — | **Matches `gcc -O3`** (~1.01x faster) |
-| **JSON Parse + Stringify** | `20,000` full roundtrips (`std/json`) | **40.29 ms** | — | — | ~2.0 µs / roundtrip (pure-H GC) |
+| **Sieve of Eratosthenes** | `N = 10,000,000`, `count = 664579` | **13.75 ms** | 11.21 ms | 585.97 ms | ~1.23x vs `gcc -O3`, ~42.6x faster than MRI Ruby |
+| **N-Body Simulation** | 5-body gravitational, `2,000,000` steps, `energy = -0.169026286` | **75.37 ms** | 76.00 ms | — | ~1.01x vs `gcc -O3` (within measurement noise) |
+| **JSON Parse + Stringify** | `20,000` full roundtrips (`std/json`) | **40.29 ms** | — | — | ~2.0 µs / roundtrip (pure-H GC, no C baseline) |
 
 ---
 
 ## Technical Analysis
 
-### 1. Why N-Body Matches `gcc -O3` (`75.37 ms` vs `76.00 ms`)
+### 1. N-Body (`75.37 ms` vs `76.00 ms` `gcc -O3`)
 
 `benchmarks/nbody.hl` writes the simulation idiomatically using value types and overloaded arithmetic operators — not flattened scalar arrays:
 
@@ -65,7 +67,7 @@ Three design choices combine to eliminate abstraction overhead:
 
 1. **Unboxed value `struct`s:** `Vec3` and `Body` are flat LLVM aggregates stored contiguously in a scoped `with_arena` buffer with zero GC headers or pointer chasing.
 2. **`@[nogc]` hot path:** The entire `advance` / `energy` / `run_nbody` loop is statically verified `@[nogc]` with zero runtime allocation.
-3. **LLVM `default<O3>` optimization pipeline:** Because `hlc` runs `LLVMRunPasses("default<O3>")`, LLVM inlines every operator method (`+`, `-`, `*`, `norm2`), applies Scalar Replacement of Aggregates (SROA) to keep `x`/`y`/`z` in SSE/AVX registers, and emits essentially identical floating-point loops to `benchmarks/nbody.c`'s `static inline` helpers.
+3. **LLVM `default<O3>` optimization pipeline:** Because `hlc` runs `LLVMRunPasses("default<O3>")`, LLVM inlines every operator method (`+`, `-`, `*`, `norm2`) and keeps `x`/`y`/`z` in floating-point registers, yielding similar machine code to `benchmarks/nbody.c`'s `static inline` helpers in this specific floating-point kernel.
 
 ### 2. Why Sieve Is Slightly Behind C (`13.75 ms` vs `11.21 ms`)
 

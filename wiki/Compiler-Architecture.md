@@ -1,6 +1,6 @@
 # Compiler Architecture
 
-**H** is a self-hosted, ahead-of-time native compiler built on **LLVM-C 19–23**. Its architecture cleanly separates frontend semantic verification (`compiler/typecheck.hl`, zero LLVM dependency, shared verbatim between `hlc` and `hl-lsp`) from LLVM IR code generation (`compiler/codegen.hl`), backed by a pure-H `@[nogc]` runtime (`runtime/hl_runtime.hl`) and a frozen Zig bootstrap seed (`src/*.zig`).
+**H** is an early-stage, self-hosted, ahead-of-time native compiler built on **LLVM-C (`LLVM 19+`, tested on LLVM 20 and 23)** for **Linux x86_64**. Its architecture separates frontend semantic verification (`compiler/typecheck.hl`, zero `libLLVM` dependency, shared verbatim between `hlc` and `hl-lsp`) from LLVM IR code generation (`compiler/codegen.hl`), backed by a pure-H `@[nogc]` runtime (`runtime/hl_runtime.hl`) and a frozen Zig bootstrap seed (`src/*.zig`).
 
 ---
 
@@ -8,13 +8,13 @@
 
 | Component | Frozen Bootstrap Seed (`src/`, `runtime/hl_runtime.c`) | Self-Hosted Toolchain (`compiler/`, `runtime/hl_runtime.hl`) |
 | :--- | :--- | :--- |
-| Implementation language | Zig 0.17.1+ & C11 | Pure H (`.hl`) |
+| Implementation language | Zig 0.17.1 & C11 | Pure H (`.hl`) |
 | Role | **Frozen bootstrap seed** kept strictly so a machine without an existing H binary can compile `compiler/main.hl` once | Primary compiler (`hlc` / `hlc-pure`), pure-H runtime (`libhl_runtime_h.o`), and tools (`hlfmt`, `hl-lsp`, `hl-bindgen-cpp`) |
 | Maintenance policy | Frozen at the core subset needed to bootstrap `compiler/` | All new language features, semantic rules, and optimizations live exclusively in `compiler/typecheck.hl` and `compiler/codegen.hl` |
 | Semantic analysis | Separate `src/typecheck.zig` (bootstrap only) | Single zero-LLVM `compiler/typecheck.hl` shared verbatim by both `hlc` and `hl-lsp` |
-| LLVM integration | `src/llvm_c.zig` (`LLVMRunPasses` + object emit) | `compiler/llvm_c.hl` (`LLVM-C` 19–23 bindings, `LLVMRunPasses`, `DIBuilder`, target machine emit) |
+| LLVM integration | `src/llvm_c.zig` (`LLVMRunPasses` + object emit) | `compiler/llvm_c.hl` (`LLVM-C 19+` bindings, `LLVMRunPasses`, `DIBuilder`, target machine emit) |
 
-`build.zig` automatically detects installed LLVM 19–23 libraries by probing `llvm-config-23` through `llvm-config-19` and `llvm-config`, or accepts explicit `-Dllvm-lib=` and `-Dllvm-libdir=` options.
+`build.zig` automatically detects installed LLVM libraries by probing `llvm-config-23` through `llvm-config-19` and `llvm-config`, or accepts explicit `-Dllvm-lib=` and `-Dllvm-libdir=` options. LLVM 19+ is required because `-g` debug emission calls `LLVMDIBuilderInsertDeclareRecordAtEnd`.
 
 ---
 
@@ -26,7 +26,7 @@ flowchart LR
     Loader --> Lex["Lexer (compiler/lexer.hl)"]
     Lex --> Parse["Parser (compiler/parser.hl)"]
     Parse --> TC["Single Typechecker (compiler/typecheck.hl)<br/>Pure H • Zero LLVM"]
-    TC -->|"Live multi-diagnostics<br/>(no libLLVM)"| LSP["hl-lsp (~218 KB)<br/>JSON-RPC 2.0 stdio"]
+    TC -->|"Live multi-diagnostics<br/>(no libLLVM)"| LSP["hl-lsp (zero libLLVM)<br/>JSON-RPC 2.0 stdio"]
     TC -->|"Validated AST"| CG["Trusted Codegen (compiler/codegen.hl)<br/>LLVM IR + DWARF DIBuilder"]
     CG --> Opt["LLVMRunPasses<br/>default&lt;O1|O2|O3&gt;<br/>(skipped at -O0 / -g)"]
     Opt --> Obj["TargetMachine Emit (.o) + gcc Link"]
@@ -112,7 +112,7 @@ Key responsibilities:
   - Generic template instantiation, structural type argument unification, explicit `< Interface` conformance, and `[T: Bound]` constraint verification
   - Postfix `?` validation on `Result[T, E]` enums and `T?` optionals
 
-Because `hl-lsp` links only against `compiler/typecheck.hl` (and never `compiler/codegen.hl` or `libLLVM`), the language server remains small (~218 KB) while reporting the exact same semantic diagnostics as the compiler.
+Because `hl-lsp` links only against `compiler/typecheck.hl` (and never `compiler/codegen.hl` or `libLLVM`), the language server stays a small standalone binary with zero `libLLVM` dependency while reporting the same semantic diagnostics as the compiler. (Note that hover, go-to-definition, document symbols, and completions in `tools/hl_lsp.hl` currently inspect only the open file's parsed AST.)
 
 ---
 
@@ -142,20 +142,22 @@ Every function and closure body initializes two basic blocks (`entry` and `body`
 - **Scoped cleanup stack (`@cleanups` with `@scope_depth`):** Tracks `defer` expressions and `with_arena` allocations so normal exits (`pop_and_emit_cleanups`) and early exits (`return`, `break`, `next`, `?` via `emit_cleanups_down_to`) execute cleanups in strict LIFO order.
 - **`for ... in` lowering:** Lowers range loops (`start..stop`, `start..=stop`) and collection loops (`Array`, `Slice`, `StaticArray`, `String`) into zero-allocation indexed basic blocks supporting `break`, `next`, and `defer`.
 - **`yield` inlining & closure lowering:** Functions containing `yield` inline their AST directly into callers via `@active_yield`. First-class `fn(...)` closures run free-variable analysis (`scan_stmts_free` / `scan_expr_free`): zero-capture closures emit raw LLVM functions (`__hl_fn_N`), while capturing closures allocate a GC environment struct and emit `{ ptr __hl_closure_N, ptr env }` (with `__hl_raw_thunk_N` auto-boxing when coercing raw functions to fat `Fn`).
-- **DWARF `DIBuilder` (`-g`):** Sets `Debug Info Version = 3` and `Dwarf Version = 4`, creates per-module `DIFile`s, `DICompileUnit`, `DISubprogram`s, per-statement `DILocation`s, and `LLVMDIBuilderInsertDeclareRecordAtEnd` records for parameters and locals (temporarily clearing debug scope inside synthetic thunks/closures).
+- **DWARF `DIBuilder` (`-g`):** Sets `Debug Info Version = 3` and `Dwarf Version = 4`, creates per-module `DIFile`s, `DICompileUnit`, `DISubprogram`s, per-statement `DILocation`s, and `LLVMDIBuilderInsertDeclareRecordAtEnd` records for parameters and locals (temporarily clearing debug scope inside synthetic thunks/closures). Basic scalar and pointer types (`I64`, `I32`, `U8`, `F64`, `Bool`, `Ptr`) are emitted; composite struct/class DWARF types are not emitted yet.
 
 ### LLVM Optimization Passes (`LLVMRunPasses`) & Object Emission
 
+Note that `hlc --emit-llvm` prints the verified, unoptimized LLVM IR before `LLVMRunPasses` runs.
+
 In `emit_object_file(obj_path, opt_level)`:
 
-1. Initializes X86 and AArch64 LLVM targets, queries `LLVMGetDefaultTargetTriple()`, constructs a PIC `LLVMTargetMachine`, and sets module target triple and data layout.
+1. Initializes X86 and AArch64 LLVM targets (only Linux x86_64 is currently tested), queries `LLVMGetDefaultTargetTriple()`, constructs a PIC `LLVMTargetMachine` targeting `"generic"` CPU, and sets module target triple and data layout.
 2. Runs `LLVMVerifyModule`.
 3. When `opt_level > 0`, runs LLVM's new pass manager via `LLVMRunPasses`:
    - `-O1` -> `"default<O1>"`
    - `-O2` -> `"default<O2>"` (default for `hlc build` / `hlc run`)
    - `-O3` -> `"default<O3>"`
    - `-O0` (and `-g` without explicit `-O*`) skips `LLVMRunPasses` to preserve unoptimized debug stepping.
-4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` object file, then invokes `gcc` to link `<obj>.o`, the runtime (`libhl_runtime_h.o` or `libhl_runtime.a`), `-lgc -lm -lpthread`, and any extra `-l`/`-L`/`-Wl,`/`.o`/`.a` flags.
+4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` object file, then invokes `gcc` via `os.run_cmd` to link `<obj>.o`, the runtime (`libhl_runtime_h.o` or `libhl_runtime.a`), `-lgc -lm -lpthread`, and any extra `-l`/`-L`/`-Wl,`/`.o`/`.a` flags. (Compiled binaries currently always link `-lgc`, even if all user code is `@[nogc]`.)
 
 ---
 
