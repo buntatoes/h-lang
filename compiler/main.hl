@@ -8,7 +8,42 @@ import typecheck
 import codegen
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]")
+end
+
+def str_contains(s: String, sub: String) -> Bool
+  if sub.len == 0
+    return true
+  end
+  if sub.len > s.len
+    return false
+  end
+  i: Usize = 0
+  limit = s.len - sub.len
+  while i <= limit
+    if s.slice(i, i + sub.len).to_string == sub
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def is_windows_target(triple: String) -> Bool
+  if triple.len == 0
+    return false
+  end
+  str_contains(triple, "windows") or str_contains(triple, "mingw")
+end
+
+def is_msvc_target(triple: String, linker_opt: String) -> Bool
+  if linker_opt == "msvc"
+    return true
+  end
+  if linker_opt == "gnu"
+    return false
+  end
+  str_contains(triple, "msvc")
 end
 
 def has_prefix(s: String, pre: String) -> Bool
@@ -366,7 +401,6 @@ def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[Stri
   end
   gcc_args.push(obj_path)
   gcc_args.push(runtime_path)
-  gcc_args.push("-lgc")
   gcc_args.push("-lm")
   gcc_args.push("-lpthread")
   i: Usize = 0
@@ -377,6 +411,71 @@ def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[Stri
   gcc_args.push("-o")
   gcc_args.push(out_path)
   os.run_argv("gcc", gcc_args)
+end
+
+def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+  args = Array[String].new()
+  if debug_info
+    args.push("-g")
+  end
+  args.push(obj_path)
+  args.push(runtime_path)
+  i: Usize = 0
+  while i < extra_link.len
+    args.push(extra_link[i])
+    i += 1
+  end
+  args.push("-lws2_32")
+  args.push("-lm")
+  args.push("-o")
+  args.push(out_path)
+  rc = os.run_argv("x86_64-w64-mingw32-gcc", args)
+  if rc < 0
+    return os.run_argv("gcc", args)
+  end
+  rc
+end
+
+def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+  args = Array[String].new()
+  args.push("/NOLOGO")
+  if debug_info
+    args.push("/DEBUG")
+  end
+  args.push(obj_path)
+  args.push(runtime_path)
+  i: Usize = 0
+  while i < extra_link.len
+    args.push(extra_link[i])
+    i += 1
+  end
+  args.push("ws2_32.lib")
+  args.push("advapi32.lib")
+  args.push("kernel32.lib")
+  args.push("/OUT:#{out_path}")
+  rc = os.run_argv("lld-link", args)
+  if rc < 0
+    return os.run_argv("link.exe", args)
+  end
+  rc
+end
+
+def link_executable(
+  obj_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  out_path: String,
+  debug_info: Bool,
+  target_triple: String,
+  linker_opt: String
+) -> I32
+  if is_windows_target(target_triple)
+    if is_msvc_target(target_triple, linker_opt)
+      return link_windows_msvc(obj_path, runtime_path, extra_link, out_path, debug_info)
+    end
+    return link_windows_gnu(obj_path, runtime_path, extra_link, out_path, debug_info)
+  end
+  link_with_gcc(obj_path, runtime_path, extra_link, out_path, debug_info)
 end
 
 def run_executable(exe_path: String) -> I32
@@ -702,6 +801,8 @@ def main() -> I32
   output_path = ""
   runtime_path = "zig-out/lib/libhl_runtime.a"
   runtime_explicit = false
+  target_triple = ""
+  linker_opt = ""
   extra_link = Array[String].new()
   inc_dirs = Array[String].new()
   dep_names = Array[String].new()
@@ -756,6 +857,20 @@ def main() -> I32
       i += 1
       runtime_path = os.argv(i)
       runtime_explicit = true
+    elsif arg == "--target"
+      if i + 1 >= n
+        os.eputs("hlc: expected target triple after '--target'")
+        return 1
+      end
+      i += 1
+      target_triple = os.argv(i)
+    elsif arg == "--linker"
+      if i + 1 >= n
+        os.eputs("hlc: expected 'gnu' or 'msvc' after '--linker'")
+        return 1
+      end
+      i += 1
+      linker_opt = os.argv(i)
     elsif arg == "-I"
       if i + 1 >= n
         os.eputs("hlc: expected include directory after '-I'")
@@ -765,7 +880,7 @@ def main() -> I32
       inc_dirs.push(os.argv(i))
     elsif has_prefix(arg, "-I") and arg.len > 2
       inc_dirs.push(arg.slice(2, arg.len).to_string)
-    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".a")
+    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".obj") or has_suffix(arg, ".a") or has_suffix(arg, ".lib")
       extra_link.push(arg)
     elsif arg == "-h" or arg == "--help"
       print_usage()
@@ -909,12 +1024,17 @@ def main() -> I32
   end
 
   pid = os.getpid()
+  win_target = is_windows_target(target_triple)
   if emit_obj_only
     obj_out = output_path
     if obj_out.len == 0
-      obj_out = "#{strip_hl_ext(entry_path)}.o"
+      if win_target
+        obj_out = "#{strip_hl_ext(entry_path)}.obj"
+      else
+        obj_out = "#{strip_hl_ext(entry_path)}.o"
+      end
     end
-    ok_c = cg.emit_object_file(obj_out, opt_level)
+    ok_c = cg.emit_object_file_for_target(obj_out, opt_level, target_triple)
     if !ok_c
       oerr = cg.err_msg
       if oerr != nil
@@ -926,7 +1046,10 @@ def main() -> I32
   end
 
   obj_path = "/tmp/hl_self_#{pid}.o"
-  ok = cg.emit_object_file(obj_path, opt_level)
+  if win_target
+    obj_path = "/tmp/hl_self_#{pid}.obj"
+  end
+  ok = cg.emit_object_file_for_target(obj_path, opt_level, target_triple)
   if !ok
     oerr = cg.err_msg
     if oerr != nil
@@ -939,17 +1062,24 @@ def main() -> I32
   final_out = output_path
   if final_out.len == 0
     if run_after
-      final_out = "/tmp/hl_self_run_#{pid}"
+      if win_target
+        final_out = "/tmp/hl_self_run_#{pid}.exe"
+      else
+        final_out = "/tmp/hl_self_run_#{pid}"
+      end
       temp_exe = true
     else
       final_out = strip_hl_ext(entry_path)
+      if win_target and !has_suffix(final_out, ".exe")
+        final_out = "#{final_out}.exe"
+      end
     end
   end
 
-  link_rc = link_with_gcc(obj_path, runtime_path, extra_link, final_out, debug_info)
+  link_rc = link_executable(obj_path, runtime_path, extra_link, final_out, debug_info, target_triple, linker_opt)
   _ = os.remove_file(obj_path)
   if link_rc != 0
-    os.eputs("hlc: gcc link failed for '#{final_out}'")
+    os.eputs("hlc: link failed for '#{final_out}'")
     return 1
   end
 

@@ -1,8 +1,12 @@
 .zig-cache/
 zig-out/
 build-self/
+build-win/
 *.o
+*.obj
 *.a
+*.lib
+*.exe
 *.so
 *.dylib
 *.dll

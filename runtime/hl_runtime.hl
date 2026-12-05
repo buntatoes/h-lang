@@ -1,9 +1,13 @@
 # H runtime library implemented in @[nogc] H.
 # Compiles directly to a native object file exporting the C ABI runtime symbols.
 
-extern "C" def gc_init() -> Void = "GC_init"
-extern "C" def gc_malloc(sz: Usize) -> Ptr[Void]? = "GC_malloc"
-extern "C" def gc_malloc_atomic(sz: Usize) -> Ptr[Void]? = "GC_malloc_atomic"
+extern "C" def hl_gc_init() -> Void = "hl_gc_init"
+extern "C" def hl_gc_alloc(sz: Usize) -> Ptr[Void] = "hl_gc_alloc"
+extern "C" def hl_gc_alloc_atomic(sz: Usize) -> Ptr[Void] = "hl_gc_alloc_atomic"
+extern "C" def hl_os_write_stderr(buf: Ptr[U8], n: Usize) -> Void = "hl_os_write_stderr"
+extern "C" def hl_os_write_stdout_line(buf: Ptr[U8]?, n: Usize) -> Void = "hl_os_write_stdout_line"
+extern "C" def hl_os_file_seek_end_tell(f: Ptr[Void]) -> I64 = "hl_os_file_seek_end_tell"
+extern "C" def hl_os_format_f64(val: F64, buf: Ptr[U8], cap: Usize) -> I32 = "hl_os_format_f64"
 
 extern "C" def c_malloc(sz: Usize) -> Ptr[Void]? = "malloc"
 extern "C" def c_calloc(n: Usize, sz: Usize) -> Ptr[Void]? = "calloc"
@@ -13,18 +17,11 @@ extern "C" def c_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset
 extern "C" def c_memcmp(a: Ptr[Void], b: Ptr[Void], n: Usize) -> I32 = "memcmp"
 extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
 extern "C" def c_puts(s: Ptr[U8]) -> I32 = "puts"
-extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
-extern "C" def c_snprintf(buf: Ptr[U8], n: Usize, fmt: Ptr[U8], ...) -> I32 = "snprintf"
-extern "C" def c_write(fd: I32, buf: Ptr[U8], n: Usize) -> I64 = "write"
 extern "C" def c_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
 extern "C" def c_fclose(f: Ptr[Void]) -> I32 = "fclose"
-extern "C" def c_fseek(f: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
-extern "C" def c_ftell(f: Ptr[Void]) -> I64 = "ftell"
-extern "C" def c_rewind(f: Ptr[Void]) -> Void = "rewind"
 extern "C" def c_fread(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fread"
 extern "C" def c_fwrite(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fwrite"
 extern "C" def c_remove(path: Ptr[U8]) -> I32 = "remove"
-extern "C" def c_getpid() -> I32 = "getpid"
 extern "C" def c_abort() -> Void = "abort"
 
 @[repr(C)]
@@ -54,7 +51,7 @@ g_hl_argv: Ptr[Ptr[U8]?]? = nil
 def hl_write_stderr(s: Ptr[U8]) -> Void
   n = c_strlen(s)
   if n > 0
-    _ = c_write(2, s, n)
+    hl_os_write_stderr(s, n)
   end
 end
 
@@ -66,20 +63,20 @@ def hl_panic(msg: Ptr[U8]?) -> Void
   else
     hl_write_stderr("unknown error")
   end
-  _ = c_write(2, "\n", 1)
+  hl_os_write_stderr("\n", 1)
   c_abort()
 end
 
 @[nogc]
 def hl_init() -> Void
-  gc_init()
+  hl_gc_init()
 end
 
 @[nogc]
 def hl_init_args(argc: I32, argv: Ptr[Ptr[U8]?]?) -> Void
   g_hl_argc = argc
   g_hl_argv = argv
-  gc_init()
+  hl_gc_init()
 end
 
 @[nogc]
@@ -111,35 +108,6 @@ def hl_cstr_len(s: Ptr[U8]?) -> Usize
 end
 
 @[nogc]
-def hl_gc_alloc(size: Usize) -> Ptr[Void]
-  n: Usize = size
-  if n == 0
-    n = 1
-  end
-  p = gc_malloc(n)
-  if p != nil
-    return p
-  end
-  hl_panic("out of GC memory")
-  hl_gc_alloc(1)
-end
-
-@[nogc]
-def hl_gc_alloc_atomic(size: Usize) -> Ptr[Void]
-  n: Usize = size
-  if n == 0
-    n = 1
-  end
-  p = gc_malloc_atomic(n)
-  if p != nil
-    _ = c_memset(p, 0, n)
-    return p
-  end
-  hl_panic("out of GC atomic memory")
-  hl_gc_alloc(1)
-end
-
-@[nogc]
 def hl_read_file(path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
   if path == nil
     return nil
@@ -150,16 +118,11 @@ def hl_read_file(path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
       return nil
     end
     if f != nil
-      if c_fseek(f, 0, 2) != 0
-        _ = c_fclose(f)
-        return nil
-      end
-      sz = c_ftell(f)
+      sz = hl_os_file_seek_end_tell(f)
       if sz < 0
         _ = c_fclose(f)
         return nil
       end
-      c_rewind(f)
       n = sz.to_usize
       raw = hl_gc_alloc_atomic(n + 1)
       if n > 0
@@ -218,12 +181,7 @@ def hl_eputs(msg: Ptr[U8]?) -> Void
   if msg != nil
     hl_write_stderr(msg)
   end
-  _ = c_write(2, "\n", 1)
-end
-
-@[nogc]
-def hl_getpid() -> I32
-  c_getpid()
+  hl_os_write_stderr("\n", 1)
 end
 
 @[nogc]
@@ -292,13 +250,54 @@ def hl_array_pop_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]?
 end
 
 @[nogc]
+def hl_rt__fmt_u64(val: U64, dst: Ptr[U8]) -> Usize
+  if val == 0
+    dst[0] = 48
+    return 1
+  end
+  rev = StaticArray[U8, 32].zero()
+  rptr = rev.as_slice.ptr
+  n: Usize = 0
+  v = val
+  while v > 0
+    d = (v % 10).to_u8
+    rptr[n] = 48 + d
+    n += 1
+    v = v / 10
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = rptr[n - 1 - i]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def hl_rt__fmt_i64(val: I64, dst: Ptr[U8]) -> Usize
+  if val < 0
+    dst[0] = 45
+    mag: U64 = (-(val + 1)).to_u64 + 1
+    return 1 + hl_rt__fmt_u64(mag, dst.offset(1))
+  end
+  hl_rt__fmt_u64(val.to_u64, dst)
+end
+
+@[nogc]
+def hl_write_stderr_u64(val: U64) -> Void
+  tmp = StaticArray[U8, 32].zero()
+  n = hl_rt__fmt_u64(val, tmp.as_slice.ptr)
+  hl_os_write_stderr(tmp.as_slice.ptr, n)
+end
+
+@[nogc]
 def hl_bounds_check(index: Usize, len: Usize) -> Void
   if index >= len
-    buf = StaticArray[U8, 128].zero()
-    n = c_snprintf(buf.as_slice.ptr, 128, "H runtime panic: index %zu out of bounds for length %zu\n", index, len)
-    if n > 0
-      _ = c_write(2, buf.as_slice.ptr, n.to_usize)
-    end
+    hl_write_stderr("H runtime panic: index ")
+    hl_write_stderr_u64(index.to_u64)
+    hl_write_stderr(" out of bounds for length ")
+    hl_write_stderr_u64(len.to_u64)
+    hl_os_write_stderr("\n", 1)
     c_abort()
   end
 end
@@ -306,11 +305,13 @@ end
 @[nogc]
 def hl_slice_check(start: Usize, stop: Usize, len: Usize) -> Void
   if start > stop or stop > len
-    buf = StaticArray[U8, 128].zero()
-    n = c_snprintf(buf.as_slice.ptr, 128, "H runtime panic: slice range %zu..%zu out of bounds for length %zu\n", start, stop, len)
-    if n > 0
-      _ = c_write(2, buf.as_slice.ptr, n.to_usize)
-    end
+    hl_write_stderr("H runtime panic: slice range ")
+    hl_write_stderr_u64(start.to_u64)
+    hl_write_stderr("..")
+    hl_write_stderr_u64(stop.to_u64)
+    hl_write_stderr(" out of bounds for length ")
+    hl_write_stderr_u64(len.to_u64)
+    hl_os_write_stderr("\n", 1)
     c_abort()
   end
 end
@@ -447,11 +448,7 @@ end
 @[nogc]
 def hl_i64_to_str_len(val: I64, out_len: Ptr[Usize]?) -> Ptr[U8]
   tmp = StaticArray[U8, 32].zero()
-  n = c_snprintf(tmp.as_slice.ptr, 32, "%lld", val)
-  if n < 0
-    n = 0
-  end
-  nu = n.to_usize
+  nu = hl_rt__fmt_i64(val, tmp.as_slice.ptr)
   raw = hl_gc_alloc_atomic(nu + 1)
   buf = raw.as_ptr[U8]()
   if nu > 0
@@ -467,11 +464,7 @@ end
 @[nogc]
 def hl_u64_to_str_len(val: U64, out_len: Ptr[Usize]?) -> Ptr[U8]
   tmp = StaticArray[U8, 32].zero()
-  n = c_snprintf(tmp.as_slice.ptr, 32, "%llu", val)
-  if n < 0
-    n = 0
-  end
-  nu = n.to_usize
+  nu = hl_rt__fmt_u64(val, tmp.as_slice.ptr)
   raw = hl_gc_alloc_atomic(nu + 1)
   buf = raw.as_ptr[U8]()
   if nu > 0
@@ -487,7 +480,7 @@ end
 @[nogc]
 def hl_f64_to_str_len(val: F64, out_len: Ptr[Usize]?) -> Ptr[U8]
   tmp = StaticArray[U8, 64].zero()
-  n = c_snprintf(tmp.as_slice.ptr, 64, "%.15g", val)
+  n = hl_os_format_f64(val, tmp.as_slice.ptr, 64)
   if n < 0
     n = 0
   end
@@ -557,10 +550,6 @@ end
 
 @[nogc]
 def hl_puts_len(ptr: Ptr[U8]?, len: Usize) -> I32
-  if ptr != nil
-    if len > 0
-      return c_printf("%.*s\n", len.to_i32, ptr)
-    end
-  end
-  c_puts("")
+  hl_os_write_stdout_line(ptr, len)
+  0
 end

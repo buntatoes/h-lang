@@ -1,15 +1,15 @@
-extern "C" def gc_pthread_create(tid: Ptr[U64], attr: Ptr[Void]?, start_fn: @[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?, arg: Ptr[Void]?) -> I32 = "GC_pthread_create"
-extern "C" def gc_pthread_join(tid: U64, retval: Ptr[Ptr[Void]?]?) -> I32 = "GC_pthread_join"
-extern "C" def c_mutex_init(mtx: Ptr[Void], attr: Ptr[Void]?) -> I32 = "pthread_mutex_init"
-extern "C" def c_mutex_lock(mtx: Ptr[Void]) -> I32 = "pthread_mutex_lock"
-extern "C" def c_mutex_unlock(mtx: Ptr[Void]) -> I32 = "pthread_mutex_unlock"
-extern "C" def c_mutex_destroy(mtx: Ptr[Void]) -> I32 = "pthread_mutex_destroy"
-extern "C" def c_cond_init(cv: Ptr[Void], attr: Ptr[Void]?) -> I32 = "pthread_cond_init"
-extern "C" def c_cond_wait(cv: Ptr[Void], mtx: Ptr[Void]) -> I32 = "pthread_cond_wait"
-extern "C" def c_cond_signal(cv: Ptr[Void]) -> I32 = "pthread_cond_signal"
-extern "C" def c_cond_broadcast(cv: Ptr[Void]) -> I32 = "pthread_cond_broadcast"
-extern "C" def c_cond_destroy(cv: Ptr[Void]) -> I32 = "pthread_cond_destroy"
-extern "C" def c_gc_malloc(sz: Usize) -> Ptr[Void] = "GC_malloc"
+extern "C" def hl_thread_spawn(start_fn: @[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?, arg: Ptr[Void]?, out_handle: Ptr[U64]) -> I32 = "hl_thread_spawn"
+extern "C" def hl_thread_join(handle: U64) -> I32 = "hl_thread_join"
+extern "C" def hl_mutex_new() -> Ptr[Void] = "hl_mutex_new"
+extern "C" def hl_mutex_lock(mtx: Ptr[Void]) -> Void = "hl_mutex_lock"
+extern "C" def hl_mutex_unlock(mtx: Ptr[Void]) -> Void = "hl_mutex_unlock"
+extern "C" def hl_mutex_destroy(mtx: Ptr[Void]) -> Void = "hl_mutex_destroy"
+extern "C" def hl_cond_new() -> Ptr[Void] = "hl_cond_new"
+extern "C" def hl_cond_wait(cv: Ptr[Void], mtx: Ptr[Void]) -> Void = "hl_cond_wait"
+extern "C" def hl_cond_signal(cv: Ptr[Void]) -> Void = "hl_cond_signal"
+extern "C" def hl_cond_broadcast(cv: Ptr[Void]) -> Void = "hl_cond_broadcast"
+extern "C" def hl_cond_destroy(cv: Ptr[Void]) -> Void = "hl_cond_destroy"
+extern "C" def hl_gc_alloc_raw(sz: Usize) -> Ptr[Void] = "hl_gc_alloc"
 
 @[repr(C)]
 struct RawClosurePair
@@ -33,11 +33,11 @@ def hl_thread_trampoline(raw: Ptr[Void]?) -> Ptr[Void]?
 end
 
 class Thread
-  tid: U64
+  handle: U64
   slot_keepalive: Ptr[Void]?
   joined: Bool
 
-  def initialize(@tid: U64, @slot_keepalive: Ptr[Void]?)
+  def initialize(@handle: U64, @slot_keepalive: Ptr[Void]?)
     @joined = false
   end
 
@@ -46,48 +46,46 @@ class Thread
       return true
     end
     @joined = true
-    rc = gc_pthread_join(@tid, nil)
+    rc = hl_thread_join(@handle)
     @slot_keepalive = nil
     rc == 0
   end
 end
 
 def spawn(task: Fn() -> Void) -> Thread
-  raw_slot = c_gc_malloc(16)
+  raw_slot = hl_gc_alloc_raw(16)
   slot = raw_slot.as_ptr[TaskSlot]()
   slot.task = task
-  tid_val: U64 = 0
+  handle_val: U64 = 0
   with_arena(32) do |a|
-    tid_ptr = a.alloc[U64]()
-    tid_ptr.* = 0
-    _ = gc_pthread_create(tid_ptr, nil, &hl_thread_trampoline, raw_slot)
-    tid_val = tid_ptr.*
+    handle_ptr = a.alloc[U64]()
+    handle_ptr.* = 0
+    _ = hl_thread_spawn(&hl_thread_trampoline, raw_slot, handle_ptr)
+    handle_val = handle_ptr.*
   end
-  Thread.new(tid_val, raw_slot)
+  Thread.new(handle_val, raw_slot)
 end
 
 class Mutex
   raw: Ptr[Void]
 
   def initialize()
-    @raw = Heap.alloc[StaticArray[U64, 8]]().as_ptr[Void]()
-    _ = c_mutex_init(@raw, nil)
+    @raw = hl_mutex_new()
   end
 
   @[nogc]
   def lock() -> Void
-    _ = c_mutex_lock(@raw)
+    hl_mutex_lock(@raw)
   end
 
   @[nogc]
   def unlock() -> Void
-    _ = c_mutex_unlock(@raw)
+    hl_mutex_unlock(@raw)
   end
 
   @[nogc]
   def destroy() -> Void
-    _ = c_mutex_destroy(@raw)
-    Heap.free(@raw)
+    hl_mutex_destroy(@raw)
   end
 end
 
@@ -95,29 +93,27 @@ class CondVar
   raw: Ptr[Void]
 
   def initialize()
-    @raw = Heap.alloc[StaticArray[U64, 8]]().as_ptr[Void]()
-    _ = c_cond_init(@raw, nil)
+    @raw = hl_cond_new()
   end
 
   @[nogc]
   def wait(mtx: Mutex) -> Void
-    _ = c_cond_wait(@raw, mtx.raw)
+    hl_cond_wait(@raw, mtx.raw)
   end
 
   @[nogc]
   def signal() -> Void
-    _ = c_cond_signal(@raw)
+    hl_cond_signal(@raw)
   end
 
   @[nogc]
   def broadcast() -> Void
-    _ = c_cond_broadcast(@raw)
+    hl_cond_broadcast(@raw)
   end
 
   @[nogc]
   def destroy() -> Void
-    _ = c_cond_destroy(@raw)
-    Heap.free(@raw)
+    hl_cond_destroy(@raw)
   end
 end
 

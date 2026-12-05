@@ -1,0 +1,213 @@
+import test
+import thread
+
+extern "C" def hl_gc_collect() -> Void = "hl_gc_collect"
+extern "C" def hl_gc_live_bytes() -> Usize = "hl_gc_live_bytes"
+extern "C" def hl_gc_total_collections() -> Usize = "hl_gc_total_collections"
+extern "C" def c_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+
+class GcNode
+  id: I64
+  label: String
+
+  def initialize(@id: I64, @label: String)
+  end
+end
+
+class GcChainNode
+  val: I64
+  tail: GcChainNode?
+
+  def initialize(@val: I64, @tail: GcChainNode?)
+  end
+end
+
+g_gc_rooted_items: Array[String]? = nil
+
+def scrub_stack() -> I64
+  pad = StaticArray[U64, 512].zero()
+  _ = c_memset(pad.as_slice.ptr.as_ptr[Void](), 0, 4096)
+  pad[0].to_i64
+end
+
+def allocate_dead_garbage(rounds: I64) -> Usize
+  peak: Usize = 0
+  i: I64 = 0
+  while i < rounds
+    buf = Array[I64].new()
+    j: I64 = 0
+    while j < 512
+      buf.push(i + j)
+      j += 1
+    end
+    cur = hl_gc_live_bytes()
+    if cur > peak
+      peak = cur
+    end
+    i += 1
+  end
+  peak
+end
+
+def make_interior_slice() -> Slice[U8]
+  prefix = "0123456789"
+  mid = "abcdefghijklmnop"
+  suffix = "qrstuvwxyz"
+  combined = "#{prefix}#{mid}#{suffix}"
+  combined.slice(10, 26)
+end
+
+def populate_global_root() -> Void
+  items = Array[String].new()
+  i: I64 = 0
+  while i < 64
+    items.push("global-item-#{i}")
+    i += 1
+  end
+  g_gc_rooted_items = items
+end
+
+def build_and_verify_deep_chain(depth: I64) -> I64
+  head: GcChainNode? = nil
+  i: I64 = 0
+  while i < depth
+    head = GcChainNode.new(i, head)
+    i += 1
+  end
+  hl_gc_collect()
+  test.assert(hl_gc_live_bytes() >= 800000, "50k deep chain occupies >= 800 KB while live")
+  total: I64 = 0
+  cur = head
+  while cur != nil
+    total += cur.val
+    cur = cur.tail
+  end
+  head = nil
+  cur = nil
+  total
+end
+
+def test_gc_reclaims_dead_garbage() -> Void
+  hl_gc_collect()
+  colls_before = hl_gc_total_collections()
+  peak = allocate_dead_garbage(600)
+  _ = scrub_stack()
+  hl_gc_collect()
+  after = hl_gc_live_bytes()
+  colls_after = hl_gc_total_collections()
+  test.assert(colls_after > colls_before, "collection counter incremented")
+  test.assert(peak > 1000000, "garbage allocation reached > 1 MiB")
+  test.assert(after < peak / 2, "GC reclaimed at least half of dead garbage")
+end
+
+def test_gc_retains_live_objects() -> Void
+  nodes = Array[GcNode].new()
+  i: I64 = 0
+  while i < 400
+    nodes.push(GcNode.new(i, "node-#{i}"))
+    i += 1
+  end
+  _ = allocate_dead_garbage(200)
+  hl_gc_collect()
+  test.assert_eq(nodes.len, 400, "all 400 live nodes kept")
+  test.assert_eq(nodes[0].id, 0, "first node id intact")
+  test.assert_eq_str(nodes[0].label, "node-0", "first node label intact")
+  test.assert_eq(nodes[399].id, 399, "last node id intact")
+  test.assert_eq_str(nodes[399].label, "node-399", "last node label intact")
+end
+
+def test_gc_interior_slice_survival() -> Void
+  sl = make_interior_slice()
+  _ = allocate_dead_garbage(200)
+  _ = scrub_stack()
+  hl_gc_collect()
+  hl_gc_collect()
+  test.assert_eq(sl.len, 16, "interior slice len preserved")
+  test.assert_eq_str(sl.to_string, "abcdefghijklmnop", "interior slice backing buffer survived GC")
+end
+
+def test_gc_global_root_survival() -> Void
+  populate_global_root()
+  _ = allocate_dead_garbage(200)
+  _ = scrub_stack()
+  hl_gc_collect()
+  hl_gc_collect()
+  items = g_gc_rooted_items
+  test.assert(items != nil, "global root non-nil")
+  if items != nil
+    test.assert_eq(items.len, 64, "global root array len intact")
+    test.assert_eq_str(items[0], "global-item-0", "global root item 0 intact")
+    test.assert_eq_str(items[63], "global-item-63", "global root item 63 intact")
+  end
+  g_gc_rooted_items = nil
+  _ = scrub_stack()
+  hl_gc_collect()
+end
+
+def test_gc_deep_object_graph() -> Void
+  hl_gc_collect()
+  baseline = hl_gc_live_bytes()
+  ch = Channel[I64].new()
+  t = thread.spawn(fn() -> Void do
+    sum = build_and_verify_deep_chain(50000)
+    _ = ch.send(sum)
+  end)
+  test.assert(t.join(), "deep chain worker joined")
+  total = ch.recv() ?? -1
+  ch.close()
+  ch.destroy()
+  test.assert_eq(total, 1249975000, "50k deep linked list survived iterative mark stack")
+  _ = scrub_stack()
+  hl_gc_collect()
+  after = hl_gc_live_bytes()
+  test.assert(after < baseline + 64000, "deep chain reclaimed after worker exit")
+end
+
+def test_gc_multithread_stw_stress() -> Void
+  ch = Channel[String].new()
+  threads = Array[Thread].new()
+  w: I64 = 0
+  while w < 4
+    wid = w
+    t = thread.spawn(fn() -> Void do
+      local_keep = Array[String].new()
+      i: I64 = 0
+      while i < 200
+        s = "w#{wid}-item-#{i}"
+        local_keep.push(s)
+        if i % 50 == 0
+          hl_gc_collect()
+        end
+        i += 1
+      end
+      _ = ch.send("#{wid}:#{local_keep.len}:#{local_keep[0]}:#{local_keep[199]}")
+    end)
+    threads.push(t)
+    w += 1
+  end
+
+  c: I64 = 0
+  while c < 10
+    _ = allocate_dead_garbage(20)
+    hl_gc_collect()
+    c += 1
+  end
+
+  ti: Usize = 0
+  while ti < threads.len
+    test.assert(threads[ti].join(), "worker thread joined")
+    ti += 1
+  end
+
+  seen: I64 = 0
+  while seen < 4
+    msg = ch.recv()
+    test.assert(msg != nil, "channel message received")
+    if msg != nil
+      test.assert(msg.len > 10, "worker summary string intact")
+    end
+    seen += 1
+  end
+  ch.close()
+  ch.destroy()
+end

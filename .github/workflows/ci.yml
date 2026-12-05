@@ -23,7 +23,7 @@ jobs:
             LLVM_PKG="llvm-dev"
           fi
           echo "Installing $LLVM_PKG"
-          sudo apt-get install -y gcc g++ libgc-dev "$LLVM_PKG" ldc libphobos2-ldc-shared-dev gobjc
+          sudo apt-get install -y gcc g++ "$LLVM_PKG" ldc libphobos2-ldc-shared-dev gobjc
 
       - name: Install Zig
         uses: mlugg/setup-zig@v2
@@ -41,8 +41,14 @@ jobs:
       - name: Verify self-hosted bit-for-bit fixed-point
         run: zig build fixed-point
 
-      - name: Verify hl-lsp has zero LLVM dependency
+      - name: Verify zero libgc dependency and zero LLVM on hl-lsp
         run: |
+          for bin in zig-out/bin/hlc-pure zig-out/bin/hlfmt zig-out/bin/hl-lsp zig-out/bin/hlcheck zig-out/bin/hlrun; do
+            if ldd "$bin" | grep -q 'libgc\.so'; then
+              echo "ERROR: $bin unexpectedly links libgc.so"
+              exit 1
+            fi
+          done
           if ldd zig-out/bin/hl-lsp | grep -qi libLLVM; then
             echo "ERROR: hl-lsp unexpectedly links libLLVM"
             exit 1

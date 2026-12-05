@@ -1,0 +1,202 @@
+#!/usr/bin/env sh
+# Cross-build the H Windows x86_64 runtime and Windows .exe verification suite
+# using an existing `hlc` binary and MinGW-w64 GCC (zero Zig, zero libgc).
+# Executes all built .exe binaries locally under Wine when `wine` is installed.
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/build-win}"
+TARGET="${TARGET:-x86_64-pc-windows-gnu}"
+MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
+MINGW_AR="${MINGW_AR:-x86_64-w64-mingw32-ar}"
+MINGW_OBJDUMP="${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}"
+
+if [ -n "${HLC:-}" ]; then
+  SEED_HLC="$HLC"
+elif [ -x "$REPO_ROOT/zig-out/bin/hlc-pure" ]; then
+  SEED_HLC="$REPO_ROOT/zig-out/bin/hlc-pure"
+elif command -v hlc >/dev/null 2>&1; then
+  SEED_HLC="$(command -v hlc)"
+else
+  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or build zig-out/bin/hlc-pure)" >&2
+  exit 1
+fi
+
+if ! command -v "$MINGW_CC" >/dev/null 2>&1; then
+  echo "error: $MINGW_CC not found (install mingw-w64-gcc)" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib" "$OUT_DIR/tmp"
+cd "$REPO_ROOT"
+
+echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC ==="
+"$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.obj"
+"$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.obj"
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os_win32.c -o "$OUT_DIR/lib/hl_os_win32.obj"
+rm -f "$OUT_DIR/lib/libhl_runtime_win.a"
+"$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_win.a" \
+  "$OUT_DIR/lib/hl_gc.obj" \
+  "$OUT_DIR/lib/hl_runtime_core.obj" \
+  "$OUT_DIR/lib/hl_os_win32.obj"
+
+for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj"; do
+  if ! file "$obj" | grep -qi "COFF"; then
+    echo "error: expected COFF object for $obj, got: $(file "$obj")" >&2
+    exit 1
+  fi
+done
+echo "Verified x86_64 COFF objects and archived $OUT_DIR/lib/libhl_runtime_win.a"
+
+RT_WIN="$OUT_DIR/lib/libhl_runtime_win.a"
+
+echo "=== Compiling Windows x86_64 .exe binaries (zero Zig, zero libgc) ==="
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/hello.hl -o "$OUT_DIR/bin/hello.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/arena_printf.hl -o "$OUT_DIR/bin/arena_printf.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/collections.hl -o "$OUT_DIR/bin/collections.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/stdlib_demo.hl -o "$OUT_DIR/bin/stdlib_demo.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hl -o "$OUT_DIR/bin/http_json_api.exe"
+"$SEED_HLC" build apps/hlcheck --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlcheck.exe"
+"$SEED_HLC" build apps/hlrun --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlrun.exe"
+
+# Compile C extern "C" interop helper + H caller for Windows
+cat << 'EOF' > "$OUT_DIR/tmp/win_c_helper.c"
+#include <stdint.h>
+int64_t hl_win_c_mul_add(int64_t a, int64_t b, int64_t c) {
+    return a * b + c;
+}
+EOF
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -c "$OUT_DIR/tmp/win_c_helper.c" -o "$OUT_DIR/tmp/win_c_helper.obj"
+
+cat << 'EOF' > "$OUT_DIR/tmp/win_c_interop.hl"
+extern "C" def hl_win_c_mul_add(a: I64, b: I64, c: I64) -> I64 = "hl_win_c_mul_add"
+
+def main() -> I32
+  v = hl_win_c_mul_add(6, 7, 10)
+  puts("win_c_interop=#{v}")
+  0
+end
+EOF
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_c_interop.hl" "$OUT_DIR/tmp/win_c_helper.obj" -o "$OUT_DIR/bin/win_c_interop.exe"
+
+# Compile Windows GC + STW threads + env/time/net smoke runner using tests/gc_test.hl
+cat << 'EOF' > "$OUT_DIR/tmp/win_gc_runner.hl"
+import "std/test" as t
+import "std/env" as env
+import "std/time" as time
+import "std/net" as net
+import "std/result" as result
+import "tests/gc_test" as gc
+
+def main() -> I32
+  gc.test_gc_reclaims_dead_garbage()
+  gc.test_gc_retains_live_objects()
+  gc.test_gc_interior_slice_survival()
+  gc.test_gc_global_root_survival()
+  gc.test_gc_deep_object_graph()
+  gc.test_gc_multithread_stw_stress()
+
+  t.assert(env.set("HL_WIN_TEST_ENV", "win_ok"), "win env.set")
+  t.assert_eq_str(env.get("HL_WIN_TEST_ENV") ?? "", "win_ok", "win env.get")
+  t.assert(env.unset("HL_WIN_TEST_ENV"), "win env.unset")
+  t.assert(env.cwd().len > 0, "win env.cwd")
+
+  t0 = time.now_ms()
+  t.assert(t0 > 1000000000000, "win wall clock ms")
+  sw = Stopwatch.new()
+  time.sleep_ms(15)
+  t.assert(sw.elapsed_ms() >= 8, "win stopwatch elapsed")
+
+  udp_r = net.udp_bind("127.0.0.1", 0)
+  t.assert(result.is_ok(udp_r), "win udp_bind")
+  match udp_r
+  when .ok(sock)
+    port = sock.local_port()
+    t.assert(port > 0, "win udp local_port")
+    _ = sock.send_to("127.0.0.1", port, "win-udp-ping")
+    got = sock.recv(64)
+    match got
+    when .ok(msg)
+      t.assert_eq_str(msg, "win-udp-ping", "win udp loopback")
+    when .err(e)
+      t.fail("win udp recv: #{e}")
+    end
+    sock.close()
+  when .err(e)
+    t.fail("win udp bind: #{e}")
+  end
+
+  if t.fail_count() > 0
+    puts("win_gc_runner: FAILED (#{t.fail_count()} failures)")
+    return 1
+  end
+  puts("win_gc_runner: PASS (#{t.check_count()} checks)")
+  0
+end
+EOF
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_gc_runner.hl" -o "$OUT_DIR/bin/win_gc_runner.exe"
+
+if command -v "$MINGW_OBJDUMP" >/dev/null 2>&1; then
+  for exe in "$OUT_DIR"/bin/*.exe; do
+    if "$MINGW_OBJDUMP" -p "$exe" | grep -qi "libgc"; then
+      echo "error: $exe unexpectedly imports libgc" >&2
+      exit 1
+    fi
+  done
+  echo "Verified zero libgc DLL imports across all built .exe binaries"
+fi
+
+if ! command -v wine >/dev/null 2>&1; then
+  echo "wine not installed; skipping local .exe execution"
+  exit 0
+fi
+
+run_wine() {
+  WINEDEBUG=-all XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" wine "$@"
+}
+
+run_wine_expect() {
+  exe="$1"
+  expected="$2"
+  shift 2
+  out="$(run_wine "$exe" "$@" | tr -d '\r')"
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL: $exe" >&2
+    echo "  expected: $expected" >&2
+    echo "  actual  : $out" >&2
+    exit 1
+  fi
+  echo "  PASS (wine) $(basename "$exe")"
+}
+
+echo "=== Executing Windows .exe binaries under Wine ==="
+run_wine_expect "$OUT_DIR/bin/hello.exe" "Hello from H! 6 * 7 = 42"
+run_wine_expect "$OUT_DIR/bin/arena_printf.exe" "packet id=7 score=98.5"
+run_wine_expect "$OUT_DIR/bin/collections.exe" "$(printf 'nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!')"
+run_wine_expect "$OUT_DIR/bin/stdlib_demo.exe" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok"
+run_wine_expect "$OUT_DIR/bin/http_json_api.exe" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
+run_wine_expect "$OUT_DIR/bin/win_c_interop.exe" "win_c_interop=52"
+
+gc_out="$(run_wine "$OUT_DIR/bin/win_gc_runner.exe" | tr -d '\r')"
+echo "  $gc_out"
+case "$gc_out" in
+  "win_gc_runner: PASS ("*) ;;
+  *) echo "FAIL: win_gc_runner.exe" >&2; exit 1 ;;
+esac
+
+hc_out="$(run_wine "$OUT_DIR/bin/hlcheck.exe" apps/hlcheck | tr -d '\r')"
+echo "  $hc_out"
+case "$hc_out" in
+  *"0 issue(s)"*) ;;
+  *) echo "FAIL: hlcheck.exe" >&2; exit 1 ;;
+esac
+
+hr_out="$(run_wine "$OUT_DIR/bin/hlrun.exe" --capture --json "$OUT_DIR/bin" hlcheck.exe -- apps/hlrun | tr -d '\r')"
+echo "  $hr_out"
+case "$hr_out" in
+  *'"status":0'*'0 issue(s)'*) ;;
+  *) echo "FAIL: hlrun.exe -> hlcheck.exe" >&2; exit 1 ;;
+esac
+
+echo "Windows x86_64 cross-build and Wine verification complete: $OUT_DIR/bin/"

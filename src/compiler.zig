@@ -243,7 +243,7 @@ pub fn linkExecutableWithLibs(
 ) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ "gcc", obj_path, runtime_lib_path, "-lgc", "-lm" });
+    try argv.appendSlice(allocator, &.{ "gcc", obj_path, runtime_lib_path, "-lm", "-lpthread" });
     for (extra_libs) |lib_flag| {
         try argv.append(allocator, lib_flag);
     }

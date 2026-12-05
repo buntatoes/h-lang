@@ -1,16 +1,24 @@
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 #include "hl_runtime.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 static int32_t mode_to_kind(mode_t mode) {
@@ -424,4 +432,669 @@ int32_t hl_capture_argv(
     if (out_stderr_len) *out_stderr_len = ebuf.len;
     if (out_status) *out_status = status_code;
     return wrc == 0 ? 0 : -EIO;
+}
+
+void hl_os_write_stderr(const char *data, size_t len) {
+    if (!data || len == 0) return;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(STDERR_FILENO, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+int32_t hl_getpid(void) {
+    return (int32_t)getpid();
+}
+
+void hl_os_write_stdout_line(const char *data, size_t len) {
+    if (data && len > 0) {
+        (void)fwrite(data, 1, len, stdout);
+    }
+    (void)fputc('\n', stdout);
+}
+
+int64_t hl_os_file_seek_end_tell(void *file_handle) {
+    if (!file_handle) return -1;
+    FILE *f = (FILE *)file_handle;
+    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    off_t sz = ftello(f);
+    if (sz < 0) return -1;
+    rewind(f);
+    return (int64_t)sz;
+}
+
+int32_t hl_os_format_f64(double val, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    int n = snprintf(buf, cap, "%.15g", val);
+    if (n < 0) return 0;
+    if ((size_t)n >= cap) return (int32_t)(cap - 1);
+    return (int32_t)n;
+}
+
+int64_t hl_exe_path(char *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return (int64_t)n;
+}
+
+/* ---------- Portable POSIX Environment, Clocks & Networking ---------- */
+
+const char *hl_env_get(const char *name) {
+    if (!name) return NULL;
+    const char *v = getenv(name);
+    if (!v) return NULL;
+    return hl_str_from_bytes(v, strlen(v));
+}
+
+int32_t hl_env_set(const char *name, const char *val) {
+    if (!name || !val) return -1;
+    return setenv(name, val, 1) == 0 ? 0 : -1;
+}
+
+int32_t hl_env_unset(const char *name) {
+    if (!name) return -1;
+    return unsetenv(name) == 0 ? 0 : -1;
+}
+
+int32_t hl_env_cwd(char *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+    return getcwd(buf, cap) != NULL ? 0 : -1;
+}
+
+int64_t hl_time_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+int64_t hl_time_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+void hl_time_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    struct timespec rem;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000LL);
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+static int hl_make_ipv4(const char *host, uint16_t port, struct sockaddr_in *out) {
+    if (!host || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons(port);
+    return inet_pton(AF_INET, host, &out->sin_addr) == 1 ? 1 : 0;
+}
+
+int64_t hl_net_tcp_listen(const char *host, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    if (!hl_make_ipv4(host, port, &sa)) {
+        close(fd);
+        return -2;
+    }
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -3;
+    }
+    if (listen(fd, 128) != 0) {
+        close(fd);
+        return -4;
+    }
+    return (int64_t)fd;
+}
+
+int64_t hl_net_tcp_connect(const char *host, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    if (!hl_make_ipv4(host, port, &sa)) {
+        close(fd);
+        return -2;
+    }
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -3;
+    }
+    return (int64_t)fd;
+}
+
+int64_t hl_net_tcp_accept(int64_t listen_handle) {
+    if (listen_handle < 0) return -1;
+    int cfd;
+    do {
+        cfd = accept((int)listen_handle, NULL, NULL);
+    } while (cfd < 0 && errno == EINTR);
+    return cfd >= 0 ? (int64_t)cfd : -1;
+}
+
+int64_t hl_net_tcp_send(int64_t handle, const uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -1;
+    ssize_t n;
+    do {
+        n = send((int)handle, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? (int64_t)n : -1;
+}
+
+int64_t hl_net_tcp_recv(int64_t handle, uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -1;
+    ssize_t n;
+    do {
+        n = recv((int)handle, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? (int64_t)n : -1;
+}
+
+int64_t hl_net_udp_bind(const char *host, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    if (!hl_make_ipv4(host, port, &sa)) {
+        close(fd);
+        return -2;
+    }
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -3;
+    }
+    return (int64_t)fd;
+}
+
+int64_t hl_net_udp_send_to(
+    int64_t handle,
+    const char *host,
+    uint16_t port,
+    const uint8_t *buf,
+    size_t len
+) {
+    if (handle < 0 || (!buf && len > 0)) return -1;
+    struct sockaddr_in sa;
+    if (!hl_make_ipv4(host, port, &sa)) return -2;
+    ssize_t n;
+    do {
+        n = sendto((int)handle, buf, len, 0, (struct sockaddr *)&sa, sizeof(sa));
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? (int64_t)n : -1;
+}
+
+int64_t hl_net_udp_recv(int64_t handle, uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -1;
+    ssize_t n;
+    do {
+        n = recvfrom((int)handle, buf, len, 0, NULL, NULL);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? (int64_t)n : -1;
+}
+
+uint16_t hl_net_local_port(int64_t handle) {
+    if (handle < 0) return 0;
+    struct sockaddr_in sa;
+    socklen_t slen = sizeof(sa);
+    if (getsockname((int)handle, (struct sockaddr *)&sa, &slen) != 0) return 0;
+    return ntohs(sa.sin_port);
+}
+
+void hl_net_close(int64_t handle) {
+    if (handle >= 0) {
+        (void)close((int)handle);
+    }
+}
+
+/* ---------- POSIX GC Lock, Thread Registry & Stop-The-World Scan ---------- */
+
+typedef struct HlGcThread {
+    pthread_t tid;
+    uintptr_t stack_lo;
+    uintptr_t stack_hi;
+    uintptr_t saved_sp;
+    uintptr_t saved_regs[16];
+    int signaled;
+    struct HlGcThread *next;
+} HlGcThread;
+
+static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_os_gc_inited = 0;
+static HlGcThread *g_gc_threads = NULL;
+static sem_t g_stw_ack_sem;
+static sem_t g_stw_resumed_sem;
+static sigset_t g_resume_mask;
+static volatile int g_stw_world_stopped = 0;
+static int g_stw_stopped_count = 0;
+
+static void hl_query_current_stack(uintptr_t *out_lo, uintptr_t *out_hi) {
+    volatile uintptr_t anchor = 0;
+    uintptr_t sp = (uintptr_t)&anchor;
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+
+#if defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void *base = NULL;
+        size_t sz = 0;
+        if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base != NULL && sz > 0) {
+            lo = (uintptr_t)base;
+            hi = lo + sz;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+
+    if (hi == 0 || sp < lo || sp >= hi) {
+        lo = sp > (1024 * 64) ? (sp - (1024 * 64)) : 0;
+        hi = (sp + 4095) & ~(uintptr_t)4095;
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+}
+
+static HlGcThread *hl_find_thread_unlocked(pthread_t tid) {
+    HlGcThread *cur = g_gc_threads;
+    while (cur != NULL) {
+        if (pthread_equal(cur->tid, tid)) {
+            return cur;
+        }
+        cur = cur->next;
+    }
+    return NULL;
+}
+
+static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintptr_t hi) {
+    HlGcThread *existing = hl_find_thread_unlocked(tid);
+    if (existing != NULL) {
+        return existing;
+    }
+    HlGcThread *node = (HlGcThread *)calloc(1, sizeof(HlGcThread));
+    if (!node) {
+        hl_panic("out of memory registering GC thread");
+    }
+    node->tid = tid;
+    node->stack_lo = lo;
+    node->stack_hi = hi;
+    node->next = g_gc_threads;
+    g_gc_threads = node;
+    return node;
+}
+
+static void hl_unregister_thread_locked(pthread_t tid) {
+    HlGcThread **pp = &g_gc_threads;
+    while (*pp != NULL) {
+        HlGcThread *cur = *pp;
+        if (pthread_equal(cur->tid, tid)) {
+            *pp = cur->next;
+            free(cur);
+            return;
+        }
+        pp = &cur->next;
+    }
+}
+
+static inline void hl_capture_callee_regs(uintptr_t out[6]) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile (
+        "movq %%rbx, 0(%0)\n\t"
+        "movq %%rbp, 8(%0)\n\t"
+        "movq %%r12, 16(%0)\n\t"
+        "movq %%r13, 24(%0)\n\t"
+        "movq %%r14, 32(%0)\n\t"
+        "movq %%r15, 40(%0)\n\t"
+        :
+        : "r"(out)
+        : "memory"
+    );
+#else
+    memset(out, 0, sizeof(uintptr_t) * 6);
+#endif
+}
+
+static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)sig;
+    (void)si;
+    int saved_errno = errno;
+
+    jmp_buf jb;
+    (void)setjmp(jb);
+
+    HlGcThread *me = hl_find_thread_unlocked(pthread_self());
+    if (me != NULL) {
+        uintptr_t sp = (uintptr_t)&jb;
+#if defined(__linux__) && defined(__x86_64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            me->saved_regs[0] = (uintptr_t)uc->uc_mcontext.gregs[REG_RAX];
+            me->saved_regs[1] = (uintptr_t)uc->uc_mcontext.gregs[REG_RBX];
+            me->saved_regs[2] = (uintptr_t)uc->uc_mcontext.gregs[REG_RCX];
+            me->saved_regs[3] = (uintptr_t)uc->uc_mcontext.gregs[REG_RDX];
+            me->saved_regs[4] = (uintptr_t)uc->uc_mcontext.gregs[REG_RSI];
+            me->saved_regs[5] = (uintptr_t)uc->uc_mcontext.gregs[REG_RDI];
+            me->saved_regs[6] = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+            me->saved_regs[7] = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+            me->saved_regs[8] = (uintptr_t)uc->uc_mcontext.gregs[REG_R8];
+            me->saved_regs[9] = (uintptr_t)uc->uc_mcontext.gregs[REG_R9];
+            me->saved_regs[10] = (uintptr_t)uc->uc_mcontext.gregs[REG_R10];
+            me->saved_regs[11] = (uintptr_t)uc->uc_mcontext.gregs[REG_R11];
+            me->saved_regs[12] = (uintptr_t)uc->uc_mcontext.gregs[REG_R12];
+            me->saved_regs[13] = (uintptr_t)uc->uc_mcontext.gregs[REG_R13];
+            me->saved_regs[14] = (uintptr_t)uc->uc_mcontext.gregs[REG_R14];
+            me->saved_regs[15] = (uintptr_t)uc->uc_mcontext.gregs[REG_R15];
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
+#else
+        (void)uctx;
+#endif
+        __atomic_store_n(&me->saved_sp, sp, __ATOMIC_RELEASE);
+    }
+
+    sem_post(&g_stw_ack_sem);
+
+    while (__atomic_load_n(&g_stw_world_stopped, __ATOMIC_ACQUIRE) != 0) {
+        sigsuspend(&g_resume_mask);
+    }
+
+    sem_post(&g_stw_resumed_sem);
+    errno = saved_errno;
+}
+
+static void hl_gc_resume_handler(int sig) {
+    (void)sig;
+}
+
+static void hl_os_gc_init_locked(void) {
+    if (g_os_gc_inited) return;
+    g_os_gc_inited = 1;
+
+    (void)sem_init(&g_stw_ack_sem, 0, 0);
+    (void)sem_init(&g_stw_resumed_sem, 0, 0);
+
+    sigemptyset(&g_resume_mask);
+    (void)pthread_sigmask(SIG_SETMASK, NULL, &g_resume_mask);
+    sigaddset(&g_resume_mask, SIGUSR1);
+    sigdelset(&g_resume_mask, SIGUSR2);
+
+    struct sigaction sa_susp;
+    memset(&sa_susp, 0, sizeof(sa_susp));
+    sa_susp.sa_sigaction = hl_gc_suspend_handler;
+    sa_susp.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa_susp.sa_mask);
+    sigaddset(&sa_susp.sa_mask, SIGUSR1);
+    sigaddset(&sa_susp.sa_mask, SIGUSR2);
+    (void)sigaction(SIGUSR1, &sa_susp, NULL);
+
+    struct sigaction sa_res;
+    memset(&sa_res, 0, sizeof(sa_res));
+    sa_res.sa_handler = hl_gc_resume_handler;
+    sa_res.sa_flags = SA_RESTART;
+    sigemptyset(&sa_res.sa_mask);
+    (void)sigaction(SIGUSR2, &sa_res, NULL);
+
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+    hl_query_current_stack(&lo, &hi);
+    (void)hl_register_thread_locked(pthread_self(), lo, hi);
+}
+
+void hl_os_gc_init(void) {
+    hl_os_gc_init_locked();
+}
+
+void hl_os_gc_lock(void) {
+    (void)pthread_mutex_lock(&g_gc_lock);
+}
+
+void hl_os_gc_unlock(void) {
+    (void)pthread_mutex_unlock(&g_gc_lock);
+}
+
+__attribute__((noinline))
+static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkFn mark_cb) {
+    uintptr_t callee_regs[6];
+    jmp_buf jb;
+    hl_capture_callee_regs(callee_regs);
+    (void)setjmp(jb);
+
+    mark_cb((uintptr_t)&callee_regs[0], (uintptr_t)&callee_regs[6]);
+    mark_cb((uintptr_t)&jb, (uintptr_t)&jb + sizeof(jb));
+
+    volatile uintptr_t marker = 0;
+    uintptr_t sp = (uintptr_t)&marker;
+    if (sp < stack_lo) sp = stack_lo;
+    if (sp < stack_hi) {
+        mark_cb(sp, stack_hi);
+    }
+}
+
+void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
+    if (!mark_cb) return;
+    hl_os_gc_init_locked();
+
+    pthread_t self = pthread_self();
+    HlGcThread *self_node = hl_find_thread_unlocked(self);
+    if (!self_node) {
+        uintptr_t lo = 0;
+        uintptr_t hi = 0;
+        hl_query_current_stack(&lo, &hi);
+        self_node = hl_register_thread_locked(self, lo, hi);
+    }
+
+    __atomic_store_n(&g_stw_world_stopped, 1, __ATOMIC_RELEASE);
+    g_stw_stopped_count = 0;
+
+    for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
+        t->signaled = 0;
+        if (pthread_equal(t->tid, self)) continue;
+        t->saved_sp = 0;
+        memset(t->saved_regs, 0, sizeof(t->saved_regs));
+        if (pthread_kill(t->tid, SIGUSR1) == 0) {
+            t->signaled = 1;
+            g_stw_stopped_count += 1;
+        }
+    }
+
+    for (int i = 0; i < g_stw_stopped_count; i++) {
+        while (sem_wait(&g_stw_ack_sem) != 0 && errno == EINTR) {}
+    }
+
+    for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
+        if (!t->signaled) continue;
+        mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[16]);
+        uintptr_t sp = __atomic_load_n(&t->saved_sp, __ATOMIC_ACQUIRE);
+        if (sp > t->stack_lo + 128) {
+            sp -= 128;
+        } else {
+            sp = t->stack_lo;
+        }
+        if (sp < t->stack_lo) sp = t->stack_lo;
+        if (sp < t->stack_hi) {
+            mark_cb(sp, t->stack_hi);
+        }
+    }
+
+    hl_os_gc_scan_self(self_node->stack_lo, self_node->stack_hi, mark_cb);
+}
+
+void hl_os_gc_resume_world(void) {
+    if (g_stw_stopped_count <= 0) {
+        __atomic_store_n(&g_stw_world_stopped, 0, __ATOMIC_RELEASE);
+        return;
+    }
+
+    __atomic_store_n(&g_stw_world_stopped, 0, __ATOMIC_RELEASE);
+    for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
+        if (t->signaled) {
+            t->signaled = 0;
+            (void)pthread_kill(t->tid, SIGUSR2);
+        }
+    }
+
+    for (int i = 0; i < g_stw_stopped_count; i++) {
+        while (sem_wait(&g_stw_resumed_sem) != 0 && errno == EINTR) {}
+    }
+    g_stw_stopped_count = 0;
+}
+
+/* ---------- Portable POSIX Threading Primitives ---------- */
+
+typedef struct HlThreadHandle {
+    pthread_t tid;
+} HlThreadHandle;
+
+typedef struct HlThreadStart {
+    HlThreadStartFn fn;
+    void *arg;
+    pthread_mutex_t ready_mtx;
+    pthread_cond_t ready_cv;
+    int ready;
+} HlThreadStart;
+
+static void *hl_posix_thread_trampoline(void *raw) {
+    HlThreadStart *st = (HlThreadStart *)raw;
+    HlThreadStartFn fn = st->fn;
+    void *volatile arg_keep = st->arg;
+
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+    hl_query_current_stack(&lo, &hi);
+
+    hl_os_gc_lock();
+    hl_os_gc_init_locked();
+    (void)hl_register_thread_locked(pthread_self(), lo, hi);
+    hl_os_gc_unlock();
+
+    (void)pthread_mutex_lock(&st->ready_mtx);
+    st->ready = 1;
+    (void)pthread_cond_signal(&st->ready_cv);
+    (void)pthread_mutex_unlock(&st->ready_mtx);
+
+    void *ret = fn((void *)arg_keep);
+
+    hl_os_gc_lock();
+    hl_unregister_thread_locked(pthread_self());
+    hl_os_gc_unlock();
+
+    return ret;
+}
+
+int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
+    if (!fn || !out_handle) return -1;
+    *out_handle = 0;
+
+    uintptr_t parent_lo = 0;
+    uintptr_t parent_hi = 0;
+    hl_query_current_stack(&parent_lo, &parent_hi);
+    hl_os_gc_lock();
+    hl_os_gc_init_locked();
+    (void)hl_register_thread_locked(pthread_self(), parent_lo, parent_hi);
+    hl_os_gc_unlock();
+
+    HlThreadHandle *h = (HlThreadHandle *)malloc(sizeof(HlThreadHandle));
+    HlThreadStart *st = (HlThreadStart *)malloc(sizeof(HlThreadStart));
+    if (!h || !st) {
+        free(h);
+        free(st);
+        return -1;
+    }
+
+    st->fn = fn;
+    st->arg = arg;
+    st->ready = 0;
+    (void)pthread_mutex_init(&st->ready_mtx, NULL);
+    (void)pthread_cond_init(&st->ready_cv, NULL);
+
+    int rc = pthread_create(&h->tid, NULL, hl_posix_thread_trampoline, st);
+    if (rc != 0) {
+        (void)pthread_cond_destroy(&st->ready_cv);
+        (void)pthread_mutex_destroy(&st->ready_mtx);
+        free(st);
+        free(h);
+        return -1;
+    }
+
+    (void)pthread_mutex_lock(&st->ready_mtx);
+    while (!st->ready) {
+        (void)pthread_cond_wait(&st->ready_cv, &st->ready_mtx);
+    }
+    (void)pthread_mutex_unlock(&st->ready_mtx);
+
+    (void)pthread_cond_destroy(&st->ready_cv);
+    (void)pthread_mutex_destroy(&st->ready_mtx);
+    free(st);
+
+    *out_handle = (uint64_t)(uintptr_t)h;
+    return 0;
+}
+
+int32_t hl_thread_join(uint64_t handle) {
+    if (handle == 0) return -1;
+    HlThreadHandle *h = (HlThreadHandle *)(uintptr_t)handle;
+    int rc = pthread_join(h->tid, NULL);
+    free(h);
+    return rc == 0 ? 0 : -1;
+}
+
+void *hl_mutex_new(void) {
+    pthread_mutex_t *m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (!m) hl_panic("out of memory allocating mutex");
+    (void)pthread_mutex_init(m, NULL);
+    return m;
+}
+
+void hl_mutex_lock(void *mtx) {
+    if (mtx) (void)pthread_mutex_lock((pthread_mutex_t *)mtx);
+}
+
+void hl_mutex_unlock(void *mtx) {
+    if (mtx) (void)pthread_mutex_unlock((pthread_mutex_t *)mtx);
+}
+
+void hl_mutex_destroy(void *mtx) {
+    if (!mtx) return;
+    (void)pthread_mutex_destroy((pthread_mutex_t *)mtx);
+    free(mtx);
+}
+
+void *hl_cond_new(void) {
+    pthread_cond_t *cv = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
+    if (!cv) hl_panic("out of memory allocating condvar");
+    (void)pthread_cond_init(cv, NULL);
+    return cv;
+}
+
+void hl_cond_wait(void *cv, void *mtx) {
+    if (cv && mtx) (void)pthread_cond_wait((pthread_cond_t *)cv, (pthread_mutex_t *)mtx);
+}
+
+void hl_cond_signal(void *cv) {
+    if (cv) (void)pthread_cond_signal((pthread_cond_t *)cv);
+}
+
+void hl_cond_broadcast(void *cv) {
+    if (cv) (void)pthread_cond_broadcast((pthread_cond_t *)cv);
+}
+
+void hl_cond_destroy(void *cv) {
+    if (!cv) return;
+    (void)pthread_cond_destroy((pthread_cond_t *)cv);
+    free(cv);
 }

@@ -1,23 +1,44 @@
 #include "hl_runtime.h"
 
-#include <gc/gc.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int32_t g_hl_argc = 0;
 static char **g_hl_argv = NULL;
 
+void hl_gc_init(void) {
+}
+
+void hl_gc_add_root(void *ptr, size_t size) {
+    (void)ptr;
+    (void)size;
+}
+
+void hl_gc_remove_root(void *ptr) {
+    (void)ptr;
+}
+
+void hl_gc_collect(void) {
+}
+
+size_t hl_gc_live_bytes(void) {
+    return 0;
+}
+
+size_t hl_gc_total_collections(void) {
+    return 0;
+}
+
 void hl_init(void) {
-    GC_INIT();
+    hl_gc_init();
 }
 
 void hl_init_args(int32_t argc, char **argv) {
     g_hl_argc = argc;
     g_hl_argv = argv;
-    GC_INIT();
+    hl_gc_init();
 }
 
 int32_t hl_argc(void) {
@@ -84,21 +105,15 @@ void hl_eputs(const char *msg) {
     fprintf(stderr, "%s\n", msg ? msg : "");
 }
 
-int32_t hl_getpid(void) {
-    return (int32_t)getpid();
-}
-
 void *hl_gc_alloc(size_t size) {
-    void *ptr = GC_MALLOC(size > 0 ? size : 1);
+    void *ptr = calloc(1, size > 0 ? size : 1);
     if (!ptr) hl_panic("out of GC memory");
     return ptr;
 }
 
 void *hl_gc_alloc_atomic(size_t size) {
-    size_t n = size > 0 ? size : 1;
-    void *ptr = GC_MALLOC_ATOMIC(n);
+    void *ptr = calloc(1, size > 0 ? size : 1);
     if (!ptr) hl_panic("out of GC atomic memory");
-    memset(ptr, 0, n);
     return ptr;
 }
 
