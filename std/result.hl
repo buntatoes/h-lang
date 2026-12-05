@@ -1,0 +1,31 @@
+enum Result[T, E]
+  ok(T)
+  err(E)
+end
+
+def is_ok[T, E](r: Result[T, E]) -> Bool
+  match r
+  when .ok(_)
+    true
+  when .err(_)
+    false
+  end
+end
+
+def is_err[T, E](r: Result[T, E]) -> Bool
+  match r
+  when .ok(_)
+    false
+  when .err(_)
+    true
+  end
+end
+
+def unwrap_or[T, E](r: Result[T, E], fallback: T) -> T
+  match r
+  when .ok(v)
+    v
+  when .err(_)
+    fallback
+  end
+end

@@ -1,0 +1,262 @@
+import result
+
+@[repr(C)]
+struct SockAddrIn
+  sin_family: U16
+  sin_port: U16
+  sin_addr: U32
+  sin_zero: U64
+end
+
+extern "C" def c_socket(domain: I32, stype: I32, proto: I32) -> I32 = "socket"
+extern "C" def c_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[Void], optlen: U32) -> I32 = "setsockopt"
+extern "C" def c_bind(fd: I32, addr: Ptr[SockAddrIn], addrlen: U32) -> I32 = "bind"
+extern "C" def c_listen(fd: I32, backlog: I32) -> I32 = "listen"
+extern "C" def c_accept(fd: I32, addr: Ptr[SockAddrIn]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+extern "C" def c_connect(fd: I32, addr: Ptr[SockAddrIn], addrlen: U32) -> I32 = "connect"
+extern "C" def c_getsockname(fd: I32, addr: Ptr[SockAddrIn], addrlen: Ptr[U32]) -> I32 = "getsockname"
+extern "C" def c_send(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> I64 = "send"
+extern "C" def c_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> I64 = "recv"
+extern "C" def c_sendto(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[SockAddrIn], addrlen: U32) -> I64 = "sendto"
+extern "C" def c_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[SockAddrIn]?, addrlen: Ptr[U32]?) -> I64 = "recvfrom"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_inet_pton(af: I32, src: Ptr[U8], dst: Ptr[U32]) -> I32 = "inet_pton"
+
+@[nogc]
+def htons_u16(port: U16) -> U16
+  lo = port & 255
+  hi = (port >> 8) & 255
+  (lo << 8) | hi
+end
+
+@[nogc]
+def ntohs_u16(nport: U16) -> U16
+  htons_u16(nport)
+end
+
+def make_ipv4_addr(host: String, port: U16, out_addr: Ptr[SockAddrIn]) -> Bool
+  out_addr.sin_family = 2
+  out_addr.sin_port = htons_u16(port)
+  out_addr.sin_zero = 0
+  with_arena(32) do |a|
+    ip_slot = a.alloc[U32]()
+    ip_slot.* = 0
+    if c_inet_pton(2, host.cstr, ip_slot) != 1
+      return false
+    end
+    out_addr.sin_addr = ip_slot.*
+  end
+  true
+end
+
+class TcpStream
+  fd: I32
+
+  def initialize(@fd: I32)
+  end
+
+  def write_str(data: String) -> Result[Usize, String]
+    if @fd < 0
+      return Result[Usize, String].err("socket closed")
+    end
+    total: Usize = 0
+    while total < data.len
+      rem = data.len - total
+      p = data.cstr.offset(total.to_i64)
+      n = c_send(@fd, p, rem, 0)
+      if n <= 0
+        return Result[Usize, String].err("send failed")
+      end
+      total += n.to_usize
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def read_str(max_bytes: Usize) -> Result[String, String]
+    if @fd < 0
+      return Result[String, String].err("socket closed")
+    end
+    with_arena(max_bytes + 64) do |a|
+      sl = a.alloc_slice[U8](max_bytes)
+      n = c_recv(@fd, sl.ptr, max_bytes, 0)
+      if n < 0
+        return Result[String, String].err("recv failed")
+      end
+      return Result[String, String].ok(String.from_bytes(sl.ptr, n.to_usize))
+    end
+    Result[String, String].ok("")
+  end
+
+  def close() -> Void
+    if @fd >= 0
+      _ = c_close(@fd)
+      @fd = -1
+    end
+  end
+end
+
+class TcpListener
+  fd: I32
+
+  def initialize(@fd: I32)
+  end
+
+  def local_port() -> U16
+    if @fd < 0
+      return 0
+    end
+    with_arena(64) do |a|
+      sa = a.alloc[SockAddrIn]()
+      len_slot = a.alloc[U32]()
+      len_slot.* = 16
+      if c_getsockname(@fd, sa, len_slot) == 0
+        return ntohs_u16(sa.sin_port)
+      end
+    end
+    0
+  end
+
+  def accept() -> Result[TcpStream, String]
+    if @fd < 0
+      return Result[TcpStream, String].err("listener closed")
+    end
+    cfd = c_accept(@fd, nil, nil)
+    if cfd < 0
+      return Result[TcpStream, String].err("accept failed")
+    end
+    Result[TcpStream, String].ok(TcpStream.new(cfd))
+  end
+
+  def close() -> Void
+    if @fd >= 0
+      _ = c_close(@fd)
+      @fd = -1
+    end
+  end
+end
+
+def tcp_listen(host: String, port: U16) -> Result[TcpListener, String]
+  fd = c_socket(2, 1, 0)
+  if fd < 0
+    return Result[TcpListener, String].err("socket() failed")
+  end
+  with_arena(128) do |a|
+    one = a.alloc[I32]()
+    one.* = 1
+    _ = c_setsockopt(fd, 1, 2, one.as_ptr[Void](), 4)
+    sa = a.alloc[SockAddrIn]()
+    if !make_ipv4_addr(host, port, sa)
+      _ = c_close(fd)
+      return Result[TcpListener, String].err("invalid IPv4 host '#{host}'")
+    end
+    if c_bind(fd, sa, 16) != 0
+      _ = c_close(fd)
+      return Result[TcpListener, String].err("bind() failed on #{host}:#{port}")
+    end
+    if c_listen(fd, 128) != 0
+      _ = c_close(fd)
+      return Result[TcpListener, String].err("listen() failed")
+    end
+  end
+  Result[TcpListener, String].ok(TcpListener.new(fd))
+end
+
+def tcp_connect(host: String, port: U16) -> Result[TcpStream, String]
+  fd = c_socket(2, 1, 0)
+  if fd < 0
+    return Result[TcpStream, String].err("socket() failed")
+  end
+  with_arena(64) do |a|
+    sa = a.alloc[SockAddrIn]()
+    if !make_ipv4_addr(host, port, sa)
+      _ = c_close(fd)
+      return Result[TcpStream, String].err("invalid IPv4 host '#{host}'")
+    end
+    if c_connect(fd, sa, 16) != 0
+      _ = c_close(fd)
+      return Result[TcpStream, String].err("connect() failed to #{host}:#{port}")
+    end
+  end
+  Result[TcpStream, String].ok(TcpStream.new(fd))
+end
+
+class UdpSocket
+  fd: I32
+
+  def initialize(@fd: I32)
+  end
+
+  def local_port() -> U16
+    if @fd < 0
+      return 0
+    end
+    with_arena(64) do |a|
+      sa = a.alloc[SockAddrIn]()
+      len_slot = a.alloc[U32]()
+      len_slot.* = 16
+      if c_getsockname(@fd, sa, len_slot) == 0
+        return ntohs_u16(sa.sin_port)
+      end
+    end
+    0
+  end
+
+  def send_to(host: String, port: U16, data: String) -> Result[Usize, String]
+    if @fd < 0
+      return Result[Usize, String].err("udp socket closed")
+    end
+    with_arena(64) do |a|
+      sa = a.alloc[SockAddrIn]()
+      if !make_ipv4_addr(host, port, sa)
+        return Result[Usize, String].err("invalid IPv4 host '#{host}'")
+      end
+      n = c_sendto(@fd, data.cstr, data.len, 0, sa, 16)
+      if n < 0
+        return Result[Usize, String].err("sendto failed")
+      end
+      return Result[Usize, String].ok(n.to_usize)
+    end
+    Result[Usize, String].ok(0)
+  end
+
+  def recv(max_bytes: Usize) -> Result[String, String]
+    if @fd < 0
+      return Result[String, String].err("udp socket closed")
+    end
+    with_arena(max_bytes + 64) do |a|
+      sl = a.alloc_slice[U8](max_bytes)
+      n = c_recvfrom(@fd, sl.ptr, max_bytes, 0, nil, nil)
+      if n < 0
+        return Result[String, String].err("recvfrom failed")
+      end
+      return Result[String, String].ok(String.from_bytes(sl.ptr, n.to_usize))
+    end
+    Result[String, String].ok("")
+  end
+
+  def close() -> Void
+    if @fd >= 0
+      _ = c_close(@fd)
+      @fd = -1
+    end
+  end
+end
+
+def udp_bind(host: String, port: U16) -> Result[UdpSocket, String]
+  fd = c_socket(2, 2, 0)
+  if fd < 0
+    return Result[UdpSocket, String].err("udp socket() failed")
+  end
+  with_arena(64) do |a|
+    sa = a.alloc[SockAddrIn]()
+    if !make_ipv4_addr(host, port, sa)
+      _ = c_close(fd)
+      return Result[UdpSocket, String].err("invalid IPv4 host '#{host}'")
+    end
+    if c_bind(fd, sa, 16) != 0
+      _ = c_close(fd)
+      return Result[UdpSocket, String].err("udp bind() failed")
+    end
+  end
+  Result[UdpSocket, String].ok(UdpSocket.new(fd))
+end

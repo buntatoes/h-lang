@@ -1,0 +1,86 @@
+import map
+
+class ArgParser
+  flags: Set[String]
+  opts: StrMap
+  positionals: Array[String]
+  bool_flags: Set[String]
+
+  def initialize()
+    @flags = Set[String].new()
+    @opts = StrMap.new()
+    @positionals = Array[String].new()
+    @bool_flags = Set[String].new()
+  end
+
+  def register_flag(name: String) -> Void
+    _ = @bool_flags.add(name)
+  end
+
+  def parse(argv: Array[String], start_idx: Usize) -> Void
+    i = start_idx
+    stop_flags = false
+    while i < argv.len
+      arg = argv[i]
+      if stop_flags
+        @positionals.push(arg)
+        i += 1
+        next
+      end
+      if arg == "--"
+        stop_flags = true
+        i += 1
+        next
+      end
+      if arg.len > 2 and arg[0] == '-' and arg[1] == '-'
+        rest = arg.slice(2, arg.len).to_string
+        eq_pos: I64 = -1
+        j: Usize = 0
+        while j < rest.len
+          if rest[j] == '='
+            eq_pos = j.to_i64
+            break
+          end
+          j += 1
+        end
+        if eq_pos >= 0
+          k = rest.slice(0, eq_pos.to_usize).to_string
+          v = rest.slice(eq_pos.to_usize + 1, rest.len).to_string
+          @opts.set(k, v)
+        elsif @bool_flags.has(rest)
+          _ = @flags.add(rest)
+        elsif i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
+          i += 1
+          @opts.set(rest, argv[i])
+        else
+          _ = @flags.add(rest)
+        end
+      elsif arg.len == 2 and arg[0] == '-'
+        k = arg.slice(1, 2).to_string
+        if @bool_flags.has(k)
+          _ = @flags.add(k)
+        elsif i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
+          i += 1
+          @opts.set(k, argv[i])
+        else
+          _ = @flags.add(k)
+        end
+      else
+        @positionals.push(arg)
+      end
+      i += 1
+    end
+  end
+
+  def has_flag(name: String) -> Bool
+    @flags.has(name)
+  end
+
+  def get_opt(name: String) -> String?
+    @opts.get(name)
+  end
+
+  def get_opt_or(name: String, fallback: String) -> String
+    @opts.get(name) ?? fallback
+  end
+end

@@ -85,10 +85,14 @@ class Parser
   tokens: Array[Token]
   pos: Usize
   err_msg: String?
+  err_line: I64
+  err_col: I64
 
   def initialize(@tokens: Array[Token])
     @pos = 0
     @err_msg = nil
+    @err_line = 0
+    @err_col = 0
   end
 
   def has_err() -> Bool
@@ -118,7 +122,9 @@ class Parser
   def set_err(msg: String) -> Void
     if @err_msg == nil
       t = self.cur()
-      @err_msg = "parse #{t.line}:#{t.col}: #{msg} (got '#{t.lexeme}')"
+      @err_msg = "#{msg} (got '#{t.lexeme}')"
+      @err_line = t.line
+      @err_col = t.col
     end
   end
 
@@ -147,6 +153,7 @@ class Parser
     imports = Array[ImportDecl].new()
     import_ids = Array[I32].new()
     externs = Array[ExternDecl].new()
+    interfaces = Array[InterfaceDecl].new()
     enums = Array[EnumDecl].new()
     aggs = Array[AggDecl].new()
     globals = Array[GlobalDecl].new()
@@ -191,6 +198,8 @@ class Parser
       k = self.cur().kind
       if k == TokenKind.kw_extern
         externs.push(self.parse_extern())
+      elsif k == TokenKind.kw_interface
+        interfaces.push(self.parse_interface())
       elsif k == TokenKind.kw_enum
         enums.push(self.parse_enum())
       elsif k == TokenKind.kw_struct
@@ -213,7 +222,93 @@ class Parser
       self.skip_seps()
     end
 
-    ModuleAst.new(mod_id, mod_name, file_path, is_entry, imports, import_ids, externs, enums, aggs, globals, fns)
+    m = ModuleAst.new(mod_id, mod_name, file_path, is_entry, imports, import_ids, externs, enums, aggs, globals, fns)
+    m.interfaces = interfaces
+    m
+  end
+
+  def parse_type_params() -> Array[TypeParam]
+    tps = Array[TypeParam].new()
+    if self.cur().kind != TokenKind.lbracket
+      return tps
+    end
+    _ = self.advance()
+    self.skip_newlines()
+    while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
+      tp_name = self.expect(TokenKind.type_ident, "expected PascalCase type parameter name").lexeme
+      bound = ""
+      if self.cur().kind == TokenKind.colon
+        _ = self.advance()
+        bound = self.expect(TokenKind.type_ident, "expected interface bound name after ':'").lexeme
+      end
+      tps.push(TypeParam.new(tp_name, bound))
+      self.skip_newlines()
+      if self.cur().kind == TokenKind.comma
+        _ = self.advance()
+        self.skip_newlines()
+      else
+        break
+      end
+    end
+    _ = self.expect(TokenKind.rbracket, "expected ']' after type parameters")
+    tps
+  end
+
+  def parse_interface() -> InterfaceDecl
+    ln = self.cur().line
+    _ = self.expect(TokenKind.kw_interface, "expected 'interface'")
+    name = self.expect(TokenKind.type_ident, "expected PascalCase interface name").lexeme
+    self.skip_seps()
+    methods = Array[InterfaceMethodSig].new()
+    while self.cur().kind != TokenKind.kw_end and self.cur().kind != TokenKind.eof and !self.has_err()
+      m_nogc = false
+      while self.cur().kind == TokenKind.attr_open and !self.has_err()
+        _ = self.advance()
+        attr = self.expect(TokenKind.ident, "expected attribute name")
+        if attr.lexeme == "nogc"
+          m_nogc = true
+        else
+          self.set_err("unsupported interface method attribute '#{attr.lexeme}'")
+        end
+        _ = self.expect(TokenKind.rbracket, "expected ']' to close attribute")
+        self.skip_newlines()
+      end
+      m_mut = false
+      if self.cur().kind == TokenKind.kw_mut
+        _ = self.advance()
+        m_mut = true
+      end
+      _ = self.expect(TokenKind.kw_def, "expected 'def' inside interface")
+      mname = self.expect(TokenKind.ident, "expected method name in interface").lexeme
+      params = Array[Param].new()
+      if self.cur().kind == TokenKind.lparen
+        _ = self.advance()
+        self.skip_newlines()
+        while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
+          pname = self.expect(TokenKind.ident, "expected parameter name in interface method").lexeme
+          _ = self.expect(TokenKind.colon, "expected ':' after parameter name")
+          pty = self.parse_type()
+          params.push(Param.new(pname, pty, false))
+          self.skip_newlines()
+          if self.cur().kind == TokenKind.comma
+            _ = self.advance()
+            self.skip_newlines()
+          else
+            break
+          end
+        end
+        _ = self.expect(TokenKind.rparen, "expected ')' after interface method parameters")
+      end
+      ret = ast.type_simple(TypeKind.void_t)
+      if self.cur().kind == TokenKind.arrow
+        _ = self.advance()
+        ret = self.parse_type()
+      end
+      methods.push(InterfaceMethodSig.new(mname, params, ret, m_mut, m_nogc))
+      self.skip_seps()
+    end
+    _ = self.expect(TokenKind.kw_end, "expected 'end' to close interface")
+    InterfaceDecl.new(name, methods, ln)
   end
 
   def parse_import() -> ImportDecl
@@ -342,7 +437,25 @@ class Parser
       _ = self.expect(TokenKind.rbracket, "expected ']' after StaticArray[T, N]")
       base = ast.type_static_array(inner, nval.to_u64)
     else
-      base = ast.type_named(t.lexeme)
+      if self.cur().kind == TokenKind.lbracket
+        _ = self.advance()
+        targs = Array[TypeRef].new()
+        self.skip_newlines()
+        while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
+          targs.push(self.parse_type())
+          self.skip_newlines()
+          if self.cur().kind == TokenKind.comma
+            _ = self.advance()
+            self.skip_newlines()
+          else
+            break
+          end
+        end
+        _ = self.expect(TokenKind.rbracket, "expected ']' after generic type arguments")
+        base = ast.type_named_gen(t.lexeme, targs)
+      else
+        base = ast.type_named(t.lexeme)
+      end
     end
 
     if self.cur().kind == TokenKind.question
@@ -402,8 +515,10 @@ class Parser
   end
 
   def parse_enum() -> EnumDecl
+    ln = self.cur().line
     _ = self.expect(TokenKind.kw_enum, "expected 'enum'")
     name = self.expect(TokenKind.type_ident, "expected PascalCase enum name").lexeme
+    tps = self.parse_type_params()
     self.skip_seps()
     variants = Array[EnumVariantDecl].new()
     while self.cur().kind != TokenKind.kw_end and self.cur().kind != TokenKind.eof and !self.has_err()
@@ -428,16 +543,33 @@ class Parser
       self.skip_seps()
     end
     _ = self.expect(TokenKind.kw_end, "expected 'end' to close enum")
-    EnumDecl.new(name, variants)
+    ed = EnumDecl.new(name, variants)
+    ed.type_params = tps
+    ed.line = ln
+    ed
   end
 
   def parse_agg(is_class: Bool, repr_c: Bool) -> AggDecl
+    ln = self.cur().line
     if is_class
       _ = self.expect(TokenKind.kw_class, "expected 'class'")
     else
       _ = self.expect(TokenKind.kw_struct, "expected 'struct'")
     end
     name = self.expect(TokenKind.type_ident, "expected PascalCase type name").lexeme
+    tps = self.parse_type_params()
+    ifaces = Array[String].new()
+    if self.cur().kind == TokenKind.lt
+      _ = self.advance()
+      while !self.has_err()
+        ifaces.push(self.expect(TokenKind.type_ident, "expected interface name after '<'").lexeme)
+        if self.cur().kind == TokenKind.comma
+          _ = self.advance()
+        else
+          break
+        end
+      end
+    end
     self.skip_seps()
 
     fields = Array[FieldDecl].new()
@@ -475,12 +607,18 @@ class Parser
     end
 
     _ = self.expect(TokenKind.kw_end, "expected 'end' to close type declaration")
-    AggDecl.new(name, is_class, repr_c, fields, methods)
+    ad = AggDecl.new(name, is_class, repr_c, fields, methods)
+    ad.type_params = tps
+    ad.interfaces = ifaces
+    ad.line = ln
+    ad
   end
 
   def parse_fn(is_nogc: Bool, is_mut: Bool) -> FnDecl
+    ln = self.cur().line
     _ = self.expect(TokenKind.kw_def, "expected 'def'")
     name = self.expect(TokenKind.ident, "expected function name").lexeme
+    tps = self.parse_type_params()
 
     params = Array[Param].new()
     if self.cur().kind == TokenKind.lparen
@@ -523,7 +661,10 @@ class Parser
     self.skip_seps()
     body = self.parse_block_until_end()
     _ = self.expect(TokenKind.kw_end, "expected 'end' to close function")
-    FnDecl.new(name, params, ret, body, is_nogc, is_mut)
+    fd = FnDecl.new(name, params, ret, body, is_nogc, is_mut)
+    fd.type_params = tps
+    fd.line = ln
+    fd
   end
 
   def parse_do_block() -> DoBlock
@@ -1067,10 +1208,21 @@ class Parser
         _ = self.advance()
         mname = self.expect(TokenKind.ident, "expected field or method name after '.'").lexeme
         targ: TypeRef? = nil
+        targs = Array[TypeRef].new()
         if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open)
           _ = self.advance()
-          targ = self.parse_type()
+          while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
+            targs.push(self.parse_type())
+            if self.cur().kind == TokenKind.comma
+              _ = self.advance()
+            else
+              break
+            end
+          end
           _ = self.expect(TokenKind.rbracket, "expected ']' after type argument")
+          if targs.len > 0
+            targ = targs[0]
+          end
         end
         args = Array[Expr].new()
         has_p = false
@@ -1082,7 +1234,12 @@ class Parser
         if !is_safe and self.cur().kind == TokenKind.kw_do
           blk = self.parse_do_block()
         end
-        expr = ast.expr_chain(expr, mname, is_safe, targ, args, blk, has_p, ln)
+        ch = ast.expr_chain(expr, mname, is_safe, targ, args, blk, has_p, ln)
+        ch.type_args = targs
+        expr = ch
+      elsif k == TokenKind.question
+        _ = self.advance()
+        expr = ast.expr_try(expr, ln)
       elsif k == TokenKind.deref_star
         _ = self.advance()
         expr = ast.expr_deref(expr, ln)
@@ -1236,17 +1393,34 @@ class Parser
 
     if t.kind == TokenKind.ident
       _ = self.advance()
+      call_targs = Array[TypeRef].new()
+      if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open)
+        _ = self.advance()
+        while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
+          call_targs.push(self.parse_type())
+          if self.cur().kind == TokenKind.comma
+            _ = self.advance()
+          else
+            break
+          end
+        end
+        _ = self.expect(TokenKind.rbracket, "expected ']' after generic type arguments")
+      end
       if self.cur().kind == TokenKind.lparen
         args = self.parse_arg_list()
         blk: DoBlock? = nil
         if self.cur().kind == TokenKind.kw_do
           blk = self.parse_do_block()
         end
-        return ast.expr_call(t.lexeme, args, blk, ln)
+        ce = ast.expr_call(t.lexeme, args, blk, ln)
+        ce.type_args = call_targs
+        return ce
       end
       if self.cur().kind == TokenKind.kw_do
         blk = self.parse_do_block()
-        return ast.expr_call(t.lexeme, Array[Expr].new(), blk, ln)
+        ce = ast.expr_call(t.lexeme, Array[Expr].new(), blk, ln)
+        ce.type_args = call_targs
+        return ce
       end
       return ast.expr_ident(t.lexeme, ln)
     end

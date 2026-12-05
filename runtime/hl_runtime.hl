@@ -423,14 +423,9 @@ def hl_arena_destroy(arena: Ptr[HlArena]?) -> Void
   if arena != nil
     blk = arena.current
     while blk != nil
-      cur = blk
-      if cur != nil
-        prev = cur.prev
-        c_free(cur.as_ptr[Void]())
-        blk = prev
-      else
-        break
-      end
+      prev = blk.prev
+      c_free(blk.as_ptr[Void]())
+      blk = prev
     end
     c_free(arena.as_ptr[Void]())
   end

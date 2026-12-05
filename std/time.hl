@@ -1,0 +1,73 @@
+@[repr(C)]
+struct Timespec
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+extern "C" def c_clock_gettime(clk_id: I32, tp: Ptr[Timespec]) -> I32 = "clock_gettime"
+extern "C" def c_nanosleep(req: Ptr[Timespec], rem: Ptr[Timespec]?) -> I32 = "nanosleep"
+
+@[nogc]
+def now_ns() -> I64
+  with_arena(64) do |a|
+    ts = a.alloc[Timespec]()
+    if c_clock_gettime(0, ts) == 0
+      return ts.tv_sec * 1000000000 + ts.tv_nsec
+    end
+  end
+  0
+end
+
+@[nogc]
+def now_ms() -> I64
+  now_ns() / 1000000
+end
+
+@[nogc]
+def monotonic_ns() -> I64
+  with_arena(64) do |a|
+    ts = a.alloc[Timespec]()
+    if c_clock_gettime(1, ts) == 0
+      return ts.tv_sec * 1000000000 + ts.tv_nsec
+    end
+  end
+  0
+end
+
+@[nogc]
+def monotonic_ms() -> I64
+  monotonic_ns() / 1000000
+end
+
+@[nogc]
+def sleep_ms(ms: I64) -> Void
+  if ms <= 0
+    return
+  end
+  with_arena(64) do |a|
+    ts = a.alloc[Timespec]()
+    ts.tv_sec = ms / 1000
+    ts.tv_nsec = (ms % 1000) * 1000000
+    _ = c_nanosleep(ts, nil)
+  end
+end
+
+class Stopwatch
+  start_ns: I64
+
+  def initialize()
+    @start_ns = monotonic_ns()
+  end
+
+  def elapsed_ns() -> I64
+    monotonic_ns() - @start_ns
+  end
+
+  def elapsed_ms() -> I64
+    self.elapsed_ns() / 1000000
+  end
+
+  def reset() -> Void
+    @start_ns = monotonic_ns()
+  end
+end

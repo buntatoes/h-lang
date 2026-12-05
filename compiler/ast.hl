@@ -31,6 +31,7 @@ class TypeRef
   fn_params: Array[TypeRef]
   fn_ret: TypeRef?
   fn_nogc: Bool
+  type_args: Array[TypeRef]
 
   def initialize(
     @kind: TypeKind,
@@ -41,6 +42,7 @@ class TypeRef
     @fn_ret: TypeRef?,
     @fn_nogc: Bool
   )
+    @type_args = Array[TypeRef].new()
   end
 end
 
@@ -50,6 +52,12 @@ end
 
 def type_named(name: String) -> TypeRef
   TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+end
+
+def type_named_gen(name: String, targs: Array[TypeRef]) -> TypeRef
+  t = TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+  t.type_args = targs
+  t
 end
 
 def type_ptr(inner: TypeRef) -> TypeRef
@@ -81,7 +89,17 @@ def type_eql(a: TypeRef, b: TypeRef) -> Bool
     return false
   end
   if a.kind == TypeKind.named_t
-    return a.name == b.name
+    if a.name != b.name or a.type_args.len != b.type_args.len
+      return false
+    end
+    ti: Usize = 0
+    while ti < a.type_args.len
+      if !type_eql(a.type_args[ti], b.type_args[ti])
+        return false
+      end
+      ti += 1
+    end
+    return true
   end
   if a.kind == TypeKind.static_array_t
     if a.arr_len != b.arr_len
@@ -180,6 +198,200 @@ def type_bit_width(t: TypeRef) -> I32
   end
 end
 
+def type_mangle(t: TypeRef) -> String
+  match t.kind
+  when .void_t
+    "Void"
+  when .bool_t
+    "Bool"
+  when .i8_t
+    "I8"
+  when .i16_t
+    "I16"
+  when .i32_t
+    "I32"
+  when .i64_t
+    "I64"
+  when .u8_t
+    "U8"
+  when .u16_t
+    "U16"
+  when .u32_t
+    "U32"
+  when .u64_t
+    "U64"
+  when .usize_t
+    "Usize"
+  when .f32_t
+    "F32"
+  when .f64_t
+    "F64"
+  when .string_t
+    "String"
+  when .arena_t
+    "Arena"
+  when .ptr_t
+    inn = t.inner
+    if inn != nil
+      return "Ptr_#{type_mangle(inn)}"
+    end
+    "Ptr"
+  when .array_t
+    inn = t.inner
+    if inn != nil
+      return "Arr_#{type_mangle(inn)}"
+    end
+    "Arr"
+  when .slice_t
+    inn = t.inner
+    if inn != nil
+      return "Slice_#{type_mangle(inn)}"
+    end
+    "Slice"
+  when .static_array_t
+    inn = t.inner
+    if inn != nil
+      return "SArr_#{type_mangle(inn)}_#{t.arr_len}"
+    end
+    "SArr"
+  when .opt_t
+    inn = t.inner
+    if inn != nil
+      return "Opt_#{type_mangle(inn)}"
+    end
+    "Opt"
+  when .fn_t
+    s = "Fn"
+    if t.fn_nogc
+      s = "RawFn"
+    end
+    i: Usize = 0
+    while i < t.fn_params.len
+      s = "#{s}_#{type_mangle(t.fn_params[i])}"
+      i += 1
+    end
+    r = t.fn_ret
+    if r != nil
+      s = "#{s}_R_#{type_mangle(r)}"
+    end
+    s
+  when .named_t
+    if t.type_args.len == 0
+      return t.name
+    end
+    s = t.name
+    i: Usize = 0
+    while i < t.type_args.len
+      s = "#{s}__#{type_mangle(t.type_args[i])}"
+      i += 1
+    end
+    s
+  end
+end
+
+def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRef
+  if names.len == 0
+    return t
+  end
+  if t.kind == TypeKind.named_t
+    if t.type_args.len == 0
+      i: Usize = 0
+      while i < names.len
+        if names[i] == t.name
+          return vals[i]
+        end
+        i += 1
+      end
+      return t
+    end
+    new_args = Array[TypeRef].new()
+    i: Usize = 0
+    while i < t.type_args.len
+      new_args.push(type_subst(t.type_args[i], names, vals))
+      i += 1
+    end
+    return type_named_gen(t.name, new_args)
+  end
+  if t.kind == TypeKind.ptr_t
+    inn = t.inner
+    if inn != nil
+      return type_ptr(type_subst(inn, names, vals))
+    end
+    return t
+  end
+  if t.kind == TypeKind.array_t
+    inn = t.inner
+    if inn != nil
+      return type_array(type_subst(inn, names, vals))
+    end
+    return t
+  end
+  if t.kind == TypeKind.slice_t
+    inn = t.inner
+    if inn != nil
+      return type_slice(type_subst(inn, names, vals))
+    end
+    return t
+  end
+  if t.kind == TypeKind.static_array_t
+    inn = t.inner
+    if inn != nil
+      return type_static_array(type_subst(inn, names, vals), t.arr_len)
+    end
+    return t
+  end
+  if t.kind == TypeKind.opt_t
+    inn = t.inner
+    if inn != nil
+      return type_opt(type_subst(inn, names, vals))
+    end
+    return t
+  end
+  if t.kind == TypeKind.fn_t
+    np = Array[TypeRef].new()
+    i: Usize = 0
+    while i < t.fn_params.len
+      np.push(type_subst(t.fn_params[i], names, vals))
+      i += 1
+    end
+    nr = type_simple(TypeKind.void_t)
+    rr = t.fn_ret
+    if rr != nil
+      nr = type_subst(rr, names, vals)
+    end
+    return type_fn(np, nr, t.fn_nogc)
+  end
+  t
+end
+
+class TypeParam
+  name: String
+  bound: String
+
+  def initialize(@name: String, @bound: String)
+  end
+end
+
+class InterfaceMethodSig
+  name: String
+  params: Array[Param]
+  ret: TypeRef
+  is_mut: Bool
+  is_nogc: Bool
+
+  def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @is_mut: Bool, @is_nogc: Bool)
+  end
+end
+
+class InterfaceDecl
+  name: String
+  methods: Array[InterfaceMethodSig]
+  line: I64
+
+  def initialize(@name: String, @methods: Array[InterfaceMethodSig], @line: I64)
+  end
+end
+
 class ImportDecl
   path: String
   alias: String
@@ -228,8 +440,12 @@ end
 class EnumDecl
   name: String
   variants: Array[EnumVariantDecl]
+  type_params: Array[TypeParam]
+  line: I64
 
   def initialize(@name: String, @variants: Array[EnumVariantDecl])
+    @type_params = Array[TypeParam].new()
+    @line = 0
   end
 end
 
@@ -240,8 +456,12 @@ class FnDecl
   body: Array[Stmt]
   is_nogc: Bool
   is_mut: Bool
+  type_params: Array[TypeParam]
+  line: I64
 
   def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @body: Array[Stmt], @is_nogc: Bool, @is_mut: Bool)
+    @type_params = Array[TypeParam].new()
+    @line = 0
   end
 end
 
@@ -251,8 +471,14 @@ class AggDecl
   repr_c: Bool
   fields: Array[FieldDecl]
   methods: Array[FnDecl]
+  type_params: Array[TypeParam]
+  interfaces: Array[String]
+  line: I64
 
   def initialize(@name: String, @is_class: Bool, @repr_c: Bool, @fields: Array[FieldDecl], @methods: Array[FnDecl])
+    @type_params = Array[TypeParam].new()
+    @interfaces = Array[String].new()
+    @line = 0
   end
 end
 
@@ -386,6 +612,7 @@ enum ExprKind
   type_call
   chain
   match_e
+  try_op
 end
 
 class Expr
@@ -402,6 +629,7 @@ class Expr
   args: Array[Expr]
   recv_type: TypeRef?
   type_arg: TypeRef?
+  type_args: Array[TypeRef]
   arms: Array[MatchArm]
   else_body: Array[Stmt]
   has_else: Bool
@@ -440,6 +668,7 @@ class Expr
     @cl_nogc: Bool,
     @line: I64
   )
+    @type_args = Array[TypeRef].new()
   end
 end
 
@@ -523,6 +752,10 @@ def expr_match(scrut: Expr, arms: Array[MatchArm], else_b: Array[Stmt], has_else
   Expr.new(ExprKind.match_e, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, scrut, nil, Array[Expr].new(), nil, nil, arms, else_b, has_else, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
 end
 
+def expr_try(operand: Expr, line: I64) -> Expr
+  Expr.new(ExprKind.try_op, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, operand, nil, Array[Expr].new(), nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
 def stmt_var_assign(name: String, is_const: Bool, ann: TypeRef?, val: Expr, line: I64) -> Stmt
   Stmt.new(StmtKind.var_assign, name, is_const, ann, nil, nil, val, Array[Expr].new(), Array[Stmt].new(), Array[Stmt].new(), line)
 end
@@ -592,10 +825,12 @@ class ModuleAst
   id: I32
   name: String
   file_path: String
+  source: String
   is_entry: Bool
   imports: Array[ImportDecl]
   import_ids: Array[I32]
   externs: Array[ExternDecl]
+  interfaces: Array[InterfaceDecl]
   enums: Array[EnumDecl]
   aggs: Array[AggDecl]
   globals: Array[GlobalDecl]
@@ -614,5 +849,7 @@ class ModuleAst
     @globals: Array[GlobalDecl],
     @fns: Array[FnDecl]
   )
+    @source = ""
+    @interfaces = Array[InterfaceDecl].new()
   end
 end

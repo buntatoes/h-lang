@@ -1,0 +1,78 @@
+extern "C" def hl_eputs(s: Ptr[U8]) -> Void
+
+hl_test_fails: I64 = 0
+hl_test_checks: I64 = 0
+
+def reset_counts() -> Void
+  hl_test_fails = 0
+  hl_test_checks = 0
+end
+
+def fail_count() -> I64
+  hl_test_fails
+end
+
+def check_count() -> I64
+  hl_test_checks
+end
+
+def fail(msg: String) -> Void
+  hl_test_checks += 1
+  hl_test_fails += 1
+  err = "    FAIL: #{msg}"
+  hl_eputs(err.cstr)
+end
+
+def assert(cond: Bool, msg: String) -> Void
+  hl_test_checks += 1
+  if !cond
+    hl_test_fails += 1
+    err = "    FAIL: #{msg}"
+    hl_eputs(err.cstr)
+  end
+end
+
+def assert_eq[T](actual: T, expected: T, msg: String) -> Void
+  hl_test_checks += 1
+  if actual != expected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg}"
+    hl_eputs(err.cstr)
+  end
+end
+
+def assert_neq[T](actual: T, unexpected: T, msg: String) -> Void
+  hl_test_checks += 1
+  if actual == unexpected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg}"
+    hl_eputs(err.cstr)
+  end
+end
+
+def assert_eq_i64(actual: I64, expected: I64, msg: String) -> Void
+  hl_test_checks += 1
+  if actual != expected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg} (got #{actual}, expected #{expected})"
+    hl_eputs(err.cstr)
+  end
+end
+
+def assert_eq_str(actual: String, expected: String, msg: String) -> Void
+  hl_test_checks += 1
+  if actual != expected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg} (got '#{actual}', expected '#{expected}')"
+    hl_eputs(err.cstr)
+  end
+end
+
+def assert_eq_bool(actual: Bool, expected: Bool, msg: String) -> Void
+  hl_test_checks += 1
+  if actual != expected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg} (got #{actual}, expected #{expected})"
+    hl_eputs(err.cstr)
+  end
+end
