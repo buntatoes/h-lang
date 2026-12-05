@@ -1,13 +1,21 @@
 # H (`.hl`)
 
+[![CI](https://github.com/buntatoes/h-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/buntatoes/h-lang/actions/workflows/ci.yml)
+
 <img src="logo.png" alt="H" width="128">
 
 **The H Programming Language** — [h-lang.dev](https://h-lang.dev)
+
+The language is **H**. `h-lang` is the name of this repository.
 
 An early-stage, compiled programming language on Linux x86_64 that pairs Ruby-inspired syntax with LLVM ahead-of-time code generation, Boehm GC alongside `@[nogc]` arenas and value structs, compile-time `nil` safety, direct C ABI interop, and helper bridges for C++, D, Objective-C, C#, and F#.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
+
+## Current limits
+
+H is developed and tested on **Linux x86_64** only. Zig is required once, to build `hlc` on a machine that does not have it yet. After that build, the H compiler can rebuild itself. There is no package manager. `std/net` speaks IPv4 numeric addresses only: no DNS and no TLS. The `.hl` extension is also used by Haxe's HashLink for bytecode, which is a different format.
 
 ## Overview
 
@@ -109,7 +117,8 @@ See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program does and what
 ## Documentation
 
 - **Wiki ([wiki/Home.md](wiki/Home.md)):** Guides covering installation, language features, memory management, generics, the standard library, foreign interop, editor setup, compiler architecture, and benchmarks.
-- **Language Specification ([SPEC.md](SPEC.md)):** Reference of H's grammar, type rules, memory model, ABI notes, and tooling.
+- **Language Specification ([SPEC.md](SPEC.md)):** Reference of H's grammar, type rules, memory model, ABI notes, and tooling. The spec is the blueprint. A language change starts as a conversation, not a pull request.
+- **Contributing ([CONTRIBUTING.md](CONTRIBUTING.md))** and **security reports ([SECURITY.md](SECURITY.md)).**
 
 ## License
 

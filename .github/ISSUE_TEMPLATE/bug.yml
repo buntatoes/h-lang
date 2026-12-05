@@ -1,0 +1,32 @@
+name: Compiler bug
+description: The compiler accepted a bad program, rejected a good one, or the program ran wrong.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: program
+    attributes:
+      label: Program
+      description: The smallest .hl program that shows the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The compiler error, or the program output.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command you ran
+      placeholder: hlc run example.hl
+    validations:
+      required: true

@@ -1,0 +1,17 @@
+name: Question
+description: A question about H, the compiler, or the repository.
+title: "question: "
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: input
+    id: spec
+    attributes:
+      label: Spec section
+      description: Optional. The SPEC.md heading this is about, if there is one.
+    validations:
+      required: false
