@@ -1,0 +1,339 @@
+# hlfmt — Canonical source formatter for H (.hl).
+
+import fs
+import env
+import str
+
+extern "C" def c_eputs(s: Ptr[U8]) -> Void = "hl_eputs"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
+
+def write_stdout(s: String) -> Void
+  _ = c_write(1, s.cstr, s.len)
+end
+
+def is_ident_char(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+
+def first_word(line: String) -> String
+  i: Usize = 0
+  while i < line.len and is_ident_char(line[i])
+    i += 1
+  end
+  line.slice(0, i).to_string
+end
+
+def scan_code_tokens(line: String) -> Array[String]
+  toks = Array[String].new()
+  i: Usize = 0
+  in_str = false
+  in_char = false
+  while i < line.len
+    c = line[i]
+    if in_str
+      if c == '\\' and i + 1 < line.len
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < line.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_str = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_char = true
+      i += 1
+      next
+    end
+    if is_ident_char(c)
+      start = i
+      while i < line.len and is_ident_char(line[i])
+        i += 1
+      end
+      toks.push(line.slice(start, i).to_string)
+      next
+    end
+    if c == '(' or c == ')' or c == '[' or c == ']' or c == '|'
+      toks.push(line.slice(i, i + 1).to_string)
+    end
+    i += 1
+  end
+  toks
+end
+
+def count_paren_delta(toks: Array[String]) -> I64
+  d: I64 = 0
+  i: Usize = 0
+  while i < toks.len
+    t = toks[i]
+    if t == "("
+      d += 1
+    elsif t == ")"
+      d -= 1
+    end
+    i += 1
+  end
+  d
+end
+
+def starts_with_close_paren(line: String) -> Bool
+  line.len > 0 and line[0] == ')'
+end
+
+def starts_with_chain(line: String) -> Bool
+  if line.len >= 1 and line[0] == '.'
+    return true
+  end
+  if line.len >= 2 and line[0] == '&' and line[1] == '.'
+    return true
+  end
+  false
+end
+
+def make_indent(level: I64) -> String
+  out = ""
+  i: I64 = 0
+  while i < level
+    out = out + "  "
+    i += 1
+  end
+  out
+end
+
+def format_source(src: String) -> String
+  lines = str.split(src, '\n')
+  out = Array[String].new()
+
+  indent: I64 = 0
+  paren_depth: I64 = 0
+  match_stack = Array[Bool].new()
+  prev_blank = true
+
+  li: Usize = 0
+  while li < lines.len
+    raw = str.trim(lines[li])
+    if raw.len == 0
+      if !prev_blank and out.len > 0
+        out.push("")
+        prev_blank = true
+      end
+      li += 1
+      next
+    end
+    prev_blank = false
+
+    toks = scan_code_tokens(raw)
+    fw = first_word(raw)
+
+    # Check whether this line closes a block
+    is_dedent_end = (fw == "end")
+    is_dedent_mid = (fw == "else" or fw == "elsif")
+    is_when = (fw == "when")
+
+    if is_dedent_end
+      if match_stack.len > 0 and match_stack[match_stack.len - 1]
+        # Closing a match block: if we were inside a `when`/`else` arm, drop back to match level
+        if indent > 0
+          indent -= 1
+        end
+        _ = match_stack.pop
+      else
+        if indent > 0
+          indent -= 1
+        end
+      end
+    elsif is_dedent_mid
+      if indent > 0
+        indent -= 1
+      end
+    elsif is_when
+      if match_stack.len > 0 and match_stack[match_stack.len - 1]
+        if indent > 0
+          indent -= 1
+        end
+      end
+    end
+
+    line_indent = indent + paren_depth
+    if starts_with_close_paren(raw) and paren_depth > 0
+      line_indent -= 1
+    end
+    if starts_with_chain(raw)
+      line_indent += 1
+    end
+    if line_indent < 0
+      line_indent = 0
+    end
+
+    out.push(make_indent(line_indent) + raw)
+
+    # Update paren continuation depth
+    pdelta = count_paren_delta(toks)
+    paren_depth += pdelta
+    if paren_depth < 0
+      paren_depth = 0
+    end
+
+    # Count `do` and `end` tokens on this line to handle single-line closures (`fn(...) do ... end`)
+    do_count: I64 = 0
+    end_count: I64 = 0
+    ti: Usize = 0
+    while ti < toks.len
+      if toks[ti] == "do"
+        do_count += 1
+      elsif toks[ti] == "end"
+        end_count += 1
+      end
+      ti += 1
+    end
+
+    opens_block = false
+    opens_match = false
+    if fw == "def" or fw == "struct" or fw == "class" or fw == "enum" or fw == "interface"
+      opens_block = true
+    elsif fw == "mut" and toks.len >= 2 and toks[1] == "def"
+      opens_block = true
+    elsif fw == "if" or fw == "elsif" or fw == "else" or fw == "unless" or fw == "while" or fw == "when"
+      opens_block = true
+    elsif fw == "match"
+      opens_match = true
+    elsif toks.len >= 2 and fw == "extern"
+      opens_block = false
+    elsif do_count > end_count
+      opens_block = true
+    end
+
+    # Check if `match` appears on RHS (e.g. `x = match y`)
+    if !opens_match
+      ti = 0
+      while ti < toks.len
+        if toks[ti] == "match"
+          opens_match = true
+          break
+        end
+        ti += 1
+      end
+    end
+
+    if opens_match
+      match_stack.push(true)
+      # `when` aligns with `match`, so push a marker and wait for first `when`/`else`
+      # First arm will dedent only if a previous arm already indented.
+      # Track via indent: immediately indent 1 so first `when` dedents cleanly to match column!
+      indent += 1
+    elsif opens_block
+      if fw != "elsif" and fw != "else" and fw != "when"
+        match_stack.push(false)
+      end
+      indent += 1
+    elsif is_dedent_end and end_count > 1
+      # Extra ends on same line
+      extra = end_count - 1
+      while extra > 0 and indent > 0
+        indent -= 1
+        extra -= 1
+      end
+    end
+
+    li += 1
+  end
+
+  while out.len > 0 and out[out.len - 1].len == 0
+    _ = out.pop
+  end
+
+  res = str.join(out, "\n")
+  if res.len > 0
+    res = res + "\n"
+  end
+  res
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len < 2
+    c_eputs("Usage: hlfmt [--write|-w] [--check|-c] <file.hl> [...]")
+    return 1
+  end
+
+  write_mode = false
+  check_mode = false
+  files = Array[String].new()
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if a == "--write" or a == "-w"
+      write_mode = true
+    elsif a == "--check" or a == "-c"
+      check_mode = true
+    elsif a == "-h" or a == "--help"
+      puts("Usage: hlfmt [--write|-w] [--check|-c] <file.hl> [...]")
+      return 0
+    else
+      files.push(a)
+    end
+    i += 1
+  end
+
+  if files.len == 0
+    c_eputs("hlfmt: no input files specified")
+    return 1
+  end
+
+  unformatted: I64 = 0
+  fi: Usize = 0
+  while fi < files.len
+    path = files[fi]
+    src = fs.read_file(path)
+    if src == nil
+      msg = "hlfmt: cannot read '#{path}'"
+      c_eputs(msg.cstr)
+      return 1
+    end
+    formatted = format_source(src)
+    if check_mode
+      if formatted != src
+        msg = "hlfmt: needs formatting: #{path}"
+        c_eputs(msg.cstr)
+        unformatted += 1
+      end
+    elsif write_mode
+      if formatted != src
+        if !fs.write_file(path, formatted)
+          msg = "hlfmt: failed to write '#{path}'"
+          c_eputs(msg.cstr)
+          return 1
+        end
+      end
+    else
+      write_stdout(formatted)
+    end
+    fi += 1
+  end
+
+  if check_mode and unformatted > 0
+    return 1
+  end
+  0
+end

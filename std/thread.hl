@@ -1,0 +1,181 @@
+extern "C" def gc_pthread_create(tid: Ptr[U64], attr: Ptr[Void]?, start_fn: @[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?, arg: Ptr[Void]?) -> I32 = "GC_pthread_create"
+extern "C" def gc_pthread_join(tid: U64, retval: Ptr[Ptr[Void]?]?) -> I32 = "GC_pthread_join"
+extern "C" def c_mutex_init(mtx: Ptr[Void], attr: Ptr[Void]?) -> I32 = "pthread_mutex_init"
+extern "C" def c_mutex_lock(mtx: Ptr[Void]) -> I32 = "pthread_mutex_lock"
+extern "C" def c_mutex_unlock(mtx: Ptr[Void]) -> I32 = "pthread_mutex_unlock"
+extern "C" def c_mutex_destroy(mtx: Ptr[Void]) -> I32 = "pthread_mutex_destroy"
+extern "C" def c_cond_init(cv: Ptr[Void], attr: Ptr[Void]?) -> I32 = "pthread_cond_init"
+extern "C" def c_cond_wait(cv: Ptr[Void], mtx: Ptr[Void]) -> I32 = "pthread_cond_wait"
+extern "C" def c_cond_signal(cv: Ptr[Void]) -> I32 = "pthread_cond_signal"
+extern "C" def c_cond_broadcast(cv: Ptr[Void]) -> I32 = "pthread_cond_broadcast"
+extern "C" def c_cond_destroy(cv: Ptr[Void]) -> I32 = "pthread_cond_destroy"
+extern "C" def c_gc_malloc(sz: Usize) -> Ptr[Void] = "GC_malloc"
+
+@[repr(C)]
+struct RawClosurePair
+  fn_ptr: Ptr[Void]
+  env_ptr: Ptr[Void]?
+end
+
+@[repr(C)]
+struct TaskSlot
+  task: Fn() -> Void
+end
+
+@[nogc]
+def hl_thread_trampoline(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw != nil
+    pair = raw.as_ptr[RawClosurePair]()
+    callee = pair.fn_ptr.as_fn[@[nogc] Fn(Ptr[Void]?) -> Void]()
+    callee(pair.env_ptr)
+  end
+  nil
+end
+
+class Thread
+  tid: U64
+  slot_keepalive: Ptr[Void]?
+  joined: Bool
+
+  def initialize(@tid: U64, @slot_keepalive: Ptr[Void]?)
+    @joined = false
+  end
+
+  def join() -> Bool
+    if @joined
+      return true
+    end
+    @joined = true
+    rc = gc_pthread_join(@tid, nil)
+    @slot_keepalive = nil
+    rc == 0
+  end
+end
+
+def spawn(task: Fn() -> Void) -> Thread
+  raw_slot = c_gc_malloc(16)
+  slot = raw_slot.as_ptr[TaskSlot]()
+  slot.task = task
+  tid_val: U64 = 0
+  with_arena(32) do |a|
+    tid_ptr = a.alloc[U64]()
+    tid_ptr.* = 0
+    _ = gc_pthread_create(tid_ptr, nil, &hl_thread_trampoline, raw_slot)
+    tid_val = tid_ptr.*
+  end
+  Thread.new(tid_val, raw_slot)
+end
+
+class Mutex
+  raw: Ptr[Void]
+
+  def initialize()
+    @raw = Heap.alloc[StaticArray[U64, 8]]().as_ptr[Void]()
+    _ = c_mutex_init(@raw, nil)
+  end
+
+  @[nogc]
+  def lock() -> Void
+    _ = c_mutex_lock(@raw)
+  end
+
+  @[nogc]
+  def unlock() -> Void
+    _ = c_mutex_unlock(@raw)
+  end
+
+  @[nogc]
+  def destroy() -> Void
+    _ = c_mutex_destroy(@raw)
+    Heap.free(@raw)
+  end
+end
+
+class CondVar
+  raw: Ptr[Void]
+
+  def initialize()
+    @raw = Heap.alloc[StaticArray[U64, 8]]().as_ptr[Void]()
+    _ = c_cond_init(@raw, nil)
+  end
+
+  @[nogc]
+  def wait(mtx: Mutex) -> Void
+    _ = c_cond_wait(@raw, mtx.raw)
+  end
+
+  @[nogc]
+  def signal() -> Void
+    _ = c_cond_signal(@raw)
+  end
+
+  @[nogc]
+  def broadcast() -> Void
+    _ = c_cond_broadcast(@raw)
+  end
+
+  @[nogc]
+  def destroy() -> Void
+    _ = c_cond_destroy(@raw)
+    Heap.free(@raw)
+  end
+end
+
+class Channel[T]
+  mtx: Mutex
+  cv: CondVar
+  items: Array[T]
+  head: Usize
+  closed: Bool
+
+  def initialize()
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @items = Array[T].new()
+    @head = 0
+    @closed = false
+  end
+
+  def send(val: T) -> Bool
+    @mtx.lock()
+    if @closed
+      @mtx.unlock()
+      return false
+    end
+    @items.push(val)
+    @cv.signal()
+    @mtx.unlock()
+    true
+  end
+
+  def recv() -> T?
+    @mtx.lock()
+    while @head >= @items.len and !@closed
+      @cv.wait(@mtx)
+    end
+    if @head < @items.len
+      val = @items[@head]
+      @head += 1
+      if @head >= @items.len
+        @items = Array[T].new()
+        @head = 0
+      end
+      @mtx.unlock()
+      return val
+    end
+    @mtx.unlock()
+    nil
+  end
+
+  def close() -> Void
+    @mtx.lock()
+    @closed = true
+    @cv.broadcast()
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    @cv.destroy()
+    @mtx.destroy()
+  end
+end

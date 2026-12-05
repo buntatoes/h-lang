@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ libgc-dev llvm-dev
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build and test bootstrap compiler
+        run: zig build test --summary all
+
+      - name: Build self-hosted compiler, runtime, and tools
+        run: |
+          zig build self-host
+          zig build tools
+
+      - name: Verify self-hosted fixed-point
+        run: |
+          ./zig-out/bin/hlc-pure compiler/ -lLLVM-23 --runtime zig-out/lib/libhl_runtime_h.o -o zig-out/bin/hlc-pure2
+          cmp zig-out/bin/hlc-pure zig-out/bin/hlc-pure2
+
+      - name: Run pure-H test suite
+        run: zig build htest

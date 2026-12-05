@@ -77,7 +77,7 @@ Because only types begin with `[A-Z]` and all value identifiers/constants begin 
 - **Nil-Coalescing (`??`):** `expr ?? fallback` unwraps `expr: T?` to `T` **strictly when `expr != nil`**; only `nil` triggers `fallback`.
   - For `flag: Bool? = false`, `flag ?? true` evaluates to **`false`** (unwrapping the non-nil `false`), whereas `(nil : Bool?) ?? true` evaluates to **`true`**.
 - **Boolean Operators (`||`, `&&`, `or`, `and`, `!`):** Accept **only non-nullable `Bool`**. Passing `Bool?` to `||` or bare `if flag` is a compile-time error; write `if flag == true`, `if flag != nil`, or `(flag ?? false) || other`.
-- **Flow Narrowing:** Checking `if x != nil` narrows `x` from `T?` to `T` inside that branch (`x&.member` provides safe navigation returning a nullable result).
+- **Flow Narrowing:** Checking `if x != nil` narrows `x` from `T?` to `T` inside that branch (`x&.member` provides safe navigation returning a nullable result). Narrowing also flows across compound `and`/`or` expressions (`if a != nil and b != nil`, `if a != nil and a.len > 0`, `if a == nil or a.len == 0`), `while x != nil` loops, negated conditions (`unless x == nil`), and post-early-exit statements (`if x == nil return end` narrows `x` for the rest of the enclosing block).
 
 ### 3.4 `String` Internal Representation & Literal Coercion
 - **Memory Layout:** `String` is an immutable 16-byte value `{ ptr: Ptr[U8], len: Usize }` passed in two registers:
@@ -104,6 +104,22 @@ A function or method marked `@[nogc]` is statically verified at compile time to 
   - Taking a function as a value uses prefix `&` (`&double`, producing type `Fn(I64) -> I64`, ABI-compatible with C function pointers when stateless).
   - Invoking a local `Fn` variable **requires** parentheses (`cb(10)`), so referencing `cb` by name never accidentally calls it.
   - Non-escaping blocks use `call(...) do |x| ... end`; first-class closures use `fn(x: I64) -> I64 do x * 2 end`.
+
+### 3.7 User-Defined Generics, Interfaces & Error Propagation (`?`)
+- **Monomorphized Generics:** `struct`, `class`, `enum`, and `def` declarations accept uppercase type parameters in brackets (`struct Pair[A, B]`, `class Box[T]`, `enum Result[T, E]`, `def map[T, U](...)`). Each concrete instantiation specializes at compile time into native LLVM code with zero boxing overhead. Generic function calls support both explicit type arguments (`identity[I64](42)`) and automatic type argument inference (`identity(42)`, `nums.map_vec(f)`).
+- **Interfaces & Conformance Bounds:** `interface Name ... end` declares required method signatures (including optional `mut def` and `@[nogc]` qualifiers).
+  - Types may declare explicit conformance via `<` (`struct Point < Display`), which is statically verified at declaration time.
+  - Generic type parameters accept interface bounds (`def render[T: Display](x: T) -> String`), verified statically at every instantiation site.
+- **`Result[T, E]` & Postfix `?` Propagation:**
+  - `std/result` defines `enum Result[T, E]` with variants `ok(T)` and `err(E)`.
+  - Applying postfix `?` to a `Result[T, E]` value inside a function returning `Result[U, E]` unwraps `.ok(v)` to `v: T` or runs pending `defer` / `with_arena` cleanups and returns `.err(e)`.
+  - Applying postfix `?` to a nullable `T?` inside a function returning `U?` unwraps non-nil values or runs pending cleanups and returns `nil`.
+
+### 3.8 Tooling, Debugging & Project Manifests
+- **DWARF Debug Info (`-g`):** Emits DWARF compile unit, file/line tables, subprograms, parameter variables, and local variables via LLVM `DIBuilder`.
+- **Native Test Runner (`hlc test`):** Discovers `*_test.hl` files and `def test_*()` functions, compiles them with `std/test`, and reports per-test `PASS` / `FAIL` status.
+- **Project Manifest (`h.toml`):** `hlc build` and `hlc run` read `h.toml` (`name`, `entry`, `opt`, `debug`, `libs`) when invoked in a project directory.
+- **Developer Tools (`tools/`):** Pure-H source formatter (`hlfmt`), JSON-RPC 2.0 Language Server (`hl-lsp`), and C++ shim/wrapper generator (`hl-bindgen-cpp`).
 
 ---
 

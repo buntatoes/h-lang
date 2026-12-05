@@ -36,10 +36,28 @@ end
 Requires **Zig 0.17.1+**, **LLVM 23**, **GCC**, and **Boehm GC (`libgc`)**:
 
 ```bash
+# Build bootstrap seed and run full compiler + interop test suite
 zig build test
-zig build
-./zig-out/bin/hlc examples/hello.hl -o hello && ./hello
+
+# Build the self-hosted H compiler + pure-H runtime (hlc-pure, libhl_runtime_h.o)
+zig build self-host
+
+# Build pure-H developer tools (hl-bindgen-cpp, hlfmt, hl-lsp)
+zig build tools
+
+# Run the native pure-H test suite
+zig build htest
+
+# Compile and run an H program (with optional -g for DWARF debug info)
+./zig-out/bin/hlc-pure run examples/hello.hl
+./zig-out/bin/hlc-pure -g examples/chaining_fn.hl -o chaining_fn
 ```
+
+## Standard Library & Tools
+
+- **Standard Library (`std/`):** `math`, `str`, `path`, `fs`, `process`, `map` (`Map[K, V]`, `StrKeyMap[V]`, `Set[T]`), `result` (`Result[T, E]`), `test`, `env`, `time`, `args`, `json`, `net` (TCP/UDP), `thread` (GC-aware threads, `Mutex`, `CondVar`, `Channel[T]`), plus interop bridges under `std/interop/` (`druntime`, `objc`, `dotnet`).
+- **Tools (`tools/`):** `hlfmt` (canonical formatter), `hl-lsp` (LSP language server over stdio), and `hl-bindgen-cpp` (C++ header shim & wrapper generator).
+- **Project Manifests:** `hlc-pure build` / `hlc-pure run` automatically read `h.toml` when invoked in a project directory.
 
 ## License
 

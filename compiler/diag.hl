@@ -1,0 +1,88 @@
+def extract_source_line(src: String, target_line: I64) -> String
+  if target_line <= 0 or src.len == 0
+    return ""
+  end
+  cur_line: I64 = 1
+  start: Usize = 0
+  i: Usize = 0
+  while i < src.len
+    if src[i] == '\n'
+      if cur_line == target_line
+        stop = i
+        if stop > start and src[stop - 1] == '\r'
+          stop -= 1
+        end
+        return src.slice(start, stop).to_string
+      end
+      cur_line += 1
+      start = i + 1
+    end
+    i += 1
+  end
+  if cur_line == target_line
+    stop = src.len
+    if stop > start and src[stop - 1] == '\r'
+      stop -= 1
+    end
+    return src.slice(start, stop).to_string
+  end
+  ""
+end
+
+def first_non_ws_col(line_text: String) -> I64
+  i: Usize = 0
+  while i < line_text.len
+    ch = line_text[i]
+    if ch != ' ' and ch != '\t'
+      return (i + 1).to_i64
+    end
+    i += 1
+  end
+  1
+end
+
+def make_spaces(n: Usize) -> String
+  out = ""
+  i: Usize = 0
+  while i < n
+    out = out + " "
+    i += 1
+  end
+  out
+end
+
+def format_error(file_path: String, src: String, line: I64, col: I64, kind: String, msg: String) -> String
+  loc = file_path
+  if loc.len == 0
+    loc = "<input>"
+  end
+  hdr = "#{loc}:#{line}: #{kind}: #{msg}"
+  if col > 0
+    hdr = "#{loc}:#{line}:#{col}: #{kind}: #{msg}"
+  end
+  if src.len == 0 or line <= 0
+    return hdr
+  end
+  src_line = extract_source_line(src, line)
+  if src_line.len == 0
+    return hdr
+  end
+  eff_col = col
+  if eff_col <= 0
+    eff_col = first_non_ws_col(src_line)
+  end
+  line_num_str = "#{line}"
+  gutter_pad = make_spaces(line_num_str.len)
+  caret_pad = ""
+  ci: I64 = 1
+  while ci < eff_col
+    idx = (ci - 1).to_usize
+    if idx < src_line.len and src_line[idx] == '\t'
+      caret_pad = caret_pad + "\t"
+    else
+      caret_pad = caret_pad + " "
+    end
+    ci += 1
+  end
+  "#{hdr}\n  #{line_num_str} | #{src_line}\n  #{gutter_pad} | #{caret_pad}^"
+end

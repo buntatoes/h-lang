@@ -116,6 +116,60 @@ extern "C" def copy_string_rep_of_target_data(td: Ptr[Void]) -> Ptr[U8] = "LLVMC
 extern "C" def dispose_target_data(td: Ptr[Void]) -> Void = "LLVMDisposeTargetData"
 extern "C" def emit_to_file(tm: Ptr[Void], m: Ptr[Void], filename: Ptr[U8], file_type: I32, out_err: Ptr[Ptr[U8]?]) -> I32 = "LLVMTargetMachineEmitToFile"
 
+extern "C" def add_module_flag(m: Ptr[Void], behavior: I32, key: Ptr[U8], key_len: Usize, val: Ptr[Void]) -> Void = "LLVMAddModuleFlag"
+extern "C" def value_as_metadata(v: Ptr[Void]) -> Ptr[Void] = "LLVMValueAsMetadata"
+extern "C" def set_current_debug_location2(b: Ptr[Void], loc: Ptr[Void]?) -> Void = "LLVMSetCurrentDebugLocation2"
+extern "C" def create_di_builder(m: Ptr[Void]) -> Ptr[Void] = "LLVMCreateDIBuilder"
+extern "C" def dispose_di_builder(dib: Ptr[Void]) -> Void = "LLVMDisposeDIBuilder"
+extern "C" def di_builder_finalize(dib: Ptr[Void]) -> Void = "LLVMDIBuilderFinalize"
+extern "C" def di_builder_create_file(dib: Ptr[Void], fname: Ptr[U8], flen: Usize, dir: Ptr[U8], dlen: Usize) -> Ptr[Void] = "LLVMDIBuilderCreateFile"
+extern "C" def di_builder_create_compile_unit(
+  dib: Ptr[Void],
+  lang: I32,
+  file_ref: Ptr[Void],
+  producer: Ptr[U8],
+  producer_len: Usize,
+  is_opt: I32,
+  flags: Ptr[U8],
+  flags_len: Usize,
+  rt_ver: U32,
+  split_name: Ptr[U8],
+  split_len: Usize,
+  emission_kind: I32,
+  dwo_id: U32,
+  split_inline: I32,
+  for_prof: I32,
+  sysroot: Ptr[U8],
+  sysroot_len: Usize,
+  sdk: Ptr[U8],
+  sdk_len: Usize
+) -> Ptr[Void] = "LLVMDIBuilderCreateCompileUnit"
+extern "C" def di_builder_create_subroutine_type(dib: Ptr[Void], file_ref: Ptr[Void], param_tys: Ptr[Ptr[Void]]?, num_params: U32, flags: U32) -> Ptr[Void] = "LLVMDIBuilderCreateSubroutineType"
+extern "C" def di_builder_create_function(
+  dib: Ptr[Void],
+  scope: Ptr[Void],
+  name: Ptr[U8],
+  name_len: Usize,
+  link_name: Ptr[U8],
+  link_len: Usize,
+  file_ref: Ptr[Void],
+  line_no: U32,
+  ty: Ptr[Void],
+  is_local: I32,
+  is_def: I32,
+  scope_line: U32,
+  flags: U32,
+  is_opt: I32
+) -> Ptr[Void] = "LLVMDIBuilderCreateFunction"
+extern "C" def set_subprogram(fn_val: Ptr[Void], sp: Ptr[Void]) -> Void = "LLVMSetSubprogram"
+extern "C" def di_builder_create_debug_location(ctx: Ptr[Void], line: U32, col: U32, scope: Ptr[Void], inlined_at: Ptr[Void]?) -> Ptr[Void] = "LLVMDIBuilderCreateDebugLocation"
+extern "C" def di_builder_create_basic_type(dib: Ptr[Void], name: Ptr[U8], name_len: Usize, size_bits: U64, encoding: U32, flags: U32) -> Ptr[Void] = "LLVMDIBuilderCreateBasicType"
+extern "C" def di_builder_create_pointer_type(dib: Ptr[Void], pointee: Ptr[Void]?, size_bits: U64, align_bits: U32, addr_space: U32, name: Ptr[U8], name_len: Usize) -> Ptr[Void] = "LLVMDIBuilderCreatePointerType"
+extern "C" def di_builder_create_auto_variable(dib: Ptr[Void], scope: Ptr[Void], name: Ptr[U8], name_len: Usize, file_ref: Ptr[Void], line_no: U32, ty: Ptr[Void], always_preserve: I32, flags: U32, align_bits: U32) -> Ptr[Void] = "LLVMDIBuilderCreateAutoVariable"
+extern "C" def di_builder_create_parameter_variable(dib: Ptr[Void], scope: Ptr[Void], name: Ptr[U8], name_len: Usize, arg_no: U32, file_ref: Ptr[Void], line_no: U32, ty: Ptr[Void], always_preserve: I32, flags: U32) -> Ptr[Void] = "LLVMDIBuilderCreateParameterVariable"
+extern "C" def di_builder_create_expression(dib: Ptr[Void], addr: Ptr[U64]?, length: Usize) -> Ptr[Void] = "LLVMDIBuilderCreateExpression"
+extern "C" def di_builder_insert_declare_record_at_end(dib: Ptr[Void], storage: Ptr[Void], var_info: Ptr[Void], expr: Ptr[Void], dloc: Ptr[Void], bb: Ptr[Void]) -> Ptr[Void] = "LLVMDIBuilderInsertDeclareRecordAtEnd"
+
 @[nogc]
 def initialize_targets() -> Void
   init_x86_target_info()

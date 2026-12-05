@@ -1,0 +1,195 @@
+import test
+import map
+import env
+import time
+import args
+import json
+import result
+import thread
+import net
+
+def test_generic_map_and_set() -> Void
+  m = Map[I64, String].new()
+  m.set(1, "one")
+  m.set(2, "two")
+  m.set(1, "ONE")
+  test.assert_eq(m.len(), 2, "Map len")
+  test.assert_eq_str(m.get(1) ?? "", "ONE", "Map update")
+  test.assert_eq_str(m.get(2) ?? "", "two", "Map get")
+  test.assert(m.remove(1), "Map remove")
+  test.assert(!m.has(1), "Map after remove")
+
+  sm = StrKeyMap[I64].new()
+  sm.set("alpha", 10)
+  sm.set("beta", 20)
+  test.assert_eq(sm.len(), 2, "StrKeyMap len")
+  test.assert_eq(sm.get("beta") ?? -1, 20, "StrKeyMap get")
+
+  st = Set[String].new()
+  test.assert(st.add("a"), "Set add a")
+  test.assert(!st.add("a"), "Set duplicate a")
+  test.assert(st.add("b"), "Set add b")
+  test.assert_eq(st.len(), 2, "Set len")
+  test.assert(st.remove("a"), "Set remove a")
+  test.assert(!st.has("a"), "Set after remove")
+end
+
+def test_env_and_args() -> Void
+  test.assert(env.set("HL_TEST_VAR_XYZ", "hello_h"), "env.set")
+  test.assert_eq_str(env.get("HL_TEST_VAR_XYZ") ?? "", "hello_h", "env.get")
+  test.assert(env.unset("HL_TEST_VAR_XYZ"), "env.unset")
+  test.assert_eq_str(env.get_or("HL_TEST_VAR_XYZ", "fallback"), "fallback", "env.get_or")
+  test.assert(env.cwd().len > 0, "env.cwd non-empty")
+
+  ap = ArgParser.new()
+  ap.register_flag("verbose")
+  ap.register_flag("v")
+  ap.parse(["prog", "--verbose", "--out=build.bin", "-n", "42", "file1.hl", "--", "--literal"], 1)
+  test.assert(ap.has_flag("verbose"), "flag --verbose")
+  test.assert_eq_str(ap.get_opt("out") ?? "", "build.bin", "opt --out=")
+  test.assert_eq_str(ap.get_opt("n") ?? "", "42", "opt -n")
+  test.assert_eq(ap.positionals.len, 2, "positionals len")
+  test.assert_eq_str(ap.positionals[0], "file1.hl", "pos 0")
+  test.assert_eq_str(ap.positionals[1], "--literal", "pos 1 after --")
+end
+
+def test_time_stopwatch() -> Void
+  t0 = time.now_ms()
+  test.assert(t0 > 1000000000000, "wall clock ms sane")
+  sw = Stopwatch.new()
+  time.sleep_ms(12)
+  elapsed = sw.elapsed_ms()
+  test.assert(elapsed >= 8, "stopwatch elapsed >= 8ms")
+end
+
+def test_json_parse_and_stringify() -> Void
+  raw = "{\"name\":\"H\",\"version\":2,\"fast\":true,\"meta\":null,\"nums\":[1,2.5,-3],\"nested\":{\"ok\":\"yes\\n!\"}}"
+  res = json.parse(raw)
+  test.assert(result.is_ok(res), "json.parse ok")
+  match res
+  when .ok(v)
+    test.assert_eq_str(json.obj_get_str(v, "name") ?? "", "H", "json name")
+    test.assert_eq(json.obj_get_i64(v, "version") ?? -1, 2, "json version")
+    test.assert_eq_bool(json.obj_get_bool(v, "fast") ?? false, true, "json fast")
+    arr = json.as_arr(json.obj_get(v, "nums") ?? json.j_null())
+    test.assert(arr != nil, "json nums array")
+    if arr != nil
+      test.assert_eq(arr.len, 3, "json nums len")
+      test.assert_eq(json.as_i64(arr[2]) ?? 0, -3, "json nums[2]")
+    end
+    nested = json.obj_get(v, "nested")
+    if nested != nil
+      test.assert_eq_str(json.obj_get_str(nested, "ok") ?? "", "yes\n!", "json escape")
+    end
+    s = json.stringify(v)
+    res2 = json.parse(s)
+    test.assert(result.is_ok(res2), "json roundtrip parse ok")
+  when .err(e)
+    test.fail("unexpected json err: #{e}")
+  end
+
+  bad = json.parse("{\"unterminated\": [1, 2")
+  test.assert(result.is_err(bad), "json invalid rejected")
+end
+
+def test_threads_and_channel() -> Void
+  ch = Channel[I64].new()
+  defer ch.destroy()
+
+  worker = thread.spawn(fn() -> Void do
+    i: I64 = 1
+    while i <= 5
+      _ = ch.send(i * 10)
+      i += 1
+    end
+    ch.close()
+  end)
+
+  sum: I64 = 0
+  while true
+    item = ch.recv()
+    if item == nil
+      break
+    end
+    sum += item
+  end
+  test.assert(worker.join(), "worker join")
+  test.assert_eq(sum, 150, "channel sum 10..50")
+
+  sch = Channel[String].new()
+  defer sch.destroy()
+  w2 = thread.spawn(fn() -> Void do
+    _ = sch.send("from-gc-thread-#{42}")
+    sch.close()
+  end)
+  msg = sch.recv() ?? ""
+  test.assert(w2.join(), "gc worker join")
+  test.assert_eq_str(msg, "from-gc-thread-42", "GC string across thread channel")
+end
+
+def test_net_tcp_and_udp_loopback() -> Void
+  lres = net.tcp_listen("127.0.0.1", 0)
+  match lres
+  when .ok(listener)
+    defer listener.close()
+    port = listener.local_port()
+    test.assert(port > 0, "ephemeral TCP port > 0")
+
+    srv = thread.spawn(fn() -> Void do
+      ares = listener.accept()
+      match ares
+      when .ok(conn)
+        defer conn.close()
+        r = conn.read_str(256)
+        match r
+        when .ok(req)
+          _ = conn.write_str("echo:" + req)
+        when .err(_)
+        end
+      when .err(_)
+      end
+    end)
+
+    cres = net.tcp_connect("127.0.0.1", port)
+    match cres
+    when .ok(client)
+      defer client.close()
+      _ = client.write_str("hello-tcp")
+      resp = client.read_str(256)
+      match resp
+      when .ok(body)
+        test.assert_eq_str(body, "echo:hello-tcp", "TCP loopback echo")
+      when .err(e)
+        test.fail("TCP read failed: #{e}")
+      end
+    when .err(e)
+      test.fail("TCP connect failed: #{e}")
+    end
+    test.assert(srv.join(), "TCP server thread join")
+  when .err(e)
+    test.fail("TCP listen failed: #{e}")
+  end
+
+  u1r = net.udp_bind("127.0.0.1", 0)
+  u2r = net.udp_bind("127.0.0.1", 0)
+  match u1r
+  when .ok(u1)
+    defer u1.close()
+    match u2r
+    when .ok(u2)
+      defer u2.close()
+      _ = u1.send_to("127.0.0.1", u2.local_port(), "ping-udp")
+      got = u2.recv(64)
+      match got
+      when .ok(d)
+        test.assert_eq_str(d, "ping-udp", "UDP loopback")
+      when .err(e)
+        test.fail("UDP recv failed: #{e}")
+      end
+    when .err(e)
+      test.fail("UDP bind 2 failed: #{e}")
+    end
+  when .err(e)
+    test.fail("UDP bind 1 failed: #{e}")
+  end
+end

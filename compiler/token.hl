@@ -18,6 +18,7 @@ enum TokenKind
   kw_struct
   kw_class
   kw_enum
+  kw_interface
   kw_const
   kw_if
   kw_elsif
@@ -109,6 +110,8 @@ def lookup_keyword(word: String) -> TokenKind
     TokenKind.kw_class
   when "enum"
     TokenKind.kw_enum
+  when "interface"
+    TokenKind.kw_interface
   when "const"
     TokenKind.kw_const
   when "if"

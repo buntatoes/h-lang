@@ -1,0 +1,133 @@
+import test
+import result
+
+interface Describable
+  def describe() -> String
+end
+
+struct Point < Describable
+  x: I64
+  y: I64
+
+  def describe() -> String
+    "(#{@x},#{@y})"
+  end
+end
+
+struct Pair[A, B]
+  first: A
+  second: B
+end
+
+class Box[T]
+  val: T
+
+  def initialize(@val: T)
+  end
+
+  def get() -> T
+    @val
+  end
+
+  def set(v: T) -> Void
+    @val = v
+  end
+end
+
+def render[T: Describable](item: T) -> String
+  item.describe()
+end
+
+def identity[T](x: T) -> T
+  x
+end
+
+def map_vec[T, U](xs: Array[T], f: Fn(T) -> U) -> Array[U]
+  out = Array[U].new()
+  i: Usize = 0
+  while i < xs.len
+    out.push(f(xs[i]))
+    i += 1
+  end
+  out
+end
+
+def checked_div(a: I64, b: I64) -> Result[I64, String]
+  if b == 0
+    return Result[I64, String].err("zero")
+  end
+  Result[I64, String].ok(a / b)
+end
+
+def div_pipeline(x: I64, y: I64, z: I64) -> Result[I64, String]
+  a = checked_div(x, y)?
+  b = checked_div(a, z)?
+  Result[I64, String].ok(b * 2)
+end
+
+def add_opts(a: I64?, b: I64?) -> I64?
+  x = a?
+  y = b?
+  x + y
+end
+
+def narrow_early(a: I64?, b: I64?) -> I64
+  if a == nil or b == nil
+    return -1
+  end
+  a + b
+end
+
+def test_generics_structs_and_classes() -> Void
+  p = Pair[I64, String].new(7, "seven")
+  test.assert_eq(p.first, 7, "Pair.first")
+  test.assert_eq_str(p.second, "seven", "Pair.second")
+
+  b = Box[I64].new(10)
+  b.set(b.get() + 32)
+  test.assert_eq(b.get(), 42, "Box[I64].get")
+  test.assert_eq(identity(123), 123, "identity[I64]")
+  test.assert_eq_str(identity("ok"), "ok", "identity[String]")
+end
+
+def test_generic_ufcs_and_interfaces() -> Void
+  pt = Point.new(3, 4)
+  test.assert_eq_str(render(pt), "(3,4)", "interface bound dispatch")
+
+  nums = [1, 2, 3, 4]
+  sq = nums.map_vec(fn(v: I64) -> I64 do v * v end)
+  test.assert_eq(sq.len, 4, "mapped len")
+  test.assert_eq(sq[0], 1, "sq[0]")
+  test.assert_eq(sq[3], 16, "sq[3]")
+end
+
+def test_result_and_try_propagation() -> Void
+  r1 = div_pipeline(100, 5, 4)
+  test.assert(result.is_ok(r1), "div_pipeline ok")
+  test.assert_eq(result.unwrap_or(r1, -1), 10, "div_pipeline val")
+
+  r2 = div_pipeline(100, 0, 4)
+  test.assert(result.is_err(r2), "div_pipeline err")
+  msg = match r2
+  when .ok(_)
+    "ok"
+  when .err(e)
+    e
+  end
+  test.assert_eq_str(msg, "zero", "div_pipeline err msg")
+
+  test.assert_eq(add_opts(20, 22) ?? -1, 42, "opt ? ok")
+  test.assert_eq(add_opts(20, nil) ?? -1, -1, "opt ? nil")
+end
+
+def test_flow_narrowing() -> Void
+  test.assert_eq(narrow_early(15, 27), 42, "post-early-return narrowing")
+  test.assert_eq(narrow_early(15, nil), -1, "early-return nil branch")
+  a: I64? = 11
+  b: I64? = 31
+  sum: I64 = 0
+  if a != nil and b != nil
+    sum = a + b
+  end
+  test.assert_eq(sum, 42, "compound and narrowing")
+end

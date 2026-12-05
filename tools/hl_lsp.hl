@@ -1,0 +1,638 @@
+# hl-lsp — Language Server Protocol server for H (.hl) over JSON-RPC 2.0 stdio.
+
+import json
+import map
+import result
+import str
+import "../compiler/token" as token
+import "../compiler/lexer" as lexer
+import "../compiler/ast" as ast
+import "../compiler/parser" as parser
+
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "read"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
+
+def read_byte_stdin() -> I32
+  with_arena(16) do |a|
+    b = a.alloc[U8]()
+    n = c_read(0, b, 1)
+    if n <= 0
+      return -1
+    end
+    return b.*.to_i32
+  end
+  -1
+end
+
+def read_line_stdin() -> String?
+  bytes = Array[U8].new()
+  while true
+    ch = read_byte_stdin()
+    if ch < 0
+      if bytes.len == 0
+        return nil
+      end
+      break
+    end
+    if ch == 10
+      break
+    end
+    if ch != 13
+      bytes.push(ch.to_u8)
+    end
+  end
+  bytes.as_slice.to_string
+end
+
+def read_exact_stdin(len: Usize) -> String?
+  if len == 0
+    return ""
+  end
+  bytes = Array[U8].new()
+  i: Usize = 0
+  while i < len
+    ch = read_byte_stdin()
+    if ch < 0
+      return nil
+    end
+    bytes.push(ch.to_u8)
+    i += 1
+  end
+  bytes.as_slice.to_string
+end
+
+def write_all_stdout(s: String) -> Void
+  total: Usize = 0
+  while total < s.len
+    rem = s.len - total
+    n = c_write(1, s.cstr.offset(total.to_i64), rem)
+    if n <= 0
+      return
+    end
+    total += n.to_usize
+  end
+end
+
+def send_lsp(payload: JsonValue) -> Void
+  body = json.stringify(payload)
+  hdr = "Content-Length: #{body.len}\r\n\r\n"
+  write_all_stdout(hdr)
+  write_all_stdout(body)
+end
+
+def read_lsp_message() -> String?
+  content_len: I64 = -1
+  while true
+    line = read_line_stdin()
+    if line == nil
+      return nil
+    end
+    if line.len == 0
+      if content_len >= 0
+        break
+      end
+      next
+    end
+    if str.starts_with(line, "Content-Length:")
+      rest = str.trim(line.slice(15, line.len).to_string)
+      parsed = str.parse_i64(rest)
+      if parsed != nil
+        content_len = parsed
+      end
+    end
+  end
+  if content_len < 0
+    return nil
+  end
+  read_exact_stdin(content_len.to_usize)
+end
+
+def make_pos(line0: I64, col0: I64) -> JsonValue
+  l = line0
+  if l < 0
+    l = 0
+  end
+  c = col0
+  if c < 0
+    c = 0
+  end
+  json.j_obj([
+    JsonField.new("line", json.j_int(l)),
+    JsonField.new("character", json.j_int(c))
+  ])
+end
+
+def make_range(line0: I64, col0: I64, end_col0: I64) -> JsonValue
+  json.j_obj([
+    JsonField.new("start", make_pos(line0, col0)),
+    JsonField.new("end", make_pos(line0, end_col0))
+  ])
+end
+
+def is_word_byte(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+
+def word_at_position(src: String, line0: I64, col0: I64) -> String
+  lines = str.split(src, '\n')
+  if line0 < 0 or line0.to_usize >= lines.len
+    return ""
+  end
+  ln = lines[line0.to_usize]
+  if ln.len == 0 or col0 < 0
+    return ""
+  end
+  pos = col0.to_usize
+  if pos >= ln.len
+    pos = ln.len - 1
+  end
+  if !is_word_byte(ln[pos]) and pos > 0 and is_word_byte(ln[pos - 1])
+    pos -= 1
+  end
+  if !is_word_byte(ln[pos])
+    return ""
+  end
+  start = pos
+  while start > 0 and is_word_byte(ln[start - 1])
+    start -= 1
+  end
+  stop = pos
+  while stop < ln.len and is_word_byte(ln[stop])
+    stop += 1
+  end
+  ln.slice(start, stop).to_string
+end
+
+def parse_doc_ast(uri: String, text: String) -> ModuleAst?
+  lex = Lexer.new(text)
+  toks = lex.tokenize_all()
+  if lex.err_msg != nil
+    return nil
+  end
+  p = Parser.new(toks)
+  m = p.parse_module(0, "doc", uri, true)
+  if p.err_msg != nil
+    return nil
+  end
+  m
+end
+
+def publish_diagnostics(uri: String, text: String) -> Void
+  diags = Array[JsonValue].new()
+  lex = Lexer.new(text)
+  toks = lex.tokenize_all()
+  lerr = lex.err_msg
+  if lerr != nil
+    d = json.j_obj([
+      JsonField.new("range", make_range(lex.err_line - 1, lex.err_col - 1, lex.err_col)),
+      JsonField.new("severity", json.j_int(1)),
+      JsonField.new("source", json.j_str("hlc")),
+      JsonField.new("message", json.j_str(lerr))
+    ])
+    diags.push(d)
+  else
+    p = Parser.new(toks)
+    _ = p.parse_module(0, "doc", uri, true)
+    perr = p.err_msg
+    if perr != nil
+      d = json.j_obj([
+        JsonField.new("range", make_range(p.err_line - 1, p.err_col - 1, p.err_col)),
+        JsonField.new("severity", json.j_int(1)),
+        JsonField.new("source", json.j_str("hlc")),
+        JsonField.new("message", json.j_str(perr))
+      ])
+      diags.push(d)
+    end
+  end
+
+  notif = json.j_obj([
+    JsonField.new("jsonrpc", json.j_str("2.0")),
+    JsonField.new("method", json.j_str("textDocument/publishDiagnostics")),
+    JsonField.new("params", json.j_obj([
+      JsonField.new("uri", json.j_str(uri)),
+      JsonField.new("diagnostics", json.j_arr(diags))
+    ]))
+  ])
+  send_lsp(notif)
+end
+
+def format_fn_sig(fd: FnDecl) -> String
+  pre = "def "
+  if fd.is_mut
+    pre = "mut def "
+  end
+  if fd.is_nogc
+    pre = "@[nogc] " + pre
+  end
+  out = pre + fd.name
+  if fd.type_params.len > 0
+    out = out + "["
+    ti: Usize = 0
+    while ti < fd.type_params.len
+      if ti > 0
+        out = out + ", "
+      end
+      out = out + fd.type_params[ti].name
+      if fd.type_params[ti].bound.len > 0
+        out = out + ": " + fd.type_params[ti].bound
+      end
+      ti += 1
+    end
+    out = out + "]"
+  end
+  out = out + "("
+  pi: Usize = 0
+  while pi < fd.params.len
+    if pi > 0
+      out = out + ", "
+    end
+    p = fd.params[pi]
+    out = out + p.name
+    pt = p.ty
+    if pt != nil
+      out = out + ": " + ast.type_mangle(pt)
+    end
+    pi += 1
+  end
+  out + ") -> " + ast.type_mangle(fd.ret)
+end
+
+def make_doc_symbol(name: String, kind: I64, line1: I64) -> JsonValue
+  l0 = line1 - 1
+  if l0 < 0
+    l0 = 0
+  end
+  r = make_range(l0, 0, name.len.to_i64)
+  json.j_obj([
+    JsonField.new("name", json.j_str(name)),
+    JsonField.new("kind", json.j_int(kind)),
+    JsonField.new("range", r),
+    JsonField.new("selectionRange", r)
+  ])
+end
+
+def handle_document_symbols(uri: String, text: String) -> JsonValue
+  syms = Array[JsonValue].new()
+  m = parse_doc_ast(uri, text)
+  if m == nil
+    return json.j_arr(syms)
+  end
+  i: Usize = 0
+  while i < m.interfaces.len
+    syms.push(make_doc_symbol(m.interfaces[i].name, 11, m.interfaces[i].line))
+    i += 1
+  end
+  i = 0
+  while i < m.enums.len
+    syms.push(make_doc_symbol(m.enums[i].name, 10, m.enums[i].line))
+    i += 1
+  end
+  i = 0
+  while i < m.aggs.len
+    ad = m.aggs[i]
+    k: I64 = 23
+    if ad.is_class
+      k = 5
+    end
+    syms.push(make_doc_symbol(ad.name, k, ad.line))
+    mi: Usize = 0
+    while mi < ad.methods.len
+      syms.push(make_doc_symbol("#{ad.name}.#{ad.methods[mi].name}", 6, ad.methods[mi].line))
+      mi += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.fns.len
+    syms.push(make_doc_symbol(m.fns[i].name, 12, m.fns[i].line))
+    i += 1
+  end
+  json.j_arr(syms)
+end
+
+def handle_definition(uri: String, text: String, line0: I64, col0: I64) -> JsonValue
+  word = word_at_position(text, line0, col0)
+  if word.len == 0
+    return json.j_null()
+  end
+  m = parse_doc_ast(uri, text)
+  if m == nil
+    return json.j_null()
+  end
+  found_line: I64 = -1
+  i: Usize = 0
+  while i < m.fns.len
+    if m.fns[i].name == word
+      found_line = m.fns[i].line
+      break
+    end
+    i += 1
+  end
+  if found_line < 0
+    i = 0
+    while i < m.aggs.len
+      if m.aggs[i].name == word
+        found_line = m.aggs[i].line
+        break
+      end
+      mi: Usize = 0
+      while mi < m.aggs[i].methods.len
+        if m.aggs[i].methods[mi].name == word
+          found_line = m.aggs[i].methods[mi].line
+          break
+        end
+        mi += 1
+      end
+      if found_line >= 0
+        break
+      end
+      i += 1
+    end
+  end
+  if found_line < 0
+    i = 0
+    while i < m.enums.len
+      if m.enums[i].name == word
+        found_line = m.enums[i].line
+        break
+      end
+      i += 1
+    end
+  end
+  if found_line < 0
+    i = 0
+    while i < m.interfaces.len
+      if m.interfaces[i].name == word
+        found_line = m.interfaces[i].line
+        break
+      end
+      i += 1
+    end
+  end
+  if found_line < 0
+    return json.j_null()
+  end
+  json.j_obj([
+    JsonField.new("uri", json.j_str(uri)),
+    JsonField.new("range", make_range(found_line - 1, 0, word.len.to_i64))
+  ])
+end
+
+def handle_hover(uri: String, text: String, line0: I64, col0: I64) -> JsonValue
+  word = word_at_position(text, line0, col0)
+  if word.len == 0
+    return json.j_null()
+  end
+  m = parse_doc_ast(uri, text)
+  if m == nil
+    return json.j_null()
+  end
+  info = ""
+  i: Usize = 0
+  while i < m.fns.len
+    if m.fns[i].name == word
+      info = format_fn_sig(m.fns[i])
+      break
+    end
+    i += 1
+  end
+  if info.len == 0
+    i = 0
+    while i < m.aggs.len
+      ad = m.aggs[i]
+      if ad.name == word
+        kw = "struct"
+        if ad.is_class
+          kw = "class"
+        end
+        info = "#{kw} #{ad.name} (#{ad.fields.len} fields, #{ad.methods.len} methods)"
+        break
+      end
+      mi: Usize = 0
+      while mi < ad.methods.len
+        if ad.methods[mi].name == word
+          info = "#{ad.name}.#{format_fn_sig(ad.methods[mi])}"
+          break
+        end
+        mi += 1
+      end
+      if info.len > 0
+        break
+      end
+      i += 1
+    end
+  end
+  if info.len == 0
+    i = 0
+    while i < m.enums.len
+      if m.enums[i].name == word
+        info = "enum #{m.enums[i].name} (#{m.enums[i].variants.len} variants)"
+        break
+      end
+      i += 1
+    end
+  end
+  if info.len == 0
+    i = 0
+    while i < m.interfaces.len
+      if m.interfaces[i].name == word
+        info = "interface #{m.interfaces[i].name} (#{m.interfaces[i].methods.len} methods)"
+        break
+      end
+      i += 1
+    end
+  end
+  if info.len == 0
+    return json.j_null()
+  end
+  json.j_obj([
+    JsonField.new("contents", json.j_obj([
+      JsonField.new("kind", json.j_str("markdown")),
+      JsonField.new("value", json.j_str("```h\n#{info}\n```"))
+    ]))
+  ])
+end
+
+def make_comp_item(label: String, kind: I64) -> JsonValue
+  json.j_obj([
+    JsonField.new("label", json.j_str(label)),
+    JsonField.new("kind", json.j_int(kind))
+  ])
+end
+
+def handle_completion(uri: String, text: String) -> JsonValue
+  items = Array[JsonValue].new()
+  kws = ["def", "mut", "struct", "class", "enum", "interface", "const", "if", "elsif", "else", "unless", "while", "match", "when", "return", "defer", "with_arena", "import", "extern", "end"]
+  i: Usize = 0
+  while i < kws.len
+    items.push(make_comp_item(kws[i], 14))
+    i += 1
+  end
+  btys = ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "Usize", "F32", "F64", "Bool", "Void", "String", "Array", "Slice", "StaticArray", "Ptr", "Arena", "Result"]
+  i = 0
+  while i < btys.len
+    items.push(make_comp_item(btys[i], 25))
+    i += 1
+  end
+  m = parse_doc_ast(uri, text)
+  if m != nil
+    i = 0
+    while i < m.fns.len
+      items.push(make_comp_item(m.fns[i].name, 3))
+      i += 1
+    end
+    i = 0
+    while i < m.aggs.len
+      items.push(make_comp_item(m.aggs[i].name, 7))
+      i += 1
+    end
+    i = 0
+    while i < m.enums.len
+      items.push(make_comp_item(m.enums[i].name, 13))
+      i += 1
+    end
+    i = 0
+    while i < m.interfaces.len
+      items.push(make_comp_item(m.interfaces[i].name, 8))
+      i += 1
+    end
+  end
+  json.j_arr(items)
+end
+
+def send_response(id_val: JsonValue, res_val: JsonValue) -> Void
+  resp = json.j_obj([
+    JsonField.new("jsonrpc", json.j_str("2.0")),
+    JsonField.new("id", id_val),
+    JsonField.new("result", res_val)
+  ])
+  send_lsp(resp)
+end
+
+def main() -> I32
+  docs = StrMap.new()
+  shutdown_req = false
+
+  while true
+    raw = read_lsp_message()
+    if raw == nil
+      break
+    end
+    parsed = json.parse(raw)
+    match parsed
+    when .err(_)
+      next
+    when .ok(msg)
+      method = json.obj_get_str(msg, "method") ?? ""
+      id_opt = json.obj_get(msg, "id")
+      params_opt = json.obj_get(msg, "params")
+
+      if method == "initialize"
+        if id_opt != nil
+          caps = json.j_obj([
+            JsonField.new("textDocumentSync", json.j_int(1)),
+            JsonField.new("documentSymbolProvider", json.j_bool(true)),
+            JsonField.new("definitionProvider", json.j_bool(true)),
+            JsonField.new("hoverProvider", json.j_bool(true)),
+            JsonField.new("completionProvider", json.j_obj([
+              JsonField.new("triggerCharacters", json.j_arr([json.j_str(".")]))
+            ]))
+          ])
+          info = json.j_obj([
+            JsonField.new("name", json.j_str("hl-lsp")),
+            JsonField.new("version", json.j_str("0.1.0"))
+          ])
+          send_response(id_opt, json.j_obj([
+            JsonField.new("capabilities", caps),
+            JsonField.new("serverInfo", info)
+          ]))
+        end
+      elsif method == "shutdown"
+        shutdown_req = true
+        if id_opt != nil
+          send_response(id_opt, json.j_null())
+        end
+      elsif method == "exit"
+        if shutdown_req
+          return 0
+        end
+        return 1
+      elsif method == "textDocument/didOpen"
+        if params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          if td != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            txt = json.obj_get_str(td, "text") ?? ""
+            docs.set(uri, txt)
+            publish_diagnostics(uri, txt)
+          end
+        end
+      elsif method == "textDocument/didChange"
+        if params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          changes = json.obj_get(params_opt, "contentChanges")
+          if td != nil and changes != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            carr = json.as_arr(changes)
+            if carr != nil and carr.len > 0
+              txt = json.obj_get_str(carr[carr.len - 1], "text") ?? ""
+              docs.set(uri, txt)
+              publish_diagnostics(uri, txt)
+            end
+          end
+        end
+      elsif method == "textDocument/didClose"
+        if params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          if td != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            _ = docs.remove(uri)
+          end
+        end
+      elsif method == "textDocument/documentSymbol"
+        if id_opt != nil and params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          if td != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            txt = docs.get(uri) ?? ""
+            send_response(id_opt, handle_document_symbols(uri, txt))
+          end
+        end
+      elsif method == "textDocument/definition"
+        if id_opt != nil and params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          pos = json.obj_get(params_opt, "position")
+          if td != nil and pos != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            line0 = json.obj_get_i64(pos, "line") ?? 0
+            col0 = json.obj_get_i64(pos, "character") ?? 0
+            txt = docs.get(uri) ?? ""
+            send_response(id_opt, handle_definition(uri, txt, line0, col0))
+          end
+        end
+      elsif method == "textDocument/hover"
+        if id_opt != nil and params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          pos = json.obj_get(params_opt, "position")
+          if td != nil and pos != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            line0 = json.obj_get_i64(pos, "line") ?? 0
+            col0 = json.obj_get_i64(pos, "character") ?? 0
+            txt = docs.get(uri) ?? ""
+            send_response(id_opt, handle_hover(uri, txt, line0, col0))
+          end
+        end
+      elsif method == "textDocument/completion"
+        if id_opt != nil and params_opt != nil
+          td = json.obj_get(params_opt, "textDocument")
+          if td != nil
+            uri = json.obj_get_str(td, "uri") ?? ""
+            txt = docs.get(uri) ?? ""
+            send_response(id_opt, handle_completion(uri, txt))
+          end
+        end
+      end
+    end
+  end
+  0
+end

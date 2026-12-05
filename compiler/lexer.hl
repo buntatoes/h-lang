@@ -33,6 +33,8 @@ class Lexer
   interp_depth: I64
   resume_string: Bool
   err_msg: String?
+  err_line: I64
+  err_col: I64
 
   def initialize(@src: String)
     @pos = 0
@@ -41,6 +43,8 @@ class Lexer
     @interp_depth = 0
     @resume_string = false
     @err_msg = nil
+    @err_line = 0
+    @err_col = 0
   end
 
   def peek(off: Usize) -> U8
@@ -68,7 +72,9 @@ class Lexer
 
   def set_err(msg: String) -> Void
     if @err_msg == nil
-      @err_msg = "lexer #{@line}:#{@col}: #{msg}"
+      @err_msg = msg
+      @err_line = @line
+      @err_col = @col
     end
   end
 

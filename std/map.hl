@@ -254,3 +254,246 @@ class StrMap
     @count
   end
 end
+
+
+# Generic associative map for any ==-comparable key K and value V.
+class Map[K, V]
+  keys: Array[K]
+  vals: Array[V]
+
+  def initialize()
+    @keys = Array[K].new()
+    @vals = Array[V].new()
+  end
+
+  def len() -> Usize
+    @keys.len
+  end
+
+  def is_empty() -> Bool
+    @keys.len == 0
+  end
+
+  def set(key: K, val: V) -> Void
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == key
+        @vals[i] = val
+        return
+      end
+      i += 1
+    end
+    @keys.push(key)
+    @vals.push(val)
+  end
+
+  def get(key: K) -> V?
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == key
+        return @vals[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def has(key: K) -> Bool
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == key
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def remove(key: K) -> Bool
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == key
+        last = @keys.len - 1
+        if i != last
+          @keys[i] = @keys[last]
+          @vals[i] = @vals[last]
+        end
+        _ = @keys.pop
+        _ = @vals.pop
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+# Generic O(1) FNV-1a hash map with String keys and arbitrary value type V.
+class StrKeyMap[V]
+  keys: Array[String]
+  vals: Array[V?]
+  states: Array[U8]
+  count: Usize
+  used: Usize
+
+  def initialize()
+    @keys = Array[String].new()
+    @vals = Array[V?].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    self.alloc_table(16)
+  end
+
+  def alloc_table(cap: Usize) -> Void
+    @keys = Array[String].new()
+    @vals = Array[V?].new()
+    @states = Array[U8].new()
+    @count = 0
+    @used = 0
+    i: Usize = 0
+    while i < cap
+      @keys.push("")
+      @vals.push(nil)
+      @states.push(0)
+      i += 1
+    end
+  end
+
+  def rehash(new_cap: Usize) -> Void
+    old_keys = @keys
+    old_vals = @vals
+    old_states = @states
+    self.alloc_table(new_cap)
+    i: Usize = 0
+    while i < old_states.len
+      if old_states[i] == 1
+        ov = old_vals[i]
+        if ov != nil
+          self.set(old_keys[i], ov)
+        end
+      end
+      i += 1
+    end
+  end
+
+  def set(key: String, val: V) -> Void
+    if (@used + 1) * 10 >= @states.len * 7
+      self.rehash(@states.len * 2)
+    end
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    first_tomb: I64 = -1
+    while true
+      st = @states[idx]
+      if st == 0
+        target = idx
+        if first_tomb >= 0
+          target = first_tomb.to_usize
+        else
+          @used += 1
+        end
+        @keys[target] = key
+        @vals[target] = val
+        @states[target] = 1
+        @count += 1
+        return
+      elsif st == 1 and @keys[idx] == key
+        @vals[idx] = val
+        return
+      elsif st == 2 and first_tomb < 0
+        first_tomb = idx.to_i64
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+    end
+  end
+
+  def get(key: String) -> V?
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    while true
+      st = @states[idx]
+      if st == 0
+        return nil
+      elsif st == 1 and @keys[idx] == key
+        return @vals[idx]
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+    end
+    nil
+  end
+
+  def has(key: String) -> Bool
+    self.get(key) != nil
+  end
+
+  def remove(key: String) -> Bool
+    mask = @states.len.to_u64 - 1
+    idx = (fnv1a(key) & mask).to_usize
+    while true
+      st = @states[idx]
+      if st == 0
+        return false
+      elsif st == 1 and @keys[idx] == key
+        @states[idx] = 2
+        @vals[idx] = nil
+        @count -= 1
+        return true
+      end
+      idx = ((idx.to_u64 + 1) & mask).to_usize
+    end
+    false
+  end
+
+  def len() -> Usize
+    @count
+  end
+end
+
+# Generic set for any ==-comparable element type T.
+class Set[T]
+  items: Array[T]
+
+  def initialize()
+    @items = Array[T].new()
+  end
+
+  def len() -> Usize
+    @items.len
+  end
+
+  def has(val: T) -> Bool
+    i: Usize = 0
+    while i < @items.len
+      if @items[i] == val
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def add(val: T) -> Bool
+    if self.has(val)
+      return false
+    end
+    @items.push(val)
+    true
+  end
+
+  def remove(val: T) -> Bool
+    i: Usize = 0
+    while i < @items.len
+      if @items[i] == val
+        last = @items.len - 1
+        if i != last
+          @items[i] = @items[last]
+        end
+        _ = @items.pop
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end

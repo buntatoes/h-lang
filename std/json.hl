@@ -1,0 +1,473 @@
+import result
+
+enum JsonValue
+  jnull
+  jbool(Bool)
+  jnum(F64)
+  jstr(String)
+  jarr(Array[JsonValue])
+  jobj(Array[JsonField])
+end
+
+class JsonField
+  key: String
+  val: JsonValue
+
+  def initialize(@key: String, @val: JsonValue)
+  end
+end
+
+def j_null() -> JsonValue
+  JsonValue.jnull
+end
+
+def j_bool(b: Bool) -> JsonValue
+  JsonValue.jbool(b)
+end
+
+def j_num(n: F64) -> JsonValue
+  JsonValue.jnum(n)
+end
+
+def j_int(n: I64) -> JsonValue
+  JsonValue.jnum(n.to_f64)
+end
+
+def j_str(s: String) -> JsonValue
+  JsonValue.jstr(s)
+end
+
+def j_arr(xs: Array[JsonValue]) -> JsonValue
+  JsonValue.jarr(xs)
+end
+
+def j_obj(fields: Array[JsonField]) -> JsonValue
+  JsonValue.jobj(fields)
+end
+
+def as_bool(v: JsonValue) -> Bool?
+  match v
+  when .jbool(b)
+    b
+  else
+    nil
+  end
+end
+
+def as_f64(v: JsonValue) -> F64?
+  match v
+  when .jnum(n)
+    n
+  else
+    nil
+  end
+end
+
+def as_i64(v: JsonValue) -> I64?
+  match v
+  when .jnum(n)
+    n.to_i64
+  else
+    nil
+  end
+end
+
+def as_str(v: JsonValue) -> String?
+  match v
+  when .jstr(s)
+    s
+  else
+    nil
+  end
+end
+
+def as_arr(v: JsonValue) -> Array[JsonValue]?
+  match v
+  when .jarr(xs)
+    xs
+  else
+    nil
+  end
+end
+
+def as_obj(v: JsonValue) -> Array[JsonField]?
+  match v
+  when .jobj(fs)
+    fs
+  else
+    nil
+  end
+end
+
+def obj_get(v: JsonValue, key: String) -> JsonValue?
+  fs = as_obj(v)
+  if fs == nil
+    return nil
+  end
+  i: Usize = 0
+  while i < fs.len
+    if fs[i].key == key
+      return fs[i].val
+    end
+    i += 1
+  end
+  nil
+end
+
+def obj_get_str(v: JsonValue, key: String) -> String?
+  val = obj_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_str(val)
+end
+
+def obj_get_i64(v: JsonValue, key: String) -> I64?
+  val = obj_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_i64(val)
+end
+
+def obj_get_bool(v: JsonValue, key: String) -> Bool?
+  val = obj_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_bool(val)
+end
+
+def escape_json_str(s: String) -> String
+  out = Array[U8].new()
+  out.push('"')
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '"'
+      out.push('\\')
+      out.push('"')
+    elsif c == '\\'
+      out.push('\\')
+      out.push('\\')
+    elsif c == '\n'
+      out.push('\\')
+      out.push('n')
+    elsif c == '\r'
+      out.push('\\')
+      out.push('r')
+    elsif c == '\t'
+      out.push('\\')
+      out.push('t')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.push('"')
+  out.as_slice.to_string
+end
+
+def stringify(v: JsonValue) -> String
+  match v
+  when .jnull
+    "null"
+  when .jbool(b)
+    if b
+      return "true"
+    end
+    "false"
+  when .jnum(n)
+    ni = n.to_i64
+    if n > -9007199254740992.0 and n < 9007199254740992.0 and ni.to_f64 == n
+      return "#{ni}"
+    end
+    "#{n}"
+  when .jstr(s)
+    escape_json_str(s)
+  when .jarr(xs)
+    out = "["
+    i: Usize = 0
+    while i < xs.len
+      if i > 0
+        out = out + ","
+      end
+      out = out + stringify(xs[i])
+      i += 1
+    end
+    out + "]"
+  when .jobj(fs)
+    out = "{"
+    i: Usize = 0
+    while i < fs.len
+      if i > 0
+        out = out + ","
+      end
+      out = out + escape_json_str(fs[i].key) + ":" + stringify(fs[i].val)
+      i += 1
+    end
+    out + "}"
+  end
+end
+
+class JsonParser
+  src: String
+  pos: Usize
+
+  def initialize(@src: String)
+    @pos = 0
+  end
+
+  def skip_ws() -> Void
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+        @pos += 1
+      else
+        break
+      end
+    end
+  end
+
+  def peek() -> U8
+    if @pos >= @src.len
+      return 0
+    end
+    @src[@pos]
+  end
+
+  def match_kw(kw: String) -> Bool
+    if @pos + kw.len > @src.len
+      return false
+    end
+    if @src.slice(@pos, @pos + kw.len).to_string == kw
+      @pos += kw.len
+      return true
+    end
+    false
+  end
+
+  def parse_string() -> Result[String, String]
+    if self.peek() != '"'
+      return Result[String, String].err("expected '\"' at offset #{@pos}")
+    end
+    @pos += 1
+    bytes = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      @pos += 1
+      if c == '"'
+        return Result[String, String].ok(bytes.as_slice.to_string)
+      end
+      if c == '\\'
+        if @pos >= @src.len
+          return Result[String, String].err("unterminated string escape")
+        end
+        esc = @src[@pos]
+        @pos += 1
+        if esc == '"'
+          bytes.push('"')
+        elsif esc == '\\'
+          bytes.push('\\')
+        elsif esc == '/'
+          bytes.push('/')
+        elsif esc == 'n'
+          bytes.push('\n')
+        elsif esc == 'r'
+          bytes.push('\r')
+        elsif esc == 't'
+          bytes.push('\t')
+        elsif esc == 'b'
+          bytes.push(8)
+        elsif esc == 'f'
+          bytes.push(12)
+        elsif esc == 'u'
+          if @pos + 4 > @src.len
+            return Result[String, String].err("truncated \\u escape")
+          end
+          cp: I64 = 0
+          k: Usize = 0
+          while k < 4
+            hc = @src[@pos + k]
+            d: I64 = 0
+            if hc >= '0' and hc <= '9'
+              d = (hc - '0').to_i64
+            elsif hc >= 'a' and hc <= 'f'
+              d = (hc - 'a').to_i64 + 10
+            elsif hc >= 'A' and hc <= 'F'
+              d = (hc - 'A').to_i64 + 10
+            else
+              return Result[String, String].err("invalid hex in \\u escape")
+            end
+            cp = cp * 16 + d
+            k += 1
+          end
+          @pos += 4
+          if cp < 128
+            bytes.push(cp.to_u8)
+          else
+            bytes.push('?')
+          end
+        else
+          return Result[String, String].err("invalid escape in JSON string")
+        end
+      else
+        bytes.push(c)
+      end
+    end
+    Result[String, String].err("unterminated JSON string")
+  end
+
+  def parse_number() -> Result[F64, String]
+    start = @pos
+    neg = false
+    if self.peek() == '-'
+      neg = true
+      @pos += 1
+    end
+    if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+      return Result[F64, String].err("invalid number at offset #{start}")
+    end
+    val: F64 = 0.0
+    while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+      val = val * 10.0 + (@src[@pos] - '0').to_f64
+      @pos += 1
+    end
+    if self.peek() == '.'
+      @pos += 1
+      scale: F64 = 0.1
+      if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+        return Result[F64, String].err("expected digit after '.' at offset #{@pos}")
+      end
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        val += (@src[@pos] - '0').to_f64 * scale
+        scale *= 0.1
+        @pos += 1
+      end
+    end
+    if self.peek() == 'e' or self.peek() == 'E'
+      @pos += 1
+      exp_neg = false
+      if self.peek() == '-'
+        exp_neg = true
+        @pos += 1
+      elsif self.peek() == '+'
+        @pos += 1
+      end
+      exp: I64 = 0
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        exp = exp * 10 + (@src[@pos] - '0').to_i64
+        @pos += 1
+      end
+      ei: I64 = 0
+      while ei < exp
+        if exp_neg
+          val /= 10.0
+        else
+          val *= 10.0
+        end
+        ei += 1
+      end
+    end
+    if neg
+      val = -val
+    end
+    Result[F64, String].ok(val)
+  end
+
+  def parse_value() -> Result[JsonValue, String]
+    self.skip_ws()
+    if @pos >= @src.len
+      return Result[JsonValue, String].err("unexpected end of JSON input")
+    end
+    c = self.peek()
+    if c == '"'
+      s = self.parse_string()?
+      return Result[JsonValue, String].ok(JsonValue.jstr(s))
+    end
+    if c == '['
+      @pos += 1
+      items = Array[JsonValue].new()
+      self.skip_ws()
+      if self.peek() == ']'
+        @pos += 1
+        return Result[JsonValue, String].ok(JsonValue.jarr(items))
+      end
+      while true
+        v = self.parse_value()?
+        items.push(v)
+        self.skip_ws()
+        if self.peek() == ','
+          @pos += 1
+        elsif self.peek() == ']'
+          @pos += 1
+          return Result[JsonValue, String].ok(JsonValue.jarr(items))
+        else
+          return Result[JsonValue, String].err("expected ',' or ']' at offset #{@pos}")
+        end
+      end
+    end
+    if c == 123
+      @pos += 1
+      fields = Array[JsonField].new()
+      self.skip_ws()
+      if self.peek() == 125
+        @pos += 1
+        return Result[JsonValue, String].ok(JsonValue.jobj(fields))
+      end
+      while true
+        self.skip_ws()
+        k = self.parse_string()?
+        self.skip_ws()
+        if self.peek() != ':'
+          return Result[JsonValue, String].err("expected ':' after object key at offset #{@pos}")
+        end
+        @pos += 1
+        v = self.parse_value()?
+        fields.push(JsonField.new(k, v))
+        self.skip_ws()
+        if self.peek() == ','
+          @pos += 1
+        elsif self.peek() == 125
+          @pos += 1
+          return Result[JsonValue, String].ok(JsonValue.jobj(fields))
+        else
+          return Result[JsonValue, String].err("expected ',' or '}' at offset #{@pos}")
+        end
+      end
+    end
+    if c == 't'
+      if self.match_kw("true")
+        return Result[JsonValue, String].ok(JsonValue.jbool(true))
+      end
+      return Result[JsonValue, String].err("invalid literal at offset #{@pos}")
+    end
+    if c == 'f'
+      if self.match_kw("false")
+        return Result[JsonValue, String].ok(JsonValue.jbool(false))
+      end
+      return Result[JsonValue, String].err("invalid literal at offset #{@pos}")
+    end
+    if c == 'n'
+      if self.match_kw("null")
+        return Result[JsonValue, String].ok(JsonValue.jnull)
+      end
+      return Result[JsonValue, String].err("invalid literal at offset #{@pos}")
+    end
+    if c == '-' or (c >= '0' and c <= '9')
+      num = self.parse_number()?
+      return Result[JsonValue, String].ok(JsonValue.jnum(num))
+    end
+    Result[JsonValue, String].err("unexpected character at offset #{@pos}")
+  end
+end
+
+def parse(src: String) -> Result[JsonValue, String]
+  p = JsonParser.new(src)
+  val = p.parse_value()?
+  p.skip_ws()
+  if p.pos != src.len
+    return Result[JsonValue, String].err("trailing characters at offset #{p.pos}")
+  end
+  Result[JsonValue, String].ok(val)
+end
