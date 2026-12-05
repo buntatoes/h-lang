@@ -58,6 +58,19 @@ jobs:
           "$HLC" -c --target "$TGT" examples/cpp_interop/main.hl -o win-objs/cpp_interop.obj
           rm -f examples/cpp_interop/counter_bind.hl
 
+          ./build/bin/hl-bindgen-cpp examples/cpp_real_header/ledger.hpp --abi msvc --dll \
+            --out-cpp win-objs/ledger_msvc_shim.cpp \
+            --out-hl examples/cpp_real_header/ledger_bind.hl
+          "$HLC" -c --target "$TGT" examples/cpp_real_header/main.hl -o win-objs/cpp_real_header.obj
+          rm -f examples/cpp_real_header/ledger_bind.hl
+
+          ./build/bin/hl-bindgen-dotnet examples/dotnet_bindgen/bindings.json \
+            --out-cs win-objs/GeneratedExports.cs \
+            --out-fs win-objs/GeneratedBridge.fs \
+            --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+          "$HLC" -c --target "$TGT" examples/dotnet_bindgen/main.hl -o win-objs/dotnet_bindgen.obj
+          rm -f examples/dotnet_bindgen/dotnet_gen_bind.hl
+
           cat << 'EOF' > win-objs/win_gc_runner.hl
           import "std/test" as t
           import "std/env" as env
@@ -157,13 +170,19 @@ jobs:
           cl.exe /nologo /std:c++17 /EHsc /O2 /MT /I. /c win-objs\counter_msvc_shim.cpp /Fo:win-objs\counter_msvc_shim.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          cl.exe /nologo /std:c++17 /EHsc /O2 /MT /W3 /WX /I. /c win-objs\ledger_msvc_shim.cpp /Fo:win-objs\ledger_msvc_shim.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
-          foreach ($name in @('hello', 'arena_printf', 'collections', 'http_json_api', 'win_gc_runner', 'hlcheck', 'hlrun', 'dotnet_interop')) {
+          foreach ($name in @('hello', 'arena_printf', 'collections', 'http_json_api', 'win_gc_runner', 'hlcheck', 'hlrun', 'dotnet_interop', 'dotnet_bindgen')) {
             & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-objs\$name.obj" win-objs\libhl_runtime_win.lib @sysLibs "/OUT:win-objs\$name.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
           & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-objs\cpp_interop.obj win-objs\counter_msvc_shim.obj win-objs\libhl_runtime_win.lib @sysLibs /OUT:win-objs\cpp_interop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-objs\cpp_real_header.obj win-objs\ledger_msvc_shim.obj win-objs\libhl_runtime_win.lib @sysLibs /OUT:win-objs\cpp_real_header.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run native Windows binaries (C, GC/STW, Winsock2, hlcheck, hlrun, Visual C++)
@@ -184,6 +203,7 @@ jobs:
           Assert-WinExe '.\win-objs\collections.exe' "nogc sum=120 slice=world len=5`narr_sum=19, last=5, empty_pop=-99, sub=H!"
           Assert-WinExe '.\win-objs\http_json_api.exe' "GET /health -> 200 {`"status`":`"ok`",`"lang`":`"H`"}`nPOST /double -> 200 {`"input`":21,`"result`":42}`nGET /missing -> 404 route /missing not found"
           Assert-WinExe '.\win-objs\cpp_interop.exe' 'cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0'
+          Assert-WinExe '.\win-objs\cpp_real_header.exe' 'ledger a:Ada=25 b:Grace=120(rent) b1=150 b2=120 kind=withdraw tag=tx:fee err=insufficient funds after=120'
 
           $gcOut = (& .\win-objs\win_gc_runner.exe) -join "`n"
           Write-Host "  $gcOut"
@@ -225,4 +245,16 @@ jobs:
           Write-Host "  $dnOut"
           if ($LASTEXITCODE -ne 0 -or $dnOut -ne 'dotnet cs=42,fib=55 fs=Rect(5x8):40,Circle(4):48') {
             throw "FAIL dotnet_interop.exe: $dnOut"
+          }
+
+          & dotnet "$sdkDir\Roslyn\bincore\csc.dll" -nologo -target:library -out:win-objs\dotnet\CSharpDomain.dll '@win-objs\dotnet\csc_refs.rsp' examples\dotnet_bindgen\CSharpDomain.cs win-objs\GeneratedExports.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & dotnet "$sdkDir\FSharp\fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:win-objs\dotnet\FSharpDomain.dll '@win-objs\dotnet\fsc_refs.rsp' "-r:$sdkDir\FSharp\FSharp.Core.dll" examples\dotnet_bindgen\FSharpDomain.fs win-objs\GeneratedBridge.fs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $dngOut = (& .\win-objs\dotnet_bindgen.exe examples\dotnet_interop\hl_dotnet.runtimeconfig.json win-objs\dotnet\CSharpDomain.dll win-objs\dotnet\FSharpDomain.dll) -join "`n"
+          Write-Host "  $dngOut"
+          if ($LASTEXITCODE -ne 0 -or $dngOut -ne 'gen_dotnet cs=42,fib=55,even=true,chk=105 fs=Rect(10x16):160,Circle(4):48,Point:0') {
+            throw "FAIL dotnet_bindgen.exe: $dngOut"
           }

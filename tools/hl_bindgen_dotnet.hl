@@ -1,0 +1,1181 @@
+import "std/str" as str
+import "std/fs" as fs
+import "std/json" as json
+import "std/process" as process
+
+class DnParam
+  name: String
+  ty: String
+
+  def initialize(@name: String, @ty: String)
+  end
+end
+
+class DnMethod
+  name: String
+  target: String
+  params: Array[DnParam]
+  ret: String
+  call_style: String
+
+  def initialize(@name: String, @target: String, @params: Array[DnParam], @ret: String, @call_style: String)
+  end
+end
+
+class DnVariant
+  name: String
+  fields: Array[DnParam]
+
+  def initialize(@name: String, @fields: Array[DnParam])
+  end
+end
+
+class DnUnion
+  name: String
+  c_struct: String
+  variants: Array[DnVariant]
+
+  def initialize(@name: String, @c_struct: String, @variants: Array[DnVariant])
+  end
+end
+
+class CSharpSpec
+  ns: String
+  bridge_class: String
+  assembly: String
+  methods: Array[DnMethod]
+
+  def initialize(@ns: String, @bridge_class: String, @assembly: String, @methods: Array[DnMethod])
+  end
+end
+
+class FSharpSpec
+  ns: String
+  bridge_type: String
+  assembly: String
+  unions: Array[DnUnion]
+  methods: Array[DnMethod]
+
+  def initialize(@ns: String, @bridge_type: String, @assembly: String, @unions: Array[DnUnion], @methods: Array[DnMethod])
+  end
+end
+
+def is_ident_byte(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+end
+
+def is_upper_byte(b: U8) -> Bool
+  b >= 'A' and b <= 'Z'
+end
+
+def is_lower_byte(b: U8) -> Bool
+  b >= 'a' and b <= 'z'
+end
+
+def is_digit_byte(b: U8) -> Bool
+  b >= '0' and b <= '9'
+end
+
+def byte_to_lower(b: U8) -> U8
+  if b >= 'A' and b <= 'Z'
+    return b + 32
+  end
+  b
+end
+
+def byte_to_upper(b: U8) -> U8
+  if b >= 'a' and b <= 'z'
+    return b - 32
+  end
+  b
+end
+
+def to_snake_ident(s: String) -> String
+  if s.len == 0
+    return "item"
+  end
+  bytes = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if is_upper_byte(c)
+      if i > 0 and bytes.len > 0 and bytes[bytes.len - 1] != '_'
+        prev = s[i - 1]
+        next_is_lower = (i + 1 < s.len) and is_lower_byte(s[i + 1])
+        if is_lower_byte(prev) or is_digit_byte(prev) or (is_upper_byte(prev) and next_is_lower)
+          bytes.push('_')
+        end
+      end
+      bytes.push(byte_to_lower(c))
+    elsif is_ident_byte(c)
+      bytes.push(c)
+    else
+      if bytes.len > 0 and bytes[bytes.len - 1] != '_'
+        bytes.push('_')
+      end
+    end
+    i += 1
+  end
+  if bytes.len == 0
+    return "item"
+  end
+  if is_digit_byte(bytes[0])
+    out = Array[U8].new()
+    out.push('_')
+    j: Usize = 0
+    while j < bytes.len
+      out.push(bytes[j])
+      j += 1
+    end
+    return out.as_slice.to_string
+  end
+  bytes.as_slice.to_string
+end
+
+def to_pascal_ident(s: String) -> String
+  if s.len == 0
+    return "Item"
+  end
+  bytes = Array[U8].new()
+  cap_next = true
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if !is_ident_byte(c) or c == '_'
+      cap_next = true
+    else
+      if cap_next
+        bytes.push(byte_to_upper(c))
+        cap_next = false
+      else
+        bytes.push(c)
+      end
+    end
+    i += 1
+  end
+  if bytes.len == 0
+    return "Item"
+  end
+  if !is_upper_byte(bytes[0])
+    out = Array[U8].new()
+    out.push('T')
+    j: Usize = 0
+    while j < bytes.len
+      out.push(bytes[j])
+      j += 1
+    end
+    return out.as_slice.to_string
+  end
+  bytes.as_slice.to_string
+end
+
+def find_union(unions: Array[DnUnion], name: String) -> DnUnion?
+  i: Usize = 0
+  while i < unions.len
+    if unions[i].name == name
+      return unions[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def h_ty_to_cs_abi(ty: String) -> String
+  if ty == "Void"
+    return "void"
+  elsif ty == "Bool"
+    return "byte"
+  elsif ty == "I8"
+    return "sbyte"
+  elsif ty == "U8"
+    return "byte"
+  elsif ty == "I16"
+    return "short"
+  elsif ty == "U16"
+    return "ushort"
+  elsif ty == "I32"
+    return "int"
+  elsif ty == "U32"
+    return "uint"
+  elsif ty == "I64"
+    return "long"
+  elsif ty == "U64"
+    return "ulong"
+  elsif ty == "Usize"
+    return "nuint"
+  elsif ty == "F32"
+    return "float"
+  elsif ty == "F64"
+    return "double"
+  elsif ty == "Ptr[Void]" or ty == "Ptr[U8]"
+    return "nint"
+  end
+  "nint"
+end
+
+def h_ty_to_fs_abi(ty: String) -> String
+  if ty == "Void"
+    return "unit"
+  elsif ty == "Bool"
+    return "byte"
+  elsif ty == "I8"
+    return "sbyte"
+  elsif ty == "U8"
+    return "byte"
+  elsif ty == "I16"
+    return "int16"
+  elsif ty == "U16"
+    return "uint16"
+  elsif ty == "I32"
+    return "int32"
+  elsif ty == "U32"
+    return "uint32"
+  elsif ty == "I64"
+    return "int64"
+  elsif ty == "U64"
+    return "uint64"
+  elsif ty == "Usize"
+    return "unativeint"
+  elsif ty == "F32"
+    return "float32"
+  elsif ty == "F64"
+    return "double"
+  elsif ty == "Ptr[Void]" or ty == "Ptr[U8]"
+    return "nativeint"
+  end
+  "nativeint"
+end
+
+def h_ty_to_c_struct_h(ty: String) -> String
+  if ty == "Bool"
+    return "U8"
+  end
+  ty
+end
+
+def h_zero_lit(ty: String) -> String
+  if ty == "F32" or ty == "F64"
+    return "0.0"
+  elsif ty == "Bool"
+    return "false"
+  end
+  "0"
+end
+
+def h_c_struct_zero_lit(ty: String) -> String
+  if ty == "F32" or ty == "F64"
+    return "0.0"
+  end
+  "0"
+end
+
+def parse_params_json(arr_val: JsonValue?, ctx: String) -> Array[DnParam]?
+  out = Array[DnParam].new()
+  if arr_val == nil
+    return out
+  end
+  items = json.as_arr(arr_val)
+  if items == nil
+    process.eputs("hl-bindgen-dotnet: #{ctx} 'params' must be an array")
+    return nil
+  end
+  i: Usize = 0
+  while i < items.len
+    pair = json.as_arr(items[i])
+    if pair == nil or pair.len != 2
+      process.eputs("hl-bindgen-dotnet: #{ctx} param #{i} must be [name, type]")
+      return nil
+    end
+    pn = json.as_str(pair[0])
+    pt = json.as_str(pair[1])
+    if pn == nil or pt == nil
+      process.eputs("hl-bindgen-dotnet: #{ctx} param #{i} entries must be strings")
+      return nil
+    end
+    out.push(DnParam.new(pn, pt))
+    i += 1
+  end
+  out
+end
+
+def parse_methods_json(arr_val: JsonValue?, ctx: String) -> Array[DnMethod]?
+  out = Array[DnMethod].new()
+  if arr_val == nil
+    return out
+  end
+  items = json.as_arr(arr_val)
+  if items == nil
+    process.eputs("hl-bindgen-dotnet: #{ctx} 'methods' must be an array")
+    return nil
+  end
+  i: Usize = 0
+  while i < items.len
+    mv = items[i]
+    mname = json.obj_get_str(mv, "name")
+    mtarget = json.obj_get_str(mv, "target")
+    mret = json.obj_get_str(mv, "ret")
+    if mname == nil or mtarget == nil
+      process.eputs("hl-bindgen-dotnet: #{ctx} method #{i} requires 'name' and 'target'")
+      return nil
+    end
+    ret_s = "Void"
+    if mret != nil
+      ret_s = mret
+    end
+    style_s = "curried"
+    mstyle = json.obj_get_str(mv, "call_style")
+    if mstyle != nil
+      style_s = mstyle
+    end
+    ps = parse_params_json(json.obj_get(mv, "params"), "#{ctx}.#{mname}")
+    if ps == nil
+      return nil
+    end
+    out.push(DnMethod.new(mname, mtarget, ps, ret_s, style_s))
+    i += 1
+  end
+  out
+end
+
+def parse_unions_json(arr_val: JsonValue?) -> Array[DnUnion]?
+  out = Array[DnUnion].new()
+  if arr_val == nil
+    return out
+  end
+  items = json.as_arr(arr_val)
+  if items == nil
+    process.eputs("hl-bindgen-dotnet: fsharp 'unions' must be an array")
+    return nil
+  end
+  i: Usize = 0
+  while i < items.len
+    uv = items[i]
+    uname = json.obj_get_str(uv, "name")
+    if uname == nil
+      process.eputs("hl-bindgen-dotnet: union #{i} requires 'name'")
+      return nil
+    end
+    c_st = "Fs#{uname}"
+    cs_opt = json.obj_get_str(uv, "c_struct")
+    if cs_opt != nil
+      c_st = cs_opt
+    end
+    v_arr_opt = json.obj_get(uv, "variants")
+    if v_arr_opt == nil
+      process.eputs("hl-bindgen-dotnet: union '#{uname}' requires 'variants'")
+      return nil
+    end
+    v_items = json.as_arr(v_arr_opt)
+    if v_items == nil or v_items.len == 0
+      process.eputs("hl-bindgen-dotnet: union '#{uname}' 'variants' must be a non-empty array")
+      return nil
+    end
+    variants = Array[DnVariant].new()
+    vi: Usize = 0
+    while vi < v_items.len
+      vv = v_items[vi]
+      vname = json.obj_get_str(vv, "name")
+      if vname == nil
+        process.eputs("hl-bindgen-dotnet: union '#{uname}' variant #{vi} requires 'name'")
+        return nil
+      end
+      fs_fields = parse_params_json(json.obj_get(vv, "fields"), "union #{uname}.#{vname}")
+      if fs_fields == nil
+        return nil
+      end
+      variants.push(DnVariant.new(vname, fs_fields))
+      vi += 1
+    end
+    out.push(DnUnion.new(uname, c_st, variants))
+    i += 1
+  end
+  out
+end
+
+def parse_csharp_spec(root: JsonValue) -> CSharpSpec?
+  cs_val = json.obj_get(root, "csharp")
+  if cs_val == nil
+    return nil
+  end
+  ns = json.obj_get_str(cs_val, "namespace") ?? "HlDotNet"
+  bc = json.obj_get_str(cs_val, "bridge_class") ?? "GeneratedExports"
+  asm = json.obj_get_str(cs_val, "assembly") ?? "CSharpLib"
+  ms = parse_methods_json(json.obj_get(cs_val, "methods"), "csharp")
+  if ms == nil
+    return nil
+  end
+  CSharpSpec.new(ns, bc, asm, ms)
+end
+
+def parse_fsharp_spec(root: JsonValue) -> FSharpSpec?
+  fs_val = json.obj_get(root, "fsharp")
+  if fs_val == nil
+    return nil
+  end
+  ns = json.obj_get_str(fs_val, "namespace") ?? "HlFSharp"
+  bt = json.obj_get_str(fs_val, "bridge_type") ?? "GeneratedBridge"
+  asm = json.obj_get_str(fs_val, "assembly") ?? "FSharpBridge"
+  us = parse_unions_json(json.obj_get(fs_val, "unions"))
+  if us == nil
+    return nil
+  end
+  ms = parse_methods_json(json.obj_get(fs_val, "methods"), "fsharp")
+  if ms == nil
+    return nil
+  end
+  FSharpSpec.new(ns, bt, asm, us, ms)
+end
+
+def generate_cs(spec: CSharpSpec) -> String
+  out = "// Generated by hl-bindgen-dotnet. Do not edit by hand.\n"
+  out = out + "using System;\n"
+  out = out + "using System.Runtime.InteropServices;\n\n"
+  out = out + "namespace #{spec.ns};\n\n"
+  out = out + "public static class #{spec.bridge_class}\n{\n"
+
+  mi: Usize = 0
+  while mi < spec.methods.len
+    m = spec.methods[mi]
+    abi_params = ""
+    call_args = ""
+    prep = ""
+    pi: Usize = 0
+    while pi < m.params.len
+      p = m.params[pi]
+      if abi_params.len > 0
+        abi_params = abi_params + ", "
+      end
+      if call_args.len > 0
+        call_args = call_args + ", "
+      end
+      if p.ty == "String"
+        abi_params = abi_params + "nint #{p.name}_ptr, nuint #{p.name}_len"
+        prep = prep + "        string #{p.name} = (#{p.name}_ptr == 0 || #{p.name}_len == 0) ? string.Empty : Marshal.PtrToStringUTF8(#{p.name}_ptr, (int)#{p.name}_len) ?? string.Empty;\n"
+        call_args = call_args + p.name
+      elsif p.ty == "Bool"
+        abi_params = abi_params + "byte #{p.name}"
+        call_args = call_args + "(#{p.name} != 0)"
+      else
+        abi_params = abi_params + "#{h_ty_to_cs_abi(p.ty)} #{p.name}"
+        call_args = call_args + p.name
+      end
+      pi += 1
+    end
+
+    ret_abi = h_ty_to_cs_abi(m.ret)
+    out = out + "    [UnmanagedCallersOnly]\n"
+    out = out + "    public static #{ret_abi} #{m.name}(#{abi_params})\n"
+    out = out + "    {\n"
+    out = out + prep
+    if m.ret == "Void"
+      out = out + "        #{m.target}(#{call_args});\n"
+    elsif m.ret == "Bool"
+      out = out + "        return #{m.target}(#{call_args}) ? (byte)1 : (byte)0;\n"
+    else
+      out = out + "        return #{m.target}(#{call_args});\n"
+    end
+    out = out + "    }\n"
+    if mi + 1 < spec.methods.len
+      out = out + "\n"
+    end
+    mi += 1
+  end
+
+  out = out + "}\n"
+  out
+end
+
+def generate_fs(spec: FSharpSpec) -> String
+  out = "// Generated by hl-bindgen-dotnet. Do not edit by hand.\n"
+  out = out + "namespace #{spec.ns}\n\n"
+  out = out + "open System\n"
+  out = out + "open System.Runtime.InteropServices\n"
+  out = out + "open Microsoft.FSharp.NativeInterop\n\n"
+  out = out + "#nowarn \"9\"\n\n"
+
+  # 1. Emit flat C-ABI structs for each discriminated union
+  ui: Usize = 0
+  while ui < spec.unions.len
+    u = spec.unions[ui]
+    out = out + "[<Struct; StructLayout(LayoutKind.Sequential)>]\n"
+    out = out + "type #{u.c_struct} =\n"
+    out = out + "    val mutable Tag: int32\n"
+    vi: Usize = 0
+    while vi < u.variants.len
+      v = u.variants[vi]
+      fi: Usize = 0
+      while fi < v.fields.len
+        f = v.fields[fi]
+        out = out + "    val mutable V#{vi}_#{fi}: #{h_ty_to_fs_abi(f.ty)}\n"
+        fi += 1
+      end
+      vi += 1
+    end
+    out = out + "\n"
+    ui += 1
+  end
+
+  # 2. Emit delegate types for every exported method
+  mi: Usize = 0
+  while mi < spec.methods.len
+    m = spec.methods[mi]
+    ret_u = find_union(spec.unions, m.ret)
+    del_parts = Array[String].new()
+    pi: Usize = 0
+    while pi < m.params.len
+      p = m.params[pi]
+      pu = find_union(spec.unions, p.ty)
+      if pu != nil
+        del_parts.push("nativeptr<#{pu.c_struct}>")
+      elsif p.ty == "String"
+        del_parts.push("nativeint")
+        del_parts.push("unativeint")
+      else
+        del_parts.push(h_ty_to_fs_abi(p.ty))
+      end
+      pi += 1
+    end
+    if ret_u != nil
+      del_parts.push("nativeptr<#{ret_u.c_struct}>")
+    end
+    del_arg_s = "unit"
+    if del_parts.len > 0
+      del_arg_s = str.join(del_parts, " * ")
+    end
+    del_ret_s = h_ty_to_fs_abi(m.ret)
+    if ret_u != nil
+      del_ret_s = "unit"
+    end
+    out = out + "type #{m.name}Fn = delegate of #{del_arg_s} -> #{del_ret_s}\n"
+    mi += 1
+  end
+  out = out + "\n"
+
+  # 3. Emit Bridge type with two-way union mappers (ToC / FromC) and exported methods
+  out = out + "type #{spec.bridge_type} =\n"
+  ui = 0
+  while ui < spec.unions.len
+    u = spec.unions[ui]
+    out = out + "    static member ToC_#{u.name} (u: #{u.name}) : #{u.c_struct} =\n"
+    out = out + "        let mutable raw = Unchecked.defaultof<#{u.c_struct}>\n"
+    out = out + "        match u with\n"
+    vi: Usize = 0
+    while vi < u.variants.len
+      v = u.variants[vi]
+      if v.fields.len == 0
+        out = out + "        | #{u.name}.#{v.name} ->\n"
+        out = out + "            raw.Tag <- #{vi}\n"
+      else
+        pat_parts = Array[String].new()
+        fi: Usize = 0
+        while fi < v.fields.len
+          pat_parts.push("f#{fi}")
+          fi += 1
+        end
+        out = out + "        | #{u.name}.#{v.name} (#{str.join(pat_parts, ", ")}) ->\n"
+        out = out + "            raw.Tag <- #{vi}\n"
+        fi = 0
+        while fi < v.fields.len
+          if v.fields[fi].ty == "Bool"
+            out = out + "            raw.V#{vi}_#{fi} <- if f#{fi} then 1uy else 0uy\n"
+          else
+            out = out + "            raw.V#{vi}_#{fi} <- f#{fi}\n"
+          end
+          fi += 1
+        end
+      end
+      vi += 1
+    end
+    out = out + "        raw\n\n"
+
+    out = out + "    static member FromC_#{u.name} (raw: #{u.c_struct}) : #{u.name} =\n"
+    out = out + "        match raw.Tag with\n"
+    vi = 0
+    while vi < u.variants.len
+      v = u.variants[vi]
+      if v.fields.len == 0
+        out = out + "        | #{vi} -> #{u.name}.#{v.name}\n"
+      else
+        arg_parts = Array[String].new()
+        fi: Usize = 0
+        while fi < v.fields.len
+          if v.fields[fi].ty == "Bool"
+            arg_parts.push("(raw.V#{vi}_#{fi} <> 0uy)")
+          else
+            arg_parts.push("raw.V#{vi}_#{fi}")
+          end
+          fi += 1
+        end
+        out = out + "        | #{vi} -> #{u.name}.#{v.name} (#{str.join(arg_parts, ", ")})\n"
+      end
+      vi += 1
+    end
+    # Fallback wildcard arm returns variant 0
+    v0 = u.variants[0]
+    if v0.fields.len == 0
+      out = out + "        | _ -> #{u.name}.#{v0.name}\n\n"
+    else
+      fb_parts = Array[String].new()
+      fi0: Usize = 0
+      while fi0 < v0.fields.len
+        if v0.fields[fi0].ty == "Bool"
+          fb_parts.push("(raw.V0_#{fi0} <> 0uy)")
+        else
+          fb_parts.push("raw.V0_#{fi0}")
+        end
+        fi0 += 1
+      end
+      out = out + "        | _ -> #{u.name}.#{v0.name} (#{str.join(fb_parts, ", ")})\n\n"
+    end
+    ui += 1
+  end
+
+  mi = 0
+  while mi < spec.methods.len
+    m = spec.methods[mi]
+    ret_u = find_union(spec.unions, m.ret)
+    sig_parts = Array[String].new()
+    prep_lines = ""
+    call_parts = Array[String].new()
+    pi: Usize = 0
+    while pi < m.params.len
+      p = m.params[pi]
+      pu = find_union(spec.unions, p.ty)
+      if pu != nil
+        sig_parts.push("#{p.name}_ptr: nativeptr<#{pu.c_struct}>")
+        prep_lines = prep_lines + "        let #{p.name} = #{spec.bridge_type}.FromC_#{pu.name} (NativePtr.read #{p.name}_ptr)\n"
+        call_parts.push(p.name)
+      elsif p.ty == "String"
+        sig_parts.push("#{p.name}_ptr: nativeint")
+        sig_parts.push("#{p.name}_len: unativeint")
+        prep_lines = prep_lines + "        let #{p.name} = if #{p.name}_ptr = 0n || #{p.name}_len = 0un then \"\" else Marshal.PtrToStringUTF8(#{p.name}_ptr, int #{p.name}_len)\n"
+        call_parts.push(p.name)
+      elsif p.ty == "Bool"
+        sig_parts.push("#{p.name}_b: byte")
+        prep_lines = prep_lines + "        let #{p.name} = (#{p.name}_b <> 0uy)\n"
+        call_parts.push(p.name)
+      else
+        sig_parts.push("#{p.name}: #{h_ty_to_fs_abi(p.ty)}")
+        call_parts.push(p.name)
+      end
+      pi += 1
+    end
+    if ret_u != nil
+      sig_parts.push("hl_out: nativeptr<#{ret_u.c_struct}>")
+    end
+
+    ret_s = h_ty_to_fs_abi(m.ret)
+    if ret_u != nil
+      ret_s = "unit"
+    end
+
+    call_expr = ""
+    if m.call_style == "tuple"
+      call_expr = "#{m.target}(#{str.join(call_parts, ", ")})"
+    else
+      if call_parts.len == 0
+        call_expr = "#{m.target} ()"
+      else
+        call_expr = "#{m.target} #{str.join(call_parts, " ")}"
+      end
+    end
+
+    out = out + "    static member #{m.name}(#{str.join(sig_parts, ", ")}) : #{ret_s} =\n"
+    out = out + prep_lines
+    if ret_u != nil
+      out = out + "        let res = #{call_expr}\n"
+      out = out + "        NativePtr.write hl_out (#{spec.bridge_type}.ToC_#{ret_u.name} res)\n"
+    elsif m.ret == "Void"
+      out = out + "        #{call_expr}\n"
+    elsif m.ret == "Bool"
+      out = out + "        if #{call_expr} then 1uy else 0uy\n"
+    else
+      out = out + "        #{call_expr}\n"
+    end
+    if mi + 1 < spec.methods.len
+      out = out + "\n"
+    end
+    mi += 1
+  end
+
+  out
+end
+
+def build_h_union_default_expr(u: DnUnion) -> String
+  v0 = u.variants[0]
+  vn = to_snake_ident(v0.name)
+  if v0.fields.len == 0
+    return "#{u.name}.#{vn}"
+  end
+  zs = Array[String].new()
+  fi: Usize = 0
+  while fi < v0.fields.len
+    zs.push(h_zero_lit(v0.fields[fi].ty))
+    fi += 1
+  end
+  "#{u.name}.#{vn}(#{str.join(zs, ", ")})"
+end
+
+def build_h_c_struct_ctor_args(u: DnUnion, active_vi: I64, active_vals: Array[String]) -> String
+  args = Array[String].new()
+  if active_vi >= 0
+    args.push("#{active_vi}")
+  else
+    args.push("0")
+  end
+  vi: Usize = 0
+  while vi < u.variants.len
+    v = u.variants[vi]
+    fi: Usize = 0
+    while fi < v.fields.len
+      if vi.to_i64 == active_vi
+        args.push(active_vals[fi])
+      else
+        args.push(h_c_struct_zero_lit(v.fields[fi].ty))
+      end
+      fi += 1
+    end
+    vi += 1
+  end
+  str.join(args, ", ")
+end
+
+def generate_hl(cs_opt: CSharpSpec?, fs_opt: FSharpSpec?) -> String
+  out = "# Generated H bindings for .NET (C# / F#) via std/interop/dotnet.\n\n"
+  out = out + "import \"std/interop/dotnet\" as dotnet\n\n"
+
+  # 1. C# wrapper class + native function-pointer loader
+  if cs_opt != nil
+    cs = cs_opt
+    cls_nm = to_pascal_ident(cs.bridge_class)
+    cls_sn = to_snake_ident(cls_nm)
+    out = out + "class #{cls_nm}\n"
+    mi: Usize = 0
+    while mi < cs.methods.len
+      out = out + "  p_#{mi}: Ptr[Void]\n"
+      mi += 1
+    end
+    out = out + "\n"
+
+    init_ps = Array[String].new()
+    mi = 0
+    while mi < cs.methods.len
+      init_ps.push("@p_#{mi}: Ptr[Void]")
+      mi += 1
+    end
+    out = out + "  def initialize(#{str.join(init_ps, ", ")})\n"
+    out = out + "  end\n\n"
+
+    mi = 0
+    while mi < cs.methods.len
+      m = cs.methods[mi]
+      mn = to_snake_ident(m.name)
+      w_ps = Array[String].new()
+      fn_tys = Array[String].new()
+      call_args = Array[String].new()
+      prep = ""
+      pi: Usize = 0
+      while pi < m.params.len
+        p = m.params[pi]
+        w_ps.push("#{p.name}: #{p.ty}")
+        if p.ty == "String"
+          fn_tys.push("Ptr[U8]")
+          fn_tys.push("Usize")
+          call_args.push("#{p.name}.cstr")
+          call_args.push("#{p.name}.len")
+        elsif p.ty == "Bool"
+          fn_tys.push("U8")
+          prep = prep + "    b_#{pi}: U8 = 0\n"
+          prep = prep + "    if #{p.name}\n"
+          prep = prep + "      b_#{pi} = 1\n"
+          prep = prep + "    end\n"
+          call_args.push("b_#{pi}")
+        else
+          fn_tys.push(p.ty)
+          call_args.push(p.name)
+        end
+        pi += 1
+      end
+
+      abi_ret = m.ret
+      if m.ret == "Bool"
+        abi_ret = "U8"
+      end
+      fn_sig = "@[nogc] Fn(#{str.join(fn_tys, ", ")}) -> #{abi_ret}"
+      out = out + "  def #{mn}(#{str.join(w_ps, ", ")}) -> #{m.ret}\n"
+      out = out + prep
+      out = out + "    f = @p_#{mi}.as_fn[#{fn_sig}]()\n"
+      if m.ret == "Bool"
+        out = out + "    f(#{str.join(call_args, ", ")}) != 0\n"
+      else
+        out = out + "    f(#{str.join(call_args, ", ")})\n"
+      end
+      out = out + "  end\n"
+      if mi + 1 < cs.methods.len
+        out = out + "\n"
+      end
+      mi += 1
+    end
+    out = out + "end\n\n"
+
+    out = out + "def open_#{cls_sn}(host: DotNetHost, dll_path: String) -> #{cls_nm}?\n"
+    full_ty = "#{cs.ns}.#{cs.bridge_class}, #{cs.assembly}"
+    ctor_args = Array[String].new()
+    mi = 0
+    while mi < cs.methods.len
+      m = cs.methods[mi]
+      out = out + "  p_#{mi} = host.get_unmanaged_fn(dll_path, \"#{full_ty}\", \"#{m.name}\")\n"
+      out = out + "  if p_#{mi} == nil\n"
+      out = out + "    return nil\n"
+      out = out + "  end\n"
+      ctor_args.push("p_#{mi}")
+      mi += 1
+    end
+    out = out + "  #{cls_nm}.new(#{str.join(ctor_args, ", ")})\n"
+    out = out + "end\n\n"
+  end
+
+  # 2. F# discriminated unions (C struct + H enum + two-way to_c/from_c) and bridge class
+  if fs_opt != nil
+    fs_spec = fs_opt
+    ui: Usize = 0
+    while ui < fs_spec.unions.len
+      u = fs_spec.unions[ui]
+      usn = to_snake_ident(u.name)
+
+      # Flat @[repr(C)] struct matching F# StructLayout.Sequential
+      out = out + "@[repr(C)]\n"
+      out = out + "struct #{u.c_struct}\n"
+      out = out + "  tag: I32\n"
+      vi: Usize = 0
+      while vi < u.variants.len
+        v = u.variants[vi]
+        fi: Usize = 0
+        while fi < v.fields.len
+          out = out + "  v#{vi}_#{fi}: #{h_ty_to_c_struct_h(v.fields[fi].ty)}\n"
+          fi += 1
+        end
+        vi += 1
+      end
+      out = out + "end\n\n"
+
+      # Matching H payload enum
+      out = out + "enum #{u.name}\n"
+      vi = 0
+      while vi < u.variants.len
+        v = u.variants[vi]
+        vn = to_snake_ident(v.name)
+        if v.fields.len == 0
+          out = out + "  #{vn}\n"
+        else
+          ftys = Array[String].new()
+          fi: Usize = 0
+          while fi < v.fields.len
+            ftys.push(v.fields[fi].ty)
+            fi += 1
+          end
+          out = out + "  #{vn}(#{str.join(ftys, ", ")})\n"
+        end
+        vi += 1
+      end
+      out = out + "end\n\n"
+
+      # H -> C struct mapper
+      out = out + "def to_c_#{usn}(val: #{u.name}) -> #{u.c_struct}\n"
+      out = out + "  match val\n"
+      vi = 0
+      while vi < u.variants.len
+        v = u.variants[vi]
+        vn = to_snake_ident(v.name)
+        if v.fields.len == 0
+          out = out + "  when .#{vn}\n"
+          empty_vals = Array[String].new()
+          out = out + "    return #{u.c_struct}.new(#{build_h_c_struct_ctor_args(u, vi.to_i64, empty_vals)})\n"
+        else
+          binds = Array[String].new()
+          active_vals = Array[String].new()
+          bool_prep = ""
+          fi: Usize = 0
+          while fi < v.fields.len
+            binds.push("f#{fi}")
+            if v.fields[fi].ty == "Bool"
+              bool_prep = bool_prep + "    bf#{fi}: U8 = 0\n"
+              bool_prep = bool_prep + "    if f#{fi}\n"
+              bool_prep = bool_prep + "      bf#{fi} = 1\n"
+              bool_prep = bool_prep + "    end\n"
+              active_vals.push("bf#{fi}")
+            else
+              active_vals.push("f#{fi}")
+            end
+            fi += 1
+          end
+          out = out + "  when .#{vn}(#{str.join(binds, ", ")})\n"
+          out = out + bool_prep
+          out = out + "    return #{u.c_struct}.new(#{build_h_c_struct_ctor_args(u, vi.to_i64, active_vals)})\n"
+        end
+        vi += 1
+      end
+      out = out + "  end\n"
+      fb_vals = Array[String].new()
+      out = out + "  #{u.c_struct}.new(#{build_h_c_struct_ctor_args(u, -1, fb_vals)})\n"
+      out = out + "end\n\n"
+
+      # C struct -> H enum mapper
+      out = out + "def from_c_#{usn}(raw: #{u.c_struct}) -> #{u.name}\n"
+      vi = 0
+      while vi < u.variants.len
+        v = u.variants[vi]
+        vn = to_snake_ident(v.name)
+        kw = "elsif"
+        if vi == 0
+          kw = "if"
+        end
+        out = out + "  #{kw} raw.tag == #{vi}\n"
+        if v.fields.len == 0
+          out = out + "    return #{u.name}.#{vn}\n"
+        else
+          rargs = Array[String].new()
+          fi: Usize = 0
+          while fi < v.fields.len
+            if v.fields[fi].ty == "Bool"
+              rargs.push("raw.v#{vi}_#{fi} != 0")
+            else
+              rargs.push("raw.v#{vi}_#{fi}")
+            end
+            fi += 1
+          end
+          out = out + "    return #{u.name}.#{vn}(#{str.join(rargs, ", ")})\n"
+        end
+        vi += 1
+      end
+      out = out + "  end\n"
+      out = out + "  #{build_h_union_default_expr(u)}\n"
+      out = out + "end\n\n"
+
+      ui += 1
+    end
+
+    # F# wrapper class invoking CoreCLR delegate function pointers
+    fcls_nm = to_pascal_ident(fs_spec.bridge_type)
+    fcls_sn = to_snake_ident(fcls_nm)
+    out = out + "class #{fcls_nm}\n"
+    mi: Usize = 0
+    while mi < fs_spec.methods.len
+      out = out + "  p_#{mi}: Ptr[Void]\n"
+      mi += 1
+    end
+    out = out + "\n"
+
+    finit_ps = Array[String].new()
+    mi = 0
+    while mi < fs_spec.methods.len
+      finit_ps.push("@p_#{mi}: Ptr[Void]")
+      mi += 1
+    end
+    out = out + "  def initialize(#{str.join(finit_ps, ", ")})\n"
+    out = out + "  end\n\n"
+
+    mi = 0
+    while mi < fs_spec.methods.len
+      m = fs_spec.methods[mi]
+      mn = to_snake_ident(m.name)
+      ret_u = find_union(fs_spec.unions, m.ret)
+      needs_arena = (ret_u != nil)
+      w_ps = Array[String].new()
+      fn_tys = Array[String].new()
+      call_args = Array[String].new()
+      prep = ""
+      arena_prep = ""
+      pi: Usize = 0
+      while pi < m.params.len
+        p = m.params[pi]
+        w_ps.push("#{p.name}: #{p.ty}")
+        pu = find_union(fs_spec.unions, p.ty)
+        if pu != nil
+          needs_arena = true
+          fn_tys.push("Ptr[#{pu.c_struct}]")
+          arena_prep = arena_prep + "      in_#{pi} = a.alloc[#{pu.c_struct}]()\n"
+          arena_prep = arena_prep + "      in_#{pi}.* = to_c_#{to_snake_ident(pu.name)}(#{p.name})\n"
+          call_args.push("in_#{pi}")
+        elsif p.ty == "String"
+          fn_tys.push("Ptr[U8]")
+          fn_tys.push("Usize")
+          call_args.push("#{p.name}.cstr")
+          call_args.push("#{p.name}.len")
+        elsif p.ty == "Bool"
+          fn_tys.push("U8")
+          prep = prep + "    b_#{pi}: U8 = 0\n"
+          prep = prep + "    if #{p.name}\n"
+          prep = prep + "      b_#{pi} = 1\n"
+          prep = prep + "    end\n"
+          call_args.push("b_#{pi}")
+        else
+          fn_tys.push(p.ty)
+          call_args.push(p.name)
+        end
+        pi += 1
+      end
+
+      abi_ret = m.ret
+      if ret_u != nil
+        fn_tys.push("Ptr[#{ret_u.c_struct}]")
+        call_args.push("out_slot")
+        abi_ret = "Void"
+      elsif m.ret == "Bool"
+        abi_ret = "U8"
+      end
+      fn_sig = "@[nogc] Fn(#{str.join(fn_tys, ", ")}) -> #{abi_ret}"
+
+      out = out + "  def #{mn}(#{str.join(w_ps, ", ")}) -> #{m.ret}\n"
+      out = out + prep
+      out = out + "    f = @p_#{mi}.as_fn[#{fn_sig}]()\n"
+      if needs_arena
+        out = out + "    with_arena(1024) do |a|\n"
+        out = out + arena_prep
+        if ret_u != nil
+          out = out + "      out_slot = a.alloc[#{ret_u.c_struct}]()\n"
+          out = out + "      f(#{str.join(call_args, ", ")})\n"
+          out = out + "      return from_c_#{to_snake_ident(ret_u.name)}(out_slot.*)\n"
+          out = out + "    end\n"
+          out = out + "    #{build_h_union_default_expr(ret_u)}\n"
+        elsif m.ret == "Void"
+          out = out + "      f(#{str.join(call_args, ", ")})\n"
+          out = out + "    end\n"
+        elsif m.ret == "Bool"
+          out = out + "      return f(#{str.join(call_args, ", ")}) != 0\n"
+          out = out + "    end\n"
+          out = out + "    false\n"
+        else
+          out = out + "      return f(#{str.join(call_args, ", ")})\n"
+          out = out + "    end\n"
+          out = out + "    #{h_zero_lit(m.ret)}\n"
+        end
+      else
+        if m.ret == "Bool"
+          out = out + "    f(#{str.join(call_args, ", ")}) != 0\n"
+        else
+          out = out + "    f(#{str.join(call_args, ", ")})\n"
+        end
+      end
+      out = out + "  end\n"
+      if mi + 1 < fs_spec.methods.len
+        out = out + "\n"
+      end
+      mi += 1
+    end
+    out = out + "end\n\n"
+
+    out = out + "def open_#{fcls_sn}(host: DotNetHost, dll_path: String) -> #{fcls_nm}?\n"
+    bridge_full = "#{fs_spec.ns}.#{fs_spec.bridge_type}, #{fs_spec.assembly}"
+    fctor_args = Array[String].new()
+    mi = 0
+    while mi < fs_spec.methods.len
+      m = fs_spec.methods[mi]
+      del_full = "#{fs_spec.ns}.#{m.name}Fn, #{fs_spec.assembly}"
+      out = out + "  p_#{mi} = host.get_delegate_fn(dll_path, \"#{bridge_full}\", \"#{m.name}\", \"#{del_full}\")\n"
+      out = out + "  if p_#{mi} == nil\n"
+      out = out + "    return nil\n"
+      out = out + "  end\n"
+      fctor_args.push("p_#{mi}")
+      mi += 1
+    end
+    out = out + "  #{fcls_nm}.new(#{str.join(fctor_args, ", ")})\n"
+    out = out + "end\n"
+  end
+
+  out
+end
+
+def main() -> I32
+  n = process.argc()
+  if n < 2
+    process.eputs("Usage: hl-bindgen-dotnet <spec.json> [--out-cs <Exports.cs>] [--out-fs <Bridge.fs>] [--out-hl <bindings.hl>]")
+    return 1
+  end
+
+  spec_path = ""
+  out_cs = ""
+  out_fs = ""
+  out_hl = ""
+
+  i: I32 = 1
+  while i < n
+    arg = process.argv(i)
+    if arg == "--out-cs" and i + 1 < n
+      i += 1
+      out_cs = process.argv(i)
+    elsif arg == "--out-fs" and i + 1 < n
+      i += 1
+      out_fs = process.argv(i)
+    elsif arg == "--out-hl" and i + 1 < n
+      i += 1
+      out_hl = process.argv(i)
+    elsif spec_path.len == 0
+      spec_path = arg
+    end
+    i += 1
+  end
+
+  if spec_path.len == 0
+    process.eputs("hl-bindgen-dotnet: missing <spec.json>")
+    return 1
+  end
+  if out_cs.len == 0 and out_fs.len == 0 and out_hl.len == 0
+    process.eputs("hl-bindgen-dotnet: require at least one of --out-cs, --out-fs, --out-hl")
+    return 1
+  end
+
+  raw = fs.read_file(spec_path)
+  if raw == nil
+    process.eputs("hl-bindgen-dotnet: cannot read '#{spec_path}'")
+    return 1
+  end
+
+  parsed = json.parse(raw)
+  root: JsonValue = json.j_null()
+  match parsed
+  when .ok(v)
+    root = v
+  when .err(msg)
+    process.eputs("hl-bindgen-dotnet: invalid JSON in '#{spec_path}': #{msg}")
+    return 1
+  end
+
+  cs_spec = parse_csharp_spec(root)
+  fs_spec = parse_fsharp_spec(root)
+
+  if out_cs.len > 0
+    if cs_spec == nil
+      process.eputs("hl-bindgen-dotnet: --out-cs requested but 'csharp' section is missing or invalid")
+      return 1
+    end
+    if !fs.write_file(out_cs, generate_cs(cs_spec))
+      process.eputs("hl-bindgen-dotnet: failed to write '#{out_cs}'")
+      return 1
+    end
+  end
+
+  if out_fs.len > 0
+    if fs_spec == nil
+      process.eputs("hl-bindgen-dotnet: --out-fs requested but 'fsharp' section is missing or invalid")
+      return 1
+    end
+    if !fs.write_file(out_fs, generate_fs(fs_spec))
+      process.eputs("hl-bindgen-dotnet: failed to write '#{out_fs}'")
+      return 1
+    end
+  end
+
+  if out_hl.len > 0
+    if cs_spec == nil and fs_spec == nil
+      process.eputs("hl-bindgen-dotnet: spec must contain 'csharp' and/or 'fsharp' section")
+      return 1
+    end
+    if !fs.write_file(out_hl, generate_hl(cs_spec, fs_spec))
+      process.eputs("hl-bindgen-dotnet: failed to write '#{out_hl}'")
+      return 1
+    end
+  end
+
+  0
+end

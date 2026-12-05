@@ -1,0 +1,61 @@
+import "std/interop/dotnet" as dotnet
+import "std/process" as process
+import dotnet_gen_bind
+
+def describe_shape(s: Shape) -> String
+  match s
+  when .circle(r)
+    "Circle(#{r})"
+  when .rect(w, h)
+    "Rect(#{w}x#{h})"
+  when .point
+    "Point"
+  end
+end
+
+def main() -> I32
+  if process.argc() < 4
+    puts("Usage: dotnet_bindgen <runtimeconfig.json> <CSharpDomain.dll> <FSharpDomain.dll>")
+    return 1
+  end
+
+  cfg_path = process.argv(1)
+  cs_dll = process.argv(2)
+  fs_dll = process.argv(3)
+
+  host = dotnet.open(cfg_path)
+  if host == nil
+    puts("hostfxr open failed")
+    return 1
+  end
+  defer host.close()
+
+  cs = dotnet_gen_bind.open_generated_exports(host, cs_dll)
+  if cs == nil
+    puts("failed to bind C# exports")
+    return 1
+  end
+
+  fs_api = dotnet_gen_bind.open_generated_bridge(host, fs_dll)
+  if fs_api == nil
+    puts("failed to bind F# bridge")
+    return 1
+  end
+
+  # C# generated exports (primitives, Bool, UTF-8 String)
+  cs_sum = cs.add_mul(3, 4, 6)
+  cs_fib = cs.fib(10)
+  cs_even = cs.is_even(cs_sum)
+  cs_chk = cs.checksum_utf8("H!")
+
+  # F# generated two-way discriminated union bridge (F# -> H and H -> F# -> H)
+  c = fs_api.make_circle(4.0)
+  p = fs_api.make_point()
+  scaled = fs_api.scale_shape(Shape.rect(5.0, 8.0), 2.0)
+  a_c = fs_api.shape_area(c)
+  a_s = fs_api.shape_area(scaled)
+  a_p = fs_api.shape_area(p)
+
+  puts("gen_dotnet cs=#{cs_sum},fib=#{cs_fib},even=#{cs_even},chk=#{cs_chk} fs=#{describe_shape(scaled)}:#{a_s},#{describe_shape(c)}:#{a_c},#{describe_shape(p)}:#{a_p}")
+  0
+end

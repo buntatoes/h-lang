@@ -1,0 +1,24 @@
+import ledger_bind
+
+def main() -> I32
+  l1 = ledger_bind.ledger_new("Ada")
+  defer l1.destroy()
+  _ = l1.apply(EntryKind.deposit, 25)
+
+  l2 = ledger_bind.ledger_new_2("Grace", 100)
+  defer l2.destroy()
+  b1 = l2.apply(EntryKind.deposit, 50)
+  b2 = l2.apply_2(EntryKind.withdraw, 30, "rent")
+
+  # C++ std::runtime_error stopped safely at the extern "C" wrapper
+  _ = l2.apply_2(EntryKind.withdraw, 999, "over")
+  err_msg = ledger_bind.last_error() ?? "no-error"
+
+  kname = ledger_bind.ledger_kind_name(l2.last_kind())
+  tag = ledger_bind.format_tag("tx", EntryKind.fee)
+  sum1 = l1.summary("a:")
+  sum2 = l2.summary("b:")
+
+  puts("ledger #{sum1} #{sum2} b1=#{b1} b2=#{b2} kind=#{kname} tag=#{tag} err=#{err_msg} after=#{l2.balance()}")
+  0
+end

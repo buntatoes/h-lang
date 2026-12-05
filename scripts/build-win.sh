@@ -13,7 +13,7 @@ MINGW_CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 MINGW_AR="${MINGW_AR:-x86_64-w64-mingw32-ar}"
 MINGW_OBJDUMP="${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}"
 
-trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl"' EXIT
+trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hl" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hl"' EXIT
 
 if [ -n "${HLC:-}" ]; then
   SEED_HLC="$HLC"
@@ -77,6 +77,24 @@ if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_interop.obj" "$OUT_DIR/tmp/counter_win_shim.obj" "$RT_WIN" \
     -static -lws2_32 -lm \
     -o "$OUT_DIR/bin/cpp_interop.exe"
+
+  "$BINDGEN" examples/cpp_real_header/ledger.hpp --abi msvc --dll \
+    --out-cpp "$OUT_DIR/tmp/ledger_win_shim.cpp" \
+    --out-hl examples/cpp_real_header/ledger_bind.hl
+  "$MINGW_CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I. -c "$OUT_DIR/tmp/ledger_win_shim.cpp" -o "$OUT_DIR/tmp/ledger_win_shim.obj"
+  "$SEED_HLC" -c --target "$TARGET" examples/cpp_real_header/main.hl -o "$OUT_DIR/tmp/cpp_real_header.obj"
+  "$MINGW_CXX" "$OUT_DIR/tmp/cpp_real_header.obj" "$OUT_DIR/tmp/ledger_win_shim.obj" "$RT_WIN" \
+    -static -lws2_32 -lm \
+    -o "$OUT_DIR/bin/cpp_real_header.exe"
+fi
+
+BINDGEN_DN="${BINDGEN_DN:-$REPO_ROOT/build/bin/hl-bindgen-dotnet}"
+if [ -x "$BINDGEN_DN" ]; then
+  "$BINDGEN_DN" examples/dotnet_bindgen/bindings.json \
+    --out-cs "$OUT_DIR/tmp/GeneratedExports.cs" \
+    --out-fs "$OUT_DIR/tmp/GeneratedBridge.fs" \
+    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+  "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_bindgen/main.hl -o "$OUT_DIR/bin/dotnet_bindgen.exe"
 fi
 
 # Compile C extern "C" interop helper + H caller for Windows
@@ -198,6 +216,9 @@ run_wine_expect "$OUT_DIR/bin/http_json_api.exe" "$(printf 'GET /health -> 200 {
 run_wine_expect "$OUT_DIR/bin/win_c_interop.exe" "win_c_interop=52"
 if [ -f "$OUT_DIR/bin/cpp_interop.exe" ]; then
   run_wine_expect "$OUT_DIR/bin/cpp_interop.exe" "cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0"
+fi
+if [ -f "$OUT_DIR/bin/cpp_real_header.exe" ]; then
+  run_wine_expect "$OUT_DIR/bin/cpp_real_header.exe" "ledger a:Ada=25 b:Grace=120(rent) b1=150 b2=120 kind=withdraw tag=tx:fee err=insufficient funds after=120"
 fi
 
 gc_out="$(run_wine "$OUT_DIR/bin/win_gc_runner.exe" | tr -d '\r')"
