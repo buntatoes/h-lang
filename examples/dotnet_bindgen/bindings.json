@@ -1,0 +1,36 @@
+{
+  "csharp": {
+    "namespace": "HlDotNetGen",
+    "bridge_class": "GeneratedExports",
+    "assembly": "CSharpDomain",
+    "methods": [
+      { "name": "AddMul", "target": "MathOps.AddMul", "params": [["a", "I64"], ["b", "I64"], ["c", "I64"]], "ret": "I64" },
+      { "name": "Fib", "target": "MathOps.Fib", "params": [["n", "I64"]], "ret": "I64" },
+      { "name": "IsEven", "target": "MathOps.IsEven", "params": [["n", "I64"]], "ret": "Bool" },
+      { "name": "ChecksumUtf8", "target": "MathOps.ChecksumUtf8", "params": [["text", "String"]], "ret": "I64" }
+    ]
+  },
+  "fsharp": {
+    "namespace": "HlFSharpGen",
+    "bridge_type": "GeneratedBridge",
+    "assembly": "FSharpDomain",
+    "unions": [
+      {
+        "name": "Shape",
+        "c_struct": "FsShape",
+        "variants": [
+          { "name": "Circle", "fields": [["r", "F64"]] },
+          { "name": "Rect", "fields": [["w", "F64"], ["h", "F64"]] },
+          { "name": "Point", "fields": [] }
+        ]
+      }
+    ],
+    "methods": [
+      { "name": "MakeCircle", "target": "Domain.makeCircle", "params": [["r", "F64"]], "ret": "Shape" },
+      { "name": "MakeRect", "target": "Domain.makeRect", "params": [["w", "F64"], ["h", "F64"]], "ret": "Shape" },
+      { "name": "MakePoint", "target": "Domain.makePoint", "params": [], "ret": "Shape" },
+      { "name": "ScaleShape", "target": "Domain.scaleShape", "params": [["s", "Shape"], ["factor", "F64"]], "ret": "Shape" },
+      { "name": "ShapeArea", "target": "Domain.shapeArea", "params": [["s", "Shape"]], "ret": "F64" }
+    ]
+  }
+}

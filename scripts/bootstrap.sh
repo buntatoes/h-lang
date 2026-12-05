@@ -70,20 +70,21 @@ echo "=== 5. Building pure-H developer tools and apps ==="
 "$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
 "$OUT_DIR/bin/hlc" tools/hl_lsp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
 "$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
+"$OUT_DIR/bin/hlc" tools/hl_bindgen_dotnet.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-dotnet"
 "$OUT_DIR/bin/hlc" build apps/hlcheck --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlcheck"
 "$OUT_DIR/bin/hlc" build apps/hlrun --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlrun"
 
-for bin in "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
+for bin in "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-dotnet" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -q 'libgc\.so'; then
     echo "error: $bin unexpectedly links libgc.so" >&2
     exit 1
   fi
 done
-for bin in "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
+for bin in "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-dotnet" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -qi 'libLLVM'; then
     echo "error: $bin unexpectedly links libLLVM" >&2
     exit 1
   fi
 done
 
-echo "Cold-start C bootstrap complete (zero Zig, zero libgc): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hlcheck,hlrun}"
+echo "Cold-start C bootstrap complete (zero Zig, zero libgc): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"

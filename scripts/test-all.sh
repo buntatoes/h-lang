@@ -36,7 +36,7 @@ case "$LLVM_LIBDIR" in
 esac
 
 TMP_DIR="$(mktemp -d /tmp/hl_test_all.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl"' EXIT
+trap 'rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hl" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hl"' EXIT
 
 cd "$REPO_ROOT"
 
@@ -63,13 +63,13 @@ if ! grep -q -- "--emit-c does not support" "$TMP_DIR/unsupported.err"; then
 fi
 
 echo "=== 2. Shared library audit (zero libgc.so, zero libLLVM on tools/apps) ==="
-for bin in "$BUILD_DIR/bin/hlc" "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
+for bin in "$BUILD_DIR/bin/hlc" "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-dotnet" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -q 'libgc\.so'; then
     echo "FAIL: $bin links libgc.so" >&2
     exit 1
   fi
 done
-for bin in "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
+for bin in "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-dotnet" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -qi 'libLLVM'; then
     echo "FAIL: $bin links libLLVM" >&2
     exit 1
@@ -496,6 +496,18 @@ if [ "$cpp_out" != "cpp v1=15 v2=42 err=negative delta not allowed after=42 rese
 fi
 echo "  C++ interop passed"
 
+# Real-header C++17 interop (namespace, class, overloads, enum class, std::string, exceptions)
+"$BUILD_DIR/bin/hl-bindgen-cpp" examples/cpp_real_header/ledger.hpp \
+  --out-cpp "$TMP_DIR/ledger_shim.cpp" \
+  --out-hl examples/cpp_real_header/ledger_bind.hl
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -I. -c "$TMP_DIR/ledger_shim.cpp" -o "$TMP_DIR/ledger_shim.o"
+ledger_out="$("$HLC" run --runtime "$RT" examples/cpp_real_header/main.hl "$TMP_DIR/ledger_shim.o" -lstdc++)"
+if [ "$ledger_out" != "ledger a:Ada=25 b:Grace=120(rent) b1=150 b2=120 kind=withdraw tag=tx:fee err=insufficient funds after=120" ]; then
+  echo "FAIL: C++ real-header interop got '$ledger_out'" >&2
+  exit 1
+fi
+echo "  C++ real-header interop passed (namespace, class, overload, enum class, std::string)"
+
 # MSVC ABI (--abi msvc --dll) bindgen regression check (LLP64 types, __declspec/__cdecl stripping, HL_CPP_API, catch (...))
 cat << 'EOF' > "$TMP_DIR/msvc_sample.hpp"
 #pragma once
@@ -559,6 +571,25 @@ if command -v dotnet >/dev/null 2>&1 \
     exit 1
   fi
   echo "  .NET C#/F# interop passed (dynamic hostfxr, zero -lhostfxr)"
+
+  # Generated C# & F# bindings from JSON spec (including two-way F# union mapping)
+  mkdir -p "$TMP_DIR/dotnet_gen"
+  "$BUILD_DIR/bin/hl-bindgen-dotnet" examples/dotnet_bindgen/bindings.json \
+    --out-cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs" \
+    --out-fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs" \
+    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+  dotnet "$SDK/Roslyn/bincore/csc.dll" -nologo -target:library -out:"$TMP_DIR/dotnet_gen/CSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
+    examples/dotnet_bindgen/CSharpDomain.cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs"
+  dotnet "$SDK/FSharp/fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:"$TMP_DIR/dotnet_gen/FSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
+    -r:"$SDK/FSharp/FSharp.Core.dll" examples/dotnet_bindgen/FSharpDomain.fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs"
+  cp "$SDK/FSharp/FSharp.Core.dll" "$TMP_DIR/dotnet_gen/"
+  "$HLC" examples/dotnet_bindgen/main.hl --runtime "$RT" -o "$TMP_DIR/dotnet_gen/dotnet_bindgen_demo"
+  dng_out="$("$TMP_DIR/dotnet_gen/dotnet_bindgen_demo" examples/dotnet_interop/hl_dotnet.runtimeconfig.json "$TMP_DIR/dotnet_gen/CSharpDomain.dll" "$TMP_DIR/dotnet_gen/FSharpDomain.dll")"
+  if [ "$dng_out" != "gen_dotnet cs=42,fib=55,even=true,chk=105 fs=Rect(10x16):160,Circle(4):48,Point:0" ]; then
+    echo "FAIL: generated .NET C#/F# bindgen got '$dng_out'" >&2
+    exit 1
+  fi
+  echo "  .NET C#/F# JSON bindgen passed (generated C# exports + two-way F# union)"
 fi
 
 echo "All verification suites passed (zero Zig, zero libgc)."
