@@ -23,6 +23,9 @@ typedef struct HlArray {
     size_t cap;
 } HlArray;
 
+typedef void (*HlGcMarkFn)(uintptr_t lo, uintptr_t hi);
+typedef void *(*HlThreadStartFn)(void *arg);
+
 void hl_init(void);
 void hl_init_args(int32_t argc, char **argv);
 int32_t hl_argc(void);
@@ -52,12 +55,68 @@ int32_t hl_capture_argv(
     size_t *out_stderr_len,
     int32_t *out_status
 );
+void hl_os_write_stderr(const char *data, size_t len);
+void hl_os_write_stdout_line(const char *data, size_t len);
+int64_t hl_os_file_seek_end_tell(void *file_handle);
+int32_t hl_os_format_f64(double val, char *buf, size_t cap);
+int64_t hl_exe_path(char *buf, size_t cap);
 void hl_eputs(const char *msg);
 int32_t hl_getpid(void);
 
-/* GC-managed allocations (Boehm GC) */
+/* Portable environment, clocks, and networking */
+const char *hl_env_get(const char *name);
+int32_t hl_env_set(const char *name, const char *val);
+int32_t hl_env_unset(const char *name);
+int32_t hl_env_cwd(char *buf, size_t cap);
+int64_t hl_time_now_ns(void);
+int64_t hl_time_monotonic_ns(void);
+void hl_time_sleep_ms(int64_t ms);
+int64_t hl_net_tcp_listen(const char *host, uint16_t port);
+int64_t hl_net_tcp_connect(const char *host, uint16_t port);
+int64_t hl_net_tcp_accept(int64_t listen_handle);
+int64_t hl_net_tcp_send(int64_t handle, const uint8_t *buf, size_t len);
+int64_t hl_net_tcp_recv(int64_t handle, uint8_t *buf, size_t len);
+int64_t hl_net_udp_bind(const char *host, uint16_t port);
+int64_t hl_net_udp_send_to(
+    int64_t handle,
+    const char *host,
+    uint16_t port,
+    const uint8_t *buf,
+    size_t len
+);
+int64_t hl_net_udp_recv(int64_t handle, uint8_t *buf, size_t len);
+uint16_t hl_net_local_port(int64_t handle);
+void hl_net_close(int64_t handle);
+
+/* Standalone H garbage collector API */
+void hl_gc_init(void);
 void *hl_gc_alloc(size_t size);
 void *hl_gc_alloc_atomic(size_t size);
+void hl_gc_add_root(void *ptr, size_t size);
+void hl_gc_remove_root(void *ptr);
+void hl_gc_collect(void);
+size_t hl_gc_live_bytes(void);
+size_t hl_gc_total_collections(void);
+
+/* Platform GC synchronization and Stop-The-World stack scanning hooks */
+void hl_os_gc_init(void);
+void hl_os_gc_lock(void);
+void hl_os_gc_unlock(void);
+void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb);
+void hl_os_gc_resume_world(void);
+
+/* Platform threading primitives (threads automatically register with GC) */
+int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle);
+int32_t hl_thread_join(uint64_t handle);
+void *hl_mutex_new(void);
+void hl_mutex_lock(void *mtx);
+void hl_mutex_unlock(void *mtx);
+void hl_mutex_destroy(void *mtx);
+void *hl_cond_new(void);
+void hl_cond_wait(void *cv, void *mtx);
+void hl_cond_signal(void *cv);
+void hl_cond_broadcast(void *cv);
+void hl_cond_destroy(void *cv);
 
 /* GC-managed growable Array[T] helpers */
 HlArray *hl_array_new(size_t elem_size, size_t init_len);

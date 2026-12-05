@@ -1469,6 +1469,7 @@ class Codegen
 
     self.declare_rt("hl_init_args", [@i32_ty, @ptr_ty], @void_ty, v_t)
     self.declare_rt("hl_gc_alloc", [@i64_ty], @ptr_ty, pv_t)
+    self.declare_rt("hl_gc_add_root", [@ptr_ty, @i64_ty], @void_ty, v_t)
     self.declare_rt("hl_manual_alloc", [@i64_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_manual_free", [@ptr_ty], @void_ty, v_t)
     self.declare_rt("hl_array_new", [@i64_ty, @i64_ty], @ptr_ty, pv_t)
@@ -1708,6 +1709,21 @@ class Codegen
     nil
   end
 
+  def type_may_hold_gc_ptr(ty: TypeRef) -> Bool
+    match ty.kind
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t
+      false
+    when .opt_t, .static_array_t
+      inner = ty.inner
+      if inner != nil
+        return self.type_may_hold_gc_ptr(inner)
+      end
+      false
+    else
+      true
+    end
+  end
+
   def emit_c_main() -> Void
     p_tys = [@i32_ty, @ptr_ty]
     c_main_ty = mk_fn_ty(@i32_ty, p_tys, 0)
@@ -1725,6 +1741,21 @@ class Codegen
     if init_fn != nil
       init_args = [llvm_c.get_param(c_main, 0), llvm_c.get_param(c_main, 1)]
       _ = mk_call(@builder, init_fn.ll_ty, init_fn.ll_fn, init_args, "")
+    end
+
+    add_root_fn = self.find_rt_fn("hl_gc_add_root")
+    if add_root_fn != nil
+      rgi: Usize = 0
+      while rgi < @globals.len
+        rge = @globals[rgi]
+        if self.type_may_hold_gc_ptr(rge.ty)
+          @cur_mod_id = rge.owner_mod
+          gll = self.ll_type(rge.ty)
+          gsz = llvm_c.size_of(gll)
+          _ = mk_call(@builder, add_root_fn.ll_ty, add_root_fn.ll_fn, [rge.ll_ptr, gsz], "")
+        end
+        rgi += 1
+      end
     end
 
     gi: Usize = 0
@@ -5058,11 +5089,47 @@ class Codegen
     nil
   end
 
+  def cg_str_contains(s: String, sub: String) -> Bool
+    if sub.len == 0
+      return true
+    end
+    if sub.len > s.len
+      return false
+    end
+    i: Usize = 0
+    limit = s.len - sub.len
+    while i <= limit
+      if s.slice(i, i + sub.len).to_string == sub
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
   def emit_object_file(obj_path: String, opt_level: I32) -> Bool
+    self.emit_object_file_for_target(obj_path, opt_level, "")
+  end
+
+  def emit_object_file_for_target(obj_path: String, opt_level: I32, target_triple: String) -> Bool
     llvm_c.initialize_targets()
 
-    triple = llvm_c.get_default_triple()
-    defer llvm_c.dispose_message(triple)
+    def_triple: Ptr[U8]? = nil
+    triple_str = target_triple
+    if triple_str.len == 0
+      dt = llvm_c.get_default_triple()
+      def_triple = dt
+      triple_str = String.from_cstr(dt)
+    end
+    triple = triple_str.cstr
+    if def_triple != nil
+      llvm_c.dispose_message(def_triple)
+    end
+
+    reloc_mode: I32 = 2
+    if self.cg_str_contains(triple_str, "windows") or self.cg_str_contains(triple_str, "mingw")
+      reloc_mode = 0
+    end
 
     with_arena(256) do |a|
       target_slot = a.alloc[Ptr[Void]]()
@@ -5080,7 +5147,7 @@ class Codegen
         return false
       end
 
-      tm = llvm_c.create_target_machine(target_slot.*, triple, "generic", "", opt_level, 2, 0)
+      tm = llvm_c.create_target_machine(target_slot.*, triple, "generic", "", opt_level, reloc_mode, 0)
       if tm != nil
         defer llvm_c.dispose_target_machine(tm)
 

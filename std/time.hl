@@ -1,21 +1,10 @@
-@[repr(C)]
-struct Timespec
-  tv_sec: I64
-  tv_nsec: I64
-end
-
-extern "C" def c_clock_gettime(clk_id: I32, tp: Ptr[Timespec]) -> I32 = "clock_gettime"
-extern "C" def c_nanosleep(req: Ptr[Timespec], rem: Ptr[Timespec]?) -> I32 = "nanosleep"
+extern "C" def c_time_now_ns() -> I64 = "hl_time_now_ns"
+extern "C" def c_time_monotonic_ns() -> I64 = "hl_time_monotonic_ns"
+extern "C" def c_time_sleep_ms(ms: I64) -> Void = "hl_time_sleep_ms"
 
 @[nogc]
 def now_ns() -> I64
-  with_arena(64) do |a|
-    ts = a.alloc[Timespec]()
-    if c_clock_gettime(0, ts) == 0
-      return ts.tv_sec * 1000000000 + ts.tv_nsec
-    end
-  end
-  0
+  c_time_now_ns()
 end
 
 @[nogc]
@@ -25,13 +14,7 @@ end
 
 @[nogc]
 def monotonic_ns() -> I64
-  with_arena(64) do |a|
-    ts = a.alloc[Timespec]()
-    if c_clock_gettime(1, ts) == 0
-      return ts.tv_sec * 1000000000 + ts.tv_nsec
-    end
-  end
-  0
+  c_time_monotonic_ns()
 end
 
 @[nogc]
@@ -41,14 +24,8 @@ end
 
 @[nogc]
 def sleep_ms(ms: I64) -> Void
-  if ms <= 0
-    return
-  end
-  with_arena(64) do |a|
-    ts = a.alloc[Timespec]()
-    ts.tv_sec = ms / 1000
-    ts.tv_nsec = (ms % 1000) * 1000000
-    _ = c_nanosleep(ts, nil)
+  if ms > 0
+    c_time_sleep_ms(ms)
   end
 end
 

@@ -109,12 +109,22 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         try std.testing.expectEqualSlices(u8, s2_bytes, s3_bytes);
     }
 
-    // 3. H runtime + portable POSIX C layer fixed-point (hlc_pure1 == hlc_pure2)
+    // 3. Standalone H GC + H runtime + portable POSIX C layer fixed-point (hlc_pure1 == hlc_pure2)
     {
+        const rt_gc_obj = "/tmp/hl_t_rt_gc.o";
         const rt_core_obj = "/tmp/hl_t_rt_core.o";
         const rt_os_obj = "/tmp/hl_t_rt_os.o";
+        defer std.Io.Dir.deleteFileAbsolute(io, rt_gc_obj) catch {};
         defer std.Io.Dir.deleteFileAbsolute(io, rt_core_obj) catch {};
         defer std.Io.Dir.deleteFileAbsolute(io, rt_os_obj) catch {};
+
+        const res0 = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ hlc_s3, "-c", "runtime/hl_gc.hl", "-o", rt_gc_obj },
+        });
+        defer std.testing.allocator.free(res0.stdout);
+        defer std.testing.allocator.free(res0.stderr);
+        if (res0.term != .exited or res0.term.exited != 0) std.debug.print("hl_gc.hl stderr: {s}\n", .{res0.stderr});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res0.term);
 
         const res1 = try std.process.run(std.testing.allocator, io, .{
             .argv = &.{ hlc_s3, "-c", "runtime/hl_runtime.hl", "-o", rt_core_obj },
@@ -133,7 +143,7 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res2.term);
 
         const res3 = try std.process.run(std.testing.allocator, io, .{
-            .argv = &.{ "gcc", "-r", "-nostdlib", rt_core_obj, rt_os_obj, "-o", rt_h_obj },
+            .argv = &.{ "gcc", "-r", "-nostdlib", rt_gc_obj, rt_core_obj, rt_os_obj, "-o", rt_h_obj },
         });
         defer std.testing.allocator.free(res3.stdout);
         defer std.testing.allocator.free(res3.stderr);
@@ -166,6 +176,16 @@ test "fixed-point self-hosting bootstrap, pure-H runtime, SPEC checks, and inter
         const p2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hlc_pure2, std.testing.allocator, .limited(32 * 1024 * 1024));
         defer std.testing.allocator.free(p2_bytes);
         try std.testing.expectEqualSlices(u8, p1_bytes, p2_bytes);
+    }
+    // Verify hlc_pure2 has zero dependency on Boehm libgc
+    {
+        const lres = try std.process.run(std.testing.allocator, io, .{
+            .argv = &.{ "ldd", hlc_pure2 },
+        });
+        defer std.testing.allocator.free(lres.stdout);
+        defer std.testing.allocator.free(lres.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lres.term);
+        try std.testing.expect(std.mem.indexOf(u8, lres.stdout, "libgc.so") == null);
     }
 
     // 4. Execute hlc_pure2 on all example programs (including stdlib & HTTP JSON API)

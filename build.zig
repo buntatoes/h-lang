@@ -91,7 +91,6 @@ pub fn build(b: *std.Build) void {
         .file = b.path("runtime/hl_os.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-fno-sanitize=undefined" },
     });
-    runtime_mod.linkSystemLibrary("gc", .{});
 
     const runtime_lib = b.addLibrary(.{
         .name = "hl_runtime",
@@ -142,6 +141,15 @@ pub fn build(b: *std.Build) void {
     build_hlc_self.addArgs(&.{ "-o", "zig-out/bin/hlc-self" });
     build_hlc_self.step.dependOn(b.getInstallStep());
 
+    const build_rt_gc = b.addSystemCommand(&.{
+        "./zig-out/bin/hlc-self",
+        "-c",
+        "runtime/hl_gc.hl",
+        "-o",
+        "zig-out/lib/hl_gc.o",
+    });
+    build_rt_gc.step.dependOn(&build_hlc_self.step);
+
     const build_rt_core = b.addSystemCommand(&.{
         "./zig-out/bin/hlc-self",
         "-c",
@@ -169,11 +177,13 @@ pub fn build(b: *std.Build) void {
         "gcc",
         "-r",
         "-nostdlib",
+        "zig-out/lib/hl_gc.o",
         "zig-out/lib/hl_runtime_core.o",
         "zig-out/lib/hl_os.o",
         "-o",
         "zig-out/lib/libhl_runtime_h.o",
     });
+    build_rt_h.step.dependOn(&build_rt_gc.step);
     build_rt_h.step.dependOn(&build_rt_core.step);
     build_rt_h.step.dependOn(&build_rt_os.step);
 

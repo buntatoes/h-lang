@@ -1,10 +1,17 @@
+def is_sep(ch: U8) -> Bool
+  ch == '/' or ch == '\\'
+end
+
 def dirname(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if is_sep(path[i])
       if i == 0
-        return "/"
+        return path.slice(0, 1).to_string
+      end
+      if i == 2 and path[1] == ':'
+        return path.slice(0, 3).to_string
       end
       return path.slice(0, i).to_string
     end
@@ -16,7 +23,7 @@ def basename(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if is_sep(path[i])
       return path.slice(i + 1, path.len).to_string
     end
   end
@@ -60,7 +67,7 @@ def join(a: String, b: String) -> String
   if b.len == 0
     return a
   end
-  if a[a.len - 1] == '/'
+  if is_sep(a[a.len - 1])
     return a + b
   end
   a + "/" + b

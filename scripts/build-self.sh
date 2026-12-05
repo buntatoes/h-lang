@@ -41,11 +41,12 @@ esac
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
-echo "Building H runtime + POSIX OS layer with $SEED_HLC..."
+echo "Building H GC + runtime + POSIX OS layer with $SEED_HLC..."
+"$SEED_HLC" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
 "$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
 gcc -std=c11 -O2 -Wall -Wextra -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
-gcc -r -nostdlib "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
-rm -f "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o"
+gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o"
 
 echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 # shellcheck disable=SC2086
@@ -56,6 +57,11 @@ echo "Verifying bit-for-bit fixed-point..."
 "$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc2"
 cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlc2"
 rm -f "$OUT_DIR/bin/hlc2"
+
+if ldd "$OUT_DIR/bin/hlc" | grep -q 'libgc\.so'; then
+  echo "error: self-hosted hlc unexpectedly links libgc.so" >&2
+  exit 1
+fi
 
 echo "Building pure-H developer tools and apps..."
 "$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"

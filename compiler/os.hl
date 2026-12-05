@@ -8,9 +8,9 @@ extern "C" def c_remove_file(path: Ptr[U8]) -> I32 = "hl_remove_file"
 extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
 extern "C" def c_getpid() -> I32 = "hl_getpid"
 extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
-extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
-extern "C" def c_readlink(path: Ptr[U8], buf: Ptr[U8], bufsiz: Usize) -> I64 = "readlink"
-extern "C" def c_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+extern "C" def c_env_get(name: Ptr[U8]) -> Ptr[U8]? = "hl_env_get"
+extern "C" def c_exe_path(buf: Ptr[U8], cap: Usize) -> I64 = "hl_exe_path"
+extern "C" def c_file_exists(path: Ptr[U8]) -> I32 = "hl_file_exists"
 extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
 extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
 
@@ -72,7 +72,7 @@ def getpid() -> I32
 end
 
 def getenv(name: String) -> String?
-  p = c_getenv(name.cstr)
+  p = c_env_get(name.cstr)
   if p != nil
     return String.from_cstr(p)
   end
@@ -82,7 +82,7 @@ end
 def exe_path() -> String
   with_arena(4096) do |a|
     buf = a.alloc_slice[U8](4096)
-    n = c_readlink("/proc/self/exe", buf.ptr, 4096)
+    n = c_exe_path(buf.ptr, 4096)
     if n > 0
       return String.from_bytes(buf.ptr, n.to_usize)
     end
@@ -91,7 +91,7 @@ def exe_path() -> String
 end
 
 def file_exists(path: String) -> Bool
-  c_access(path.cstr, 0) == 0
+  c_file_exists(path.cstr) != 0
 end
 
 def is_dir(path: String) -> Bool
