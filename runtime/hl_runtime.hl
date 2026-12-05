@@ -24,7 +24,6 @@ extern "C" def c_rewind(f: Ptr[Void]) -> Void = "rewind"
 extern "C" def c_fread(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fread"
 extern "C" def c_fwrite(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fwrite"
 extern "C" def c_remove(path: Ptr[U8]) -> I32 = "remove"
-extern "C" def c_system(cmd: Ptr[U8]) -> I32 = "system"
 extern "C" def c_getpid() -> I32 = "getpid"
 extern "C" def c_abort() -> Void = "abort"
 
@@ -200,21 +199,6 @@ def hl_write_file(path: Ptr[U8]?, data: Ptr[U8]?, len: Usize) -> I32
       end
       return -1
     end
-  end
-  -1
-end
-
-@[nogc]
-def hl_run_cmd(cmd: Ptr[U8]?) -> I32
-  if cmd != nil
-    status = c_system(cmd)
-    if status == -1
-      return -1
-    end
-    if (status & 0x7f) == 0
-      return (status & 0xff00) >> 8
-    end
-    return 128
   end
   -1
 end

@@ -1,4 +1,6 @@
 import test
+import fs
+import process
 import map
 import env
 import time
@@ -192,4 +194,174 @@ def test_net_tcp_and_udp_loopback() -> Void
   when .err(e)
     test.fail("UDP bind 1 failed: #{e}")
   end
+end
+
+extern "C" def c_symlink_test(target: Ptr[U8], linkpath: Ptr[U8]) -> I32 = "symlink"
+extern "C" def c_rmdir_test(path: Ptr[U8]) -> I32 = "rmdir"
+
+def test_fs_dir_listing_and_metadata() -> Void
+  pid = process.pid()
+  root = "/tmp/hl_fs_test_#{pid}"
+  sub = "#{root}/nested"
+  empty_d = "#{root}/empty"
+  f_z = "#{root}/zeta.txt"
+  f_a = "#{root}/alpha.txt"
+  lnk = "#{root}/link_alpha"
+  broken = "#{root}/broken_link"
+
+  test.assert(fs.mkdir(root), "mkdir root")
+  test.assert(fs.mkdir(sub), "mkdir nested")
+  test.assert(fs.mkdir(empty_d), "mkdir empty")
+  test.assert(fs.is_dir(root), "root is_dir")
+  test.assert(!fs.is_file(root), "root not is_file")
+
+  test.assert(fs.write_file(f_z, "zeta-123"), "write zeta")
+  test.assert(fs.write_file(f_a, "hi"), "write alpha")
+  _ = c_symlink_test(f_a.cstr, lnk.cstr)
+  _ = c_symlink_test("#{root}/does_not_exist".cstr, broken.cstr)
+
+  test.assert(fs.exists(f_a), "alpha exists")
+  test.assert(fs.is_file(f_a), "alpha is_file")
+  test.assert(!fs.is_dir(f_a), "alpha not is_dir")
+  test.assert_eq(fs.file_size(f_z) ?? -1, 8, "zeta file_size 8")
+  test.assert(fs.file_size("#{root}/missing") == nil, "missing file_size nil")
+
+  test.assert(fs.is_symlink(lnk), "valid symlink is_symlink")
+  test.assert(fs.exists(lnk), "valid symlink target exists")
+  test.assert(fs.is_symlink(broken), "broken symlink is_symlink")
+  test.assert(!fs.exists(broken), "broken symlink target missing")
+
+  empty_res = fs.list_dir(empty_d)
+  match empty_res
+  when .ok(es)
+    test.assert_eq(es.len.to_i64, 0, "empty dir has 0 entries")
+  when .err(e)
+    test.fail("empty dir list_dir failed: #{e}")
+  end
+
+  miss_res = fs.list_dir("#{root}/no_such_dir")
+  test.assert(result.is_err(miss_res), "missing dir returns Err")
+
+  lres = fs.list_dir(root)
+  match lres
+  when .ok(entries)
+    test.assert_eq(entries.len.to_i64, 6, "root has 6 entries")
+    test.assert_eq_str(entries[0].name, "alpha.txt", "sorted[0] alpha.txt")
+    test.assert_eq_str(entries[1].name, "broken_link", "sorted[1] broken_link")
+    test.assert_eq_str(entries[2].name, "empty", "sorted[2] empty")
+    test.assert_eq_str(entries[3].name, "link_alpha", "sorted[3] link_alpha")
+    test.assert_eq_str(entries[4].name, "nested", "sorted[4] nested")
+    test.assert_eq_str(entries[5].name, "zeta.txt", "sorted[5] zeta.txt")
+
+    match entries[0].kind
+    when .file
+    else
+      test.fail("alpha.txt should be DirEntryKind.file")
+    end
+    match entries[1].kind
+    when .symlink
+    else
+      test.fail("broken_link should be DirEntryKind.symlink")
+    end
+    match entries[4].kind
+    when .dir
+    else
+      test.fail("nested should be DirEntryKind.dir")
+    end
+  when .err(e)
+    test.fail("list_dir failed: #{e}")
+  end
+
+  nres = fs.list_names(root)
+  match nres
+  when .ok(names)
+    test.assert_eq(names.len.to_i64, 6, "list_names len 6")
+    test.assert_eq_str(names[0], "alpha.txt", "list_names[0]")
+    test.assert_eq_str(names[5], "zeta.txt", "list_names[5]")
+  when .err(e)
+    test.fail("list_names failed: #{e}")
+  end
+
+  _ = fs.remove(broken)
+  _ = fs.remove(lnk)
+  _ = fs.remove(f_a)
+  _ = fs.remove(f_z)
+  _ = c_rmdir_test(empty_d.cstr)
+  _ = c_rmdir_test(sub.cstr)
+  _ = c_rmdir_test(root.cstr)
+end
+
+def test_process_argv_and_capture() -> Void
+  # 1. Direct argv capture with shell metacharacters and spaces (zero shell interpolation)
+  literal_arg = "$HOME; echo injected; $(id) 'quoted'"
+  cres = process.capture("/bin/printf", ["%s|%s", "first arg", literal_arg])
+  match cres
+  when .ok(out)
+    test.assert_eq(out.status.to_i64, 0, "printf exit 0")
+    test.assert_eq_str(out.stdout, "first arg|$HOME; echo injected; $(id) 'quoted'", "argv passed literally without shell")
+    test.assert_eq_str(out.stderr, "", "printf empty stderr")
+  when .err(e)
+    test.fail("capture printf failed: #{e}")
+  end
+
+  # 2. Separate stdout + stderr + non-zero exit code + >64KB pipe drain without deadlock
+  big_cmd = "i=0; while [ $i -lt 2000 ]; do printf 'OUT-LINE-012345678901234567890123456789\\n'; printf 'ERR-LINE-012345678901234567890123456789\\n' >&2; i=$((i+1)); done; exit 7"
+  bres = process.capture("/bin/sh", ["-c", big_cmd])
+  match bres
+  when .ok(out)
+    test.assert_eq(out.status.to_i64, 7, "non-zero exit status 7")
+    test.assert_eq(out.stdout.len.to_i64, 80000, "captured 80KB stdout without pipe deadlock")
+    test.assert_eq(out.stderr.len.to_i64, 80000, "captured 80KB stderr without pipe deadlock")
+  when .err(e)
+    test.fail("capture large stdout+stderr failed: #{e}")
+  end
+
+  # 3. Direct run_argv exit code forwarding
+  r_ok = process.run_argv("/bin/true", Array[String].new())
+  match r_ok
+  when .ok(st)
+    test.assert_eq(st.to_i64, 0, "run_argv /bin/true == 0")
+  when .err(e)
+    test.fail("run_argv true failed: #{e}")
+  end
+
+  r_false = process.run_argv("/bin/false", Array[String].new())
+  match r_false
+  when .ok(st)
+    test.assert_eq(st.to_i64, 1, "run_argv /bin/false == 1")
+  when .err(e)
+    test.fail("run_argv false failed: #{e}")
+  end
+
+  # 4. spawn_argv + kill + wait signal exit code (128 + SIGTERM = 143)
+  sres = process.spawn_argv("/bin/sleep", ["30"])
+  match sres
+  when .ok(child)
+    test.assert(child.pid > 0, "spawned child pid > 0")
+    test.assert(child.kill(), "kill SIGTERM child")
+    wres = child.wait()
+    match wres
+    when .ok(st)
+      test.assert_eq(st.to_i64, 143, "SIGTERM exit code 128 + 15 = 143")
+    when .err(e)
+      test.fail("wait after kill failed: #{e}")
+    end
+    # Second wait returns cached exit code
+    wres2 = child.wait()
+    match wres2
+    when .ok(st2)
+      test.assert_eq(st2.to_i64, 143, "cached wait status 143")
+    when .err(e)
+      test.fail("cached wait failed: #{e}")
+    end
+  when .err(e)
+    test.fail("spawn_argv sleep failed: #{e}")
+  end
+
+  # 5. Missing executable fails cleanly via CLOEXEC exec-errno pipe
+  miss_spawn = process.spawn_argv("hl_no_such_command_xyz_9876", Array[String].new())
+  test.assert(result.is_err(miss_spawn), "missing binary returns Err on spawn_argv")
+
+  miss_cap = process.capture("hl_no_such_command_xyz_9876", Array[String].new())
+  test.assert(result.is_err(miss_cap), "missing binary returns Err on capture")
 end

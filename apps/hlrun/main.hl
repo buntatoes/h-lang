@@ -1,0 +1,163 @@
+# CLI entry point for hlrun — directory program & task launcher.
+
+import process
+import result
+import runner
+
+def print_usage() -> Void
+  puts("Usage:")
+  puts("  hlrun --list <dir>")
+  puts("  hlrun --check <dir>")
+  puts("  hlrun [--capture] [--json] <dir> <target> [-- <args...>]")
+  puts("")
+  puts("Options:")
+  puts("  --list       List executables and tasks.json targets in <dir>")
+  puts("  --check      Validate <dir> tree and tasks.json targets")
+  puts("  --capture    Capture child stdout/stderr via pipes instead of inheriting stdio")
+  puts("  --json       With --capture, emit JSON {status, stdout, stderr}")
+  puts("  -h, --help   Show this help message")
+end
+
+def main() -> I32
+  argv = process.args()
+  list_mode = false
+  check_mode = false
+  capture_mode = false
+  json_mode = false
+  positionals = Array[String].new()
+  child_args = Array[String].new()
+  in_child_args = false
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if in_child_args
+      child_args.push(a)
+      i += 1
+      next
+    end
+    if a == "--"
+      in_child_args = true
+      i += 1
+      next
+    end
+    if a == "-h" or a == "--help"
+      print_usage()
+      return 0
+    elsif a == "--list"
+      list_mode = true
+    elsif a == "--check"
+      check_mode = true
+    elsif a == "--capture"
+      capture_mode = true
+    elsif a == "--json"
+      json_mode = true
+    elsif a.len > 0 and a[0] == '-'
+      process.eputs("hlrun: unknown option '#{a}'")
+      return 2
+    else
+      positionals.push(a)
+    end
+    i += 1
+  end
+
+  if list_mode
+    if positionals.len != 1
+      process.eputs("hlrun: --list expects exactly one <dir>")
+      return 2
+    end
+    res = runner.discover_targets(positionals[0])
+    match res
+    when .ok(targets)
+      ti: Usize = 0
+      while ti < targets.len
+        t = targets[ti]
+        lbl = runner.target_kind_label(t.kind)
+        if t.description.len > 0
+          puts("#{lbl}  #{t.name}  (#{t.description})")
+        else
+          puts("#{lbl}  #{t.name}")
+        end
+        ti += 1
+      end
+      return 0
+    when .err(msg)
+      process.eputs("hlrun: #{msg}")
+      return 2
+    end
+  end
+
+  if check_mode
+    if positionals.len != 1
+      process.eputs("hlrun: --check expects exactly one <dir>")
+      return 2
+    end
+    cres = runner.check_directory(positionals[0])
+    match cres
+    when .ok(sum)
+      ei: Usize = 0
+      while ei < sum.errors.len
+        puts("error: #{sum.errors[ei]}")
+        ei += 1
+      end
+      puts("hlrun check: #{sum.dirs} dir(s), #{sum.files} file(s), #{sum.executables} executable(s), #{sum.tasks} task(s), #{sum.errors.len} error(s)")
+      if sum.ok()
+        return 0
+      end
+      return 1
+    when .err(msg)
+      process.eputs("hlrun: #{msg}")
+      return 2
+    end
+  end
+
+  if positionals.len < 2
+    process.eputs("hlrun: expected <dir> <target> [-- <args...>]")
+    print_usage()
+    return 2
+  end
+
+  # Any extra positionals beyond <dir> <target> before '--' are also forwarded to child
+  pi: Usize = 2
+  extra_all = Array[String].new()
+  while pi < positionals.len
+    extra_all.push(positionals[pi])
+    pi += 1
+  end
+  ci: Usize = 0
+  while ci < child_args.len
+    extra_all.push(child_args[ci])
+    ci += 1
+  end
+
+  if capture_mode
+    cap = runner.capture_target(positionals[0], positionals[1], extra_all)
+    match cap
+    when .ok(out)
+      if json_mode
+        puts(runner.capture_to_json(out))
+      else
+        puts("status=#{out.status}")
+        if out.stdout.len > 0
+          puts(out.stdout)
+        end
+        if out.stderr.len > 0
+          process.eputs(out.stderr)
+        end
+      end
+      return out.status
+    when .err(msg)
+      process.eputs("hlrun: #{msg}")
+      return 2
+    end
+  end
+
+  eres = runner.exec_target(positionals[0], positionals[1], extra_all)
+  match eres
+  when .ok(code)
+    return code
+  when .err(msg)
+    process.eputs("hlrun: #{msg}")
+    return 2
+  end
+end

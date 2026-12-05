@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static int32_t g_hl_argc = 0;
@@ -74,14 +73,6 @@ int32_t hl_write_file(const char *path, const char *data, size_t len) {
         }
     }
     return fclose(f) == 0 ? 0 : -1;
-}
-
-int32_t hl_run_cmd(const char *cmd) {
-    if (!cmd) return -1;
-    int status = system(cmd);
-    if (status == -1) return -1;
-    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
-    return 128;
 }
 
 int32_t hl_remove_file(const char *path) {

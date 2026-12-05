@@ -1,0 +1,134 @@
+import test
+import fs
+import process
+import json
+import result
+import checker
+
+extern "C" def c_symlink_hc(target: Ptr[U8], linkpath: Ptr[U8]) -> I32 = "symlink"
+extern "C" def c_rmdir_hc(path: Ptr[U8]) -> I32 = "rmdir"
+extern "C" def c_write_raw_hc(path: Ptr[U8], data: Ptr[U8], len: Usize) -> I32 = "hl_write_file"
+
+def test_clean_tree_and_skip_hidden() -> Void
+  pid = process.pid()
+  root = "/tmp/hlcheck_clean_#{pid}"
+  sub = "#{root}/sub"
+  hidden = "#{root}/.git"
+  f1 = "#{root}/hello.hl"
+  f2 = "#{sub}/config.json"
+  f_ignored = "#{hidden}/bad.json"
+
+  test.assert(fs.mkdir(root), "mkdir root")
+  test.assert(fs.mkdir(sub), "mkdir sub")
+  test.assert(fs.mkdir(hidden), "mkdir .git")
+
+  test.assert(fs.write_file(f1, "def main() -> I32\n  0\nend\n"), "write hello.hl")
+  test.assert(fs.write_file(f2, "{\"ok\": true, \"port\": 8080}\n"), "write config.json")
+  test.assert(fs.write_file(f_ignored, "{broken\n"), "write ignored .git/bad.json")
+
+  opts = CheckOptions.new()
+  rep = CheckReport.new()
+  res = checker.check_target(root, opts, rep)
+  test.assert(result.is_ok(res), "check_target ok")
+  test.assert(rep.ok(), "clean tree has 0 issues")
+  test.assert_eq(rep.files_checked, 2, "checked 2 visible files")
+  test.assert_eq(rep.dirs_visited, 2, "visited root + sub (skipped .git)")
+
+  # With include_all = true, .git/bad.json is visited and caught
+  opts_all = CheckOptions.new()
+  opts_all.include_all = true
+  rep_all = CheckReport.new()
+  _ = checker.check_target(root, opts_all, rep_all)
+  test.assert_eq(rep_all.issues.len.to_i64, 1, "include_all catches .git/bad.json")
+
+  _ = fs.remove(f_ignored)
+  _ = fs.remove(f2)
+  _ = fs.remove(f1)
+  _ = c_rmdir_hc(hidden.cstr)
+  _ = c_rmdir_hc(sub.cstr)
+  _ = c_rmdir_hc(root.cstr)
+end
+
+def test_utf8_hygiene_json_and_symlinks() -> Void
+  pid = process.pid()
+  root = "/tmp/hlcheck_issues_#{pid}"
+  f_crlf = "#{root}/01_crlf.txt"
+  f_nonl = "#{root}/02_nonl.txt"
+  f_tws = "#{root}/03_tws.txt"
+  f_json = "#{root}/04_bad.json"
+  f_utf8 = "#{root}/05_bad_utf8.txt"
+  f_bin = "#{root}/06_binary.dat"
+  broken = "#{root}/07_dangling"
+
+  test.assert(fs.mkdir(root), "mkdir issues root")
+  test.assert(fs.write_file(f_crlf, "line1\r\nline2\r\n"), "write crlf")
+  test.assert(fs.write_file(f_nonl, "no trailing newline"), "write nonl")
+  test.assert(fs.write_file(f_tws, "clean\nhas space \n"), "write tws")
+  test.assert(fs.write_file(f_json, "{\"key\": [1, 2}\n"), "write bad json")
+
+  # Invalid UTF-8 on line 2: "ok\n" followed by lone 0xff + "\n"
+  bad_bytes = StaticArray[U8, 5].zero()
+  bad_bytes[0] = 'o'
+  bad_bytes[1] = 'k'
+  bad_bytes[2] = '\n'
+  bad_bytes[3] = 0xff
+  bad_bytes[4] = '\n'
+  _ = c_write_raw_hc(f_utf8.cstr, bad_bytes.as_slice.ptr, 5)
+
+  # Binary file containing NUL byte + 0xff (should be skipped as binary, 0 issues)
+  bin_bytes = StaticArray[U8, 4].zero()
+  bin_bytes[0] = 0x7f
+  bin_bytes[1] = 'E'
+  bin_bytes[2] = 0
+  bin_bytes[3] = 0xff
+  _ = c_write_raw_hc(f_bin.cstr, bin_bytes.as_slice.ptr, 4)
+
+  _ = c_symlink_hc("#{root}/missing_target".cstr, broken.cstr)
+
+  opts = CheckOptions.new()
+  opts.check_trailing_ws = true
+  rep = CheckReport.new()
+  res = checker.check_target(root, opts, rep)
+  test.assert(result.is_ok(res), "check_target issues root ok")
+  test.assert_eq(rep.binary_skipped, 1, "binary NUL file skipped")
+  test.assert_eq(rep.issues.len.to_i64, 6, "6 issues detected in sorted order")
+
+  if rep.issues.len == 6
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[0].kind), "crlf", "issue[0] crlf")
+    test.assert_eq(rep.issues[0].line, 1, "crlf line 1")
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[1].kind), "missing-final-newline", "issue[1] nonl")
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[2].kind), "trailing-whitespace", "issue[2] tws")
+    test.assert_eq(rep.issues[2].line, 2, "tws line 2")
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[3].kind), "invalid-json", "issue[3] invalid-json")
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[4].kind), "invalid-utf8", "issue[4] invalid-utf8")
+    test.assert_eq(rep.issues[4].line, 2, "invalid-utf8 line 2")
+    test.assert_eq_str(checker.issue_kind_name(rep.issues[5].kind), "broken-symlink", "issue[5] broken-symlink")
+  end
+
+  # Verify JSON serialization roundtrips cleanly
+  jstr = checker.report_to_json(rep)
+  jparsed = json.parse(jstr)
+  test.assert(result.is_ok(jparsed), "report_to_json produces valid JSON")
+  match jparsed
+  when .ok(jv)
+    test.assert_eq_bool(json.obj_get_bool(jv, "ok") ?? true, false, "json ok=false")
+    test.assert_eq(json.obj_get_i64(jv, "issue_count") ?? 0, 6, "json issue_count=6")
+  when .err(_)
+  end
+
+  # Extension filter (--ext json) checks only .json files (plus broken symlink)
+  opts_ext = CheckOptions.new()
+  opts_ext.add_exts_csv("json")
+  rep_ext = CheckReport.new()
+  _ = checker.check_target(root, opts_ext, rep_ext)
+  test.assert_eq(rep_ext.files_checked, 1, "ext filter checked only 1 json file")
+
+  _ = fs.remove(broken)
+  _ = fs.remove(f_bin)
+  _ = fs.remove(f_utf8)
+  _ = fs.remove(f_json)
+  _ = fs.remove(f_tws)
+  _ = fs.remove(f_nonl)
+  _ = fs.remove(f_crlf)
+  _ = c_rmdir_hc(root.cstr)
+end

@@ -1,0 +1,197 @@
+import test
+
+struct GlobalVec
+  x: F64
+  y: F64
+end
+
+const max_items = 64
+const app_label: String = "hlc-spec"
+g_counter: I64 = 42
+g_delta: I64 = -7
+g_origin: GlobalVec = GlobalVec.new(3.5, 4.5)
+
+def test_module_globals_and_consts() -> Void
+  test.assert_eq(max_items, 64, "top-level inferred const")
+  test.assert_eq_str(app_label, "hlc-spec", "top-level String const")
+  test.assert_eq(g_counter, 42, "non-zero I64 global init")
+  test.assert_eq(g_delta, -7, "negative I64 global init")
+  test.assert(g_origin.x + g_origin.y == 8.0, "struct global startup init")
+
+  g_counter += max_items + g_delta
+  test.assert_eq(g_counter, 99, "mutable global update")
+end
+
+enum TurnDir
+  left
+  right
+end
+
+def dir_sign(d: TurnDir) -> I64
+  match d
+  when .left
+    return -1
+  when .right
+    return 1
+  end
+end
+
+def search_loop(target: I64) -> I64
+  i: I64 = 0
+  while true
+    if i == target
+      return i * 2
+    end
+    i += 1
+  end
+end
+
+def test_control_flow_returns() -> Void
+  test.assert_eq(dir_sign(TurnDir.left), -1, "exhaustive match early return left")
+  test.assert_eq(dir_sign(TurnDir.right), 1, "exhaustive match early return right")
+  test.assert_eq(search_loop(7), 14, "break-free while true return")
+end
+
+def add_step(n: I64, step: I64 = 5, scale: I64 = 2) -> I64
+  (n + step) * scale
+end
+
+def wrap_tag[T](val: T, fallback_code: I64 = 99) -> I64
+  _ = val
+  fallback_code
+end
+
+def test_ufcs_default_params() -> Void
+  test.assert_eq(10.add_step, 30, "UFCS omitting two default params without parens")
+  test.assert_eq(10.add_step(), 30, "UFCS omitting two default params with parens")
+  test.assert_eq(10.add_step(3), 26, "UFCS omitting one trailing default param")
+  test.assert_eq(10.add_step(3, 4), 52, "UFCS passing all params")
+  test.assert_eq("ok".wrap_tag, 99, "generic UFCS omitting trailing default param")
+  test.assert_eq("ok".wrap_tag(12), 12, "generic UFCS overriding trailing default param")
+end
+
+struct InnerCounter
+  n: I64
+
+  mut def add(delta: I64) -> Void
+    @n += delta
+  end
+end
+
+struct OuterBox
+  inner: InnerCounter
+  cb: Fn(I64, I64) -> I64
+
+  mut def bump_via_ivar(d: I64) -> Void
+    @inner.add(d)
+  end
+end
+
+class HeapHolder
+  box: OuterBox
+
+  def initialize(@box: OuterBox)
+  end
+end
+
+def sum_pair(a: I64, b: I64) -> I64
+  a + b
+end
+
+def test_fn_field_and_nested_mut_places() -> Void
+  box = OuterBox.new(InnerCounter.new(10), &sum_pair)
+  test.assert_eq(box.cb(14, 28), 42, "Fn struct field call")
+
+  box.inner.add(5)
+  test.assert_eq(box.inner.n, 15, "nested struct mut def method")
+
+  box.inner.n = 30
+  test.assert_eq(box.inner.n, 30, "nested struct field assignment")
+
+  box.bump_via_ivar(7)
+  test.assert_eq(box.inner.n, 37, "@ivar nested struct mut def method")
+
+  holder = HeapHolder.new(box)
+  holder.box.inner.add(3)
+  test.assert_eq(holder.box.inner.n, 40, "class->struct->struct mut def method")
+
+  items = [InnerCounter.new(1), InnerCounter.new(2)]
+  items[1].add(8)
+  test.assert_eq(items[1].n, 10, "array element struct mut def method")
+
+  with_arena(128) do |a|
+    p = a.alloc[OuterBox]()
+    p.* = OuterBox.new(InnerCounter.new(50), &sum_pair)
+    p.inner.add(11)
+    test.assert_eq(p.inner.n, 61, "Ptr[Struct] nested mut def method")
+  end
+end
+
+def visit_pair[T](first: T, second: T) -> Void
+  yield first
+  yield second
+end
+
+struct StepRange
+  base: I64
+
+  def emit_steps(count: I64, delta: I64 = 10) -> Void
+    i: I64 = 0
+    while i < count
+      yield @base + i * delta
+      i += 1
+    end
+  end
+end
+
+def ufcs_repeat(x: I64, times_n: I64 = 2) -> Void
+  i: I64 = 0
+  while i < times_n
+    yield x + i
+    i += 1
+  end
+end
+
+def test_yield_and_each_lowering() -> Void
+  byte_sum: I64 = 0
+  "ABC".each do |b|
+    byte_sum += b.to_i64
+  end
+  test.assert_eq(byte_sum, 198, "String.each byte iteration")
+
+  idx_weighted: I64 = 0
+  "XY".each_with_index do |b, idx|
+    idx_weighted += b.to_i64 * (idx.to_i64 + 1)
+  end
+  test.assert_eq(idx_weighted, 88 + 89 * 2, "String.each_with_index")
+
+  num_acc: I64 = 0
+  visit_pair(12, 30) do |v|
+    num_acc += v
+  end
+  test.assert_eq(num_acc, 42, "generic yield specialization I64")
+
+  str_acc = ""
+  visit_pair("hi", "-there") do |s|
+    str_acc = "#{str_acc}#{s}"
+  end
+  test.assert_eq_str(str_acc, "hi-there", "generic yield specialization String")
+
+  sr = StepRange.new(5)
+  step_sum: I64 = 0
+  sr.emit_steps(3) do |v|
+    step_sum += v
+  end
+  test.assert_eq(step_sum, 45, "method yield with default param")
+
+  ufcs_sum: I64 = 0
+  20.ufcs_repeat do |v|
+    ufcs_sum += v
+  end
+  test.assert_eq(ufcs_sum, 41, "UFCS yield with default param")
+
+  arr = [10, 20, 30, 40]
+  sub = arr.slice(1, 3)
+  test.assert_eq(sub.len.to_i64, 2, "Array.slice len")
+  test.assert_eq(sub[0] + sub[1], 50, "Array.slice elements")
+end

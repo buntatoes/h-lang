@@ -48,8 +48,10 @@ jobs:
             exit 1
           fi
 
-      - name: Run pure-H test suite
-        run: zig build htest
+      - name: Run pure-H test suites and dogfood hlrun + hlcheck
+        run: |
+          zig build htest
+          ./zig-out/bin/hlrun zig-out/bin hlcheck -- compiler/ std/ tools/ apps/hlcheck/ apps/hlrun/ examples/ tests/
 
       - name: Verify standalone install and zero-Zig self-rebuild
         run: |

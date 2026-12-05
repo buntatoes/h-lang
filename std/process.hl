@@ -1,8 +1,64 @@
+import result
+
 extern "C" def c_argc() -> I32 = "hl_argc"
 extern "C" def c_argv(idx: I32) -> Ptr[U8] = "hl_argv"
 extern "C" def c_run_cmd(cmd: Ptr[U8]) -> I32 = "hl_run_cmd"
 extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
 extern "C" def c_getpid() -> I32 = "hl_getpid"
+extern "C" def c_spawn_argv(prog: Ptr[U8], args: Ptr[Ptr[U8]], argc: Usize) -> I32 = "hl_spawn_argv"
+extern "C" def c_wait_pid(pid: I32, out_status: Ptr[I32]) -> I32 = "hl_wait_pid"
+extern "C" def c_kill_pid(pid: I32, sig: I32) -> I32 = "hl_kill_pid"
+extern "C" def c_capture_argv(
+  prog: Ptr[U8],
+  args: Ptr[Ptr[U8]],
+  argc: Usize,
+  out_stdout: Ptr[Ptr[U8]?],
+  out_stdout_len: Ptr[Usize],
+  out_stderr: Ptr[Ptr[U8]?],
+  out_stderr_len: Ptr[Usize],
+  out_status: Ptr[I32]
+) -> I32 = "hl_capture_argv"
+
+struct ProcessOutput
+  status: I32
+  stdout: String
+  stderr: String
+end
+
+class ChildProcess
+  pid: I32
+  waited: Bool
+  exit_code: I32
+
+  def initialize(@pid: I32)
+    @waited = false
+    @exit_code = -1
+  end
+
+  def wait() -> Result[I32, String]
+    if @waited
+      return Result[I32, String].ok(@exit_code)
+    end
+    with_arena(64) do |a|
+      st = a.alloc[I32]()
+      st.* = -1
+      if c_wait_pid(@pid, st) != 0
+        return Result[I32, String].err("waitpid failed for pid #{@pid}")
+      end
+      @waited = true
+      @exit_code = st.*
+      return Result[I32, String].ok(@exit_code)
+    end
+    Result[I32, String].err("waitpid failed for pid #{@pid}")
+  end
+
+  def kill(sig: I32 = 15) -> Bool
+    if @waited
+      return false
+    end
+    c_kill_pid(@pid, sig) == 0
+  end
+end
 
 def argc() -> I32
   c_argc()
@@ -33,4 +89,76 @@ end
 
 def eputs(msg: String) -> Void
   c_eputs(msg.cstr)
+end
+
+def spawn_argv(prog: String, argv_list: Array[String]) -> Result[ChildProcess, String]
+  with_arena(256) do |a|
+    sl = a.alloc_slice[Ptr[U8]](argv_list.len)
+    i: Usize = 0
+    while i < argv_list.len
+      sl[i] = argv_list[i].cstr
+      i += 1
+    end
+    cpid = c_spawn_argv(prog.cstr, sl.ptr, argv_list.len)
+    if cpid <= 0
+      err_no = 0 - cpid
+      return Result[ChildProcess, String].err("failed to execute '#{prog}' (errno #{err_no})")
+    end
+    return Result[ChildProcess, String].ok(ChildProcess.new(cpid))
+  end
+  Result[ChildProcess, String].err("failed to execute '#{prog}'")
+end
+
+def run_argv(prog: String, argv_list: Array[String]) -> Result[I32, String]
+  child = spawn_argv(prog, argv_list)?
+  child.wait()
+end
+
+def capture(prog: String, argv_list: Array[String]) -> Result[ProcessOutput, String]
+  with_arena(256) do |a|
+    sl = a.alloc_slice[Ptr[U8]](argv_list.len)
+    i: Usize = 0
+    while i < argv_list.len
+      sl[i] = argv_list[i].cstr
+      i += 1
+    end
+    out_ptr_slot = a.alloc[Ptr[U8]?]()
+    out_len_slot = a.alloc[Usize]()
+    err_ptr_slot = a.alloc[Ptr[U8]?]()
+    err_len_slot = a.alloc[Usize]()
+    st_slot = a.alloc[I32]()
+    out_ptr_slot.* = nil
+    out_len_slot.* = 0
+    err_ptr_slot.* = nil
+    err_len_slot.* = 0
+    st_slot.* = -1
+
+    rc = c_capture_argv(
+      prog.cstr,
+      sl.ptr,
+      argv_list.len,
+      out_ptr_slot,
+      out_len_slot,
+      err_ptr_slot,
+      err_len_slot,
+      st_slot
+    )
+    if rc != 0
+      err_no = 0 - rc
+      return Result[ProcessOutput, String].err("failed to execute '#{prog}' (errno #{err_no})")
+    end
+
+    out_s = ""
+    op = out_ptr_slot.*
+    if op != nil
+      out_s = String.from_bytes(op, out_len_slot.*)
+    end
+    err_s = ""
+    ep = err_ptr_slot.*
+    if ep != nil
+      err_s = String.from_bytes(ep, err_len_slot.*)
+    end
+    return Result[ProcessOutput, String].ok(ProcessOutput.new(st_slot.*, out_s, err_s))
+  end
+  Result[ProcessOutput, String].err("failed to execute '#{prog}'")
 end
