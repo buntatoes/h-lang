@@ -1,0 +1,24 @@
+@[repr(C)]
+struct Vec2
+  x: F64
+  y: F64
+
+  @[nogc]
+  def dot(other: Vec2) -> F64
+    @x * other.x + @y * other.y
+  end
+
+  @[nogc]
+  mut def scale(factor: F64) -> Void
+    @x *= factor
+    @y *= factor
+  end
+end
+
+def main() -> I32
+  a = Vec2.new(3.0, 4.0)
+  a.scale(2.0)
+  b = Vec2.new(1.0, 2.0)
+  puts("a . b = #{a.dot(b)}")
+  0
+end

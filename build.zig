@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(runtime_lib);
 
-    // Stage 0 H-lang walking-skeleton compiler (hlc).
+    // H compiler (hlc).
     const hlc_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -52,6 +52,6 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(unit_tests);
     run_tests.step.dependOn(b.getInstallStep());
 
-    const test_step = b.step("test", "Run H-lang walking skeleton tests");
+    const test_step = b.step("test", "Run H compiler and runtime tests");
     test_step.dependOn(&run_tests.step);
 }

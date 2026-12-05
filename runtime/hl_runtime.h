@@ -1,9 +1,9 @@
 #ifndef HL_RUNTIME_H
 #define HL_RUNTIME_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
 
 typedef struct HlArenaBlock {
     struct HlArenaBlock *prev;
@@ -23,7 +23,7 @@ void hl_init(void);
 void *hl_gc_alloc(size_t size);
 void *hl_gc_alloc_atomic(size_t size);
 
-/* Manual heap allocation (zero GC overhead) */
+/* Manual heap allocation */
 void *hl_manual_alloc(size_t size);
 void hl_manual_free(void *ptr);
 
@@ -32,15 +32,22 @@ HlArena *hl_arena_create(size_t initial_cap);
 void *hl_arena_alloc(HlArena *arena, size_t size, size_t align);
 void hl_arena_destroy(HlArena *arena);
 
-/* Strings and I/O helpers */
-const char *hl_str_from_cstr(const char *s);
-const char *hl_str_concat(const char *a, const char *b);
-const char *hl_i64_to_str(int64_t val);
-const char *hl_f64_to_str(double val);
-const char *hl_bool_to_str(bool val);
-int32_t hl_puts(const char *s);
-void hl_print_i64(int64_t val);
-void hl_print_f64(double val);
+/* { ptr, len } NUL-terminated base-pointer String helpers */
+const char *hl_str_concat_len(
+    const char *a_ptr,
+    size_t a_len,
+    const char *b_ptr,
+    size_t b_len,
+    size_t *out_len
+);
+const char *hl_i64_to_str_len(int64_t val, size_t *out_len);
+const char *hl_u64_to_str_len(uint64_t val, size_t *out_len);
+const char *hl_f64_to_str_len(double val, size_t *out_len);
+const char *hl_bool_to_str_len(bool val, size_t *out_len);
+bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len);
+
+int32_t hl_puts(const char *cstr);
+int32_t hl_puts_len(const char *ptr, size_t len);
 void hl_panic(const char *msg);
 
 #endif

@@ -1,0 +1,24 @@
+def double(n: I64) -> I64
+  n * 2
+end
+
+def add_offset(n: I64, offset: I64) -> I64
+  n + offset
+end
+
+def apply_twice(n: I64, op: Fn(I64) -> I64) -> I64
+  op(op(n))
+end
+
+def main() -> I32
+  total = 10
+    .double
+    .add_offset(5)
+    .apply_twice(&double)
+
+  in_bounds = total > 0 \
+    and total < 500
+
+  puts("total=#{total}, in_bounds=#{in_bounds}")
+  0
+end
