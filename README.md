@@ -25,7 +25,7 @@ def main() -> I32
 end
 ```
 
-## Building & Testing (Stage 0 Walking Skeleton)
+## Building & Testing (Walking Skeleton)
 
 Requires **Zig 0.17.1+**, **LLVM 23**, **GCC**, and **Boehm GC (`libgc`)**:
 
