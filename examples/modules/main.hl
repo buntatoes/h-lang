@@ -1,0 +1,24 @@
+import math_a
+import math_b as mb
+
+def apply_op(n: I64, op: Fn(I64) -> I64) -> I64
+  op(n)
+end
+
+def main() -> I32
+  p = Point.new(3, 4)
+  d = 5.double
+
+  # Both math_a and math_b define `transform`, so qualify with module.name(recv):
+  a_val = math_a.transform(d)
+  b_val = mb.transform(d)
+  ref_val = apply_op(6, &mb.transform)
+
+  acc = 0
+  mb.with_pair(a_val, b_val) do |v|
+    acc += v
+  end
+
+  puts("manhattan=#{p.manhattan}, a=#{a_val}, b=#{b_val}, ref=#{ref_val}, acc=#{acc}")
+  0
+end

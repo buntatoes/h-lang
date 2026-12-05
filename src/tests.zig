@@ -370,3 +370,478 @@ test "end-to-end native: spec Example 1 (examples/chaining_fn.hl), GC class, and
     try std.testing.expectEqual(@as(u8, 0), se_out.code);
     try std.testing.expectEqualStrings("single-eval ok\n", se_out.stdout);
 }
+
+test "collections @[nogc] enforcement, StaticArray sizing, and immutability rules" {
+    // 1. GC array literal forbidden inside @[nogc] (SPEC.md §3.5 #4)
+    try expectRejects(
+        \\@[nogc]
+        \\def bad() -> I32
+        \\  xs = [1, 2, 3]
+        \\  0
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 2. Array[T].new() forbidden inside @[nogc]
+    try expectRejects(
+        \\@[nogc]
+        \\def bad() -> I32
+        \\  xs = Array[I64].new()
+        \\  0
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 3. Array.push forbidden inside @[nogc]
+    try expectRejects(
+        \\@[nogc]
+        \\def bad(xs: Array[I64]) -> Void
+        \\  xs.push(1)
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 4. String '+' concatenation forbidden inside @[nogc] (SPEC.md §3.5 #3)
+    try expectRejects(
+        \\@[nogc]
+        \\def bad() -> String
+        \\  "a" + "b"
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 5. Slice[U8].to_string forbidden inside @[nogc]
+    try expectRejects(
+        \\@[nogc]
+        \\def bad(s: String) -> String
+        \\  s.slice(0, 1).to_string
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 6. StaticArray literal element count mismatch rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  a: StaticArray[I32, 3] = [1, 2]
+        \\  0
+        \\end
+    , error.InvalidArgCount);
+
+    // 7. Mutating const StaticArray element rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  const a: StaticArray[I32, 2] = [1, 2]
+        \\  a[0] = 9
+        \\  0
+        \\end
+    , error.ImmutableMutation);
+
+    // 8. Mutating String by index rejected (String is immutable, SPEC.md §3.4)
+    try expectRejects(
+        \\def main() -> I32
+        \\  s = "abc"
+        \\  s[0] = 65
+        \\  0
+        \\end
+    , error.ImmutableMutation);
+
+    // 9. Calling push on const Array binding rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  const a = [1, 2]
+        \\  a.push(3)
+        \\  0
+        \\end
+    , error.ImmutableMutation);
+}
+
+test "end-to-end native: collections (StaticArray, Slice, Array, String.slice, arena.alloc_slice)" {
+    const c_src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "examples/collections.hl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(c_src);
+    const c_out = try compileAndRun(c_src, "collections");
+    defer std.testing.allocator.free(c_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), c_out.code);
+    try std.testing.expectEqualStrings(
+        "nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!\n",
+        c_out.stdout,
+    );
+
+    // Verify >16B StaticArray const-ptr passing, StaticArray.zero(), and String byte indexing
+    const sa_src =
+        \\@[nogc]
+        \\def sum4(a: StaticArray[I64, 4]) -> I64
+        \\  a[0] + a[1] + a[2] + a[3]
+        \\end
+        \\
+        \\def main() -> I32
+        \\  z = StaticArray[I64, 4].zero()
+        \\  z[1] = 15
+        \\  z[3] = 27
+        \\  b = "H!"[0]
+        \\  puts("sum4=#{sum4(z)}, byte=#{b}, len=#{z.len}")
+        \\  0
+        \\end
+    ;
+    const sa_out = try compileAndRun(sa_src, "static_array_large");
+    defer std.testing.allocator.free(sa_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), sa_out.code);
+    try std.testing.expectEqualStrings("sum4=42, byte=72, len=4\n", sa_out.stdout);
+
+    // Verify out-of-bounds index triggers runtime panic (non-zero abort)
+    const oob_src =
+        \\def main() -> I32
+        \\  xs = [1, 2, 3]
+        \\  _ = xs[5]
+        \\  0
+        \\end
+    ;
+    const oob_out = try compileAndRun(oob_src, "bounds_panic");
+    defer std.testing.allocator.free(oob_out.stdout);
+    try std.testing.expect(oob_out.code != 0);
+}
+
+fn expectRejectsVirtual(source: []const u8, virtual_mods: []const compiler.VirtualModule, expected_err: anyerror) !void {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    var diag: ?compiler.Diagnostic = null;
+    const res = compiler.checkSourceWithVirtual(arena_impl.allocator(), source, virtual_mods, &diag);
+    try std.testing.expectError(expected_err, res);
+}
+
+fn compileFileAndRun(src_path: []const u8, tag: []const u8) !struct { code: u8, stdout: []u8 } {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const io = std.testing.io;
+
+    const obj_path = try std.fmt.allocPrintSentinel(arena, "/tmp/hl_tf_{s}.o", .{tag}, 0);
+    const bin_path = try std.fmt.allocPrint(arena, "/tmp/hl_tf_{s}", .{tag});
+    defer std.Io.Dir.deleteFileAbsolute(io, obj_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, bin_path) catch {};
+
+    switch (compiler.compileFile(arena, io, src_path, obj_path, .o2)) {
+        .ok_obj => {},
+        .err => |d| {
+            std.debug.print("compileFile failed [{s}] {s}:{d}:{d}: {s}\n", .{ d.stage, d.file orelse src_path, d.line, d.col, d.message });
+            return error.CompileFailed;
+        },
+        .ok_ir => unreachable,
+    }
+
+    try compiler.linkExecutable(arena, io, obj_path, "zig-out/lib/libhl_runtime.a", bin_path);
+    const res = try std.process.run(std.testing.allocator, io, .{ .argv = &.{bin_path} });
+    defer std.testing.allocator.free(res.stderr);
+    const code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{ .code = code, .stdout = res.stdout };
+}
+
+test "closures @[nogc] rules, yield checks, and multi-module ambiguity / cycle enforcement" {
+    // 1. Capturing closure forbidden inside @[nogc] (SPEC.md §3.5 #5)
+    try expectRejects(
+        \\@[nogc]
+        \\def bad(k: I64) -> I64
+        \\  f = fn(x: I64) -> I64 do x + k end
+        \\  0
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 2. Passing capturing closure where @[nogc] Fn is required rejected
+    try expectRejects(
+        \\@[nogc]
+        \\def run_fast(x: I64, cb: @[nogc] Fn(I64) -> I64) -> I64
+        \\  cb(x)
+        \\end
+        \\def main() -> I32
+        \\  k = 5
+        \\  _ = run_fast(10, fn(x: I64) -> I64 do x + k end)
+        \\  0
+        \\end
+    , error.NoGcViolation);
+
+    // 3. Reassigning captured outer variable inside fn(...) rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  k = 1
+        \\  f = fn(x: I64) -> I64 do
+        \\    k = x
+        \\    k
+        \\  end
+        \\  _ = f(2)
+        \\  0
+        \\end
+    , error.ConstReassign);
+
+    // 4. Calling yield function without a 'do' block rejected
+    try expectRejects(
+        \\def gen(n: I64) -> Void
+        \\  yield(n)
+        \\end
+        \\def main() -> I32
+        \\  gen(5)
+        \\  0
+        \\end
+    , error.TypeMismatch);
+
+    // 5. Ambiguous multi-module UFCS rejected (SPEC.md §3.6)
+    const amb_mods = [_]compiler.VirtualModule{
+        .{ .path = "alpha.hl", .source = "def transform(n: I64) -> I64\n  n + 1\nend\n" },
+        .{ .path = "beta.hl", .source = "def transform(n: I64) -> I64\n  n * 2\nend\n" },
+    };
+    try expectRejectsVirtual(
+        \\import alpha
+        \\import beta
+        \\def main() -> I32
+        \\  _ = 10.transform
+        \\  0
+        \\end
+    , &amb_mods, error.AmbiguousSymbol);
+
+    // 6. Ambiguous unqualified call across modules rejected
+    try expectRejectsVirtual(
+        \\import alpha
+        \\import beta
+        \\def main() -> I32
+        \\  _ = transform(10)
+        \\  0
+        \\end
+    , &amb_mods, error.AmbiguousSymbol);
+
+    // 7. Cyclic module import rejected
+    const cyc_mods = [_]compiler.VirtualModule{
+        .{ .path = "a.hl", .source = "import b\ndef fa() -> I64\n  1\nend\n" },
+        .{ .path = "b.hl", .source = "import a\ndef fb() -> I64\n  2\nend\n" },
+    };
+    try expectRejectsVirtual(
+        \\import a
+        \\def main() -> I32
+        \\  0
+        \\end
+    , &cyc_mods, error.CyclicImport);
+
+    // 8. Missing module rejected
+    try expectRejectsVirtual(
+        \\import does_not_exist
+        \\def main() -> I32
+        \\  0
+        \\end
+    , &.{}, error.ModuleNotFound);
+}
+
+test "end-to-end native: blocks, closures (stateless & capturing), nested capture, and multi-file modules" {
+    const bc_src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "examples/blocks_closures.hl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(bc_src);
+    const bc_out = try compileAndRun(bc_src, "blocks_closures");
+    defer std.testing.allocator.free(bc_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), bc_out.code);
+    try std.testing.expectEqualStrings("fast=139, add7_twice=24, closure_sum=18\n", bc_out.stdout);
+
+    // Nested closures capturing grandparent variable + early return from inlined `each do` block
+    const nested_src =
+        \\def find_first_gt(xs: Slice[I64], target: I64) -> I64?
+        \\  xs.each do |v|
+        \\    if v > target
+        \\      return v
+        \\    end
+        \\  end
+        \\  nil
+        \\end
+        \\
+        \\def make_nested(a: I64) -> Fn(I64) -> Fn(I64) -> I64
+        \\  fn(b: I64) -> Fn(I64) -> I64 do
+        \\    fn(c: I64) -> I64 do
+        \\      a + b + c
+        \\    end
+        \\  end
+        \\end
+        \\
+        \\def main() -> I32
+        \\  f1 = make_nested(100)
+        \\  f2 = f1(20)
+        \\  sum = f2(3)
+        \\  arr = [2, 5, 9, 12]
+        \\  hit = find_first_gt(arr.as_slice, 6) ?? -1
+        \\  puts("nested=#{sum}, hit=#{hit}")
+        \\  0
+        \\end
+    ;
+    const n_out = try compileAndRun(nested_src, "nested_closure_return");
+    defer std.testing.allocator.free(n_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), n_out.code);
+    try std.testing.expectEqualStrings("nested=123, hit=9\n", n_out.stdout);
+
+    // Real multi-file module import example on disk
+    const mod_out = try compileFileAndRun("examples/modules/main.hl", "modules_main");
+    defer std.testing.allocator.free(mod_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), mod_out.code);
+    try std.testing.expectEqualStrings("manhattan=7, a=20, b=100, ref=60, acc=120\n", mod_out.stdout);
+}
+
+fn compileFileWithLibsAndRun(src_path: []const u8, tag: []const u8, extra_libs: []const []const u8) !struct { code: u8, stdout: []u8 } {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const io = std.testing.io;
+
+    const obj_path = try std.fmt.allocPrintSentinel(arena, "/tmp/hl_tfl_{s}.o", .{tag}, 0);
+    const bin_path = try std.fmt.allocPrint(arena, "/tmp/hl_tfl_{s}", .{tag});
+    defer std.Io.Dir.deleteFileAbsolute(io, obj_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, bin_path) catch {};
+
+    switch (compiler.compileFile(arena, io, src_path, obj_path, .o2)) {
+        .ok_obj => {},
+        .err => |d| {
+            std.debug.print("compileFile failed [{s}] {s}:{d}:{d}: {s}\n", .{ d.stage, d.file orelse src_path, d.line, d.col, d.message });
+            return error.CompileFailed;
+        },
+        .ok_ir => unreachable,
+    }
+
+    try compiler.linkExecutableWithLibs(arena, io, obj_path, "zig-out/lib/libhl_runtime.a", bin_path, extra_libs);
+    const res = try std.process.run(std.testing.allocator, io, .{ .argv = &.{bin_path} });
+    defer std.testing.allocator.free(res.stderr);
+    const code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{ .code = code, .stdout = res.stdout };
+}
+
+test "enum exhaustiveness, duplicate variants, break/next outside loop, and Ptr[Void] deref checks" {
+    // 1. Non-exhaustive enum match without 'else' rejected
+    try expectRejects(
+        \\enum Dir
+        \\  up
+        \\  down
+        \\  left
+        \\end
+        \\def f(d: Dir) -> I64
+        \\  match d
+        \\  when .up
+        \\    1
+        \\  when .down
+        \\    2
+        \\  end
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.NonExhaustiveMatch);
+
+    // 2. Duplicate enum variant in match rejected
+    try expectRejects(
+        \\enum Dir
+        \\  up
+        \\  down
+        \\end
+        \\def f(d: Dir) -> I64
+        \\  match d
+        \\  when .up
+        \\    1
+        \\  when .up
+        \\    2
+        \\  when .down
+        \\    3
+        \\  end
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.DuplicateSymbol);
+
+    // 3. break outside loop rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  break
+        \\  0
+        \\end
+    , error.UnsupportedFeature);
+
+    // 4. next outside loop rejected
+    try expectRejects(
+        \\def main() -> I32
+        \\  next
+        \\  0
+        \\end
+    , error.UnsupportedFeature);
+
+    // 5. Dereferencing Ptr[Void] rejected
+    try expectRejects(
+        \\def bad(p: Ptr[Void]) -> Void
+        \\  _ = p.*
+        \\end
+        \\def main() -> I32
+        \\  0
+        \\end
+    , error.TypeMismatch);
+}
+
+test "end-to-end native: enum/match/bitwise/break/next and direct LLVM-C 23 IR emission from H" {
+    const em_out = try compileFileAndRun("examples/enum_match.hl", "enum_match");
+    defer std.testing.allocator.free(em_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), em_out.code);
+    try std.testing.expectEqualStrings("c=2 same=true id(score) int(42) op(plus) bits=17\n", em_out.stdout);
+
+    // Verify defer cleanups fire on `break` and `next` + bitwise `~` + Ptr.as_ptr + Ptr.offset
+    const loop_cleanup_src =
+        \\extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+        \\
+        \\@[nogc]
+        \\def test_cleanups_and_ptrs() -> I32
+        \\  i = 0
+        \\  while i < 4
+        \\    defer printf("d%lld,", i)
+        \\    i += 1
+        \\    if i == 2
+        \\      next
+        \\    end
+        \\    if i == 3
+        \\      break
+        \\    end
+        \\  end
+        \\
+        \\  with_arena(64) do |a|
+        \\    sl = a.alloc_slice[I32](2)
+        \\    sl[0] = 11
+        \\    sl[1] = 29
+        \\    vp = sl.ptr.as_ptr[Void]()
+        \\    ip = vp.as_ptr[I32]()
+        \\    v = ip.offset(1).*
+        \\    inv = (~0.to_u8) & 0x0F.to_u8
+        \\    printf("v=%d,inv=%u\n", v, inv.to_u32)
+        \\  end
+        \\  0
+        \\end
+        \\
+        \\def main() -> I32
+        \\  test_cleanups_and_ptrs()
+        \\end
+    ;
+    const lc_out = try compileAndRun(loop_cleanup_src, "loop_cleanup_ptrs");
+    defer std.testing.allocator.free(lc_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), lc_out.code);
+    try std.testing.expectEqualStrings("d1,d2,d3,v=29,inv=15\n", lc_out.stdout);
+
+    // Direct LLVM-C 23 native code generation from an H program linked with -lLLVM-23!
+    const llvm_out = try compileFileWithLibsAndRun("examples/llvm_c_ir.hl", "llvm_c_ir", &.{"-lLLVM-23"});
+    defer std.testing.allocator.free(llvm_out.stdout);
+    try std.testing.expectEqual(@as(u8, 0), llvm_out.code);
+    try std.testing.expect(std.mem.indexOf(u8, llvm_out.stdout, "ModuleID = 'self_host_demo'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, llvm_out.stdout, "define i64 @add(i64 %0, i64 %1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, llvm_out.stdout, "%sum = add i64 %0, %1") != null);
+}

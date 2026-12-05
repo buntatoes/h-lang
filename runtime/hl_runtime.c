@@ -24,6 +24,56 @@ void *hl_gc_alloc_atomic(size_t size) {
     return ptr;
 }
 
+HlArray *hl_array_new(size_t elem_size, size_t init_len) {
+    HlArray *arr = (HlArray *)hl_gc_alloc(sizeof(HlArray));
+    arr->len = init_len;
+    arr->cap = init_len;
+    if (init_len > 0 && elem_size > 0) {
+        arr->data = hl_gc_alloc(init_len * elem_size);
+    } else {
+        arr->data = NULL;
+    }
+    return arr;
+}
+
+void *hl_array_push_slot(HlArray *arr, size_t elem_size) {
+    if (!arr) hl_panic("null array in push");
+    size_t esz = elem_size > 0 ? elem_size : 1;
+    if (arr->len >= arr->cap) {
+        size_t new_cap = arr->cap == 0 ? 4 : arr->cap * 2;
+        void *new_data = hl_gc_alloc(new_cap * esz);
+        if (arr->len > 0 && arr->data != NULL) {
+            memcpy(new_data, arr->data, arr->len * esz);
+        }
+        arr->data = new_data;
+        arr->cap = new_cap;
+    }
+    size_t idx = arr->len;
+    arr->len = idx + 1;
+    return (uint8_t *)arr->data + idx * esz;
+}
+
+void *hl_array_pop_slot(HlArray *arr, size_t elem_size) {
+    if (!arr || arr->len == 0) return NULL;
+    size_t esz = elem_size > 0 ? elem_size : 1;
+    arr->len -= 1;
+    return (uint8_t *)arr->data + arr->len * esz;
+}
+
+void hl_bounds_check(size_t index, size_t len) {
+    if (index >= len) {
+        fprintf(stderr, "H runtime panic: index %zu out of bounds for length %zu\n", index, len);
+        abort();
+    }
+}
+
+void hl_slice_check(size_t start, size_t stop, size_t len) {
+    if (start > stop || stop > len) {
+        fprintf(stderr, "H runtime panic: slice range %zu..%zu out of bounds for length %zu\n", start, stop, len);
+        abort();
+    }
+}
+
 void *hl_manual_alloc(size_t size) {
     void *ptr = calloc(1, size > 0 ? size : 1);
     if (!ptr) hl_panic("out of manual heap memory");
@@ -140,6 +190,13 @@ const char *hl_bool_to_str_len(bool val, size_t *out_len) {
     }
     if (out_len) *out_len = 5;
     return "false";
+}
+
+const char *hl_str_from_bytes(const char *ptr, size_t len) {
+    char *buf = (char *)hl_gc_alloc_atomic(len + 1);
+    if (len > 0 && ptr) memcpy(buf, ptr, len);
+    buf[len] = '\0';
+    return buf;
 }
 
 bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len) {

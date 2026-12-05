@@ -1,0 +1,10 @@
+@[nogc]
+def transform(n: I64) -> I64
+  n * 10
+end
+
+@[nogc]
+def with_pair(a: I64, b: I64) -> Void
+  yield(a)
+  yield(b)
+end

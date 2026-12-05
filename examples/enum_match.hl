@@ -1,0 +1,76 @@
+enum Color
+  red
+  green
+  blue
+end
+
+enum Token
+  eof
+  ident(String)
+  int_lit(I64)
+  op(U8)
+end
+
+@[nogc]
+def color_code(c: Color) -> I64
+  match c
+  when Color.red
+    1
+  when .green
+    2
+  when .blue
+    3
+  end
+end
+
+def describe_token(tok: Token) -> String
+  match tok
+  when .eof
+    "eof"
+  when .ident(name)
+    "id(#{name})"
+  when .int_lit(val)
+    "int(#{val})"
+  when .op(ch)
+    match ch
+    when '+'
+      "op(plus)"
+    when '-'
+      "op(minus)"
+    else
+      "op(other)"
+    end
+  end
+end
+
+@[nogc]
+def bit_and_loop_test() -> I64
+  flags: U32 = (1_0.to_u32 & 0) | ((1.to_u32 << 4) | 0x05.to_u32)
+  toggled = (flags ^ 0x01.to_u32) >> 1
+
+  nums: StaticArray[I64, 6] = [1, 2, 0, 4, 99, 100]
+  sum = 0
+  nums.each do |v|
+    if v == 0
+      next
+    end
+    if v == 99
+      break
+    end
+    sum += v
+  end
+
+  sum + toggled.to_i64
+end
+
+def main() -> I32
+  c = Color.green
+  same = c == Color.green
+  t1 = Token.ident("score")
+  t2 = Token.int_lit(42)
+  t3 = Token.op('+')
+  bits = bit_and_loop_test()
+
+  puts("c=#{color_code(c)} same=#{same} #{describe_token(t1)} #{describe_token(t2)} #{describe_token(t3)} bits=#{bits}")
+  0
+end

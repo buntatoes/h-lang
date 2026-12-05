@@ -11,6 +11,11 @@ pub const TypeExpr = union(enum) {
         arg: *const TypeExpr,
         span: Span,
     },
+    static_array: struct {
+        elem: *const TypeExpr,
+        len_raw: []const u8,
+        span: Span,
+    },
     optional: struct {
         inner: *const TypeExpr,
         span: Span,
@@ -60,23 +65,69 @@ pub const AggregateDecl = struct {
     span: Span,
 };
 
+pub const EnumVariantDecl = struct {
+    name: []const u8,
+    payload: []const *const TypeExpr,
+    span: Span,
+};
+
+pub const EnumDecl = struct {
+    name: []const u8,
+    variants: []const EnumVariantDecl,
+    span: Span,
+};
+
 pub const ExternFnDecl = struct {
     abi: []const u8,
     name: []const u8,
+    link_name: ?[]const u8 = null,
     params: []const Param,
     ret_type: ?*const TypeExpr,
     is_variadic: bool = false,
     span: Span,
 };
 
+pub const ImportDecl = struct {
+    path: []const u8,
+    alias: []const u8,
+    is_path_str: bool,
+    span: Span,
+};
+
 pub const Decl = union(enum) {
     fn_decl: FnDecl,
     aggregate_decl: AggregateDecl,
+    enum_decl: EnumDecl,
     extern_fn: ExternFnDecl,
 };
 
-pub const Program = struct {
+pub const ParsedFile = struct {
+    imports: []const ImportDecl,
     decls: []const Decl,
+};
+
+pub const Module = struct {
+    id: u32,
+    name: []const u8,
+    is_entry: bool,
+    imports: []const ResolvedImport,
+    decls: []const Decl,
+};
+
+pub const ResolvedImport = struct {
+    alias: []const u8,
+    target_mod: u32,
+    span: Span,
+};
+
+pub const Program = struct {
+    modules: []const Module,
+};
+
+pub const DoBlock = struct {
+    params: []const []const u8,
+    body: []const Stmt,
+    span: Span,
 };
 
 pub const ElseIfBranch = struct {
@@ -109,6 +160,12 @@ pub const Stmt = union(enum) {
         value: *const Expr,
         span: Span,
     },
+    index_assign: struct {
+        target: *const Expr,
+        index: *const Expr,
+        value: *const Expr,
+        span: Span,
+    },
     if_stmt: struct {
         cond: *const Expr,
         then_body: []const Stmt,
@@ -137,6 +194,16 @@ pub const Stmt = union(enum) {
         expr: *const Expr,
         span: Span,
     },
+    yield_stmt: struct {
+        args: []const *const Expr,
+        span: Span,
+    },
+    break_stmt: struct {
+        span: Span,
+    },
+    next_stmt: struct {
+        span: Span,
+    },
     return_stmt: struct {
         value: ?*const Expr,
         span: Span,
@@ -150,6 +217,7 @@ pub const Stmt = union(enum) {
 pub const UnaryOp = enum {
     neg,
     not,
+    bit_not,
 };
 
 pub const BinaryOp = enum {
@@ -158,6 +226,11 @@ pub const BinaryOp = enum {
     mul,
     div,
     mod,
+    shl,
+    shr,
+    bit_and,
+    bit_xor,
+    bit_or,
     eq,
     neq,
     lt,
@@ -169,6 +242,22 @@ pub const BinaryOp = enum {
     coalesce,
 };
 
+pub const MatchPattern = union(enum) {
+    enum_pat: struct {
+        enum_name: ?[]const u8, // null for `.variant` shorthand
+        variant: []const u8,
+        bindings: []const []const u8,
+        span: Span,
+    },
+    expr_pat: *const Expr,
+};
+
+pub const MatchArm = struct {
+    patterns: []const MatchPattern,
+    body: []const Stmt,
+    span: Span,
+};
+
 pub const StringPart = union(enum) {
     literal: []const u8,
     expr: *const Expr,
@@ -177,6 +266,10 @@ pub const StringPart = union(enum) {
 pub const Expr = union(enum) {
     int_lit: struct {
         raw: []const u8,
+        span: Span,
+    },
+    char_lit: struct {
+        byte: u8,
         span: Span,
     },
     float_lit: struct {
@@ -198,6 +291,10 @@ pub const Expr = union(enum) {
         parts: []const StringPart,
         span: Span,
     },
+    array_lit: struct {
+        elems: []const *const Expr,
+        span: Span,
+    },
     ident: struct {
         name: []const u8,
         span: Span,
@@ -207,11 +304,24 @@ pub const Expr = union(enum) {
         span: Span,
     },
     fn_ref: struct {
+        module_alias: ?[]const u8 = null,
         name: []const u8,
+        span: Span,
+    },
+    closure: struct {
+        params: []const Param,
+        ret_type: ?*const TypeExpr,
+        body: []const Stmt,
+        require_nogc: bool = false,
         span: Span,
     },
     deref: struct {
         operand: *const Expr,
+        span: Span,
+    },
+    index: struct {
+        target: *const Expr,
+        index: *const Expr,
         span: Span,
     },
     unary: struct {
@@ -228,13 +338,22 @@ pub const Expr = union(enum) {
     call: struct {
         callee: []const u8,
         args: []const *const Expr,
+        block: ?DoBlock = null,
         span: Span,
     },
     type_call: struct {
         type_name: []const u8,
+        recv_type: ?*const TypeExpr = null,
         method: []const u8,
         type_arg: ?*const TypeExpr,
+        has_parens: bool = true,
         args: []const *const Expr,
+        span: Span,
+    },
+    match_expr: struct {
+        scrutinee: *const Expr,
+        arms: []const MatchArm,
+        else_body: ?[]const Stmt,
         span: Span,
     },
     chain_call: struct {
@@ -244,6 +363,7 @@ pub const Expr = union(enum) {
         has_parens: bool,
         safe_nav: bool = false,
         args: []const *const Expr,
+        block: ?DoBlock = null,
         span: Span,
     },
 };
