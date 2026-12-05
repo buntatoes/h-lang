@@ -6,8 +6,8 @@ This guide covers building the **H** toolchain from source on **Linux x86_64** (
 
 ### Core Toolchain (Required)
 
-- **Zig 0.17.1** — builds the frozen bootstrap seed compiler (`hlc`) and C seed runtime (`libhl_runtime.a`)
-- **LLVM 19+** (`llvm-config` and shared `libLLVM`, tested on **LLVM 20** and **LLVM 23**) — native IR verification, optimization (`LLVMRunPasses`), DWARF debug records (`LLVMDIBuilderInsertDeclareRecordAtEnd`, introduced in LLVM 19), and object emission. `build.zig` auto-detects installed LLVM by probing `llvm-config-23`..`llvm-config-19` and `llvm-config`, and accepts explicit overrides `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`
+- **Zig 0.17.1** — builds the bootstrap compiler (`hlc`) and the C runtime archive (`libhl_runtime.a`). Needed once, on a machine that has no `hlc`.
+- **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`) — `LLVMRunPasses`, object emission, and `-g` via `LLVMDIBuilderInsertDeclareRecordAtEnd`. `build.zig` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23. Overrides: `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`
 - **GCC** (`gcc`) — links emitted `.o` object files with the runtime and system libraries
 - **Boehm GC** (`libgc`), standard math (`libm`), and POSIX threads (`libpthread`)
 
@@ -35,7 +35,7 @@ cd h-lang
 zig build test
 ```
 
-This builds the frozen Zig bootstrap seed (`zig-out/bin/hlc`) and C seed runtime (`zig-out/lib/libhl_runtime.a`), then runs the full compiler, runtime, interop, and fixed-point self-hosting test suite in `src/tests.zig`.
+This builds the Zig bootstrap compiler (`zig-out/bin/hlc`) and the C runtime archive (`zig-out/lib/libhl_runtime.a`), then runs `src/tests.zig`: the self-host check, example programs, negative checks, and the interop examples.
 
 To target a non-default LLVM installation explicitly:
 
@@ -52,7 +52,7 @@ zig build self-host
 This executes the self-hosting sequence:
 
 1. Compiles `compiler/main.hl` with `./zig-out/bin/hlc` (linked against the detected LLVM shared library) into `zig-out/bin/hlc-self`.
-2. Compiles `runtime/hl_runtime.hl` with `./zig-out/bin/hlc-self -c` into the pure-H runtime object `zig-out/lib/libhl_runtime_h.o`.
+2. Compiles `runtime/hl_runtime.hl` with `./zig-out/bin/hlc-self -c` into `zig-out/lib/libhl_runtime_h.o`. That object still calls Boehm and libc.
 3. Compiles `compiler/` with `./zig-out/bin/hlc-self` against `zig-out/lib/libhl_runtime_h.o` into `zig-out/bin/hlc-pure`.
 
 ### 3. Verify Bit-for-Bit Fixed-Point Compilation
@@ -69,7 +69,7 @@ Compiles `compiler/` a second time using `zig-out/bin/hlc-pure` to produce `zig-
 zig build tools
 ```
 
-Compiles the three pure-H tools in `tools/` using `hlc-pure` and `libhl_runtime_h.o`:
+Compiles the three tools in `tools/` with `hlc-pure` and `libhl_runtime_h.o`:
 
 - `zig-out/bin/hl-bindgen-cpp` — C++ header shim and H binding generator
 - `zig-out/bin/hlfmt` — canonical H source formatter

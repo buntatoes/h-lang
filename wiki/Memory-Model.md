@@ -1,6 +1,6 @@
 # Memory Model
 
-**H** provides a hybrid memory model that combines garbage-collected ergonomics with deterministic, zero-GC systems primitives in the same codebase. Program entry initializes Boehm GC (`libgc`) via `hl_init_args(argc, argv)` -> `GC_init()`, while hot paths and FFI boundaries can opt into stack-allocated `struct` values, inline `StaticArray[T, N]`, scoped bump arenas (`with_arena`), manual `Heap` allocation, and compile-time `@[nogc]` verification.
+**H** uses Boehm GC for `class`, `Array[T]`, and strings. Program entry calls `GC_init()` from `hl_init_args`. A function can be marked `@[nogc]`, and the compiler then rejects GC allocation inside that function. Structs, `StaticArray`, arenas, and `Heap.alloc` are available in that function. The process still links `libgc` unless a whole-program check is added later. There is no such check now.
 
 ---
 
@@ -50,7 +50,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 - Adding `@[repr(C)]` guarantees C-compatible field order and padding for FFI structs.
 - **Immutability by default:** `struct` parameters and non-`mut` methods cannot assign to `@field`.
 - **In-place mutation (`mut def`):** Declaring a method `mut def scale(factor: F64) -> Void` passes `self` as a hidden `Ptr[Vec2]` pointing to the caller's storage. Calling a `mut def` method on a `const` binding or temporary rvalue (such as `Vec2.new(1.0, 2.0).scale(2.0)`) is a compile-time error.
-- **Parameter passing ABI:** In the self-hosted compiler (`compiler/codegen.hl`), immutable `struct`, `StaticArray`, and `enum` parameters pass directly as LLVM aggregate values (leaving register/stack ABI lowering to LLVM). In the frozen bootstrap seed (`src/codegen.zig`), values `<= 16` bytes pass by value and larger values (`> 16` bytes) pass via hidden const-pointer.
+- **Parameter passing ABI:** In the self-hosted compiler (`compiler/codegen.hl`), immutable `struct`, `StaticArray`, and `enum` parameters pass directly as LLVM aggregate values (leaving register/stack ABI lowering to LLVM). In the Zig bootstrap (`src/codegen.zig`), values `<= 16` bytes pass by value and larger values (`> 16` bytes) pass via hidden const-pointer.
 
 ```ruby
 @[repr(C)]

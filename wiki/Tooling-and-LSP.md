@@ -39,7 +39,7 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 
 ### Frozen Bootstrap Seed CLI Note
 
-The frozen Zig bootstrap seed (`zig-out/bin/hlc`) implements only the minimal flag subset (`<file.hl>`, `run`, `-o`, `--runtime`, `--emit-llvm`, `-O0..-O3`, `-l`, `-L`) needed to compile `compiler/main.hl` once. All full CLI subcommands, `-g`, `-c`, `-I`, `h.toml` (`[dependencies]`), and new language features live exclusively in the self-hosted compiler (`hlc` / `hlc-pure`).
+The Zig compiler (`zig-out/bin/hlc`) accepts the flags it needs to compile `compiler/main.hl` once (`<file.hl>`, `run`, `-o`, `--runtime`, `--emit-llvm`, `-O0` through `-O3`, `-l`, `-L`). It is still a full compiler for the older language. Generics, interfaces, `-g`, `-c`, `-I`, and `h.toml` live in the H compiler (`hlc-pure`).
 
 ---
 
@@ -168,12 +168,12 @@ See [Foreign Interop](Foreign-Interop.md#2-c-interop-hl-bindgen-cpp) for details
 
 ## 8. `build.zig` Build Targets & LLVM Auto-Detection
 
-`build.zig` automatically probes `llvm-config-23`, `llvm-config-22`, `llvm-config-21`, `llvm-config-20`, `llvm-config-19`, and `llvm-config` to discover the installed LLVM major version and library directory (LLVM 19+ required; tested on LLVM 20 and 23). Override manually with `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`.
+`build.zig` probes `llvm-config-23`, `llvm-config-22`, `llvm-config-21`, `llvm-config-20`, `llvm-config-19`, and `llvm-config`. This tree is developed with LLVM 23. Override with `-Dllvm-lib=<name>` and `-Dllvm-libdir=<dir>`.
 
 | Command | Dependencies | Outputs / Action |
 | :--- | :--- | :--- |
-| `zig build` | — | Builds `zig-out/bin/hlc` (frozen Zig bootstrap seed) and `zig-out/lib/libhl_runtime.a` (C seed runtime) |
-| `zig build test` | `zig build` | Runs `src/tests.zig`: bootstrap checks, native execution tests, fixed-point self-hosting verification, pure-H runtime verification, and C++/D/Objective-C/.NET interop tests |
+| `zig build` | — | Builds `zig-out/bin/hlc` (Zig bootstrap compiler) and `zig-out/lib/libhl_runtime.a` (C runtime archive) |
+| `zig build test` | `zig build` | Runs `src/tests.zig`: bootstrap, example programs, the byte-for-byte self-host check, the H runtime object, and the C++/D/Objective-C/.NET examples |
 | `zig build self-host` | `zig build` | Builds `zig-out/bin/hlc-self`, compiles `runtime/hl_runtime.hl` -> `zig-out/lib/libhl_runtime_h.o`, and builds `zig-out/bin/hlc-pure` |
 | `zig build fixed-point` | `zig build self-host` | Compiles `compiler/` with `hlc-pure` into `zig-out/bin/hlc-pure2` and verifies bit-for-bit equality via `cmp` |
 | `zig build tools` | `zig build self-host` | Compiles `zig-out/bin/hl-bindgen-cpp`, `zig-out/bin/hlfmt`, and `zig-out/bin/hl-lsp` (zero LLVM) using `hlc-pure` + `libhl_runtime_h.o` |

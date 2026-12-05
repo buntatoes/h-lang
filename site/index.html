@@ -112,7 +112,7 @@
         </p>
 
         <p class="hero-sub">
-          H (<code>.hl</code>) compiles to native binaries on Linux x86_64, checks <code>nil</code> and types at compile time, lets you opt into stack structs and zero-GC arenas per function, and calls C directly with bridges for C++, D, Objective-C, C#, and F#.
+          H (<code>.hl</code>) compiles to native binaries on Linux x86_64, checks <code>nil</code> and types at compile time, and can mark a function <code>@[nogc]</code> so the compiler rejects GC allocation inside it. It calls C directly, with small bridges for C++, D, Objective-C, C#, and F#.
         </p>
 
         <div class="hero-actions">
@@ -364,7 +364,7 @@ def handle_api(req: HttpRequest) -&gt; HttpResponse
   http.not_found("route #{req.path} not found")
 end</code></pre>
             <div class="code-meta">
-              <p class="code-caption">Excerpt from <code>examples/http_json_api.hl</code> using pure-H <code>std/http</code> (minimal single-threaded HTTP/1.1 subset) and <code>std/json</code>.</p>
+              <p class="code-caption">Excerpt from <code>examples/http_json_api.hl</code>. <code>std/http</code> is a single-threaded HTTP/1.1 subset. <code>std/json</code> allocates on the Boehm heap.</p>
               <span class="code-output">200 {"input":21,"result":42}</span>
             </div>
           </div>
@@ -500,7 +500,7 @@ end</code></pre>
               </svg>
             </div>
             <h3>Self-hosted toolchain</h3>
-            <p>The H compiler, runtime, stdlib, formatter, and LSP are written in H and pass bit-for-bit fixed-point builds. A frozen Zig seed exists only to bootstrap on a machine without <code>hlc</code>.</p>
+            <p>The compiler, standard library, formatter, and LSP are written in H. The runtime is H that calls Boehm and libc. Zig is required for the first build, and that compiler does not implement generics or interfaces. A later build checks that a second compile of <code>hlc</code> matches the first byte for byte.</p>
           </article>
         </div>
       </div>
@@ -513,7 +513,7 @@ end</code></pre>
           <span class="section-eyebrow">Microbenchmarks</span>
           <h2 class="section-title">Three small benchmarks, with caveats up front.</h2>
           <p class="section-lead">
-            Single-machine measurements on Linux x86_64 via <code>benchmarks/run.sh</code> at <code>-O3</code> against <code>gcc -O3</code> and MRI Ruby, verifying identical output checksums. These are small microbenchmarks, not a claim of universal parity with C. Lower is faster.
+            One run of <code>benchmarks/run.sh</code> on Linux x86_64. Each binary is timed once with <code>CLOCK_MONOTONIC</code> inside the process. There is no warmup and no median. Sieve and n-body are <code>@[nogc]</code> loops, not ordinary H that allocates. JSON has no C program.
           </p>
         </div>
 
@@ -530,7 +530,7 @@ end</code></pre>
           <article class="bench-card">
             <div class="bench-head">
               <h3>Prime Sieve (10M)</h3>
-              <span class="bench-badge">~1.23x vs gcc -O3</span>
+              <span class="bench-badge">one sample</span>
             </div>
             <p class="bench-sub">Sieve of Eratosthenes &middot; <code>count = 664,579</code></p>
 
@@ -567,7 +567,7 @@ end</code></pre>
             </div>
 
             <p class="bench-note">
-              About 1.23x C (~43x faster than MRI Ruby) using raw arena pointer indexing. The ~2.5 ms gap comes from eager arena zeroing plus an explicit init pass vs C's <code>calloc</code>. Regular <code>Array</code>/<code>Slice</code> indexing also adds bounds checks.
+              Indexes a raw <code>Ptr[U8]</code>, so this loop does not call <code>hl_bounds_check</code>. H zeroes the buffer and then writes zeros again. The C program uses <code>calloc</code> and does not do that second pass. The Ruby time is MRI walking a large <code>Array</code>.
             </p>
           </article>
 
@@ -575,7 +575,7 @@ end</code></pre>
           <article class="bench-card">
             <div class="bench-head">
               <h3>N-Body (2M steps)</h3>
-              <span class="bench-badge">~1.01x vs gcc -O3</span>
+              <span class="bench-badge">one sample</span>
             </div>
             <p class="bench-sub">5-body gravitational &middot; <code>@[nogc]</code> value structs</p>
 
@@ -602,7 +602,7 @@ end</code></pre>
             </div>
 
             <p class="bench-note">
-              Uses unboxed <code>struct Vec3</code> with overloaded <code>+</code>, <code>-</code>, and <code>*</code> inside <code>with_arena</code>. In this tight FP loop, LLVM's <code>default&lt;O3&gt;</code> inlines the operators and lands within noise of <code>gcc -O3</code>.
+              Same five-body loop as <code>nbody.c</code>, written with unboxed structs and operator methods. One sample printed 75.37 ms for H and 76.00 ms for gcc. The repo has no assembly diff, so this does not show that the machine code matches.
             </p>
           </article>
 
@@ -610,9 +610,9 @@ end</code></pre>
           <article class="bench-card">
             <div class="bench-head">
               <h3>JSON Roundtrip (20k)</h3>
-              <span class="bench-badge">~2.0 &mu;s / op</span>
+              <span class="bench-badge">no C program</span>
             </div>
-            <p class="bench-sub">Parse + stringify &middot; pure-H <code>std/json</code> (GC)</p>
+            <p class="bench-sub">Parse + stringify &middot; <code>std/json</code> on Boehm GC</p>
 
             <div class="bench-bars">
               <div class="bar-row is-h">
@@ -627,7 +627,7 @@ end</code></pre>
             </div>
 
             <p class="bench-note">
-              Parses a small nested JSON payload into GC-managed objects and serializes it back 20,000 times using pure-H <code>std/json</code>. Included to measure H's default GC path directly (no C baseline).
+              Parses one small object and stringifies it 20,000 times. This sample printed 40.29 ms. Nothing else was timed, so it is only a self-timing.
             </p>
           </article>
         </div>
@@ -648,7 +648,7 @@ end</code></pre>
           <span class="section-eyebrow">Standard Library &amp; Tooling</span>
           <h2 class="section-title">Included compiler, tools, and standard library.</h2>
           <p class="section-lead">
-            H ships a small pure-H toolchain and standard library &mdash; still early-stage, covering compilation, formatting, testing, basic LSP support, and core POSIX utilities.
+            H ships a small toolchain and standard library written in H. It is early-stage: a compiler, a formatter, a test runner, a language server, and a short list of POSIX helpers.
           </p>
         </div>
 
@@ -773,11 +773,11 @@ end</code></pre>
             <ul class="req-list">
               <li>
                 <strong>Zig 0.17.1</strong>
-                <span>Needed once to build the frozen bootstrap seed from source.</span>
+                <span>Needed once, to compile <code>compiler/main.hl</code> when no <code>hlc</code> exists yet.</span>
               </li>
               <li>
                 <strong>LLVM 19+</strong>
-                <span><code>llvm-config</code> and shared <code>libLLVM</code> (tested on LLVM 20 and 23; auto-detected by <code>build.zig</code>, required for LLVM 19+ <code>DIBuilder</code> records).</span>
+                <span><code>llvm-config</code> and shared <code>libLLVM</code>. The build probes 23 down through 19. This tree is developed with LLVM 23.</span>
               </li>
               <li>
                 <strong>GCC &amp; Boehm GC</strong>
@@ -808,7 +808,7 @@ zig build self-host
 zig build tools
 ./scripts/install.sh"><span class="shell-prompt">$ </span>git clone https://github.com/buntatoes/h-lang.git
 <span class="shell-prompt">$ </span>cd h-lang
-<span class="shell-comment"># Build the self-hosted H compiler, pure-H runtime, and tools</span>
+<span class="shell-comment"># Build the self-hosted H compiler, the H runtime object, and tools</span>
 <span class="shell-prompt">$ </span>zig build self-host
 <span class="shell-prompt">$ </span>zig build tools
 <span class="shell-comment"># Install hlc, hlfmt, hl-lsp, hl-bindgen-cpp, and std/ to ~/.local</span>
@@ -847,7 +847,7 @@ zig build htest"><span class="shell-comment"># Bootstrap, self-hosting, and inte
 <span class="shell-prompt">$ </span>zig build test
 <span class="shell-comment"># Verify the self-hosted compiler reproduces itself bit-for-bit</span>
 <span class="shell-prompt">$ </span>zig build fixed-point
-<span class="shell-comment"># Run the pure-H standard library and language test suite</span>
+<span class="shell-comment"># Run the H standard library and language test suite</span>
 <span class="shell-prompt">$ </span>zig build htest</pre>
             </div>
           </div>

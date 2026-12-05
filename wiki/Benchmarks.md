@@ -1,8 +1,8 @@
 # Benchmarks
 
-The `benchmarks/` directory contains three small, reproducible microbenchmarks comparing **H** (`hlc -O3`, running LLVM's `default<O3>` IR optimization pipeline via `LLVMRunPasses`) against C (`gcc -O3`) and MRI Ruby, with exact output/checksum verification across implementations.
+`benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` and runs each binary once. The times below are that one `CLOCK_MONOTONIC` sample from inside the process. The script does not warm up, repeat, or take a median, so a few milliseconds of movement is noise and these figures are not a stable result.
 
-> **Scope & Caveats:** These are single-machine microbenchmarks on Linux x86_64, not a claim of universal performance parity with C. Notice also that H compiles through LLVM (`default<O3>`) while the C baselines below use `gcc -O3` (different backends), and that Sieve and N-Body both use `@[nogc]` code with raw arena pointers rather than default GC objects or bounds-checked `Array[T]` / `Slice[T]` indexing.
+H is compiled with `hlc -O3`, which runs LLVM `LLVMRunPasses("default<O3>")`. The C programs are compiled with `gcc -O3`. Sieve and n-body are `@[nogc]` loops over raw pointers and value structs. They are not the default path (`class`, `Array[T]`, `String`, Boehm GC). JSON is that default path, and it has no C or Ruby program next to it.
 
 ---
 
@@ -14,25 +14,25 @@ From the repository root (after `zig build self-host`):
 ./benchmarks/run.sh
 ```
 
-`benchmarks/run.sh` compiles every benchmark at `-O3` (`hlc-pure -O3 --runtime zig-out/lib/libhl_runtime_h.o` and `gcc -O3`), runs them sequentially, and prints each implementation's verified result and wall-clock time via `CLOCK_MONOTONIC`.
+`benchmarks/run.sh` compiles with `hlc-pure -O3 --runtime zig-out/lib/libhl_runtime_h.o` and `gcc -O3`, runs the binaries in order, prints each program's own timing line, and deletes the binaries.
 
 ---
 
 ## Measured Results (Linux x86_64)
 
-| Benchmark | Workload & Checksum | H (`hlc -O3`) | C (`gcc -O3`) | Ruby | Relative Speed |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Sieve of Eratosthenes** | `N = 10,000,000`, `count = 664579` | **13.75 ms** | 11.21 ms | 585.97 ms | ~1.23x vs `gcc -O3`, ~42.6x faster than MRI Ruby |
-| **N-Body Simulation** | 5-body gravitational, `2,000,000` steps, `energy = -0.169026286` | **75.37 ms** | 76.00 ms | — | ~1.01x vs `gcc -O3` (within measurement noise) |
-| **JSON Parse + Stringify** | `20,000` full roundtrips (`std/json`) | **40.29 ms** | — | — | ~2.0 µs / roundtrip (pure-H GC, no C baseline) |
+| Benchmark | Workload & check | H (`hlc -O3`) | C (`gcc -O3`) | Ruby |
+| :--- | :--- | :--- | :--- | :--- |
+| **Sieve of Eratosthenes** | `N = 10,000,000`, `count = 664579` | 13.75 ms | 11.21 ms | 585.97 ms |
+| **N-body** | 5 bodies, `2,000,000` steps, `energy = -0.169026286` | 75.37 ms | 76.00 ms | — |
+| **JSON parse + stringify** | `20,000` roundtrips of `std/json` | 40.29 ms | — | — |
 
 ---
 
-## Technical Analysis
+## What the programs do
 
-### 1. N-Body (`75.37 ms` vs `76.00 ms` `gcc -O3`)
+### 1. N-body
 
-`benchmarks/nbody.hl` writes the simulation idiomatically using value types and overloaded arithmetic operators — not flattened scalar arrays:
+`benchmarks/nbody.hl` uses value structs and operator methods:
 
 ```ruby
 @[repr(C)]
@@ -63,22 +63,19 @@ struct Vec3
 end
 ```
 
-Three design choices combine to eliminate abstraction overhead:
+`nbody.hl` and `nbody.c` are the same algorithm: five bodies, the same arithmetic, and `sqrt` from libm. The H side uses unboxed `struct` values and `@[nogc]` methods. The C side uses `static inline` helpers. One sample of that loop landed at 75.37 ms for H and 76.00 ms for gcc. That is one sample of this kernel. The repo has no IR or assembly diff, so it does not show that LLVM inlined the operators or that the machine code matches.
 
-1. **Unboxed value `struct`s:** `Vec3` and `Body` are flat LLVM aggregates stored contiguously in a scoped `with_arena` buffer with zero GC headers or pointer chasing.
-2. **`@[nogc]` hot path:** The entire `advance` / `energy` / `run_nbody` loop is statically verified `@[nogc]` with zero runtime allocation.
-3. **LLVM `default<O3>` optimization pipeline:** Because `hlc` runs `LLVMRunPasses("default<O3>")`, LLVM inlines every operator method (`+`, `-`, `*`, `norm2`) and keeps `x`/`y`/`z` in floating-point registers, yielding similar machine code to `benchmarks/nbody.c`'s `static inline` helpers in this specific floating-point kernel.
+### 2. Sieve
 
-### 2. Why Sieve Is Slightly Behind C (`13.75 ms` vs `11.21 ms`)
+`sieve.hl` runs inside `@[nogc]` `with_arena`, takes `p = is_comp.ptr`, and indexes a `Ptr[U8]`. `compiler/codegen.hl` inserts `hl_bounds_check` for `Array`, `Slice`, and `StaticArray`. It does not insert that check for `Ptr`, so bounds checks are not in this loop.
 
-`benchmarks/sieve.hl` runs the sieve inside `@[nogc]` `with_arena(limit + 64)` over a 10 MB `Slice[U8]` (`a.alloc_slice[U8](limit + 1)`), indexing via `p = is_comp.ptr`. The ~2.5 ms gap relative to `benchmarks/sieve.c` comes from two concrete differences:
+The setup is different. H allocates with `malloc`, zeroes the block, then walks it again to store zeros. `sieve.c` uses `calloc` and does not do that second pass. On this sample that showed up as 13.75 ms against gcc's 11.21 ms.
 
-- **Initialization cost:** `hl_arena_alloc` allocates via `malloc` and eagerly `memset`s the 10 MB block to zero, and `sieve.hl` performs an explicit initialization pass (`for i in 0..=limit`). In `sieve.c`, `calloc(limit + 1, 1)` obtains zeroed pages directly from the OS without redundant writes.
-- **Bounds checking in general H code:** Outside raw `Ptr[T]` indexing, H's default `Array[T]` and `Slice[T]` indexing inserts runtime bounds checks (`hl_bounds_check`) for safety. Even when using raw arena buffers, H's sieve stays within ~1.23x of `gcc -O3` and ~42.6x ahead of MRI Ruby (`585.97 ms`).
+The Ruby program is MRI walking a 10-million-element `Array`. It printed 585.97 ms on the same run. That compares an LLVM loop over a byte buffer with an interpreter and a Ruby array. It is not a comparison with another compiled language.
 
-### 3. Pure-H JSON Throughput (`40.29 ms` for 20,000 Roundtrips)
+### 3. JSON
 
-`benchmarks/json_bench.hl` parses a nested JSON object (containing integers, strings, booleans, arrays, and floats) into a GC-managed `JsonValue` AST using `std/json.parse` and serializes it back with `std/json.stringify` 20,000 times (~2.0 µs per parse + stringify cycle). Unlike Sieve and N-Body, this benchmark exercises the default Boehm GC heap (`class`, `Array[T]`, `String` allocation) end to end.
+`json_bench.hl` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values on the Boehm heap. This sample printed 40.29 ms. There is no C or Ruby twin, so the number is only a self-timing.
 
 ---
 
