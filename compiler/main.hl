@@ -6,9 +6,10 @@ import ast
 import parser
 import typecheck
 import codegen
+import c_emit
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]")
 end
 
 def str_contains(s: String, sub: String) -> Bool
@@ -148,10 +149,8 @@ def detect_runtime_path(h_home: String) -> String
   cands = [
     "#{h_home}/libhl_runtime_h.o",
     "#{h_home}/lib/libhl_runtime_h.o",
-    "#{h_home}/zig-out/lib/libhl_runtime_h.o",
-    "zig-out/lib/libhl_runtime_h.o",
-    "#{h_home}/zig-out/lib/libhl_runtime.a",
-    "zig-out/lib/libhl_runtime.a"
+    "#{h_home}/build/lib/libhl_runtime_h.o",
+    "build/lib/libhl_runtime_h.o"
   ]
   i: Usize = 0
   while i < cands.len
@@ -160,7 +159,7 @@ def detect_runtime_path(h_home: String) -> String
     end
     i += 1
   end
-  "zig-out/lib/libhl_runtime.a"
+  "build/lib/libhl_runtime_h.o"
 end
 
 class ModuleLoader
@@ -403,6 +402,7 @@ def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[Stri
   gcc_args.push(runtime_path)
   gcc_args.push("-lm")
   gcc_args.push("-lpthread")
+  gcc_args.push("-ldl")
   i: Usize = 0
   while i < extra_link.len
     gcc_args.push(extra_link[i])
@@ -452,6 +452,8 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   args.push("ws2_32.lib")
   args.push("advapi32.lib")
   args.push("kernel32.lib")
+  args.push("legacy_stdio_definitions.lib")
+  args.push("/SUBSYSTEM:CONSOLE")
   args.push("/OUT:#{out_path}")
   rc = os.run_argv("lld-link", args)
   if rc < 0
@@ -799,7 +801,7 @@ def main() -> I32
 
   input_path = ""
   output_path = ""
-  runtime_path = "zig-out/lib/libhl_runtime.a"
+  runtime_path = "build/lib/libhl_runtime_h.o"
   runtime_explicit = false
   target_triple = ""
   linker_opt = ""
@@ -811,6 +813,7 @@ def main() -> I32
   opt_explicit = false
   debug_info = false
   emit_llvm = false
+  emit_c = false
   emit_obj_only = false
   run_after = false
   test_mode = false
@@ -826,6 +829,8 @@ def main() -> I32
       # default build mode
     elsif arg == "--emit-llvm"
       emit_llvm = true
+    elsif arg == "--emit-c"
+      emit_c = true
     elsif arg == "-g"
       debug_info = true
     elsif arg == "-c"
@@ -995,6 +1000,31 @@ def main() -> I32
       di += 1
     end
     return 1
+  end
+
+  if emit_c
+    ce = CEmitter.new()
+    c_src = ce.emit_checked(tc, loader.mods)
+    ce_err = ce.err_msg
+    if c_src == nil or ce_err != nil
+      if ce_err != nil
+        os.eputs(ce_err)
+      else
+        os.eputs("hlc: C emission failed")
+      end
+      return 1
+    end
+    if c_src != nil
+      if output_path.len > 0
+        if os.write_file(output_path, c_src) != 0
+          os.eputs("hlc: failed to write '#{output_path}'")
+          return 1
+        end
+        return 0
+      end
+      _ = os.c_printf("%s", c_src.cstr)
+      return 0
+    end
   end
 
   cg = Codegen.new(entry_path)

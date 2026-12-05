@@ -3,8 +3,8 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-HLC="${HLC:-$REPO_ROOT/zig-out/bin/hlc-pure}"
-RT="${RT:-$REPO_ROOT/zig-out/lib/libhl_runtime_h.o}"
+HLC="${HLC:-$REPO_ROOT/build/bin/hlc}"
+RT="${RT:-$REPO_ROOT/build/lib/libhl_runtime_h.o}"
 
 echo "=== Compiling benchmarks (-O3) ==="
 "$HLC" -O3 "$SCRIPT_DIR/sieve.hl" --runtime "$RT" -o /tmp/hl_bench_sieve_h

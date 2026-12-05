@@ -20,23 +20,23 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 if [ "$NO_BUILD" -eq 0 ]; then
-  if [ ! -x "$REPO_ROOT/zig-out/bin/hlc-pure" ] || [ ! -x "$REPO_ROOT/zig-out/bin/hlfmt" ] || [ ! -x "$REPO_ROOT/zig-out/bin/hl-lsp" ] || [ ! -x "$REPO_ROOT/zig-out/bin/hlcheck" ] || [ ! -x "$REPO_ROOT/zig-out/bin/hlrun" ]; then
-    echo "Building self-hosted H compiler, runtime, and tools..."
-    (cd "$REPO_ROOT" && zig build self-host && zig build tools)
+  if [ ! -x "$REPO_ROOT/build/bin/hlc" ] || [ ! -x "$REPO_ROOT/build/bin/hlfmt" ] || [ ! -x "$REPO_ROOT/build/bin/hl-lsp" ] || [ ! -x "$REPO_ROOT/build/bin/hlcheck" ] || [ ! -x "$REPO_ROOT/build/bin/hlrun" ]; then
+    echo "Building self-hosted H compiler, runtime, and tools from C bootstrap..."
+    (cd "$REPO_ROOT" && ./scripts/bootstrap.sh)
   fi
 fi
 
 mkdir -p "$PREFIX/bin" "$PREFIX/share/h/std/interop"
 
-cp "$REPO_ROOT/zig-out/bin/hlc-pure" "$PREFIX/bin/hlc"
-cp "$REPO_ROOT/zig-out/bin/hlfmt" "$PREFIX/bin/hlfmt"
-cp "$REPO_ROOT/zig-out/bin/hl-lsp" "$PREFIX/bin/hl-lsp"
-cp "$REPO_ROOT/zig-out/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-cpp"
-cp "$REPO_ROOT/zig-out/bin/hlcheck" "$PREFIX/bin/hlcheck"
-cp "$REPO_ROOT/zig-out/bin/hlrun" "$PREFIX/bin/hlrun"
+cp "$REPO_ROOT/build/bin/hlc" "$PREFIX/bin/hlc"
+cp "$REPO_ROOT/build/bin/hlfmt" "$PREFIX/bin/hlfmt"
+cp "$REPO_ROOT/build/bin/hl-lsp" "$PREFIX/bin/hl-lsp"
+cp "$REPO_ROOT/build/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-cpp"
+cp "$REPO_ROOT/build/bin/hlcheck" "$PREFIX/bin/hlcheck"
+cp "$REPO_ROOT/build/bin/hlrun" "$PREFIX/bin/hlrun"
 chmod +x "$PREFIX/bin/hlc" "$PREFIX/bin/hlfmt" "$PREFIX/bin/hl-lsp" "$PREFIX/bin/hl-bindgen-cpp" "$PREFIX/bin/hlcheck" "$PREFIX/bin/hlrun"
 
-cp "$REPO_ROOT/zig-out/lib/libhl_runtime_h.o" "$PREFIX/share/h/libhl_runtime_h.o"
+cp "$REPO_ROOT/build/lib/libhl_runtime_h.o" "$PREFIX/share/h/libhl_runtime_h.o"
 cp "$REPO_ROOT"/std/*.hl "$PREFIX/share/h/std/"
 cp "$REPO_ROOT"/std/interop/*.hl "$PREFIX/share/h/std/interop/"
 
