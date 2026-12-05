@@ -165,6 +165,7 @@ pub extern "c" fn LLVMBuildFRem(b: BuilderRef, lhs: ValueRef, rhs: ValueRef, nam
 pub extern "c" fn LLVMBuildTrunc(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildSExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildZExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
+pub extern "c" fn LLVMBuildIntToPtr(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildFPExt(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildFPTrunc(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;
 pub extern "c" fn LLVMBuildSIToFP(b: BuilderRef, val: ValueRef, dest: TypeRef, name: [*:0]const u8) ValueRef;

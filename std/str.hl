@@ -1,0 +1,186 @@
+@[nogc]
+def is_space(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r'
+end
+
+@[nogc]
+def starts_with(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    if s[i] != prefix[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def ends_with(s: String, suffix: String) -> Bool
+  if s.len < suffix.len
+    return false
+  end
+  off = s.len - suffix.len
+  i: Usize = 0
+  while i < suffix.len
+    if s[off + i] != suffix[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def index_of(s: String, needle: String) -> Usize?
+  if needle.len == 0
+    return 0
+  end
+  if needle.len > s.len
+    return nil
+  end
+  limit = s.len - needle.len
+  i: Usize = 0
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < needle.len
+      if s[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def contains(s: String, needle: String) -> Bool
+  index_of(s, needle) != nil
+end
+
+def trim(s: String) -> String
+  start: Usize = 0
+  while start < s.len and is_space(s[start])
+    start += 1
+  end
+  stop = s.len
+  while stop > start and is_space(s[stop - 1])
+    stop -= 1
+  end
+  s.slice(start, stop).to_string
+end
+
+def split(s: String, sep: U8) -> Array[String]
+  out = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == sep
+      out.push(s.slice(start, i).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  out.push(s.slice(start, s.len).to_string)
+  out
+end
+
+def join(parts: Array[String], sep: String) -> String
+  if parts.len == 0
+    return ""
+  end
+  acc = parts[0]
+  i: Usize = 1
+  while i < parts.len
+    acc = acc + sep + parts[i]
+    i += 1
+  end
+  acc
+end
+
+def repeat(s: String, count: I64) -> String
+  if count <= 0 or s.len == 0
+    return ""
+  end
+  out = Array[U8].new()
+  n: I64 = 0
+  while n < count
+    i: Usize = 0
+    while i < s.len
+      out.push(s[i])
+      i += 1
+    end
+    n += 1
+  end
+  out.as_slice.to_string
+end
+
+def to_upper(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 'a' and c <= 'z'
+      out.push(c - 32)
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def to_lower(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 'A' and c <= 'Z'
+      out.push(c + 32)
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+@[nogc]
+def parse_i64(s: String) -> I64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+  acc: I64 = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    acc = acc * 10 + (c - '0').to_i64
+    i += 1
+  end
+  if neg
+    return -acc
+  end
+  acc
+end

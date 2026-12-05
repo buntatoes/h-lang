@@ -24,6 +24,16 @@ typedef struct HlArray {
 } HlArray;
 
 void hl_init(void);
+void hl_init_args(int32_t argc, char **argv);
+int32_t hl_argc(void);
+const char *hl_argv(int32_t idx);
+size_t hl_cstr_len(const char *s);
+const char *hl_read_file(const char *path, size_t *out_len);
+int32_t hl_write_file(const char *path, const char *data, size_t len);
+int32_t hl_run_cmd(const char *cmd);
+int32_t hl_remove_file(const char *path);
+void hl_eputs(const char *msg);
+int32_t hl_getpid(void);
 
 /* GC-managed allocations (Boehm GC) */
 void *hl_gc_alloc(size_t size);

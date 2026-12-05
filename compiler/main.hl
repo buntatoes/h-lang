@@ -1,0 +1,375 @@
+import os
+import token
+import lexer
+import ast
+import parser
+import codegen
+
+def print_usage() -> Void
+  os.eputs("Usage: hlc [build|run] <file.hl|dir> [-c] [-o <out>] [-O0|-O1|-O2|-O3] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o>] [--runtime <path>]")
+end
+
+def has_prefix(s: String, pre: String) -> Bool
+  if s.len < pre.len
+    return false
+  end
+  s.slice(0, pre.len).to_string == pre
+end
+
+def has_suffix(s: String, suf: String) -> Bool
+  if s.len < suf.len
+    return false
+  end
+  s.slice(s.len - suf.len, s.len).to_string == suf
+end
+
+def strip_trailing_slash(path: String) -> String
+  if path.len > 1 and path[path.len - 1] == '/'
+    return path.slice(0, path.len - 1).to_string
+  end
+  path
+end
+
+def strip_hl_ext(path: String) -> String
+  if has_suffix(path, ".hl") and path.len > 3
+    return path.slice(0, path.len - 3).to_string
+  end
+  "a.out"
+end
+
+def path_dirname(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      if i == 0
+        return "/"
+      end
+      return path.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def path_stem(path: String) -> String
+  start: Usize = 0
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/'
+      start = i + 1
+      break
+    end
+  end
+  base = path.slice(start, path.len).to_string
+  if has_suffix(base, ".hl") and base.len > 3
+    return base.slice(0, base.len - 3).to_string
+  end
+  base
+end
+
+def resolve_entry_path(raw: String) -> String
+  cleaned = strip_trailing_slash(raw)
+  if has_suffix(cleaned, ".hl")
+    return cleaned
+  end
+  cand = "#{cleaned}/main.hl"
+  if os.read_file(cand) != nil
+    return cand
+  end
+  cleaned
+end
+
+class ModuleLoader
+  mods: Array[ModuleAst]
+  loaded_paths: Array[String]
+  loaded_ids: Array[I32]
+  visiting: Array[String]
+  err_msg: String?
+
+  def initialize()
+    @mods = Array[ModuleAst].new()
+    @loaded_paths = Array[String].new()
+    @loaded_ids = Array[I32].new()
+    @visiting = Array[String].new()
+    @err_msg = nil
+  end
+
+  def has_err() -> Bool
+    @err_msg != nil
+  end
+
+  def set_err(msg: String) -> Void
+    if @err_msg == nil
+      @err_msg = msg
+    end
+  end
+
+  def find_loaded(path: String) -> I32
+    i: Usize = 0
+    while i < @loaded_paths.len
+      if @loaded_paths[i] == path
+        return @loaded_ids[i]
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def is_visiting(path: String) -> Bool
+    i: Usize = 0
+    while i < @visiting.len
+      if @visiting[i] == path
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def resolve_import_path(parent_dir: String, imp_path: String) -> String
+    with_ext = imp_path
+    if !has_suffix(imp_path, ".hl")
+      with_ext = "#{imp_path}.hl"
+    end
+    if parent_dir != "."
+      cand = "#{parent_dir}/#{with_ext}"
+      if os.read_file(cand) != nil
+        return cand
+      end
+    end
+    if os.read_file(with_ext) != nil
+      return with_ext
+    end
+    std_cand = "std/#{with_ext}"
+    if os.read_file(std_cand) != nil
+      return std_cand
+    end
+    with_ext
+  end
+
+  def load_file(file_path: String, is_entry: Bool) -> I32
+    existing = self.find_loaded(file_path)
+    if existing >= 0
+      return existing
+    end
+    if self.is_visiting(file_path)
+      self.set_err("cyclic import involving '#{file_path}'")
+      return -1
+    end
+
+    src = os.read_file(file_path)
+    if src == nil
+      self.set_err("hlc: cannot read file '#{file_path}'")
+      return -1
+    end
+
+    @visiting.push(file_path)
+    if src != nil
+      lex = Lexer.new(src)
+      tokens = lex.tokenize_all()
+      lerr = lex.err_msg
+      if lerr != nil
+        self.set_err("#{file_path}: #{lerr}")
+        _ = @visiting.pop
+        return -1
+      end
+
+      mod_name = "main"
+      if !is_entry
+        mod_name = path_stem(file_path)
+      end
+      p = Parser.new(tokens)
+      m = p.parse_module(-1, mod_name, file_path, is_entry)
+      perr = p.err_msg
+      if perr != nil
+        self.set_err("#{file_path}: #{perr}")
+        _ = @visiting.pop
+        return -1
+      end
+
+      parent_dir = path_dirname(file_path)
+      i: Usize = 0
+      while i < m.imports.len and !self.has_err()
+        child_path = self.resolve_import_path(parent_dir, m.imports[i].path)
+        child_id = self.load_file(child_path, false)
+        if child_id < 0
+          _ = @visiting.pop
+          return -1
+        end
+        m.import_ids.push(child_id)
+        i += 1
+      end
+
+      _ = @visiting.pop
+      mid = @mods.len.to_i32
+      m.id = mid
+      @mods.push(m)
+      @loaded_paths.push(file_path)
+      @loaded_ids.push(mid)
+      return mid
+    end
+    _ = @visiting.pop
+    -1
+  end
+end
+
+def main() -> I32
+  n = os.argc()
+  if n < 2
+    print_usage()
+    return 1
+  end
+
+  input_path = ""
+  output_path = ""
+  runtime_path = "zig-out/lib/libhl_runtime.a"
+  extra_link = ""
+  opt_level: I32 = 2
+  emit_llvm = false
+  emit_obj_only = false
+  run_after = false
+
+  i: I32 = 1
+  while i < n
+    arg = os.argv(i)
+    if arg == "run" or arg == "--run" or arg == "-r"
+      run_after = true
+    elsif arg == "build"
+      # default build mode
+    elsif arg == "--emit-llvm"
+      emit_llvm = true
+    elsif arg == "-c"
+      emit_obj_only = true
+    elsif arg == "-O0"
+      opt_level = 0
+    elsif arg == "-O1"
+      opt_level = 1
+    elsif arg == "-O2"
+      opt_level = 2
+    elsif arg == "-O3"
+      opt_level = 3
+    elsif arg == "-o"
+      if i + 1 >= n
+        os.eputs("hlc: expected output path after '-o'")
+        return 1
+      end
+      i += 1
+      output_path = os.argv(i)
+    elsif arg == "--runtime"
+      if i + 1 >= n
+        os.eputs("hlc: expected runtime archive path after '--runtime'")
+        return 1
+      end
+      i += 1
+      runtime_path = os.argv(i)
+    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_suffix(arg, ".o") or has_suffix(arg, ".a")
+      extra_link = extra_link + " " + arg
+    elsif arg == "-h" or arg == "--help"
+      print_usage()
+      return 0
+    elsif input_path.len == 0
+      input_path = arg
+    else
+      os.eputs("hlc: unexpected argument '#{arg}'")
+      return 1
+    end
+    i += 1
+  end
+
+  if input_path.len == 0
+    os.eputs("hlc: missing input '.hl' file or directory")
+    print_usage()
+    return 1
+  end
+
+  entry_path = resolve_entry_path(input_path)
+
+  loader = ModuleLoader.new()
+  entry_id = loader.load_file(entry_path, true)
+  lerr = loader.err_msg
+  if entry_id < 0 or lerr != nil
+    if lerr != nil
+      os.eputs(lerr)
+    end
+    return 1
+  end
+
+  cg = Codegen.new(entry_path)
+  defer cg.dispose()
+
+  cg.compile_modules(loader.mods)
+  cerr = cg.err_msg
+  if cerr != nil
+    os.eputs(cerr)
+    return 1
+  end
+
+  if emit_llvm
+    ir = cg.verify_and_print_ir()
+    if ir != nil
+      _ = os.c_printf("%s", ir.cstr)
+      return 0
+    end
+    verr = cg.err_msg
+    if verr != nil
+      os.eputs(verr)
+    end
+    return 1
+  end
+
+  pid = os.getpid()
+  if emit_obj_only
+    obj_out = output_path
+    if obj_out.len == 0
+      obj_out = "#{strip_hl_ext(entry_path)}.o"
+    end
+    ok_c = cg.emit_object_file(obj_out, opt_level)
+    if !ok_c
+      oerr = cg.err_msg
+      if oerr != nil
+        os.eputs(oerr)
+      end
+      return 1
+    end
+    return 0
+  end
+
+  obj_path = "/tmp/hl_self_#{pid}.o"
+  ok = cg.emit_object_file(obj_path, opt_level)
+  if !ok
+    oerr = cg.err_msg
+    if oerr != nil
+      os.eputs(oerr)
+    end
+    return 1
+  end
+
+  temp_exe = false
+  final_out = output_path
+  if final_out.len == 0
+    if run_after
+      final_out = "/tmp/hl_self_run_#{pid}"
+      temp_exe = true
+    else
+      final_out = strip_hl_ext(entry_path)
+    end
+  end
+
+  cmd = "gcc #{obj_path} #{runtime_path} -lgc -lm#{extra_link} -o #{final_out}"
+  link_rc = os.run_cmd(cmd)
+  _ = os.remove_file(obj_path)
+  if link_rc != 0
+    os.eputs("hlc: link command failed: #{cmd}")
+    return 1
+  end
+
+  if run_after
+    run_rc = os.run_cmd(final_out)
+    if temp_exe
+      _ = os.remove_file(final_out)
+    end
+    return run_rc
+  end
+  0
+end

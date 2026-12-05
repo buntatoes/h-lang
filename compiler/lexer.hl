@@ -1,0 +1,480 @@
+import token
+
+@[nogc]
+def is_upper(c: U8) -> Bool
+  c >= 'A' and c <= 'Z'
+end
+
+@[nogc]
+def is_lower(c: U8) -> Bool
+  c >= 'a' and c <= 'z'
+end
+
+@[nogc]
+def is_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+@[nogc]
+def is_hex(c: U8) -> Bool
+  is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+end
+
+@[nogc]
+def is_ident_cont(c: U8) -> Bool
+  is_lower(c) or is_upper(c) or is_digit(c) or c == '_'
+end
+
+class Lexer
+  src: String
+  pos: Usize
+  line: I64
+  col: I64
+  interp_depth: I64
+  resume_string: Bool
+  err_msg: String?
+
+  def initialize(@src: String)
+    @pos = 0
+    @line = 1
+    @col = 1
+    @interp_depth = 0
+    @resume_string = false
+    @err_msg = nil
+  end
+
+  def peek(off: Usize) -> U8
+    idx = @pos + off
+    if idx >= @src.len
+      return 0
+    end
+    @src[idx]
+  end
+
+  def advance() -> U8
+    if @pos >= @src.len
+      return 0
+    end
+    ch = @src[@pos]
+    @pos += 1
+    if ch == '\n'
+      @line += 1
+      @col = 1
+    else
+      @col += 1
+    end
+    ch
+  end
+
+  def set_err(msg: String) -> Void
+    if @err_msg == nil
+      @err_msg = "lexer #{@line}:#{@col}: #{msg}"
+    end
+  end
+
+  def next_line_continues_chain() -> Bool
+    scan = @pos
+    while scan < @src.len
+      c = @src[scan]
+      if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+        scan += 1
+      elsif c == '#'
+        while scan < @src.len and @src[scan] != '\n'
+          scan += 1
+        end
+      else
+        break
+      end
+    end
+    if scan >= @src.len
+      return false
+    end
+    if @src[scan] == '.'
+      if scan + 1 < @src.len and @src[scan + 1] == '.'
+        return false
+      end
+      return true
+    end
+    if @src[scan] == '&' and scan + 1 < @src.len and @src[scan + 1] == '.'
+      return true
+    end
+    false
+  end
+
+  def skip_horizontal() -> Void
+    while @pos < @src.len
+      ch = @src[@pos]
+      if ch == ' ' or ch == '\t' or ch == '\r'
+        _ = self.advance()
+      elsif ch == '#'
+        while @pos < @src.len and @src[@pos] != '\n'
+          _ = self.advance()
+        end
+      elsif ch == '\\'
+        look: Usize = 1
+        while self.peek(look) == ' ' or self.peek(look) == '\t' or self.peek(look) == '\r'
+          look += 1
+        end
+        if self.peek(look) == '\n'
+          k: Usize = 0
+          while k <= look
+            _ = self.advance()
+            k += 1
+          end
+        else
+          self.set_err("trailing '\\' must be followed by a newline")
+          return
+        end
+      else
+        break
+      end
+    end
+  end
+
+  def read_escape_byte() -> U8
+    esc = self.advance()
+    match esc
+    when 'n'
+      '\n'
+    when 't'
+      '\t'
+    when 'r'
+      '\r'
+    when '\\'
+      '\\'
+    when '"'
+      '"'
+    when '\''
+      '\''
+    when '0'
+      0
+    when '#'
+      '#'
+    else
+      self.set_err("invalid string escape")
+      esc
+    end
+  end
+
+  def lex_string_chunk(ln: I64, cl: I64, is_plain: Bool) -> Token
+    bytes = Array[U8].new()
+    while @pos < @src.len
+      c = self.advance()
+      if c == '"'
+        text = bytes.as_slice.to_string
+        if is_plain
+          return Token.new(TokenKind.string_lit, text, ln, cl)
+        end
+        return Token.new(TokenKind.str_end, text, ln, cl)
+      end
+      if !is_plain and c == '#' and self.peek(0) == 123
+        _ = self.advance()
+        @interp_depth += 1
+        return Token.new(TokenKind.str_part, bytes.as_slice.to_string, ln, cl)
+      end
+      if c == '\\'
+        bytes.push(self.read_escape_byte())
+      else
+        bytes.push(c)
+      end
+    end
+    self.set_err("unterminated string literal")
+    Token.new(TokenKind.eof, "", ln, cl)
+  end
+
+  def lex_string(ln: I64, cl: I64) -> Token
+    scan = @pos
+    has_interp = false
+    while scan < @src.len
+      c = @src[scan]
+      if c == '\\'
+        scan += 2
+        next
+      end
+      if c == '"'
+        break
+      end
+      if c == '#' and scan + 1 < @src.len and @src[scan + 1] == 123
+        has_interp = true
+        break
+      end
+      scan += 1
+    end
+    self.lex_string_chunk(ln, cl, !has_interp)
+  end
+
+  def lex_number(start: Usize, ln: I64, cl: I64, first: U8) -> Token
+    is_float = false
+    if first == '0' and (self.peek(0) == 'x' or self.peek(0) == 'X')
+      _ = self.advance()
+      while @pos < @src.len
+        c = self.peek(0)
+        if c == '_'
+          if !is_hex(self.peek(1))
+            break
+          end
+        elsif !is_hex(c)
+          break
+        end
+        _ = self.advance()
+      end
+    else
+      while @pos < @src.len
+        c = self.peek(0)
+        if c == '_'
+          if !is_digit(self.peek(1))
+            break
+          end
+        elsif !is_digit(c)
+          break
+        end
+        _ = self.advance()
+      end
+      if self.peek(0) == '.' and is_digit(self.peek(1))
+        is_float = true
+        _ = self.advance()
+        while @pos < @src.len
+          c = self.peek(0)
+          if c == '_'
+            if !is_digit(self.peek(1))
+              break
+            end
+          elsif !is_digit(c)
+            break
+          end
+          _ = self.advance()
+        end
+      end
+    end
+    lex = @src.slice(start, @pos).to_string
+    if is_float
+      return Token.new(TokenKind.float_lit, lex, ln, cl)
+    end
+    Token.new(TokenKind.int_lit, lex, ln, cl)
+  end
+
+  def next_token() -> Token
+    if @resume_string
+      @resume_string = false
+      return self.lex_string_chunk(@line, @col, false)
+    end
+
+    while true
+      self.skip_horizontal()
+      if @err_msg != nil or @pos >= @src.len
+        return Token.new(TokenKind.eof, "", @line, @col)
+      end
+      if @src[@pos] == '\n'
+        ln = @line
+        cl = @col
+        _ = self.advance()
+        if self.next_line_continues_chain()
+          while @pos < @src.len
+            c = @src[@pos]
+            if c == '\n' or c == ' ' or c == '\t' or c == '\r'
+              _ = self.advance()
+            else
+              break
+            end
+          end
+          next
+        end
+        return Token.new(TokenKind.newline, "\n", ln, cl)
+      end
+      break
+    end
+
+    start = @pos
+    ln = @line
+    cl = @col
+    ch = self.advance()
+
+    if ch == '"'
+      return self.lex_string(ln, cl)
+    end
+
+    if ch == '\''
+      c = self.advance()
+      b = c
+      if c == '\\'
+        b = self.read_escape_byte()
+      end
+      if self.advance() != '\''
+        self.set_err("unterminated char literal")
+      end
+      arr = [b]
+      return Token.new(TokenKind.char_lit, arr.as_slice.to_string, ln, cl)
+    end
+
+    if ch == '@'
+      if self.peek(0) == '['
+        _ = self.advance()
+        return Token.new(TokenKind.attr_open, "@[", ln, cl)
+      end
+      if is_lower(self.peek(0)) or self.peek(0) == '_'
+        while is_ident_cont(self.peek(0))
+          _ = self.advance()
+        end
+        return Token.new(TokenKind.ivar, @src.slice(start + 1, @pos).to_string, ln, cl)
+      end
+      self.set_err("expected '@[...]' or lowercase '@field'")
+      return Token.new(TokenKind.eof, "", ln, cl)
+    end
+
+    if is_upper(ch)
+      while is_ident_cont(self.peek(0))
+        _ = self.advance()
+      end
+      return Token.new(TokenKind.type_ident, @src.slice(start, @pos).to_string, ln, cl)
+    end
+
+    if is_lower(ch) or ch == '_'
+      while is_ident_cont(self.peek(0))
+        _ = self.advance()
+      end
+      word = @src.slice(start, @pos).to_string
+      return Token.new(token.lookup_keyword(word), word, ln, cl)
+    end
+
+    if is_digit(ch)
+      return self.lex_number(start, ln, cl, ch)
+    end
+
+    if ch == 125 and @interp_depth > 0
+      @interp_depth -= 1
+      @resume_string = true
+      return Token.new(TokenKind.interp_end, "}", ln, cl)
+    end
+
+    match ch
+    when '('
+      Token.new(TokenKind.lparen, "(", ln, cl)
+    when ')'
+      Token.new(TokenKind.rparen, ")", ln, cl)
+    when '['
+      Token.new(TokenKind.lbracket, "[", ln, cl)
+    when ']'
+      Token.new(TokenKind.rbracket, "]", ln, cl)
+    when ','
+      Token.new(TokenKind.comma, ",", ln, cl)
+    when ':'
+      Token.new(TokenKind.colon, ":", ln, cl)
+    when ';'
+      Token.new(TokenKind.semicolon, ";", ln, cl)
+    when '%'
+      Token.new(TokenKind.percent, "%", ln, cl)
+    when '^'
+      Token.new(TokenKind.caret, "^", ln, cl)
+    when '~'
+      Token.new(TokenKind.tilde, "~", ln, cl)
+    when '.'
+      if self.peek(0) == '*'
+        _ = self.advance()
+        return Token.new(TokenKind.deref_star, ".*", ln, cl)
+      end
+      if self.peek(0) == '.' and self.peek(1) == '.'
+        _ = self.advance()
+        _ = self.advance()
+        return Token.new(TokenKind.ellipsis, "...", ln, cl)
+      end
+      Token.new(TokenKind.dot, ".", ln, cl)
+    when '&'
+      if self.peek(0) == '.'
+        _ = self.advance()
+        return Token.new(TokenKind.safe_dot, "&.", ln, cl)
+      end
+      if self.peek(0) == '&'
+        _ = self.advance()
+        return Token.new(TokenKind.and_and, "&&", ln, cl)
+      end
+      Token.new(TokenKind.amp, "&", ln, cl)
+    when '|'
+      if self.peek(0) == '|'
+        _ = self.advance()
+        return Token.new(TokenKind.or_or, "||", ln, cl)
+      end
+      Token.new(TokenKind.pipe, "|", ln, cl)
+    when '?'
+      if self.peek(0) == '?'
+        _ = self.advance()
+        return Token.new(TokenKind.qq, "??", ln, cl)
+      end
+      Token.new(TokenKind.question, "?", ln, cl)
+    when '!'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.bang_eq, "!=", ln, cl)
+      end
+      Token.new(TokenKind.bang, "!", ln, cl)
+    when '='
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.eq_eq, "==", ln, cl)
+      end
+      Token.new(TokenKind.eq, "=", ln, cl)
+    when '<'
+      if self.peek(0) == '<'
+        _ = self.advance()
+        return Token.new(TokenKind.shl, "<<", ln, cl)
+      end
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.lt_eq, "<=", ln, cl)
+      end
+      Token.new(TokenKind.lt, "<", ln, cl)
+    when '>'
+      if self.peek(0) == '>'
+        _ = self.advance()
+        return Token.new(TokenKind.shr, ">>", ln, cl)
+      end
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.gt_eq, ">=", ln, cl)
+      end
+      Token.new(TokenKind.gt, ">", ln, cl)
+    when '+'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.plus_eq, "+=", ln, cl)
+      end
+      Token.new(TokenKind.plus, "+", ln, cl)
+    when '-'
+      if self.peek(0) == '>'
+        _ = self.advance()
+        return Token.new(TokenKind.arrow, "->", ln, cl)
+      end
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.minus_eq, "-=", ln, cl)
+      end
+      Token.new(TokenKind.minus, "-", ln, cl)
+    when '*'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.star_eq, "*=", ln, cl)
+      end
+      Token.new(TokenKind.star, "*", ln, cl)
+    when '/'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.slash_eq, "/=", ln, cl)
+      end
+      Token.new(TokenKind.slash, "/", ln, cl)
+    else
+      self.set_err("unexpected character")
+      Token.new(TokenKind.eof, "", ln, cl)
+    end
+  end
+
+  def tokenize_all() -> Array[Token]
+    out = Array[Token].new()
+    while true
+      tok = self.next_token()
+      out.push(tok)
+      if tok.kind == TokenKind.eof
+        break
+      end
+    end
+    out
+  end
+end

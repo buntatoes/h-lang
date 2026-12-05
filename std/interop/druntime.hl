@@ -1,0 +1,50 @@
+# Full D runtime (druntime) bridge for GC-enabled D modules.
+# Links against -ldruntime-ldc-shared (or -lphobos2-ldc-shared).
+
+extern "C" def c_rt_init() -> I32 = "rt_init"
+extern "C" def c_rt_term() -> I32 = "rt_term"
+extern "C" def c_gc_add_root(p: Ptr[Void]) -> Void = "gc_addRoot"
+extern "C" def c_gc_remove_root(p: Ptr[Void]) -> Void = "gc_removeRoot"
+extern "C" def c_gc_collect() -> Void = "gc_collect"
+
+@[nogc]
+def init() -> Bool
+  c_rt_init() != 0
+end
+
+@[nogc]
+def term() -> Bool
+  c_rt_term() != 0
+end
+
+@[nogc]
+def gc_add_root(ptr: Ptr[Void]) -> Void
+  c_gc_add_root(ptr)
+end
+
+@[nogc]
+def gc_remove_root(ptr: Ptr[Void]) -> Void
+  c_gc_remove_root(ptr)
+end
+
+@[nogc]
+def gc_collect() -> Void
+  c_gc_collect()
+end
+
+class DRootPin
+  ptr: Ptr[Void]
+  active: Bool
+
+  def initialize(@ptr: Ptr[Void])
+    c_gc_add_root(@ptr)
+    @active = true
+  end
+
+  def unpin() -> Void
+    if @active
+      c_gc_remove_root(@ptr)
+      @active = false
+    end
+  end
+end

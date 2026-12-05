@@ -1,0 +1,115 @@
+extern "C" def sqrt(x: F64) -> F64 = "sqrt"
+extern "C" def floor(x: F64) -> F64 = "floor"
+extern "C" def ceil(x: F64) -> F64 = "ceil"
+extern "C" def sin(x: F64) -> F64 = "sin"
+extern "C" def cos(x: F64) -> F64 = "cos"
+extern "C" def pow_f64(base: F64, exp: F64) -> F64 = "pow"
+
+@[nogc]
+def abs_i64(x: I64) -> I64
+  if x < 0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+def min_i64(a: I64, b: I64) -> I64
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def max_i64(a: I64, b: I64) -> I64
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def clamp_i64(x: I64, lo: I64, hi: I64) -> I64
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+def min_f64(a: F64, b: F64) -> F64
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def max_f64(a: F64, b: F64) -> F64
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def clamp_f64(x: F64, lo: F64, hi: F64) -> F64
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def pow_i64(base: I64, exp: I64) -> I64
+  if exp <= 0
+    return 1
+  end
+  acc: I64 = 1
+  b = base
+  e = exp
+  while e > 0
+    if (e & 1) != 0
+      acc *= b
+    end
+    b *= b
+    e = e >> 1
+  end
+  acc
+end
+
+@[nogc]
+def gcd(a: I64, b: I64) -> I64
+  x = abs_i64(a)
+  y = abs_i64(b)
+  while y != 0
+    t = x % y
+    x = y
+    y = t
+  end
+  x
+end
+
+@[nogc]
+def lcm(a: I64, b: I64) -> I64
+  g = gcd(a, b)
+  if g == 0
+    return 0
+  end
+  abs_i64((a / g) * b)
+end

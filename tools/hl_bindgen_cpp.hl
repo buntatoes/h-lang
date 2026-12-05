@@ -1,0 +1,648 @@
+import "std/str" as str
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as process
+
+class CppParam
+  cpp_ty: String
+  name: String
+
+  def initialize(@cpp_ty: String, @name: String)
+  end
+end
+
+class CppMethod
+  name: String
+  ret_ty: String
+  params: Array[CppParam]
+  is_ctor: Bool
+
+  def initialize(@name: String, @ret_ty: String, @params: Array[CppParam], @is_ctor: Bool)
+  end
+end
+
+class CppClass
+  name: String
+  methods: Array[CppMethod]
+
+  def initialize(@name: String, @methods: Array[CppMethod])
+  end
+end
+
+class CppTemplateFn
+  tparam: String
+  name: String
+  ret_ty: String
+  params: Array[CppParam]
+
+  def initialize(@tparam: String, @name: String, @ret_ty: String, @params: Array[CppParam])
+  end
+end
+
+class InstSpec
+  fn_name: String
+  cpp_ty: String
+
+  def initialize(@fn_name: String, @cpp_ty: String)
+  end
+end
+
+def cpp_type_to_h(raw: String) -> String
+  t = str.trim(raw)
+  if t == "void"
+    return "Void"
+  elsif t == "bool"
+    return "Bool"
+  elsif t == "int32_t" or t == "int"
+    return "I32"
+  elsif t == "int64_t" or t == "long long" or t == "long"
+    return "I64"
+  elsif t == "uint32_t" or t == "unsigned int"
+    return "U32"
+  elsif t == "uint64_t" or t == "size_t"
+    return "U64"
+  elsif t == "float"
+    return "F32"
+  elsif t == "double"
+    return "F64"
+  elsif t == "const char*" or t == "const char *" or t == "char*" or t == "char *"
+    return "Ptr[U8]"
+  end
+  "Ptr[Void]"
+end
+
+def cpp_type_suffix(raw: String) -> String
+  t = str.trim(raw)
+  if t == "int32_t" or t == "int"
+    return "i32"
+  elsif t == "int64_t" or t == "long long" or t == "long"
+    return "i64"
+  elsif t == "uint32_t"
+    return "u32"
+  elsif t == "uint64_t" or t == "size_t"
+    return "u64"
+  elsif t == "float"
+    return "f32"
+  elsif t == "double"
+    return "f64"
+  elsif t == "bool"
+    return "bool"
+  end
+  "ptr"
+end
+
+def cpp_zero_ret(raw: String) -> String
+  t = str.trim(raw)
+  if t == "void"
+    return ""
+  elsif t == "bool"
+    return "false"
+  elsif t == "float" or t == "double"
+    return "0.0"
+  elsif t == "const char*" or t == "const char *" or t == "char*" or t == "void*"
+    return "nullptr"
+  end
+  "0"
+end
+
+def subst_type(ty: String, tparam: String, concrete: String) -> String
+  if str.trim(ty) == tparam
+    return concrete
+  end
+  ty
+end
+
+def find_char(s: String, ch: U8) -> I64
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def rfind_space_or_star(s: String) -> I64
+  i = s.len
+  while i > 0
+    i -= 1
+    c = s[i]
+    if c == ' ' or c == '\t' or c == '*'
+      return i.to_i64
+    end
+  end
+  -1
+end
+
+def parse_cpp_params(raw: String) -> Array[CppParam]
+  out = Array[CppParam].new()
+  cleaned = str.trim(raw)
+  if cleaned.len == 0 or cleaned == "void"
+    return out
+  end
+  parts = str.split(cleaned, ',')
+  i: Usize = 0
+  while i < parts.len
+    item = str.trim(parts[i])
+    if item.len > 0
+      sp = rfind_space_or_star(item)
+      if sp >= 0
+        split_at = sp.to_usize
+        if item[split_at] == '*'
+          ty_part = str.trim(item.slice(0, split_at + 1).to_string)
+          nm_part = str.trim(item.slice(split_at + 1, item.len).to_string)
+          if nm_part.len == 0
+            nm_part = "arg#{i}"
+          end
+          out.push(CppParam.new(ty_part, nm_part))
+        else
+          ty_part = str.trim(item.slice(0, split_at).to_string)
+          nm_part = str.trim(item.slice(split_at + 1, item.len).to_string)
+          if nm_part.len == 0
+            nm_part = "arg#{i}"
+          end
+          out.push(CppParam.new(ty_part, nm_part))
+        end
+      else
+        out.push(CppParam.new(item, "arg#{i}"))
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_sig_line(line: String, cls_name: String) -> CppMethod?
+  lp = find_char(line, '(')
+  rp = find_char(line, ')')
+  if lp < 0 or rp < 0 or rp < lp
+    return nil
+  end
+  head = str.trim(line.slice(0, lp.to_usize).to_string)
+  param_str = line.slice(lp.to_usize + 1, rp.to_usize).to_string
+  params = parse_cpp_params(param_str)
+
+  if cls_name.len > 0 and head == cls_name
+    return CppMethod.new(cls_name, "void*", params, true)
+  end
+  if head.len > 0 and head[0] == '~'
+    return nil
+  end
+
+  sp = rfind_space_or_star(head)
+  if sp < 0
+    return nil
+  end
+  split_at = sp.to_usize
+  ret_ty = ""
+  mname = ""
+  if head[split_at] == '*'
+    ret_ty = str.trim(head.slice(0, split_at + 1).to_string)
+    mname = str.trim(head.slice(split_at + 1, head.len).to_string)
+  else
+    ret_ty = str.trim(head.slice(0, split_at).to_string)
+    mname = str.trim(head.slice(split_at + 1, head.len).to_string)
+  end
+  if ret_ty.len == 0 or mname.len == 0
+    return nil
+  end
+  if str.starts_with(ret_ty, "explicit ")
+    ret_ty = str.trim(ret_ty.slice(9, ret_ty.len).to_string)
+  end
+  if str.starts_with(ret_ty, "inline ")
+    ret_ty = str.trim(ret_ty.slice(7, ret_ty.len).to_string)
+  end
+  if str.starts_with(ret_ty, "virtual ")
+    ret_ty = str.trim(ret_ty.slice(8, ret_ty.len).to_string)
+  end
+  CppMethod.new(mname, ret_ty, params, false)
+end
+
+def count_braces(s: String) -> I64
+  d: I64 = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 123
+      d += 1
+    elsif s[i] == 125
+      d -= 1
+    end
+    i += 1
+  end
+  d
+end
+
+def parse_header(
+  src: String,
+  classes: Array[CppClass],
+  templates: Array[CppTemplateFn],
+  insts: Array[InstSpec]
+) -> Void
+  lines = str.split(src, '\n')
+  cur_cls: CppClass? = nil
+  cls_depth: I64 = 0
+  in_public = false
+  pending_tparam = ""
+
+  i: Usize = 0
+  while i < lines.len
+    line = str.trim(lines[i])
+
+    # Parse `// @hl-instantiate fn_name<type>` directives
+    if str.starts_with(line, "// @hl-instantiate ")
+      spec = str.trim(line.slice(19, line.len).to_string)
+      lt = find_char(spec, '<')
+      gt = find_char(spec, '>')
+      if lt > 0 and gt > lt
+        fn_nm = str.trim(spec.slice(0, lt.to_usize).to_string)
+        ty_nm = str.trim(spec.slice(lt.to_usize + 1, gt.to_usize).to_string)
+        insts.push(InstSpec.new(fn_nm, ty_nm))
+      end
+      i += 1
+      next
+    end
+
+    if line.len == 0 or str.starts_with(line, "//") or str.starts_with(line, "#")
+      i += 1
+      next
+    end
+
+    if cur_cls == nil
+      if str.starts_with(line, "template")
+        lt = find_char(line, '<')
+        gt = find_char(line, '>')
+        if lt >= 0 and gt > lt
+          inside = str.trim(line.slice(lt.to_usize + 1, gt.to_usize).to_string)
+          if str.starts_with(inside, "typename ")
+            pending_tparam = str.trim(inside.slice(9, inside.len).to_string)
+          elsif str.starts_with(inside, "class ")
+            pending_tparam = str.trim(inside.slice(6, inside.len).to_string)
+          end
+        end
+        i += 1
+        next
+      end
+
+      if pending_tparam.len > 0
+        msig = parse_sig_line(line, "")
+        if msig != nil
+          templates.push(CppTemplateFn.new(pending_tparam, msig.name, msig.ret_ty, msig.params))
+        end
+        pending_tparam = ""
+        i += 1
+        next
+      end
+
+      if str.starts_with(line, "class ")
+        rest = str.trim(line.slice(6, line.len).to_string)
+        cname = rest
+        sp = find_char(rest, ' ')
+        ob = find_char(rest, 123)
+        cut = rest.len.to_i64
+        if sp >= 0 and sp < cut
+          cut = sp
+        end
+        if ob >= 0 and ob < cut
+          cut = ob
+        end
+        cname = str.trim(rest.slice(0, cut.to_usize).to_string)
+        cls = CppClass.new(cname, Array[CppMethod].new())
+        classes.push(cls)
+        cur_cls = cls
+        cls_depth = count_braces(line)
+        in_public = false
+        i += 1
+        next
+      end
+    else
+      if cls_depth == 1
+        if str.starts_with(line, "public:")
+          in_public = true
+          i += 1
+          next
+        elsif str.starts_with(line, "private:") or str.starts_with(line, "protected:")
+          in_public = false
+          i += 1
+          next
+        end
+        if in_public and find_char(line, '(') >= 0
+          msig = parse_sig_line(line, cur_cls.name)
+          if msig != nil
+            cur_cls.methods.push(msig)
+          end
+        end
+      end
+      cls_depth += count_braces(line)
+      if cls_depth <= 0
+        cur_cls = nil
+        in_public = false
+      end
+    end
+    i += 1
+  end
+end
+
+def generate_cpp_shim(
+  header_path: String,
+  classes: Array[CppClass],
+  templates: Array[CppTemplateFn],
+  insts: Array[InstSpec]
+) -> String
+  out = "#include \"#{header_path}\"\n"
+  out = out + "#include <cstdint>\n#include <exception>\n#include <string>\n\n"
+  out = out + "static thread_local std::string g_hl_cpp_err;\n\n"
+  out = out + "extern \"C\" {\n\n"
+  out = out + "const char* hl_cpp_last_error() {\n"
+  out = out + "  return g_hl_cpp_err.empty() ? nullptr : g_hl_cpp_err.c_str();\n"
+  out = out + "}\n\n"
+  out = out + "void hl_cpp_clear_error() {\n"
+  out = out + "  g_hl_cpp_err.clear();\n"
+  out = out + "}\n\n"
+
+  ci: Usize = 0
+  while ci < classes.len
+    cls = classes[ci]
+    out = out + "void #{cls.name}_delete(void* self) {\n"
+    out = out + "  delete static_cast<#{cls.name}*>(self);\n"
+    out = out + "}\n\n"
+
+    mi: Usize = 0
+    while mi < cls.methods.len
+      m = cls.methods[mi]
+      p_sig = ""
+      p_call = ""
+      pi: Usize = 0
+      while pi < m.params.len
+        p = m.params[pi]
+        if pi > 0
+          p_sig = p_sig + ", "
+          p_call = p_call + ", "
+        end
+        p_sig = p_sig + "#{p.cpp_ty} #{p.name}"
+        p_call = p_call + p.name
+        pi += 1
+      end
+
+      if m.is_ctor
+        out = out + "void* #{cls.name}_new(#{p_sig}) {\n"
+        out = out + "  g_hl_cpp_err.clear();\n"
+        out = out + "  try {\n"
+        out = out + "    return static_cast<void*>(new #{cls.name}(#{p_call}));\n"
+        out = out + "  } catch (const std::exception& e) {\n"
+        out = out + "    g_hl_cpp_err = e.what();\n"
+        out = out + "    return nullptr;\n"
+        out = out + "  }\n}\n\n"
+      else
+        full_params = "void* self"
+        if p_sig.len > 0
+          full_params = full_params + ", " + p_sig
+        end
+        out = out + "#{m.ret_ty} #{cls.name}_#{m.name}(#{full_params}) {\n"
+        out = out + "  g_hl_cpp_err.clear();\n"
+        out = out + "  try {\n"
+        if str.trim(m.ret_ty) == "void"
+          out = out + "    static_cast<#{cls.name}*>(self)->#{m.name}(#{p_call});\n"
+          out = out + "  } catch (const std::exception& e) {\n"
+          out = out + "    g_hl_cpp_err = e.what();\n"
+          out = out + "  }\n}\n\n"
+        else
+          out = out + "    return static_cast<#{cls.name}*>(self)->#{m.name}(#{p_call});\n"
+          out = out + "  } catch (const std::exception& e) {\n"
+          out = out + "    g_hl_cpp_err = e.what();\n"
+          out = out + "    return #{cpp_zero_ret(m.ret_ty)};\n"
+          out = out + "  }\n}\n\n"
+        end
+      end
+      mi += 1
+    end
+    ci += 1
+  end
+
+  ii: Usize = 0
+  while ii < insts.len
+    ins = insts[ii]
+    ti: Usize = 0
+    while ti < templates.len
+      tf = templates[ti]
+      if tf.name == ins.fn_name
+        suf = cpp_type_suffix(ins.cpp_ty)
+        rty = subst_type(tf.ret_ty, tf.tparam, ins.cpp_ty)
+        p_sig = ""
+        p_call = ""
+        pi: Usize = 0
+        while pi < tf.params.len
+          p = tf.params[pi]
+          pty = subst_type(p.cpp_ty, tf.tparam, ins.cpp_ty)
+          if pi > 0
+            p_sig = p_sig + ", "
+            p_call = p_call + ", "
+          end
+          p_sig = p_sig + "#{pty} #{p.name}"
+          p_call = p_call + p.name
+          pi += 1
+        end
+        out = out + "#{rty} #{tf.name}_#{suf}(#{p_sig}) {\n"
+        out = out + "  g_hl_cpp_err.clear();\n"
+        out = out + "  try {\n"
+        out = out + "    return #{tf.name}<#{ins.cpp_ty}>(#{p_call});\n"
+        out = out + "  } catch (const std::exception& e) {\n"
+        out = out + "    g_hl_cpp_err = e.what();\n"
+        out = out + "    return #{cpp_zero_ret(rty)};\n"
+        out = out + "  }\n}\n\n"
+      end
+      ti += 1
+    end
+    ii += 1
+  end
+
+  out = out + "} // extern \"C\"\n"
+  out
+end
+
+def generate_hl_bindings(
+  classes: Array[CppClass],
+  templates: Array[CppTemplateFn],
+  insts: Array[InstSpec]
+) -> String
+  out = "# Generated H bindings for C++ header.\n\n"
+  out = out + "extern \"C\" def c_last_error() -> Ptr[U8]? = \"hl_cpp_last_error\"\n"
+  out = out + "extern \"C\" def c_clear_error() -> Void = \"hl_cpp_clear_error\"\n\n"
+  out = out + "def last_error() -> String?\n"
+  out = out + "  p = c_last_error()\n"
+  out = out + "  if p != nil\n"
+  out = out + "    return String.from_cstr(p)\n"
+  out = out + "  end\n"
+  out = out + "  nil\n"
+  out = out + "end\n\n"
+  out = out + "def clear_error() -> Void\n"
+  out = out + "  c_clear_error()\n"
+  out = out + "end\n\n"
+
+  ci: Usize = 0
+  while ci < classes.len
+    cls = classes[ci]
+    out = out + "extern \"C\" def c_#{cls.name}_delete(self_ptr: Ptr[Void]) -> Void = \"#{cls.name}_delete\"\n"
+    mi: Usize = 0
+    while mi < cls.methods.len
+      m = cls.methods[mi]
+      p_sig = ""
+      pi: Usize = 0
+      while pi < m.params.len
+        p = m.params[pi]
+        if pi > 0
+          p_sig = p_sig + ", "
+        end
+        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty)}"
+        pi += 1
+      end
+      if m.is_ctor
+        out = out + "extern \"C\" def c_#{cls.name}_new(#{p_sig}) -> Ptr[Void] = \"#{cls.name}_new\"\n"
+      else
+        full_p = "self_ptr: Ptr[Void]"
+        if p_sig.len > 0
+          full_p = full_p + ", " + p_sig
+        end
+        out = out + "extern \"C\" def c_#{cls.name}_#{m.name}(#{full_p}) -> #{cpp_type_to_h(m.ret_ty)} = \"#{cls.name}_#{m.name}\"\n"
+      end
+      mi += 1
+    end
+    out = out + "\n"
+
+    # Idiomatic H wrapper class
+    out = out + "class #{cls.name}\n"
+    out = out + "  raw: Ptr[Void]\n\n"
+    mi = 0
+    while mi < cls.methods.len
+      m = cls.methods[mi]
+      p_sig = ""
+      p_call = ""
+      pi: Usize = 0
+      while pi < m.params.len
+        p = m.params[pi]
+        if pi > 0
+          p_sig = p_sig + ", "
+          p_call = p_call + ", "
+        end
+        p_sig = p_sig + "#{p.name}: #{cpp_type_to_h(p.cpp_ty)}"
+        p_call = p_call + p.name
+        pi += 1
+      end
+      if m.is_ctor
+        out = out + "  def initialize(#{p_sig})\n"
+        out = out + "    @raw = c_#{cls.name}_new(#{p_call})\n"
+        out = out + "  end\n\n"
+      else
+        call_args = "@raw"
+        if p_call.len > 0
+          call_args = call_args + ", " + p_call
+        end
+        out = out + "  def #{m.name}(#{p_sig}) -> #{cpp_type_to_h(m.ret_ty)}\n"
+        out = out + "    c_#{cls.name}_#{m.name}(#{call_args})\n"
+        out = out + "  end\n\n"
+      end
+      mi += 1
+    end
+    out = out + "  def destroy() -> Void\n"
+    out = out + "    c_#{cls.name}_delete(@raw)\n"
+    out = out + "  end\n"
+    out = out + "end\n\n"
+    ci += 1
+  end
+
+  ii: Usize = 0
+  while ii < insts.len
+    ins = insts[ii]
+    ti: Usize = 0
+    while ti < templates.len
+      tf = templates[ti]
+      if tf.name == ins.fn_name
+        suf = cpp_type_suffix(ins.cpp_ty)
+        rty = cpp_type_to_h(subst_type(tf.ret_ty, tf.tparam, ins.cpp_ty))
+        p_sig = ""
+        pi: Usize = 0
+        while pi < tf.params.len
+          p = tf.params[pi]
+          pty = cpp_type_to_h(subst_type(p.cpp_ty, tf.tparam, ins.cpp_ty))
+          if pi > 0
+            p_sig = p_sig + ", "
+          end
+          p_sig = p_sig + "#{p.name}: #{pty}"
+          pi += 1
+        end
+        out = out + "extern \"C\" def #{tf.name}_#{suf}(#{p_sig}) -> #{rty} = \"#{tf.name}_#{suf}\"\n"
+      end
+      ti += 1
+    end
+    ii += 1
+  end
+
+  out
+end
+
+def main() -> I32
+  n = process.argc()
+  if n < 2
+    process.eputs("Usage: hl-bindgen-cpp <header.hpp> --out-cpp <shim.cpp> --out-hl <bindings.hl> [--inst <fn>:<cpp_type>]")
+    return 1
+  end
+
+  header_path = ""
+  out_cpp = ""
+  out_hl = ""
+  insts = Array[InstSpec].new()
+
+  i: I32 = 1
+  while i < n
+    arg = process.argv(i)
+    if arg == "--out-cpp" and i + 1 < n
+      i += 1
+      out_cpp = process.argv(i)
+    elsif arg == "--out-hl" and i + 1 < n
+      i += 1
+      out_hl = process.argv(i)
+    elsif arg == "--inst" and i + 1 < n
+      i += 1
+      sp = process.argv(i)
+      colon = find_char(sp, ':')
+      if colon > 0
+        fn_nm = sp.slice(0, colon.to_usize).to_string
+        ty_nm = sp.slice(colon.to_usize + 1, sp.len).to_string
+        insts.push(InstSpec.new(fn_nm, ty_nm))
+      end
+    elsif header_path.len == 0
+      header_path = arg
+    end
+    i += 1
+  end
+
+  if header_path.len == 0 or out_cpp.len == 0 or out_hl.len == 0
+    process.eputs("hl-bindgen-cpp: require <header.hpp>, --out-cpp, and --out-hl")
+    return 1
+  end
+
+  src = fs.read_file(header_path)
+  if src == nil
+    process.eputs("hl-bindgen-cpp: cannot read '#{header_path}'")
+    return 1
+  end
+
+  if src != nil
+    classes = Array[CppClass].new()
+    templates = Array[CppTemplateFn].new()
+    parse_header(src, classes, templates, insts)
+
+    cpp_code = generate_cpp_shim(header_path, classes, templates, insts)
+    hl_code = generate_hl_bindings(classes, templates, insts)
+
+    if !fs.write_file(out_cpp, cpp_code)
+      process.eputs("hl-bindgen-cpp: failed to write '#{out_cpp}'")
+      return 1
+    end
+    if !fs.write_file(out_hl, hl_code)
+      process.eputs("hl-bindgen-cpp: failed to write '#{out_hl}'")
+      return 1
+    end
+  end
+  0
+end

@@ -1,0 +1,39 @@
+import "std/math" as math
+import "std/str" as str
+import "std/path" as path
+import "std/fs" as fs
+import "std/map" as map
+
+def main() -> I32
+  p = math.pow_i64(2, 10)
+  g = math.gcd(84, 36)
+  r = math.sqrt(81.0).to_i64
+
+  raw = "  alpha,beta,gamma  "
+  parts = str.split(str.trim(raw), ',')
+  joined = str.join(parts, "|")
+  parsed = str.parse_i64("-42") ?? 0
+  bad = str.parse_i64("12x") ?? -1
+
+  full = path.join("compiler", "main.hl")
+  st = path.stem(full)
+  ex = path.extension(full)
+
+  scores = StrIntMap.new()
+  i: I64 = 0
+  while i < 25
+    scores.set("k#{i}", i * 10)
+    i += 1
+  end
+  _ = scores.remove("k5")
+  k12 = scores.get("k12") ?? -1
+  k5 = scores.get("k5") ?? -1
+
+  tmp_path = "/tmp/hl_stdlib_demo.txt"
+  _ = fs.write_file(tmp_path, "h-std-ok")
+  read_back = fs.read_file(tmp_path) ?? "fail"
+  _ = fs.remove(tmp_path)
+
+  puts("math=#{p},#{g},#{r} str=#{joined},#{parsed},#{bad} path=#{st}#{ex} map=#{scores.len()},#{k12},#{k5} fs=#{read_back}")
+  0
+end

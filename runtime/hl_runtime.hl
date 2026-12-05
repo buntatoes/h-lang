@@ -1,0 +1,587 @@
+# H runtime library implemented in @[nogc] H.
+# Compiles directly to a native object file exporting the C ABI runtime symbols.
+
+extern "C" def gc_init() -> Void = "GC_init"
+extern "C" def gc_malloc(sz: Usize) -> Ptr[Void]? = "GC_malloc"
+extern "C" def gc_malloc_atomic(sz: Usize) -> Ptr[Void]? = "GC_malloc_atomic"
+
+extern "C" def c_malloc(sz: Usize) -> Ptr[Void]? = "malloc"
+extern "C" def c_calloc(n: Usize, sz: Usize) -> Ptr[Void]? = "calloc"
+extern "C" def c_free(p: Ptr[Void]?) -> Void = "free"
+extern "C" def c_memcpy(dst: Ptr[Void], src: Ptr[Void], n: Usize) -> Ptr[Void] = "memcpy"
+extern "C" def c_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def c_memcmp(a: Ptr[Void], b: Ptr[Void], n: Usize) -> I32 = "memcmp"
+extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def c_puts(s: Ptr[U8]) -> I32 = "puts"
+extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+extern "C" def c_snprintf(buf: Ptr[U8], n: Usize, fmt: Ptr[U8], ...) -> I32 = "snprintf"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], n: Usize) -> I64 = "write"
+extern "C" def c_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def c_fclose(f: Ptr[Void]) -> I32 = "fclose"
+extern "C" def c_fseek(f: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+extern "C" def c_ftell(f: Ptr[Void]) -> I64 = "ftell"
+extern "C" def c_rewind(f: Ptr[Void]) -> Void = "rewind"
+extern "C" def c_fread(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fread"
+extern "C" def c_fwrite(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fwrite"
+extern "C" def c_remove(path: Ptr[U8]) -> I32 = "remove"
+extern "C" def c_system(cmd: Ptr[U8]) -> I32 = "system"
+extern "C" def c_getpid() -> I32 = "getpid"
+extern "C" def c_abort() -> Void = "abort"
+
+@[repr(C)]
+struct HlArray
+  data: Ptr[Void]?
+  len: Usize
+  cap: Usize
+end
+
+@[repr(C)]
+struct HlArenaBlock
+  prev: Ptr[HlArenaBlock]?
+  cap: Usize
+  used: Usize
+end
+
+@[repr(C)]
+struct HlArena
+  current: Ptr[HlArenaBlock]?
+  default_block_size: Usize
+end
+
+g_hl_argc: I32 = 0
+g_hl_argv: Ptr[Ptr[U8]?]? = nil
+
+@[nogc]
+def hl_write_stderr(s: Ptr[U8]) -> Void
+  n = c_strlen(s)
+  if n > 0
+    _ = c_write(2, s, n)
+  end
+end
+
+@[nogc]
+def hl_panic(msg: Ptr[U8]?) -> Void
+  hl_write_stderr("H runtime panic: ")
+  if msg != nil
+    hl_write_stderr(msg)
+  else
+    hl_write_stderr("unknown error")
+  end
+  _ = c_write(2, "\n", 1)
+  c_abort()
+end
+
+@[nogc]
+def hl_init() -> Void
+  gc_init()
+end
+
+@[nogc]
+def hl_init_args(argc: I32, argv: Ptr[Ptr[U8]?]?) -> Void
+  g_hl_argc = argc
+  g_hl_argv = argv
+  gc_init()
+end
+
+@[nogc]
+def hl_argc() -> I32
+  g_hl_argc
+end
+
+@[nogc]
+def hl_argv(idx: I32) -> Ptr[U8]
+  if idx < 0 or idx >= g_hl_argc
+    return ""
+  end
+  av = g_hl_argv
+  if av != nil
+    entry = av[idx.to_usize]
+    if entry != nil
+      return entry
+    end
+  end
+  ""
+end
+
+@[nogc]
+def hl_cstr_len(s: Ptr[U8]?) -> Usize
+  if s != nil
+    return c_strlen(s)
+  end
+  0
+end
+
+@[nogc]
+def hl_gc_alloc(size: Usize) -> Ptr[Void]
+  n: Usize = size
+  if n == 0
+    n = 1
+  end
+  p = gc_malloc(n)
+  if p != nil
+    return p
+  end
+  hl_panic("out of GC memory")
+  hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_gc_alloc_atomic(size: Usize) -> Ptr[Void]
+  n: Usize = size
+  if n == 0
+    n = 1
+  end
+  p = gc_malloc_atomic(n)
+  if p != nil
+    _ = c_memset(p, 0, n)
+    return p
+  end
+  hl_panic("out of GC atomic memory")
+  hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_read_file(path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  if path == nil
+    return nil
+  end
+  if path != nil
+    f = c_fopen(path, "rb")
+    if f == nil
+      return nil
+    end
+    if f != nil
+      if c_fseek(f, 0, 2) != 0
+        _ = c_fclose(f)
+        return nil
+      end
+      sz = c_ftell(f)
+      if sz < 0
+        _ = c_fclose(f)
+        return nil
+      end
+      c_rewind(f)
+      n = sz.to_usize
+      raw = hl_gc_alloc_atomic(n + 1)
+      if n > 0
+        got = c_fread(raw, 1, n, f)
+        if got != n
+          _ = c_fclose(f)
+          return nil
+        end
+      end
+      buf = raw.as_ptr[U8]()
+      buf[n] = 0
+      _ = c_fclose(f)
+      if out_len != nil
+        out_len.* = n
+      end
+      return buf
+    end
+  end
+  nil
+end
+
+@[nogc]
+def hl_write_file(path: Ptr[U8]?, data: Ptr[U8]?, len: Usize) -> I32
+  if path != nil
+    f = c_fopen(path, "wb")
+    if f != nil
+      if len > 0
+        if data != nil
+          if c_fwrite(data.as_ptr[Void](), 1, len, f) != len
+            _ = c_fclose(f)
+            return -1
+          end
+        end
+      end
+      if c_fclose(f) == 0
+        return 0
+      end
+      return -1
+    end
+  end
+  -1
+end
+
+@[nogc]
+def hl_run_cmd(cmd: Ptr[U8]?) -> I32
+  if cmd != nil
+    status = c_system(cmd)
+    if status == -1
+      return -1
+    end
+    if (status & 0x7f) == 0
+      return (status & 0xff00) >> 8
+    end
+    return 128
+  end
+  -1
+end
+
+@[nogc]
+def hl_remove_file(path: Ptr[U8]?) -> I32
+  if path != nil
+    if c_remove(path) == 0
+      return 0
+    end
+  end
+  -1
+end
+
+@[nogc]
+def hl_eputs(msg: Ptr[U8]?) -> Void
+  if msg != nil
+    hl_write_stderr(msg)
+  end
+  _ = c_write(2, "\n", 1)
+end
+
+@[nogc]
+def hl_getpid() -> I32
+  c_getpid()
+end
+
+@[nogc]
+def hl_array_new(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
+  arr = hl_gc_alloc(24).as_ptr[HlArray]()
+  arr.len = init_len
+  arr.cap = init_len
+  if init_len > 0 and elem_size > 0
+    arr.data = hl_gc_alloc(init_len * elem_size)
+  else
+    arr.data = nil
+  end
+  arr
+end
+
+@[nogc]
+def hl_array_push_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
+  if arr != nil
+    esz = elem_size
+    if esz == 0
+      esz = 1
+    end
+    if arr.len >= arr.cap
+      new_cap: Usize = 4
+      if arr.cap > 0
+        new_cap = arr.cap * 2
+      end
+      new_data = hl_gc_alloc(new_cap * esz)
+      old_data = arr.data
+      if arr.len > 0
+        if old_data != nil
+          _ = c_memcpy(new_data, old_data, arr.len * esz)
+        end
+      end
+      arr.data = new_data
+      arr.cap = new_cap
+    end
+    idx = arr.len
+    arr.len = idx + 1
+    d = arr.data
+    if d != nil
+      return d.as_ptr[U8]().offset((idx * esz).to_i64).as_ptr[Void]()
+    end
+  end
+  hl_panic("null array in push")
+  hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_array_pop_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]?
+  if arr != nil
+    if arr.len == 0
+      return nil
+    end
+    esz = elem_size
+    if esz == 0
+      esz = 1
+    end
+    arr.len = arr.len - 1
+    d = arr.data
+    if d != nil
+      return d.as_ptr[U8]().offset((arr.len * esz).to_i64).as_ptr[Void]()
+    end
+  end
+  nil
+end
+
+@[nogc]
+def hl_bounds_check(index: Usize, len: Usize) -> Void
+  if index >= len
+    buf = StaticArray[U8, 128].zero()
+    n = c_snprintf(buf.as_slice.ptr, 128, "H runtime panic: index %zu out of bounds for length %zu\n", index, len)
+    if n > 0
+      _ = c_write(2, buf.as_slice.ptr, n.to_usize)
+    end
+    c_abort()
+  end
+end
+
+@[nogc]
+def hl_slice_check(start: Usize, stop: Usize, len: Usize) -> Void
+  if start > stop or stop > len
+    buf = StaticArray[U8, 128].zero()
+    n = c_snprintf(buf.as_slice.ptr, 128, "H runtime panic: slice range %zu..%zu out of bounds for length %zu\n", start, stop, len)
+    if n > 0
+      _ = c_write(2, buf.as_slice.ptr, n.to_usize)
+    end
+    c_abort()
+  end
+end
+
+@[nogc]
+def hl_manual_alloc(size: Usize) -> Ptr[Void]
+  n = size
+  if n == 0
+    n = 1
+  end
+  p = c_calloc(1, n)
+  if p != nil
+    return p
+  end
+  hl_panic("out of manual heap memory")
+  hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_manual_free(ptr: Ptr[Void]?) -> Void
+  c_free(ptr)
+end
+
+@[nogc]
+def arena_new_block(prev: Ptr[HlArenaBlock]?, cap: Usize) -> Ptr[HlArenaBlock]
+  raw = c_malloc(24 + cap)
+  if raw != nil
+    blk = raw.as_ptr[HlArenaBlock]()
+    blk.prev = prev
+    blk.cap = cap
+    blk.used = 0
+    return blk
+  end
+  hl_panic("out of arena memory")
+  hl_gc_alloc(24).as_ptr[HlArenaBlock]()
+end
+
+@[nogc]
+def hl_arena_create(initial_cap: Usize) -> Ptr[HlArena]
+  cap: Usize = 4096
+  if initial_cap >= 256
+    cap = initial_cap
+  end
+  raw = c_malloc(16)
+  if raw != nil
+    arena = raw.as_ptr[HlArena]()
+    arena.default_block_size = cap
+    arena.current = arena_new_block(nil, cap)
+    return arena
+  end
+  hl_panic("out of arena header memory")
+  hl_gc_alloc(16).as_ptr[HlArena]()
+end
+
+@[nogc]
+def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
+  if arena != nil
+    a = align
+    if a == 0
+      a = 8
+    end
+    sz = size
+    if sz == 0
+      sz = 1
+    end
+    blk = arena.current
+    if blk != nil
+      mask = a - 1
+      aligned = (blk.used + mask) & (~mask)
+      if aligned + sz > blk.cap
+        next_cap = arena.default_block_size
+        if sz + a > next_cap
+          next_cap = sz + a
+        end
+        nblk = arena_new_block(blk, next_cap)
+        arena.current = nblk
+        out_p = nblk.as_ptr[U8]().offset(24).as_ptr[Void]()
+        nblk.used = sz
+        _ = c_memset(out_p, 0, sz)
+        return out_p
+      end
+      out_p = blk.as_ptr[U8]().offset((24 + aligned).to_i64).as_ptr[Void]()
+      blk.used = aligned + sz
+      _ = c_memset(out_p, 0, sz)
+      return out_p
+    end
+  end
+  hl_panic("null arena")
+  hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_arena_destroy(arena: Ptr[HlArena]?) -> Void
+  if arena != nil
+    blk = arena.current
+    while blk != nil
+      cur = blk
+      if cur != nil
+        prev = cur.prev
+        c_free(cur.as_ptr[Void]())
+        blk = prev
+      else
+        break
+      end
+    end
+    c_free(arena.as_ptr[Void]())
+  end
+end
+
+@[nogc]
+def hl_str_concat_len(
+  a_ptr: Ptr[U8]?,
+  a_len: Usize,
+  b_ptr: Ptr[U8]?,
+  b_len: Usize,
+  out_len: Ptr[Usize]?
+) -> Ptr[U8]
+  total = a_len + b_len
+  raw = hl_gc_alloc_atomic(total + 1)
+  buf = raw.as_ptr[U8]()
+  if a_len > 0
+    if a_ptr != nil
+      _ = c_memcpy(raw, a_ptr.as_ptr[Void](), a_len)
+    end
+  end
+  if b_len > 0
+    if b_ptr != nil
+      dst_b = buf.offset(a_len.to_i64).as_ptr[Void]()
+      _ = c_memcpy(dst_b, b_ptr.as_ptr[Void](), b_len)
+    end
+  end
+  buf[total] = 0
+  if out_len != nil
+    out_len.* = total
+  end
+  buf
+end
+
+@[nogc]
+def hl_i64_to_str_len(val: I64, out_len: Ptr[Usize]?) -> Ptr[U8]
+  tmp = StaticArray[U8, 32].zero()
+  n = c_snprintf(tmp.as_slice.ptr, 32, "%lld", val)
+  if n < 0
+    n = 0
+  end
+  nu = n.to_usize
+  raw = hl_gc_alloc_atomic(nu + 1)
+  buf = raw.as_ptr[U8]()
+  if nu > 0
+    _ = c_memcpy(raw, tmp.as_slice.ptr.as_ptr[Void](), nu)
+  end
+  buf[nu] = 0
+  if out_len != nil
+    out_len.* = nu
+  end
+  buf
+end
+
+@[nogc]
+def hl_u64_to_str_len(val: U64, out_len: Ptr[Usize]?) -> Ptr[U8]
+  tmp = StaticArray[U8, 32].zero()
+  n = c_snprintf(tmp.as_slice.ptr, 32, "%llu", val)
+  if n < 0
+    n = 0
+  end
+  nu = n.to_usize
+  raw = hl_gc_alloc_atomic(nu + 1)
+  buf = raw.as_ptr[U8]()
+  if nu > 0
+    _ = c_memcpy(raw, tmp.as_slice.ptr.as_ptr[Void](), nu)
+  end
+  buf[nu] = 0
+  if out_len != nil
+    out_len.* = nu
+  end
+  buf
+end
+
+@[nogc]
+def hl_f64_to_str_len(val: F64, out_len: Ptr[Usize]?) -> Ptr[U8]
+  tmp = StaticArray[U8, 64].zero()
+  n = c_snprintf(tmp.as_slice.ptr, 64, "%.15g", val)
+  if n < 0
+    n = 0
+  end
+  nu = n.to_usize
+  raw = hl_gc_alloc_atomic(nu + 1)
+  buf = raw.as_ptr[U8]()
+  if nu > 0
+    _ = c_memcpy(raw, tmp.as_slice.ptr.as_ptr[Void](), nu)
+  end
+  buf[nu] = 0
+  if out_len != nil
+    out_len.* = nu
+  end
+  buf
+end
+
+@[nogc]
+def hl_bool_to_str_len(val: Bool, out_len: Ptr[Usize]?) -> Ptr[U8]
+  if val
+    if out_len != nil
+      out_len.* = 4
+    end
+    return "true"
+  end
+  if out_len != nil
+    out_len.* = 5
+  end
+  "false"
+end
+
+@[nogc]
+def hl_str_from_bytes(ptr: Ptr[U8]?, len: Usize) -> Ptr[U8]
+  raw = hl_gc_alloc_atomic(len + 1)
+  buf = raw.as_ptr[U8]()
+  if len > 0
+    if ptr != nil
+      _ = c_memcpy(raw, ptr.as_ptr[Void](), len)
+    end
+  end
+  buf[len] = 0
+  buf
+end
+
+@[nogc]
+def hl_str_eq_len(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a_ptr != nil
+    if b_ptr != nil
+      return c_memcmp(a_ptr.as_ptr[Void](), b_ptr.as_ptr[Void](), a_len) == 0
+    end
+  end
+  false
+end
+
+@[nogc]
+def hl_puts(cstr: Ptr[U8]?) -> I32
+  if cstr != nil
+    return c_puts(cstr)
+  end
+  c_puts("nil")
+end
+
+@[nogc]
+def hl_puts_len(ptr: Ptr[U8]?, len: Usize) -> I32
+  if ptr != nil
+    if len > 0
+      return c_printf("%.*s\n", len.to_i32, ptr)
+    end
+  end
+  c_puts("")
+end

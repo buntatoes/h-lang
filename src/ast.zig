@@ -109,6 +109,7 @@ pub const ParsedFile = struct {
 pub const Module = struct {
     id: u32,
     name: []const u8,
+    file_path: []const u8 = "",
     is_entry: bool,
     imports: []const ResolvedImport,
     decls: []const Decl,

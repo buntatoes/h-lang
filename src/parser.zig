@@ -50,6 +50,12 @@ pub const Parser = struct {
         }
     }
 
+    fn skipNewlines(self: *Parser) void {
+        while (self.current().kind == .newline) {
+            _ = self.advance();
+        }
+    }
+
     fn expectStmtEnd(self: *Parser) ParseError!void {
         const k = self.current().kind;
         if (k == .newline or k == .semicolon or k == .eof or k == .kw_end or k == .kw_else or k == .kw_elsif or k == .kw_when) {
@@ -291,19 +297,25 @@ pub const Parser = struct {
         errdefer params.deinit(self.allocator);
         var is_variadic = false;
 
+        self.skipNewlines();
         if (self.current().kind != .rparen) {
             while (true) {
+                self.skipNewlines();
+                if (self.current().kind == .rparen) break;
                 if (self.current().kind == .ellipsis) {
                     _ = self.advance();
                     is_variadic = true;
+                    self.skipNewlines();
                     break;
                 }
                 const p_name = try self.expect(.ident, "parameter name must start with a lowercase letter");
                 _ = try self.expect(.colon, "expected ':' after parameter name");
                 const p_ty = try self.parseTypeExpr();
                 try params.append(self.allocator, .{ .name = p_name.lexeme, .type_ann = p_ty, .span = p_name.span });
+                self.skipNewlines();
                 if (self.current().kind == .comma) {
                     _ = self.advance();
+                    self.skipNewlines();
                     continue;
                 }
                 break;
@@ -341,8 +353,11 @@ pub const Parser = struct {
         errdefer params.deinit(self.allocator);
         if (self.current().kind == .lparen) {
             _ = self.advance();
+            self.skipNewlines();
             if (self.current().kind != .rparen) {
                 while (true) {
+                    self.skipNewlines();
+                    if (self.current().kind == .rparen) break;
                     var is_ivar = false;
                     var p_name: Token = undefined;
                     if (self.current().kind == .ivar) {
@@ -364,13 +379,16 @@ pub const Parser = struct {
                         .type_ann = p_ty,
                         .span = p_name.span,
                     });
+                    self.skipNewlines();
                     if (self.current().kind == .comma) {
                         _ = self.advance();
+                        self.skipNewlines();
                         continue;
                     }
                     break;
                 }
             }
+            self.skipNewlines();
             _ = try self.expect(.rparen, "expected ')'");
         }
 
@@ -949,7 +967,7 @@ pub const Parser = struct {
                 const is_safe = (dot_tok.kind == .safe_dot);
                 const member = try self.expect(.ident, "expected lowercase field, method, or function name after '.'");
                 var type_arg: ?*const ast.TypeExpr = null;
-                if (self.current().kind == .lbracket and self.peek(1).kind == .type_ident) {
+                if (self.current().kind == .lbracket and (self.peek(1).kind == .type_ident or self.peek(1).kind == .attr_open)) {
                     _ = self.advance();
                     type_arg = try self.parseTypeExpr();
                     _ = try self.expect(.rbracket, "expected ']' after generic type argument");
@@ -1325,16 +1343,22 @@ pub const Parser = struct {
         _ = try self.expect(.lparen, "expected '('");
         var args: std.ArrayList(*const ast.Expr) = .empty;
         errdefer args.deinit(self.allocator);
+        self.skipNewlines();
         if (self.current().kind != .rparen) {
             while (true) {
+                self.skipNewlines();
+                if (self.current().kind == .rparen) break;
                 try args.append(self.allocator, try self.parseExpr());
+                self.skipNewlines();
                 if (self.current().kind == .comma) {
                     _ = self.advance();
+                    self.skipNewlines();
                     continue;
                 }
                 break;
             }
         }
+        self.skipNewlines();
         _ = try self.expect(.rparen, "expected ')'");
         return args.toOwnedSlice(self.allocator);
     }
