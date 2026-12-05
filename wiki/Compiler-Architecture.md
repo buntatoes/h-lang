@@ -1,6 +1,8 @@
 # Compiler Architecture
 
-**H** is an early-stage, self-hosted, ahead-of-time native compiler built on **LLVM-C (`LLVM 19+`, tested on LLVM 20 and 23)** for **Linux x86_64**. Its architecture separates frontend semantic verification (`compiler/typecheck.hl`, zero `libLLVM` dependency, shared verbatim between `hlc` and `hl-lsp`) from LLVM IR code generation (`compiler/codegen.hl`), backed by a pure-H `@[nogc]` runtime (`runtime/hl_runtime.hl`) and a frozen Zig bootstrap seed (`src/*.zig`).
+**H** is an early-stage ahead-of-time compiler for **Linux x86_64**. It emits LLVM IR through LLVM-C and links with `gcc`. `build.zig` probes `llvm-config` from 23 down through 19. This tree is developed with LLVM 23.
+
+`hlc` runs `compiler/typecheck.hl` (no LLVM) and then `compiler/codegen.hl`. `hl-lsp` uses the same `TypeChecker`. `codegen.hl` still resolves types and can reject a program itself, so the type rules are not only in `typecheck.hl` yet. The runtime source is `runtime/hl_runtime.hl`. Those functions are marked `@[nogc]` and call Boehm GC and libc. The Zig sources in `src/` compile `compiler/main.hl` once on a machine that has no `hlc`.
 
 ---
 
@@ -8,13 +10,13 @@
 
 | Component | Frozen Bootstrap Seed (`src/`, `runtime/hl_runtime.c`) | Self-Hosted Toolchain (`compiler/`, `runtime/hl_runtime.hl`) |
 | :--- | :--- | :--- |
-| Implementation language | Zig 0.17.1 & C11 | Pure H (`.hl`) |
-| Role | **Frozen bootstrap seed** kept strictly so a machine without an existing H binary can compile `compiler/main.hl` once | Primary compiler (`hlc` / `hlc-pure`), pure-H runtime (`libhl_runtime_h.o`), and tools (`hlfmt`, `hl-lsp`, `hl-bindgen-cpp`) |
-| Maintenance policy | Frozen at the core subset needed to bootstrap `compiler/` | All new language features, semantic rules, and optimizations live exclusively in `compiler/typecheck.hl` and `compiler/codegen.hl` |
-| Semantic analysis | Separate `src/typecheck.zig` (bootstrap only) | Single zero-LLVM `compiler/typecheck.hl` shared verbatim by both `hlc` and `hl-lsp` |
-| LLVM integration | `src/llvm_c.zig` (`LLVMRunPasses` + object emit) | `compiler/llvm_c.hl` (`LLVM-C 19+` bindings, `LLVMRunPasses`, `DIBuilder`, target machine emit) |
+| Implementation language | Zig 0.17.1 and C11 | H (`.hl`) |
+| Role | Compiles `compiler/main.hl` once, on a machine with no `hlc` | Compiler used after that (`hlc-pure`), runtime object (`libhl_runtime_h.o`), and tools (`hlfmt`, `hl-lsp`, `hl-bindgen-cpp`) |
+| Language coverage | Full checker for the older language. No generics or interfaces | Generics, interfaces, and the current language rules |
+| Semantic analysis | `src/typecheck.zig` | `compiler/typecheck.hl`, then `compiler/codegen.hl` still does its own type resolution |
+| LLVM integration | `src/llvm_c.zig` (`LLVMRunPasses` and object emit) | `compiler/llvm_c.hl` (`LLVMRunPasses`, `DIBuilder`, target machine emit) |
 
-`build.zig` automatically detects installed LLVM libraries by probing `llvm-config-23` through `llvm-config-19` and `llvm-config`, or accepts explicit `-Dllvm-lib=` and `-Dllvm-libdir=` options. LLVM 19+ is required because `-g` debug emission calls `LLVMDIBuilderInsertDeclareRecordAtEnd`.
+`build.zig` probes `llvm-config-23` through `llvm-config-19`, then `llvm-config`, and accepts `-Dllvm-lib=` and `-Dllvm-libdir=`. `-g` calls `LLVMDIBuilderInsertDeclareRecordAtEnd`, which this tree treats as an LLVM 19 baseline.
 
 ---
 
@@ -25,9 +27,9 @@ flowchart LR
     Src[".hl Source Modules"] --> Loader["ModuleLoader (main.hl / LspLoader)"]
     Loader --> Lex["Lexer (compiler/lexer.hl)"]
     Lex --> Parse["Parser (compiler/parser.hl)"]
-    Parse --> TC["Single Typechecker (compiler/typecheck.hl)<br/>Pure H • Zero LLVM"]
-    TC -->|"Live multi-diagnostics<br/>(no libLLVM)"| LSP["hl-lsp (zero libLLVM)<br/>JSON-RPC 2.0 stdio"]
-    TC -->|"Validated AST"| CG["Trusted Codegen (compiler/codegen.hl)<br/>LLVM IR + DWARF DIBuilder"]
+    Parse --> TC["Typechecker (compiler/typecheck.hl)<br/>H, no LLVM"]
+    TC -->|"diagnostics, no libLLVM"| LSP["hl-lsp<br/>JSON-RPC 2.0 stdio"]
+    TC -->|"then"| CG["Codegen (compiler/codegen.hl)<br/>still resolves types; emits LLVM IR"]
     CG --> Opt["LLVMRunPasses<br/>default&lt;O1|O2|O3&gt;<br/>(skipped at -O0 / -g)"]
     Opt --> Obj["TargetMachine Emit (.o) + gcc Link"]
 ```
@@ -38,8 +40,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Seed["Frozen Zig Bootstrap Seed + libhl_runtime.a"] -->|"compile compiler/main.hl"| Self1["First Self-Compiled hlc (C runtime)"]
-    Self1 -->|"hlc -c runtime/hl_runtime.hl"| RtH["Pure-H Runtime (libhl_runtime_h.o)"]
+    Seed["Zig bootstrap + libhl_runtime.a"] -->|"compile compiler/main.hl"| Self1["First self-compiled hlc (C runtime archive)"]
+    Self1 -->|"hlc -c runtime/hl_runtime.hl"| RtH["H runtime object (libhl_runtime_h.o)"]
     Self1 -->|"compile compiler/ with libhl_runtime_h.o"| PureA["hlc-pure (Build A)"]
     RtH --> PureA
     PureA -->|"compile compiler/ with libhl_runtime_h.o"| PureB["hlc-pure2 (Build B)"]
@@ -51,13 +53,13 @@ flowchart LR
 Fixed-point determinism is verified in two places:
 
 - **`zig build fixed-point`:** Recompiles `compiler/` with `zig-out/bin/hlc-pure` against `zig-out/lib/libhl_runtime_h.o` to produce `zig-out/bin/hlc-pure2` and asserts byte-for-byte ELF identity with `cmp`.
-- **`zig build test` (`src/tests.zig`):** Verifies bit-for-bit equality both on the C-runtime self-hosted pair and on the pure-H runtime pair, then exercises all example programs, negative semantic checks, and C++/D/Objective-C/.NET interop suites.
+- **`zig build test` (`src/tests.zig`):** Checks byte-for-byte equality of two self-compiles, once linked with the C runtime archive and once with `libhl_runtime_h.o`, then runs the example programs, the negative checks, and the C++/D/Objective-C/.NET examples.
 
 ---
 
-## 4. Pure-H `@[nogc]` Runtime (`runtime/hl_runtime.hl`)
+## 4. Runtime (`runtime/hl_runtime.hl`)
 
-`runtime/hl_runtime.hl` implements the entire C-ABI runtime specification declared in `runtime/hl_runtime.h` using `@[nogc]` H functions compiled with `-c` into a relocatable `.o` object file (`libhl_runtime_h.o`).
+`runtime/hl_runtime.hl` exports the C ABI in `runtime/hl_runtime.h`. The functions are marked `@[nogc]` and call `GC_init`, `GC_malloc`, `malloc`, and libc. `hlc -c` compiles it to `libhl_runtime_h.o`. Replacing `libhl_runtime.a` with that object removes the C runtime file from the link. It does not remove Boehm or libc. `runtime/hl_runtime.c` is still in the tree for the Zig bootstrap.
 
 Exported symbol groups:
 
@@ -112,11 +114,11 @@ Key responsibilities:
   - Generic template instantiation, structural type argument unification, explicit `< Interface` conformance, and `[T: Bound]` constraint verification
   - Postfix `?` validation on `Result[T, E]` enums and `T?` optionals
 
-Because `hl-lsp` links only against `compiler/typecheck.hl` (and never `compiler/codegen.hl` or `libLLVM`), the language server stays a small standalone binary with zero `libLLVM` dependency while reporting the same semantic diagnostics as the compiler. (Note that hover, go-to-definition, document symbols, and completions in `tools/hl_lsp.hl` currently inspect only the open file's parsed AST.)
+`hl-lsp` links `compiler/typecheck.hl` and does not link `compiler/codegen.hl` or `libLLVM`. Its diagnostics are the typechecker's. `hlc` runs codegen after that, and codegen can still reject a program. Hover, go-to-definition, document symbols, and completions in `tools/hl_lsp.hl` look at the open file's parsed AST.
 
 ---
 
-## 7. Trusted LLVM Backend (`compiler/codegen.hl`)
+## 7. LLVM backend (`compiler/codegen.hl`)
 
 `compiler/codegen.hl` assumes `compiler/typecheck.hl` has already validated all types, nil safety, `@[nogc]`, interfaces, and exhaustiveness, and focuses strictly on LLVM IR lowering, DWARF debug info, optimization, and object emission.
 

@@ -48,7 +48,7 @@ Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>
 
 ## 2. C++ Interop (`hl-bindgen-cpp`)
 
-C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The pure-H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) is a lightweight, line-oriented parser for straightforward C++ headers — it is **not** a full `libclang`-based C++ parser (namespaces, inheritance, overloads, multi-line signatures, references, and STL container types are not handled). For supported headers, it generates:
+C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) is a lightweight, line-oriented parser for straightforward C++ headers — it is **not** a full `libclang`-based C++ parser (namespaces, inheritance, overloads, multi-line signatures, references, and STL container types are not handled). For supported headers, it generates:
 
 1. A C++17 `extern "C"` shim (`.cpp`) wrapping constructors, destructors, simple public methods, and explicitly annotated single-parameter template functions inside `try`/`catch` guards.
 2. An H binding module (`.hl`) with `extern "C"` declarations, error inspection helpers, and wrapper `class`es.
