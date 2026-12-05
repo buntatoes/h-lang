@@ -474,22 +474,10 @@ pub const Parser = struct {
         if (self.current().kind == .lbracket) {
             _ = self.advance();
             const arg = try self.parseTypeExpr();
-            if (self.current().kind == .comma) {
-                if (!std.mem.eql(u8, base.lexeme, "StaticArray")) {
-                    return self.fail("only StaticArray[T, N] takes a type and compile-time length");
-                }
-                _ = self.advance();
-                const len_tok = try self.expect(.int_lit, "expected compile-time integer length in StaticArray[T, N]");
-                const rbr = try self.expect(.rbracket, "expected ']'");
-                node = try self.box(ast.TypeExpr, .{
-                    .static_array = .{ .elem = arg, .len_raw = len_tok.lexeme, .span = rbr.span },
-                });
-            } else {
-                const rbr = try self.expect(.rbracket, "expected ']'");
-                node = try self.box(ast.TypeExpr, .{
-                    .generic = .{ .name = base.lexeme, .arg = arg, .span = rbr.span },
-                });
-            }
+            const rbr = try self.expect(.rbracket, "expected ']'");
+            node = try self.box(ast.TypeExpr, .{
+                .generic = .{ .name = base.lexeme, .arg = arg, .span = rbr.span },
+            });
         }
         if (self.current().kind == .question) {
             const q = self.advance();
@@ -523,7 +511,6 @@ pub const Parser = struct {
     fn parseStmt(self: *Parser) ParseError!ast.Stmt {
         switch (self.current().kind) {
             .kw_if => return self.parseIfStmt(),
-            .kw_unless => return self.parseUnlessStmt(),
             .kw_while => return self.parseWhileStmt(),
             .kw_with_arena => return self.parseWithArena(),
             .kw_defer => {
@@ -531,15 +518,6 @@ pub const Parser = struct {
                 const ex = try self.parseExpr();
                 try self.expectStmtEnd();
                 return .{ .defer_stmt = .{ .expr = ex, .span = kw.span } };
-            },
-            .kw_yield => {
-                const kw = self.advance();
-                var args: []const *const ast.Expr = &.{};
-                if (self.current().kind == .lparen) {
-                    args = try self.parseArgList();
-                }
-                try self.expectStmtEnd();
-                return .{ .yield_stmt = .{ .args = args, .span = kw.span } };
             },
             .kw_break => {
                 const kw = self.advance();
@@ -645,7 +623,6 @@ pub const Parser = struct {
             try self.expectStmtEnd();
             switch (expr.*) {
                 .chain_call => |cc| {
-                    if (cc.safe_nav) return self.fail("cannot assign through '&.' safe navigation");
                     if (cc.has_parens or cc.type_arg != null or cc.args.len > 0) {
                         return self.fail("cannot assign to method call result");
                     }
@@ -726,26 +703,6 @@ pub const Parser = struct {
             .cond = cond,
             .then_body = then_body,
             .elsifs = try elsifs.toOwnedSlice(self.allocator),
-            .else_body = else_body,
-            .span = kw.span,
-        } };
-    }
-
-    fn parseUnlessStmt(self: *Parser) ParseError!ast.Stmt {
-        const kw = try self.expect(.kw_unless, "expected 'unless'");
-        const cond = try self.parseExpr();
-        self.skipSeparators();
-        const then_body = try self.parseBlockUntil(&.{ .kw_else, .kw_end });
-        var else_body: ?[]const ast.Stmt = null;
-        if (self.current().kind == .kw_else) {
-            _ = self.advance();
-            self.skipSeparators();
-            else_body = try self.parseBlockUntil(&.{.kw_end});
-        }
-        _ = try self.expect(.kw_end, "expected 'end' to close unless");
-        return .{ .unless_stmt = .{
-            .cond = cond,
-            .then_body = then_body,
             .else_body = else_body,
             .span = kw.span,
         } };
@@ -962,9 +919,8 @@ pub const Parser = struct {
                 const index_expr = try self.parseExpr();
                 _ = try self.expect(.rbracket, "expected ']' after index expression");
                 expr = try self.box(ast.Expr, .{ .index = .{ .target = expr, .index = index_expr, .span = lb.span } });
-            } else if (self.current().kind == .dot or self.current().kind == .safe_dot) {
-                const dot_tok = self.advance();
-                const is_safe = (dot_tok.kind == .safe_dot);
+            } else if (self.current().kind == .dot) {
+                _ = self.advance();
                 const member = try self.expect(.ident, "expected lowercase field, method, or function name after '.'");
                 var type_arg: ?*const ast.TypeExpr = null;
                 if (self.current().kind == .lbracket and (self.peek(1).kind == .type_ident or self.peek(1).kind == .attr_open)) {
@@ -981,19 +937,13 @@ pub const Parser = struct {
                     has_parens = true;
                     args = try self.parseArgList();
                 }
-                var block: ?ast.DoBlock = null;
-                if (!is_safe and self.current().kind == .kw_do) {
-                    block = try self.parseDoBlock();
-                }
                 expr = try self.box(ast.Expr, .{
                     .chain_call = .{
                         .receiver = expr,
                         .name = member.lexeme,
                         .type_arg = type_arg,
                         .has_parens = has_parens,
-                        .safe_nav = is_safe,
                         .args = args,
-                        .block = block,
                         .span = member.span,
                     },
                 });
@@ -1044,18 +994,8 @@ pub const Parser = struct {
                 _ = self.advance();
                 if (self.current().kind == .lparen) {
                     const args = try self.parseArgList();
-                    var block: ?ast.DoBlock = null;
-                    if (self.current().kind == .kw_do) {
-                        block = try self.parseDoBlock();
-                    }
                     return self.box(ast.Expr, .{
-                        .call = .{ .callee = tok.lexeme, .args = args, .block = block, .span = tok.span },
-                    });
-                }
-                if (self.current().kind == .kw_do) {
-                    const block = try self.parseDoBlock();
-                    return self.box(ast.Expr, .{
-                        .call = .{ .callee = tok.lexeme, .args = &.{}, .block = block, .span = tok.span },
+                        .call = .{ .callee = tok.lexeme, .args = args, .span = tok.span },
                     });
                 }
                 return self.box(ast.Expr, .{ .ident = .{ .name = tok.lexeme, .span = tok.span } });
@@ -1075,22 +1015,10 @@ pub const Parser = struct {
                 if (self.current().kind == .lbracket) {
                     _ = self.advance();
                     const arg = try self.parseTypeExpr();
-                    if (self.current().kind == .comma) {
-                        if (!std.mem.eql(u8, tok.lexeme, "StaticArray")) {
-                            return self.fail("only StaticArray[T, N] takes a type and compile-time length");
-                        }
-                        _ = self.advance();
-                        const len_tok = try self.expect(.int_lit, "expected compile-time integer length in StaticArray[T, N]");
-                        const rbr = try self.expect(.rbracket, "expected ']'");
-                        recv_type = try self.box(ast.TypeExpr, .{
-                            .static_array = .{ .elem = arg, .len_raw = len_tok.lexeme, .span = rbr.span },
-                        });
-                    } else {
-                        const rbr = try self.expect(.rbracket, "expected ']'");
-                        recv_type = try self.box(ast.TypeExpr, .{
-                            .generic = .{ .name = tok.lexeme, .arg = arg, .span = rbr.span },
-                        });
-                    }
+                    const rbr = try self.expect(.rbracket, "expected ']'");
+                    recv_type = try self.box(ast.TypeExpr, .{
+                        .generic = .{ .name = tok.lexeme, .arg = arg, .span = rbr.span },
+                    });
                 }
                 if (self.current().kind != .dot) {
                     return self.fail("uppercase type identifier cannot be used as a variable (expected '.new' or static method)");
@@ -1236,35 +1164,6 @@ pub const Parser = struct {
         }
         _ = try self.expect(.rparen, "expected ')' after pattern bindings");
         return out.toOwnedSlice(self.allocator);
-    }
-
-    fn parseDoBlock(self: *Parser) ParseError!ast.DoBlock {
-        const kw = try self.expect(.kw_do, "expected 'do'");
-        var params: std.ArrayList([]const u8) = .empty;
-        errdefer params.deinit(self.allocator);
-        if (self.current().kind == .pipe) {
-            _ = self.advance();
-            if (self.current().kind != .pipe) {
-                while (true) {
-                    const p = try self.expect(.ident, "block parameter name must start with a lowercase letter");
-                    try params.append(self.allocator, p.lexeme);
-                    if (self.current().kind == .comma) {
-                        _ = self.advance();
-                        continue;
-                    }
-                    break;
-                }
-            }
-            _ = try self.expect(.pipe, "expected closing '|' after block parameters");
-        }
-        self.skipSeparators();
-        const body = try self.parseBlockUntil(&.{.kw_end});
-        _ = try self.expect(.kw_end, "expected 'end' to close do block");
-        return .{
-            .params = try params.toOwnedSlice(self.allocator),
-            .body = body,
-            .span = kw.span,
-        };
     }
 
     fn parseClosureExpr(self: *Parser, require_nogc: bool) ParseError!*const ast.Expr {

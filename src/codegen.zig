@@ -59,10 +59,6 @@ const RuntimeDecls = struct {
     bounds_check_fn: llvm.ValueRef,
     slice_check_ty: llvm.TypeRef,
     slice_check_fn: llvm.ValueRef,
-    manual_alloc_ty: llvm.TypeRef,
-    manual_alloc_fn: llvm.ValueRef,
-    manual_free_ty: llvm.TypeRef,
-    manual_free_fn: llvm.ValueRef,
     arena_create_ty: llvm.TypeRef,
     arena_create_fn: llvm.ValueRef,
     arena_alloc_ty: llvm.TypeRef,
@@ -313,7 +309,7 @@ pub const Codegen = struct {
 
     fn isLargeByConstPtr(self: *const Codegen, ty: tc.Type) bool {
         return switch (ty) {
-            .struct_ty, .static_array, .enum_ty => llvm.LLVMABISizeOfType(self.td, self.toLlvmType(ty)) > 16,
+            .struct_ty, .enum_ty => llvm.LLVMABISizeOfType(self.td, self.toLlvmType(ty)) > 16,
             else => false,
         };
     }
@@ -594,10 +590,7 @@ pub const Codegen = struct {
                 }
 
                 llvm.LLVMPositionBuilderAtEnd(self.builder, step_bb);
-                try self.emitScopedBlock(w.step);
-                if (llvm.LLVMGetBasicBlockTerminator(llvm.LLVMGetInsertBlock(self.builder)) == null) {
-                    _ = llvm.LLVMBuildBr(self.builder, cond_bb);
-                }
+                _ = llvm.LLVMBuildBr(self.builder, cond_bb);
 
                 llvm.LLVMPositionBuilderAtEnd(self.builder, exit_bb);
             },
@@ -681,22 +674,11 @@ pub const Codegen = struct {
                 len_v = llvm.LLVMBuildLoad2(self.builder, i64_ty, len_gep, "arr.l");
                 elem_llvm_ty = self.toLlvmType(et.*);
             },
-            .static_array => |sa| {
-                data_ptr = try self.emitValueAddress(target);
-                len_v = llvm.LLVMConstInt(i64_ty, sa.len, 0);
-                elem_llvm_ty = self.toLlvmType(sa.elem.*);
-            },
             .ptr => |inner| {
-                if (inner.* == .static_array) {
-                    const sa = inner.static_array;
-                    data_ptr = if (is_ptr) try self.emitExpr(target) else try self.emitValueAddress(target);
-                    len_v = llvm.LLVMConstInt(i64_ty, sa.len, 0);
-                    elem_llvm_ty = self.toLlvmType(sa.elem.*);
-                } else {
-                    data_ptr = try self.emitExpr(target);
-                    len_v = null; // raw C pointer indexing
-                    elem_llvm_ty = self.toLlvmType(inner.*);
-                }
+                _ = is_ptr;
+                data_ptr = try self.emitExpr(target);
+                len_v = null;
+                elem_llvm_ty = self.toLlvmType(inner.*);
             },
             else => unreachable,
         }
@@ -721,7 +703,7 @@ pub const Codegen = struct {
             .int_lit => |n| return llvm.LLVMConstInt(self.toLlvmType(expr.ty), @bitCast(n), 1),
             .float_lit => |f| return llvm.LLVMConstReal(self.toLlvmType(expr.ty), f),
             .bool_lit => |b| return llvm.LLVMConstInt(llvm.LLVMInt1TypeInContext(self.ctx), @intFromBool(b), 0),
-            .nil_lit, .zero_init => return llvm.LLVMConstNull(self.toLlvmType(expr.ty)),
+            .nil_lit => return llvm.LLVMConstNull(self.toLlvmType(expr.ty)),
             .rodata_cstr => |s| {
                 const cs = try self.allocator.dupeSentinel(u8, s, 0);
                 return llvm.LLVMBuildGlobalStringPtr(self.builder, cs.ptr, "cstr");
@@ -766,14 +748,6 @@ pub const Codegen = struct {
                 }
                 return arr_ptr;
             },
-            .static_array_lit => |elems| {
-                var arr = llvm.LLVMGetUndef(self.toLlvmType(expr.ty));
-                for (elems, 0..) |el, idx| {
-                    const v = try self.emitExpr(el);
-                    arr = llvm.LLVMBuildInsertValue(self.builder, arr, v, @intCast(idx), "sa.e");
-                }
-                return arr;
-            },
             .local_ref => |slot| {
                 return llvm.LLVMBuildLoad2(self.builder, self.toLlvmType(self.local_types[slot]), self.local_allocas[slot], "loc");
             },
@@ -803,11 +777,6 @@ pub const Codegen = struct {
                 const env_ptr = llvm.LLVMGetParam(self.current_fn.?, 0);
                 const gep = llvm.LLVMBuildStructGEP2(self.builder, self.agg_llvm_types[cr.env_agg_id], env_ptr, cr.field_idx, "cap.p");
                 return llvm.LLVMBuildLoad2(self.builder, self.toLlvmType(expr.ty), gep, "cap");
-            },
-            .block_expr => |be| {
-                try self.emitScopedBlock(be.stmts);
-                if (be.result) |r| return self.emitExpr(r);
-                return llvm.LLVMConstInt(llvm.LLVMInt32TypeInContext(self.ctx), 0, 0);
             },
             .construct_enum => |ce| {
                 const lay = self.enum_layouts[ce.enum_id];
@@ -901,17 +870,6 @@ pub const Codegen = struct {
                 const p = try self.emitExpr(ptr_ex);
                 return llvm.LLVMBuildLoad2(self.builder, self.toLlvmType(expr.ty), p, "deref");
             },
-            .ptr_cast => |ptr_ex| return self.emitExpr(ptr_ex),
-            .int_to_ptr => |int_ex| {
-                const iv = try self.emitExpr(int_ex);
-                return llvm.LLVMBuildIntToPtr(self.builder, iv, self.toLlvmType(expr.ty), "inttoptr");
-            },
-            .ptr_offset => |po| {
-                const p = try self.emitExpr(po.ptr_expr);
-                const off = try self.emitExpr(po.offset);
-                var indices = [_]llvm.ValueRef{off};
-                return llvm.LLVMBuildGEP2(self.builder, self.toLlvmType(po.elem_ty), p, &indices, 1, "ptr.off");
-            },
             .index_read => |ir| {
                 const idx_v = try self.emitExpr(ir.index);
                 const elt_ptr = try self.emitElementPtr(ir.target, ir.is_ptr, idx_v);
@@ -968,11 +926,6 @@ pub const Codegen = struct {
                 const gep = llvm.LLVMBuildStructGEP2(self.builder, self.arr_hdr_llvm_ty, arr_ptr, 1, "arr.lp");
                 return llvm.LLVMBuildLoad2(self.builder, llvm.LLVMInt64TypeInContext(self.ctx), gep, "arr.len");
             },
-            .array_cap => |aexpr| {
-                const arr_ptr = try self.emitExpr(aexpr);
-                const gep = llvm.LLVMBuildStructGEP2(self.builder, self.arr_hdr_llvm_ty, arr_ptr, 2, "arr.cp");
-                return llvm.LLVMBuildLoad2(self.builder, llvm.LLVMInt64TypeInContext(self.ctx), gep, "arr.cap");
-            },
             .array_as_slice => |aexpr| {
                 const arr_ptr = try self.emitExpr(aexpr);
                 const ptr_ty = llvm.LLVMPointerTypeInContext(self.ctx, 0);
@@ -1028,17 +981,6 @@ pub const Codegen = struct {
                 llvm.LLVMAddIncoming(phi, &vals, &bbs, 2);
                 return phi;
             },
-            .static_array_len => |sal| {
-                if (sal.recv.kind != .local_ref and sal.recv.kind != .field_read and sal.recv.kind != .deref) {
-                    _ = try self.emitExpr(sal.recv);
-                }
-                return llvm.LLVMConstInt(llvm.LLVMInt64TypeInContext(self.ctx), sal.len, 0);
-            },
-            .static_array_as_slice => |sas| {
-                const base_ptr = if (sas.is_ptr) try self.emitExpr(sas.target) else try self.emitValueAddress(sas.target);
-                const len_v = llvm.LLVMConstInt(llvm.LLVMInt64TypeInContext(self.ctx), sas.len, 0);
-                return self.packFatView(base_ptr, len_v);
-            },
             .construct_struct => |cs| {
                 var agg = llvm.LLVMGetUndef(self.agg_llvm_types[cs.agg_id]);
                 for (cs.args, 0..) |a, idx| {
@@ -1090,48 +1032,6 @@ pub const Codegen = struct {
                 const agg_v = try self.emitExpr(fr.receiver);
                 return llvm.LLVMBuildExtractValue(self.builder, agg_v, fr.field_idx, "fld");
             },
-            .safe_nav => |sn| {
-                const opt_v = try self.emitExpr(sn.recv_opt);
-                const cond = self.isSomeVal(sn.recv_opt.ty, opt_v);
-                const fn_val = self.current_fn.?;
-                const some_bb = llvm.LLVMAppendBasicBlockInContext(self.ctx, fn_val, "safe.some");
-                const none_bb = llvm.LLVMAppendBasicBlockInContext(self.ctx, fn_val, "safe.none");
-                const merge_bb = llvm.LLVMAppendBasicBlockInContext(self.ctx, fn_val, "safe.end");
-
-                _ = llvm.LLVMBuildCondBr(self.builder, cond, some_bb, none_bb);
-
-                llvm.LLVMPositionBuilderAtEnd(self.builder, some_bb);
-                const inner_v = self.unwrapOptVal(sn.recv_opt.ty, opt_v);
-                _ = llvm.LLVMBuildStore(self.builder, inner_v, self.local_allocas[sn.unwrapped_slot]);
-
-                if (expr.ty.eql(.void_ty)) {
-                    _ = try self.emitExpr(sn.body);
-                    _ = llvm.LLVMBuildBr(self.builder, merge_bb);
-                    llvm.LLVMPositionBuilderAtEnd(self.builder, none_bb);
-                    _ = llvm.LLVMBuildBr(self.builder, merge_bb);
-                    llvm.LLVMPositionBuilderAtEnd(self.builder, merge_bb);
-                    return llvm.LLVMConstInt(llvm.LLVMInt32TypeInContext(self.ctx), 0, 0);
-                }
-
-                const raw_res = try self.emitExpr(sn.body);
-                const some_val = if (sn.body.ty == .optional)
-                    raw_res
-                else
-                    self.wrapOptVal(expr.ty, sn.body.ty, raw_res);
-                const some_end = llvm.LLVMGetInsertBlock(self.builder);
-                _ = llvm.LLVMBuildBr(self.builder, merge_bb);
-
-                llvm.LLVMPositionBuilderAtEnd(self.builder, none_bb);
-                const none_val = llvm.LLVMConstNull(self.toLlvmType(expr.ty));
-                _ = llvm.LLVMBuildBr(self.builder, merge_bb);
-
-                llvm.LLVMPositionBuilderAtEnd(self.builder, merge_bb);
-                const phi = llvm.LLVMBuildPhi(self.builder, self.toLlvmType(expr.ty), "safe");
-                var vals = [_]llvm.ValueRef{ some_val, none_val };
-                var bbs = [_]llvm.BasicBlockRef{ some_end, none_bb };
-                llvm.LLVMAddIncoming(phi, &vals, &bbs, 2);
-                return phi;
-            },
             .arena_alloc => |aa| {
                 const arena_ptr = try self.emitExpr(aa.arena_expr);
                 const elem_llvm = self.toLlvmType(aa.elem_ty);
@@ -1160,19 +1060,6 @@ pub const Codegen = struct {
                 };
                 const data_ptr = llvm.LLVMBuildCall2(self.builder, self.rt.arena_alloc_ty, self.rt.arena_alloc_fn, &args, 3, "a.sl");
                 return self.packFatView(data_ptr, count_v);
-            },
-            .heap_alloc => |ha| {
-                const elem_llvm = self.toLlvmType(ha.elem_ty);
-                const sz = llvm.LLVMABISizeOfType(self.td, elem_llvm);
-                const i64_ty = llvm.LLVMInt64TypeInContext(self.ctx);
-                var args = [_]llvm.ValueRef{llvm.LLVMConstInt(i64_ty, sz, 0)};
-                return llvm.LLVMBuildCall2(self.builder, self.rt.manual_alloc_ty, self.rt.manual_alloc_fn, &args, 1, "h.alloc");
-            },
-            .heap_free => |pexpr| {
-                const p = try self.emitExpr(pexpr);
-                var args = [_]llvm.ValueRef{p};
-                _ = llvm.LLVMBuildCall2(self.builder, self.rt.manual_free_ty, self.rt.manual_free_fn, &args, 1, "");
-                return llvm.LLVMConstInt(llvm.LLVMInt32TypeInContext(self.ctx), 0, 0);
             },
             .cast => |c| return self.emitCast(c.expr, c.to_ty),
             .wrap_opt => |inner| {
@@ -1505,7 +1392,6 @@ pub const Codegen = struct {
             .string_ty, .slice_ty => self.str_llvm_ty,
             .struct_ty => |sid| self.agg_llvm_types[sid],
             .enum_ty => |eid| self.enum_layouts[eid].llvm_ty,
-            .static_array => |sa| llvm.LLVMArrayType2(self.toLlvmType(sa.elem.*), sa.len),
             .fn_ty => |fi| if (fi.is_nogc) llvm.LLVMPointerTypeInContext(self.ctx, 0) else self.closure_llvm_ty,
             .class_ty, .array_ty, .arena_ty, .ptr, .nil_ty => llvm.LLVMPointerTypeInContext(self.ctx, 0),
             .optional => |inner| {
@@ -1557,12 +1443,7 @@ pub const Codegen = struct {
         self.rt.slice_check_ty = llvm.LLVMFunctionType(void_ty, &p_three_i64, 3, 0);
         self.rt.slice_check_fn = llvm.LLVMAddFunction(self.mod, "hl_slice_check", self.rt.slice_check_ty);
 
-        self.rt.manual_alloc_ty = llvm.LLVMFunctionType(ptr_ty, &p_size, 1, 0);
-        self.rt.manual_alloc_fn = llvm.LLVMAddFunction(self.mod, "hl_manual_alloc", self.rt.manual_alloc_ty);
-
         var p1_ptr = [_]llvm.TypeRef{ptr_ty};
-        self.rt.manual_free_ty = llvm.LLVMFunctionType(void_ty, &p1_ptr, 1, 0);
-        self.rt.manual_free_fn = llvm.LLVMAddFunction(self.mod, "hl_manual_free", self.rt.manual_free_ty);
 
         self.rt.arena_create_ty = llvm.LLVMFunctionType(ptr_ty, &p_size, 1, 0);
         self.rt.arena_create_fn = llvm.LLVMAddFunction(self.mod, "hl_arena_create", self.rt.arena_create_ty);

@@ -1,4 +1,4 @@
-// LLVM-C 23 C ABI declarations for hlc.
+// LLVM-C (LLVM 19+) C ABI declarations for the bootstrap H compiler.
 
 pub const Bool = c_int;
 pub const ContextRef = *opaque {};

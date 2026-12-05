@@ -33,7 +33,6 @@ pub const TokenKind = enum {
     kw_if,
     kw_elsif,
     kw_else,
-    kw_unless,
     kw_while,
     kw_return,
     kw_extern,
@@ -47,7 +46,6 @@ pub const TokenKind = enum {
     kw_with_arena,
     kw_defer,
     kw_fn,
-    kw_yield,
     kw_import,
     kw_enum,
     kw_match,
@@ -65,7 +63,6 @@ pub const TokenKind = enum {
     colon,
     semicolon,
     dot,
-    safe_dot, // &.
     deref_star, // .*
     arrow, // ->
     ellipsis, // ...
@@ -115,7 +112,6 @@ pub fn keywordLookup(word: []const u8) ?TokenKind {
         .{ "if", .kw_if },
         .{ "elsif", .kw_elsif },
         .{ "else", .kw_else },
-        .{ "unless", .kw_unless },
         .{ "while", .kw_while },
         .{ "return", .kw_return },
         .{ "extern", .kw_extern },
@@ -129,7 +125,6 @@ pub fn keywordLookup(word: []const u8) ?TokenKind {
         .{ "with_arena", .kw_with_arena },
         .{ "defer", .kw_defer },
         .{ "fn", .kw_fn },
-        .{ "yield", .kw_yield },
         .{ "import", .kw_import },
         .{ "enum", .kw_enum },
         .{ "match", .kw_match },

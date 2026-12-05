@@ -1,0 +1,174 @@
+import test
+import http
+import json
+import thread
+import result
+
+@[repr(C)]
+struct Vec3
+  x: F64
+  y: F64
+  z: F64
+
+  @[nogc]
+  def +(o: Vec3) -> Vec3
+    Vec3.new(@x + o.x, @y + o.y, @z + o.z)
+  end
+
+  @[nogc]
+  def *(s: F64) -> Vec3
+    Vec3.new(@x * s, @y * s, @z * s)
+  end
+
+  @[nogc]
+  def ==(o: Vec3) -> Bool
+    @x == o.x and @y == o.y and @z == o.z
+  end
+end
+
+class Table
+  keys: Array[String]
+  vals: Array[I64]
+
+  def initialize(seed_k: String = "k0", seed_v: I64 = 7)
+    @keys = [seed_k]
+    @vals = [seed_v]
+  end
+
+  def [](key: String) -> I64
+    for i in 0..@keys.len
+      if @keys[i] == key
+        return @vals[i]
+      end
+    end
+    -1
+  end
+
+  def []=(key: String, val: I64) -> Void
+    for i in 0..@keys.len
+      if @keys[i] == key
+        @vals[i] = val
+        return
+      end
+    end
+    @keys.push(key)
+    @vals.push(val)
+  end
+end
+
+def add_default(a: I64, b: I64 = 10, c: I64 = 5) -> I64
+  a + b + c
+end
+
+def test_for_in_ranges_and_collections() -> Void
+  s1: I64 = 0
+  for i in 0..5
+    s1 += i
+  end
+  test.assert_eq(s1, 10, "0..5 sum")
+
+  s2: I64 = 0
+  for i in 1..=5
+    if i == 3
+      next
+    end
+    s2 += i
+  end
+  test.assert_eq(s2, 12, "1..=5 skipping 3")
+
+  xs = [2, 4, 6, 8]
+  s3: I64 = 0
+  for x in xs
+    s3 += x
+  end
+  test.assert_eq(s3, 20, "for x in Array")
+
+  cnt: I64 = 0
+  for ch in "hello"
+    if ch == 'l'
+      cnt += 1
+    end
+  end
+  test.assert_eq(cnt, 2, "for ch in String")
+end
+
+def test_operator_overloading_and_defaults() -> Void
+  a = Vec3.new(1.0, 2.0, 3.0)
+  b = Vec3.new(4.0, 5.0, 6.0)
+  c = (a + b) * 2.0
+  test.assert(c == Vec3.new(10.0, 14.0, 18.0), "Vec3 + * ==")
+  test.assert(a != b, "Vec3 != auto-derived from ==")
+
+  t = Table.new()
+  test.assert_eq(t["k0"], 7, "default init + []")
+  t["x"] = 99
+  test.assert_eq(t["x"], 99, "[]= and []")
+
+  test.assert_eq(add_default(1), 16, "2 defaults")
+  test.assert_eq(add_default(1, 2), 8, "1 default")
+  test.assert_eq(add_default(1, 2, 3), 6, "0 defaults")
+end
+
+def api_handler(req: HttpRequest) -> HttpResponse
+  if req.method == "GET" and req.path == "/ping"
+    return http.ok_text("pong")
+  end
+  if req.method == "POST" and req.path == "/sum"
+    pr = json.parse(req.body)
+    match pr
+    when .ok(v)
+      a = json.obj_get_i64(v, "a") ?? 0
+      b = json.obj_get_i64(v, "b") ?? 0
+      return http.ok_json(json.j_obj([JsonField.new("sum", json.j_int(a + b))]))
+    when .err(_)
+      return http.bad_request()
+    end
+  end
+  http.not_found()
+end
+
+def test_http_server_and_client() -> Void
+  sres = http.http_listen()
+  test.assert(result.is_ok(sres), "http_listen ok")
+  match sres
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+    w = thread.spawn(fn() -> Void do
+      for _ in 0..3
+        _ = srv.serve_one(&api_handler)
+      end
+    end)
+
+    r1 = http.http_get("127.0.0.1", port, "/ping")
+    match r1
+    when .ok(res)
+      test.assert_eq(res.status, 200, "GET /ping status")
+      test.assert_eq_str(res.body, "pong", "GET /ping body")
+    when .err(e)
+      test.fail("GET /ping err: #{e}")
+    end
+
+    payload = json.j_obj([JsonField.new("a", json.j_int(17)), JsonField.new("b", json.j_int(25))])
+    r2 = http.http_post_json("127.0.0.1", port, "/sum", payload)
+    match r2
+    when .ok(res)
+      test.assert_eq(res.status, 200, "POST /sum status")
+      test.assert_eq_str(res.body, "{\"sum\":42}", "POST /sum body")
+    when .err(e)
+      test.fail("POST /sum err: #{e}")
+    end
+
+    r3 = http.http_get("127.0.0.1", port, "/nope")
+    match r3
+    when .ok(res)
+      test.assert_eq(res.status, 404, "GET /nope 404")
+    when .err(e)
+      test.fail("GET /nope err: #{e}")
+    end
+
+    test.assert(w.join(), "http worker join")
+  when .err(e)
+    test.fail("http_listen failed: #{e}")
+  end
+end

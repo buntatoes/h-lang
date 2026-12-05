@@ -1,0 +1,65 @@
+#!/usr/bin/env sh
+# Rebuild the H runtime, compiler, and developer tools using an existing `hlc`
+# binary (no Zig required).
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/build-self}"
+
+if [ -n "${HLC:-}" ]; then
+  SEED_HLC="$HLC"
+elif [ -x "$REPO_ROOT/zig-out/bin/hlc-pure" ]; then
+  SEED_HLC="$REPO_ROOT/zig-out/bin/hlc-pure"
+elif command -v hlc >/dev/null 2>&1; then
+  SEED_HLC="$(command -v hlc)"
+else
+  echo "error: no existing hlc binary found (set HLC=/path/to/hlc or bootstrap once with 'zig build self-host')" >&2
+  exit 1
+fi
+
+LLVM_CFG=""
+for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    LLVM_CFG="$cand"
+    break
+  fi
+done
+if [ -z "$LLVM_CFG" ]; then
+  echo "error: llvm-config not found (install LLVM 19-23 development package)" >&2
+  exit 1
+fi
+
+LLVM_VER="$("$LLVM_CFG" --version | cut -d. -f1)"
+LLVM_LIBDIR="$("$LLVM_CFG" --libdir)"
+LLVM_FLAGS="-lLLVM-$LLVM_VER"
+case "$LLVM_LIBDIR" in
+  /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
+  *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+esac
+
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
+cd "$REPO_ROOT"
+
+echo "Building pure-H runtime with $SEED_HLC..."
+"$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/libhl_runtime_h.o"
+
+echo "Building self-hosted compiler ($LLVM_FLAGS)..."
+# shellcheck disable=SC2086
+"$SEED_HLC" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc"
+
+echo "Verifying bit-for-bit fixed-point..."
+# shellcheck disable=SC2086
+"$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc2"
+cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlc2"
+rm -f "$OUT_DIR/bin/hlc2"
+
+echo "Building pure-H developer tools..."
+"$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
+"$OUT_DIR/bin/hlc" tools/hl_lsp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
+"$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
+
+echo "Running pure-H test suite..."
+"$OUT_DIR/bin/hlc" test tests/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o"
+
+echo "Self-hosted build complete (no Zig used): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp}"

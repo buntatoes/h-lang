@@ -213,7 +213,7 @@ def format_source(src: String) -> String
       opens_block = true
     elsif fw == "mut" and toks.len >= 2 and toks[1] == "def"
       opens_block = true
-    elsif fw == "if" or fw == "elsif" or fw == "else" or fw == "unless" or fw == "while" or fw == "when"
+    elsif fw == "if" or fw == "elsif" or fw == "else" or fw == "unless" or fw == "while" or fw == "for" or fw == "when"
       opens_block = true
     elsif fw == "match"
       opens_match = true

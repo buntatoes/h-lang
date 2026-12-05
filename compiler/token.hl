@@ -25,6 +25,8 @@ enum TokenKind
   kw_else
   kw_unless
   kw_while
+  kw_for
+  kw_in
   kw_match
   kw_when
   kw_break
@@ -53,6 +55,8 @@ enum TokenKind
   colon
   semicolon
   dot
+  dot_dot
+  dot_dot_eq
   safe_dot
   deref_star
   arrow
@@ -124,6 +128,10 @@ def lookup_keyword(word: String) -> TokenKind
     TokenKind.kw_unless
   when "while"
     TokenKind.kw_while
+  when "for"
+    TokenKind.kw_for
+  when "in"
+    TokenKind.kw_in
   when "match"
     TokenKind.kw_match
   when "when"

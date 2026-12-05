@@ -11,11 +11,6 @@ pub const TypeExpr = union(enum) {
         arg: *const TypeExpr,
         span: Span,
     },
-    static_array: struct {
-        elem: *const TypeExpr,
-        len_raw: []const u8,
-        span: Span,
-    },
     optional: struct {
         inner: *const TypeExpr,
         span: Span,
@@ -125,12 +120,6 @@ pub const Program = struct {
     modules: []const Module,
 };
 
-pub const DoBlock = struct {
-    params: []const []const u8,
-    body: []const Stmt,
-    span: Span,
-};
-
 pub const ElseIfBranch = struct {
     cond: *const Expr,
     body: []const Stmt,
@@ -174,12 +163,6 @@ pub const Stmt = union(enum) {
         else_body: ?[]const Stmt,
         span: Span,
     },
-    unless_stmt: struct {
-        cond: *const Expr,
-        then_body: []const Stmt,
-        else_body: ?[]const Stmt,
-        span: Span,
-    },
     while_stmt: struct {
         cond: *const Expr,
         body: []const Stmt,
@@ -193,10 +176,6 @@ pub const Stmt = union(enum) {
     },
     defer_stmt: struct {
         expr: *const Expr,
-        span: Span,
-    },
-    yield_stmt: struct {
-        args: []const *const Expr,
         span: Span,
     },
     break_stmt: struct {
@@ -339,7 +318,6 @@ pub const Expr = union(enum) {
     call: struct {
         callee: []const u8,
         args: []const *const Expr,
-        block: ?DoBlock = null,
         span: Span,
     },
     type_call: struct {
@@ -362,9 +340,7 @@ pub const Expr = union(enum) {
         name: []const u8,
         type_arg: ?*const TypeExpr,
         has_parens: bool,
-        safe_nav: bool = false,
         args: []const *const Expr,
-        block: ?DoBlock = null,
         span: Span,
     },
 };

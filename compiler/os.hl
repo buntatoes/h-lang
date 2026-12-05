@@ -7,6 +7,9 @@ extern "C" def c_remove_file(path: Ptr[U8]) -> I32 = "hl_remove_file"
 extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
 extern "C" def c_getpid() -> I32 = "hl_getpid"
 extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def c_readlink(path: Ptr[U8], buf: Ptr[U8], bufsiz: Usize) -> I64 = "readlink"
+extern "C" def c_access(path: Ptr[U8], mode: I32) -> I32 = "access"
 
 def argc() -> I32
   c_argc()
@@ -45,4 +48,27 @@ end
 
 def getpid() -> I32
   c_getpid()
+end
+
+def getenv(name: String) -> String?
+  p = c_getenv(name.cstr)
+  if p != nil
+    return String.from_cstr(p)
+  end
+  nil
+end
+
+def exe_path() -> String
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_readlink("/proc/self/exe", buf.ptr, 4096)
+    if n > 0
+      return String.from_bytes(buf.ptr, n.to_usize)
+    end
+  end
+  ""
+end
+
+def file_exists(path: String) -> Bool
+  c_access(path.cstr, 0) == 0
 end
