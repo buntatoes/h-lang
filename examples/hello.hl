@@ -1,0 +1,14 @@
+extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+
+@[nogc]
+def compute_answer(a: I64, b: I64) -> I64
+  a * b
+end
+
+@[nogc]
+def main() -> I32
+  ans = compute_answer(6, 7)
+  printf("Hello from H-lang! 6 * 7 = %lld\n", \
+    ans)
+  0
+end

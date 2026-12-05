@@ -1,0 +1,12 @@
+.zig-cache/
+zig-out/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.ll
+*.bc
+hlc
+/hello
+/examples/*/build/
