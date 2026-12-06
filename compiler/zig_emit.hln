@@ -1,0 +1,4712 @@
+# Zig source emitter for H (supports Zig 0.14–0.17+ with zero @import("std") dependency).
+# Consumes TypeChecker's checked AST and emits a single self-contained .zig file
+# suitable for direct Zig integration (e.g. Vodka/Bitters) or standalone compilation
+# via `zig build-obj` / `zig build-lib` / `zig build-exe` without requiring LLVM.
+
+import ast
+import typecheck
+import os
+
+class ZVal
+  expr: String
+  ty: TypeRef
+  is_nil: Bool
+
+  def initialize(@expr: String, @ty: TypeRef, @is_nil: Bool)
+  end
+end
+
+class ZLocal
+  name: String
+  z_name: String
+  ty: TypeRef
+  narrowed: TypeRef?
+
+  def initialize(@name: String, @z_name: String, @ty: TypeRef, @narrowed: TypeRef?)
+  end
+end
+
+class ZNarrowSave
+  lv: ZLocal
+  prev: TypeRef?
+
+  def initialize(@lv: ZLocal, @prev: TypeRef?)
+  end
+end
+
+class ZEnum
+  owner_mod: I32
+  z_sym: String
+  decl: EnumDecl
+  has_payload: Bool
+  repr_type: String
+  disc_vals: Array[I64]
+
+  def initialize(@owner_mod: I32, @z_sym: String, @decl: EnumDecl, @has_payload: Bool, @repr_type: String, @disc_vals: Array[I64])
+  end
+end
+
+class ZAgg
+  owner_mod: I32
+  sym_name: String
+  z_sym: String
+  decl: AggDecl
+
+  def initialize(@owner_mod: I32, @sym_name: String, @z_sym: String, @decl: AggDecl)
+  end
+end
+
+class ZFn
+  owner_mod: I32
+  short_name: String
+  sym_name: String
+  z_sym: String
+  param_tys: Array[TypeRef]
+  ret_ty: TypeRef
+  is_extern: Bool
+  is_variadic: Bool
+  is_mut: Bool
+  is_nogc: Bool
+  is_export: Bool
+  export_name: String
+  export_aliases: Array[String]
+  callconv: String
+  section: String
+  uses_yield: Bool
+  ast_decl: FnDecl?
+  owner_agg: ZAgg?
+
+  def initialize(
+    @owner_mod: I32,
+    @short_name: String,
+    @sym_name: String,
+    @z_sym: String,
+    @param_tys: Array[TypeRef],
+    @ret_ty: TypeRef,
+    @is_extern: Bool,
+    @is_variadic: Bool,
+    @is_mut: Bool,
+    @is_nogc: Bool,
+    @is_export: Bool,
+    @export_name: String,
+    @export_aliases: Array[String],
+    @callconv: String,
+    @section: String,
+    @uses_yield: Bool,
+    @ast_decl: FnDecl?,
+    @owner_agg: ZAgg?
+  )
+  end
+end
+
+class ZGlobal
+  owner_mod: I32
+  name: String
+  z_sym: String
+  ty: TypeRef
+  is_const: Bool
+  is_export: Bool
+  export_name: String
+  export_aliases: Array[String]
+  is_extern: Bool
+  is_thread_local: Bool
+  align_bytes: U32
+  section: String
+  init_expr: Expr?
+
+  def initialize(
+    @owner_mod: I32,
+    @name: String,
+    @z_sym: String,
+    @ty: TypeRef,
+    @is_const: Bool,
+    @is_export: Bool,
+    @export_name: String,
+    @export_aliases: Array[String],
+    @is_extern: Bool,
+    @is_thread_local: Bool,
+    @align_bytes: U32,
+    @section: String,
+    @init_expr: Expr?
+  )
+  end
+end
+
+class ZSliceType
+  mangled: String
+  inner: TypeRef
+
+  def initialize(@mangled: String, @inner: TypeRef)
+  end
+end
+
+class ZUtf16Const
+  name: String
+  units: Array[U16]
+
+  def initialize(@name: String, @units: Array[U16])
+  end
+end
+
+class ZEmbedConst
+  name: String
+  data: String
+
+  def initialize(@name: String, @data: String)
+  end
+end
+
+def ze_join(chunks: Array[String]) -> String
+  total: Usize = 0
+  i: Usize = 0
+  while i < chunks.len
+    total += chunks[i].len
+    i += 1
+  end
+  if total == 0
+    return ""
+  end
+  with_arena(total + 64) do |a|
+    sl = a.alloc_slice[U8](total)
+    pos: Usize = 0
+    j: Usize = 0
+    while j < chunks.len
+      c = chunks[j]
+      k: Usize = 0
+      while k < c.len
+        sl[pos] = c[k]
+        pos += 1
+        k += 1
+      end
+      j += 1
+    end
+    return String.from_bytes(sl.ptr, total)
+  end
+  ""
+end
+
+def ze_hex_digit(v: I64) -> String
+  if v == 0
+    return "0"
+  elsif v == 1
+    return "1"
+  elsif v == 2
+    return "2"
+  elsif v == 3
+    return "3"
+  elsif v == 4
+    return "4"
+  elsif v == 5
+    return "5"
+  elsif v == 6
+    return "6"
+  elsif v == 7
+    return "7"
+  elsif v == 8
+    return "8"
+  elsif v == 9
+    return "9"
+  elsif v == 10
+    return "a"
+  elsif v == 11
+    return "b"
+  elsif v == 12
+    return "c"
+  elsif v == 13
+    return "d"
+  elsif v == 14
+    return "e"
+  end
+  "f"
+end
+
+def ze_escape_str(s: String) -> String
+  parts = Array[String].new()
+  parts.push("\"")
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == '"'
+      parts.push("\\\"")
+    elsif b == '\\'
+      parts.push("\\\\")
+    elsif b == '\n'
+      parts.push("\\n")
+    elsif b == '\r'
+      parts.push("\\r")
+    elsif b == '\t'
+      parts.push("\\t")
+    elsif b >= 32 and b < 127
+      parts.push(s.slice(i, i + 1).to_string)
+    else
+      v = b.to_i64
+      hi = (v >> 4) & 15
+      lo = v & 15
+      parts.push("\\x#{ze_hex_digit(hi)}#{ze_hex_digit(lo)}")
+    end
+    i += 1
+  end
+  parts.push("\"")
+  ze_join(parts)
+end
+
+def ze_is_zig_keyword(s: String) -> Bool
+  s == "addrspace" or s == "align" or s == "allowzero" or s == "and" or s == "anyframe" or s == "anytype" or s == "asm" or s == "async" or s == "await" or s == "break" or s == "callconv" or s == "catch" or s == "comptime" or s == "const" or s == "continue" or s == "defer" or s == "else" or s == "enum" or s == "errdefer" or s == "error" or s == "export" or s == "extern" or s == "fn" or s == "for" or s == "if" or s == "inline" or s == "linksection" or s == "noalias" or s == "noinline" or s == "nosuspend" or s == "opaque" or s == "or" or s == "orelse" or s == "packed" or s == "pub" or s == "resume" or s == "return" or s == "struct" or s == "suspend" or s == "switch" or s == "test" or s == "threadlocal" or s == "try" or s == "type" or s == "union" or s == "unreachable" or s == "var" or s == "volatile" or s == "while" or s == "true" or s == "false" or s == "null" or s == "undefined" or s == "void" or s == "bool"
+end
+
+def ze_safe_ident(s: String) -> String
+  if ze_is_zig_keyword(s)
+    return "@\"#{s}\""
+  end
+  s
+end
+
+def ze_is_runtime_preamble_sym(sym: String) -> Bool
+  sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_add_root" or sym == "hl_manual_alloc" or sym == "hl_manual_free" or sym == "hl_array_new" or sym == "hl_array_push_slot" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len" or sym == "hl_nogc_set_args"
+end
+
+def ze_utf8_to_utf16(text: String) -> Array[U16]
+  out = Array[U16].new()
+  i: Usize = 0
+  while i < text.len
+    b0 = text[i].to_u32
+    cp: U32 = b0
+    if (b0 & 0x80) == 0
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < text.len
+      b1 = text[i + 1].to_u32
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < text.len
+      b1 = text[i + 1].to_u32
+      b2 = text[i + 2].to_u32
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < text.len
+      b1 = text[i + 1].to_u32
+      b2 = text[i + 2].to_u32
+      b3 = text[i + 3].to_u32
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      i += 4
+    else
+      i += 1
+    end
+    if cp <= 0xFFFF
+      out.push(cp.to_u16)
+    else
+      sub = cp - 0x10000
+      hi = (0xD800 + (sub >> 10)).to_u16
+      lo = (0xDC00 + (sub & 0x3FF)).to_u16
+      out.push(hi)
+      out.push(lo)
+    end
+  end
+  out
+end
+
+def ze_callconv_str(cc: String, ti: TargetInfo) -> String
+  if cc == "win64"
+    return ".{ .x86_64_win = .{} }"
+  elsif cc == "sysv64"
+    return ".{ .x86_64_sysv = .{} }"
+  elsif cc == "winapi"
+    if ti.arch == "aarch64" or ti.arch == "arm"
+      return ".c"
+    elsif ti.arch == "x86"
+      return ".{ .x86_stdcall = .{} }"
+    end
+    return ".{ .x86_64_win = .{} }"
+  elsif cc == "stdcall"
+    if ti.arch == "x86"
+      return ".{ .x86_stdcall = .{} }"
+    elsif ti.arch == "x86_64" and ti.os == "windows"
+      return ".{ .x86_64_win = .{} }"
+    end
+    return ".c"
+  elsif cc == "thiscall"
+    if ti.arch == "x86"
+      return ".{ .x86_thiscall = .{} }"
+    elsif ti.arch == "x86_64" and ti.os == "windows"
+      return ".{ .x86_64_win = .{} }"
+    end
+    return ".c"
+  elsif cc == "vectorcall"
+    return ".{ .x86_64_vectorcall = .{} }"
+  elsif cc == "naked"
+    return ".naked"
+  end
+  ".c"
+end
+
+def ze_path_dirname(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if path[i] == '/' or path[i] == '\\'
+      if i == 0
+        return "/"
+      end
+      return path.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+class ZigEmitter
+  mods: Array[ModuleAst]
+  aggs: Array[ZAgg]
+  enums: Array[ZEnum]
+  fns: Array[ZFn]
+  globals: Array[ZGlobal]
+  slice_types: Array[ZSliceType]
+  utf16_consts: Array[ZUtf16Const]
+  embed_consts: Array[ZEmbedConst]
+  body_chunks: Array[String]
+  extra_top_chunks: Array[String]
+  locals: Array[ZLocal]
+  cur_mod_id: I32
+  cur_self_agg: ZAgg?
+  cur_fn_ret: TypeRef
+  cur_fn_is_mut: Bool
+  next_id: I64
+  terminated: Bool
+  has_user_main: Bool
+  user_main_fn: ZFn?
+  no_gc_mode: Bool
+  freestanding_mode: Bool
+  lib_mode: Bool
+  target_info: TargetInfo
+  err_msg: String?
+
+  def initialize()
+    @mods = Array[ModuleAst].new()
+    @aggs = Array[ZAgg].new()
+    @enums = Array[ZEnum].new()
+    @fns = Array[ZFn].new()
+    @globals = Array[ZGlobal].new()
+    @slice_types = Array[ZSliceType].new()
+    @utf16_consts = Array[ZUtf16Const].new()
+    @embed_consts = Array[ZEmbedConst].new()
+    @body_chunks = Array[String].new()
+    @extra_top_chunks = Array[String].new()
+    @locals = Array[ZLocal].new()
+    @cur_mod_id = 0
+    @cur_self_agg = nil
+    @cur_fn_ret = ast.type_simple(TypeKind.void_t)
+    @cur_fn_is_mut = false
+    @next_id = 1
+    @terminated = false
+    @has_user_main = false
+    @user_main_fn = nil
+    @no_gc_mode = false
+    @freestanding_mode = false
+    @lib_mode = false
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
+    @err_msg = nil
+  end
+
+  def enable_no_gc() -> Void
+    @no_gc_mode = true
+    @target_info.is_nogc = true
+  end
+
+  def enable_freestanding() -> Void
+    @freestanding_mode = true
+    @no_gc_mode = true
+    @target_info.is_freestanding = true
+    @target_info.is_nogc = true
+  end
+
+  def enable_lib_mode() -> Void
+    @lib_mode = true
+  end
+
+  def set_target_info(ti: TargetInfo) -> Void
+    @target_info = ti
+    @no_gc_mode = ti.is_nogc
+    @freestanding_mode = ti.is_freestanding
+  end
+
+  def set_err(line: I64, msg: String) -> Void
+    if @err_msg == nil
+      @err_msg = "zig-emit error (line #{line}): #{msg}"
+    end
+  end
+
+  def has_err() -> Bool
+    @err_msg != nil
+  end
+
+  def fresh(prefix: String) -> String
+    id = @next_id
+    @next_id += 1
+    "#{prefix}#{id}"
+  end
+
+  def emit(s: String) -> Void
+    @body_chunks.push(s)
+  end
+
+  def emit_line(s: String) -> Void
+    @body_chunks.push("    ")
+    @body_chunks.push(s)
+    @body_chunks.push("\n")
+  end
+
+  def find_agg_in_mod(mid: I32, name: String) -> ZAgg?
+    i: Usize = 0
+    while i < @aggs.len
+      a = @aggs[i]
+      if a.owner_mod == mid and a.decl.name == name
+        return a
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_visible_agg(name: String) -> ZAgg?
+    a0 = self.find_agg_in_mod(@cur_mod_id, name)
+    if a0 != nil
+      return a0
+    end
+    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+      cur_m = @mods[@cur_mod_id.to_usize]
+      ii: Usize = 0
+      while ii < cur_m.import_ids.len
+        a1 = self.find_agg_in_mod(cur_m.import_ids[ii], name)
+        if a1 != nil
+          return a1
+        end
+        ii += 1
+      end
+    end
+    i: Usize = 0
+    while i < @aggs.len
+      if @aggs[i].decl.name == name or @aggs[i].sym_name == name
+        return @aggs[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_agg_by_type(ty: TypeRef) -> ZAgg?
+    if ty.kind != TypeKind.named_t
+      return nil
+    end
+    if ty.resolved_mod >= 0
+      a0 = self.find_agg_in_mod(ty.resolved_mod, ty.name)
+      if a0 != nil
+        return a0
+      end
+    end
+    self.find_visible_agg(ty.name)
+  end
+
+  def find_enum_in_mod(mid: I32, name: String) -> ZEnum?
+    i: Usize = 0
+    while i < @enums.len
+      en = @enums[i]
+      if en.owner_mod == mid and en.decl.name == name
+        return en
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_visible_enum(name: String) -> ZEnum?
+    e0 = self.find_enum_in_mod(@cur_mod_id, name)
+    if e0 != nil
+      return e0
+    end
+    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+      cur_m = @mods[@cur_mod_id.to_usize]
+      ii: Usize = 0
+      while ii < cur_m.import_ids.len
+        e1 = self.find_enum_in_mod(cur_m.import_ids[ii], name)
+        if e1 != nil
+          return e1
+        end
+        ii += 1
+      end
+    end
+    i: Usize = 0
+    while i < @enums.len
+      if @enums[i].decl.name == name
+        return @enums[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_enum_by_type(ty: TypeRef) -> ZEnum?
+    if ty.kind != TypeKind.named_t
+      return nil
+    end
+    if ty.resolved_mod >= 0
+      e0 = self.find_enum_in_mod(ty.resolved_mod, ty.name)
+      if e0 != nil
+        return e0
+      end
+    end
+    self.find_visible_enum(ty.name)
+  end
+
+  def find_fn_in_mod(mid: I32, short_name: String) -> ZFn?
+    i: Usize = 0
+    while i < @fns.len
+      fe = @fns[i]
+      if fe.owner_mod == mid and fe.short_name == short_name and fe.owner_agg == nil
+        return fe
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_fn_by_sym(sym: String) -> ZFn?
+    i: Usize = 0
+    while i < @fns.len
+      if @fns[i].sym_name == sym
+        return @fns[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_method(ae: ZAgg, name: String) -> ZFn?
+    sym = "#{ae.sym_name}__#{name}"
+    fe = self.find_fn_by_sym(sym)
+    if fe != nil
+      return fe
+    end
+    i: Usize = 0
+    while i < @fns.len
+      f = @fns[i]
+      oa = f.owner_agg
+      if oa != nil
+        if oa.sym_name == ae.sym_name and f.short_name == name
+          return f
+        end
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_local(name: String) -> ZLocal?
+    i = @locals.len
+    while i > 0
+      i -= 1
+      if @locals[i].name == name
+        return @locals[i]
+      end
+    end
+    nil
+  end
+
+  def find_global_in_mod(mid: I32, name: String) -> ZGlobal?
+    i: Usize = 0
+    while i < @globals.len
+      g = @globals[i]
+      if g.owner_mod == mid and g.name == name
+        return g
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_global(name: String) -> ZGlobal?
+    self.find_global_in_mod(@cur_mod_id, name)
+  end
+
+  def find_import_mod(alias_name: String) -> I32
+    m = @mods[@cur_mod_id.to_usize]
+    i: Usize = 0
+    while i < m.imports.len and i < m.import_ids.len
+      if m.imports[i].alias == alias_name
+        return m.import_ids[i]
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def is_class_type(ty: TypeRef) -> Bool
+    ae = self.find_agg_by_type(ty)
+    if ae != nil
+      return ae.decl.is_class
+    end
+    false
+  end
+
+  def is_atomic_type(ty: TypeRef) -> Bool
+    if ty.kind != TypeKind.named_t
+      return false
+    end
+    ty.name == "AtomicU32" or ty.name == "AtomicU64" or ty.name == "AtomicI32" or ty.name == "AtomicI64" or ty.name == "AtomicUsize" or ty.name == "AtomicBool"
+  end
+
+  def atomic_inner_ty(ty: TypeRef) -> TypeRef
+    if ty.name == "AtomicU32"
+      return ast.type_simple(TypeKind.u32_t)
+    elsif ty.name == "AtomicU64"
+      return ast.type_simple(TypeKind.u64_t)
+    elsif ty.name == "AtomicI32"
+      return ast.type_simple(TypeKind.i32_t)
+    elsif ty.name == "AtomicI64"
+      return ast.type_simple(TypeKind.i64_t)
+    elsif ty.name == "AtomicUsize"
+      return ast.type_simple(TypeKind.usize_t)
+    end
+    ast.type_simple(TypeKind.bool_t)
+  end
+
+  def opt_uses_npo(inner: TypeRef) -> Bool
+    if inner.kind == TypeKind.ptr_t or inner.kind == TypeKind.array_t or inner.kind == TypeKind.arena_t
+      return true
+    end
+    if inner.kind == TypeKind.fn_t and inner.fn_nogc
+      return true
+    end
+    self.is_class_type(inner)
+  end
+
+  def ensure_slice_type(inner: TypeRef) -> String
+    m = ast.type_mangle_unique(inner)
+    i: Usize = 0
+    while i < @slice_types.len
+      if @slice_types[i].mangled == m
+        return "HlSlice_#{m}"
+      end
+      i += 1
+    end
+    @slice_types.push(ZSliceType.new(m, inner))
+    "HlSlice_#{m}"
+  end
+
+  def enum_repr_zig_type(repr_s: String) -> String
+    if repr_s == "U8"
+      return "u8"
+    elsif repr_s == "I8"
+      return "i8"
+    elsif repr_s == "U16"
+      return "u16"
+    elsif repr_s == "I16"
+      return "i16"
+    elsif repr_s == "U32"
+      return "u32"
+    elsif repr_s == "U64"
+      return "u64"
+    elsif repr_s == "I64"
+      return "i64"
+    elsif repr_s == "Usize"
+      return "usize"
+    elsif repr_s == "Isize"
+      return "isize"
+    end
+    "i32"
+  end
+
+  def enum_repr_type_ref(repr_s: String) -> TypeRef
+    if repr_s == "U8"
+      return ast.type_simple(TypeKind.u8_t)
+    elsif repr_s == "I8"
+      return ast.type_simple(TypeKind.i8_t)
+    elsif repr_s == "U16"
+      return ast.type_simple(TypeKind.u16_t)
+    elsif repr_s == "I16"
+      return ast.type_simple(TypeKind.i16_t)
+    elsif repr_s == "U32"
+      return ast.type_simple(TypeKind.u32_t)
+    elsif repr_s == "U64"
+      return ast.type_simple(TypeKind.u64_t)
+    elsif repr_s == "I64"
+      return ast.type_simple(TypeKind.i64_t)
+    elsif repr_s == "Usize"
+      return ast.type_simple(TypeKind.usize_t)
+    elsif repr_s == "Isize"
+      return ast.type_simple(TypeKind.isize_t)
+    end
+    ast.type_simple(TypeKind.i32_t)
+  end
+
+  def zig_type(ty: TypeRef) -> String
+    match ty.kind
+    when .void_t
+      "void"
+    when .bool_t
+      "bool"
+    when .i8_t
+      "i8"
+    when .i16_t
+      "i16"
+    when .i32_t
+      "i32"
+    when .i64_t
+      "i64"
+    when .isize_t
+      "isize"
+    when .u8_t
+      "u8"
+    when .u16_t
+      "u16"
+    when .u32_t
+      "u32"
+    when .u64_t
+      "u64"
+    when .usize_t
+      "usize"
+    when .f32_t
+      "f32"
+    when .f64_t
+      "f64"
+    when .string_t
+      "HlStr"
+    when .arena_t
+      "?*anyopaque"
+    when .array_t
+      "?*HlArray"
+    when .slice_t
+      inn = ty.inner
+      if inn != nil
+        return self.ensure_slice_type(inn)
+      end
+      "HlSlice_Void"
+    when .static_array_t
+      inn = ty.inner
+      if inn != nil
+        return "[#{ty.arr_len}]#{self.zig_type(inn)}"
+      end
+      "[1]u8"
+    when .ptr_t
+      inn = ty.inner
+      if inn != nil
+        if inn.kind == TypeKind.void_t
+          return "?*anyopaque"
+        end
+        return "[*c]#{self.zig_type(inn)}"
+      end
+      "?*anyopaque"
+    when .opt_t
+      inn = ty.inner
+      if inn != nil
+        if self.opt_uses_npo(inn)
+          return self.zig_type(inn)
+        end
+        return "?#{self.zig_type(inn)}"
+      end
+      "?i64"
+    when .fn_t
+      if ty.fn_nogc
+        p_s = Array[String].new()
+        pi: Usize = 0
+        while pi < ty.fn_params.len
+          if pi > 0
+            p_s.push(", ")
+          end
+          p_s.push(self.zig_type(ty.fn_params[pi]))
+          pi += 1
+        end
+        ret_s = "void"
+        fr = ty.fn_ret
+        if fr != nil
+          ret_s = self.zig_type(fr)
+        end
+        cc_s = ze_callconv_str(ty.fn_callconv, @target_info)
+        return "?*const fn (#{ze_join(p_s)}) callconv(#{cc_s}) #{ret_s}"
+      end
+      "HlClosure"
+    when .named_t
+      if self.is_atomic_type(ty)
+        return self.zig_type(self.atomic_inner_ty(ty))
+      end
+      en = self.find_enum_by_type(ty)
+      if en != nil
+        return en.z_sym
+      end
+      ae = self.find_agg_by_type(ty)
+      if ae != nil
+        if ae.decl.is_class
+          return "?*#{ae.z_sym}"
+        end
+        return ae.z_sym
+      end
+      "?*anyopaque"
+    end
+  end
+
+  def zig_zero_init(ty: TypeRef) -> String
+    match ty.kind
+    when .void_t
+      "{}"
+    when .bool_t
+      "false"
+    when .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t
+      "0"
+    when .f32_t, .f64_t
+      "0.0"
+    when .string_t
+      "HlStr{}"
+    when .arena_t, .array_t, .ptr_t
+      "null"
+    when .slice_t
+      "#{self.zig_type(ty)}{}"
+    when .static_array_t
+      inn = ty.inner
+      if inn != nil
+        return "@as(#{self.zig_type(ty)}, @splat(#{self.zig_zero_init(inn)}))"
+      end
+      "@as([1]u8, @splat(0))"
+    when .opt_t
+      "null"
+    when .fn_t
+      if ty.fn_nogc
+        return "null"
+      end
+      "HlClosure{}"
+    when .named_t
+      if self.is_atomic_type(ty)
+        return self.zig_zero_init(self.atomic_inner_ty(ty))
+      end
+      en = self.find_enum_by_type(ty)
+      if en != nil
+        if !en.has_payload
+          return "@as(#{en.z_sym}, @enumFromInt(0))"
+        end
+        return "#{en.z_sym}{}"
+      end
+      ae = self.find_agg_by_type(ty)
+      if ae != nil
+        if ae.decl.is_class
+          return "null"
+        end
+        if ae.decl.is_union
+          if ae.decl.fields.len > 0
+            f0 = ae.decl.fields[0]
+            return "#{ae.z_sym}{ .#{ze_safe_ident(f0.name)} = #{self.zig_zero_init(f0.ty)} }"
+          end
+          return "#{ae.z_sym}{ ._empty = 0 }"
+        end
+        return "#{ae.z_sym}{}"
+      end
+      "null"
+    end
+  end
+
+  def type_may_hold_gc_ptr(ty: TypeRef) -> Bool
+    match ty.kind
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t
+      false
+    when .opt_t
+      inn = ty.inner
+      if inn != nil
+        return self.type_may_hold_gc_ptr(inn)
+      end
+      false
+    when .named_t
+      if self.is_atomic_type(ty)
+        return false
+      end
+      en = self.find_enum_by_type(ty)
+      if en != nil
+        return en.has_payload
+      end
+      true
+    else
+      true
+    end
+  end
+
+  def emit_int_cast_expr(expr: String, src_ty: TypeRef, dst_ty: TypeRef) -> String
+    if src_ty.kind == dst_ty.kind
+      return expr
+    end
+    fb = ast.type_bit_width_for(src_ty, @target_info.ptr_bits)
+    tb = ast.type_bit_width_for(dst_ty, @target_info.ptr_bits)
+    dst_z = self.zig_type(dst_ty)
+    src_signed = ast.type_is_signed_int(src_ty)
+    dst_signed = ast.type_is_signed_int(dst_ty)
+    src_is_sz = (src_ty.kind == TypeKind.usize_t or src_ty.kind == TypeKind.isize_t)
+    dst_is_sz = (dst_ty.kind == TypeKind.usize_t or dst_ty.kind == TypeKind.isize_t)
+
+    if fb == tb and !src_is_sz and !dst_is_sz
+      if src_signed == dst_signed
+        return "@as(#{dst_z}, #{expr})"
+      end
+      return "@as(#{dst_z}, @bitCast(#{expr}))"
+    end
+
+    if (src_ty.kind == TypeKind.usize_t and dst_ty.kind == TypeKind.isize_t) or (src_ty.kind == TypeKind.isize_t and dst_ty.kind == TypeKind.usize_t)
+      return "@as(#{dst_z}, @bitCast(#{expr}))"
+    end
+
+    # Use explicit same-signedness widen/trunc followed by bitCast if sign flips.
+    # For usize/isize cross-bitwidth portability, cast via u64/i64 intermediate when needed.
+    if src_is_sz or dst_is_sz
+      if dst_ty.kind == TypeKind.usize_t
+        if fb == 64
+          if src_signed
+            return "@as(usize, @truncate(@as(u64, @bitCast(#{expr}))))"
+          end
+          return "@as(usize, @truncate(#{expr}))"
+        elsif src_signed
+          return "@as(usize, @bitCast(@as(isize, #{expr})))"
+        end
+        return "@as(usize, #{expr})"
+      elsif dst_ty.kind == TypeKind.isize_t
+        if fb == 64
+          if !src_signed
+            return "@as(isize, @bitCast(@as(usize, @truncate(#{expr}))))"
+          end
+          return "@as(isize, @truncate(#{expr}))"
+        elsif !src_signed
+          return "@as(isize, @bitCast(@as(usize, #{expr})))"
+        end
+        return "@as(isize, #{expr})"
+      end
+      # src is usize/isize, dst is fixed width
+      if tb == 64
+        if src_signed and !dst_signed
+          return "@as(u64, @bitCast(@as(i64, #{expr})))"
+        elsif !src_signed and dst_signed
+          return "@as(i64, @bitCast(@as(u64, #{expr})))"
+        end
+        return "@as(#{dst_z}, #{expr})"
+      elsif tb == 32
+        if src_signed
+          if dst_signed
+            return "@as(i32, @truncate(#{expr}))"
+          end
+          return "@as(u32, @bitCast(@as(i32, @truncate(#{expr}))))"
+        else
+          if !dst_signed
+            return "@as(u32, @truncate(#{expr}))"
+          end
+          return "@as(i32, @bitCast(@as(u32, @truncate(#{expr}))))"
+        end
+      elsif tb == 16
+        if src_signed
+          if dst_signed
+            return "@as(i16, @truncate(#{expr}))"
+          end
+          return "@as(u16, @bitCast(@as(i16, @truncate(#{expr}))))"
+        else
+          if !dst_signed
+            return "@as(u16, @truncate(#{expr}))"
+          end
+          return "@as(i16, @bitCast(@as(u16, @truncate(#{expr}))))"
+        end
+      elsif tb == 8
+        if src_signed
+          if dst_signed
+            return "@as(i8, @truncate(#{expr}))"
+          end
+          return "@as(u8, @bitCast(@as(i8, @truncate(#{expr}))))"
+        else
+          if !dst_signed
+            return "@as(u8, @truncate(#{expr}))"
+          end
+          return "@as(i8, @bitCast(@as(u8, @truncate(#{expr}))))"
+        end
+      end
+    end
+
+    same_sign_dst = "u#{tb}"
+    if src_signed
+      same_sign_dst = "i#{tb}"
+    end
+    if tb < fb
+      if src_signed == dst_signed
+        return "@as(#{dst_z}, @truncate(#{expr}))"
+      end
+      return "@as(#{dst_z}, @bitCast(@as(#{same_sign_dst}, @truncate(#{expr}))))"
+    end
+    if src_signed == dst_signed
+      return "@as(#{dst_z}, #{expr})"
+    end
+    "@as(#{dst_z}, @bitCast(@as(#{same_sign_dst}, #{expr})))"
+  end
+
+  def coerce_zval(v: ZVal, target: TypeRef, line: I64) -> ZVal
+    if ast.type_eql(v.ty, target) and !v.is_nil
+      return v
+    end
+
+    if target.kind == TypeKind.opt_t
+      inn = target.inner
+      if inn != nil
+        if v.is_nil
+          return ZVal.new("null", target, false)
+        end
+        if v.ty.kind == TypeKind.opt_t
+          return v
+        end
+        cv = self.coerce_zval(v, inn, line)
+        if self.opt_uses_npo(inn)
+          return ZVal.new(cv.expr, target, false)
+        end
+        return ZVal.new("@as(#{self.zig_type(target)}, #{cv.expr})", target, false)
+      end
+    end
+
+    if v.ty.kind == TypeKind.opt_t and target.kind != TypeKind.opt_t
+      inn = v.ty.inner
+      if inn != nil
+        if self.opt_uses_npo(inn)
+          return self.coerce_zval(ZVal.new(v.expr, inn, false), target, line)
+        end
+        return self.coerce_zval(ZVal.new("(#{v.expr}).?", inn, false), target, line)
+      end
+    end
+
+    if ast.type_is_int(v.ty) and ast.type_is_int(target)
+      return ZVal.new(self.emit_int_cast_expr(v.expr, v.ty, target), target, false)
+    end
+    if ast.type_is_float(v.ty) and ast.type_is_float(target)
+      return ZVal.new("@as(#{self.zig_type(target)}, @floatCast(#{v.expr}))", target, false)
+    end
+    if ast.type_is_int(v.ty) and ast.type_is_float(target)
+      return ZVal.new("@as(#{self.zig_type(target)}, @floatFromInt(#{v.expr}))", target, false)
+    end
+    if ast.type_is_float(v.ty) and ast.type_is_int(target)
+      return ZVal.new("@as(#{self.zig_type(target)}, @intFromFloat(#{v.expr}))", target, false)
+    end
+    if target.kind == TypeKind.ptr_t
+      if v.is_nil
+        return ZVal.new("null", target, false)
+      end
+      if v.ty.kind == TypeKind.ptr_t
+        t_inn = target.inner
+        v_inn = v.ty.inner
+        if t_inn != nil and v_inn != nil
+          if t_inn.kind == TypeKind.void_t
+            return ZVal.new("@as(?*anyopaque, @ptrCast(#{v.expr}))", target, false)
+          elsif v_inn.kind == TypeKind.void_t
+            return ZVal.new("@as(#{self.zig_type(target)}, @ptrCast(@alignCast(#{v.expr})))", target, false)
+          end
+        end
+        return ZVal.new("@as(#{self.zig_type(target)}, @ptrCast(@alignCast(#{v.expr})))", target, false)
+      end
+      if v.ty.kind == TypeKind.string_t
+        return ZVal.new("@as(#{self.zig_type(target)}, @ptrCast(#{v.expr}.ptr))", target, false)
+      end
+    end
+    if target.kind == TypeKind.fn_t and v.is_nil
+      return ZVal.new(self.zig_zero_init(target), target, false)
+    end
+    v
+  end
+
+  def emit_to_usize(v: ZVal) -> String
+    self.coerce_zval(v, ast.type_simple(TypeKind.usize_t), 0).expr
+  end
+
+  def emit_shift_rhs(rhs_v: ZVal, lhs_ty: TypeRef) -> String
+    u64_e = self.coerce_zval(rhs_v, ast.type_simple(TypeKind.u64_t), 0).expr
+    if lhs_ty.kind == TypeKind.usize_t or lhs_ty.kind == TypeKind.isize_t
+      if @target_info.ptr_bits == 32
+        return "@as(u5, @truncate(#{u64_e}))"
+      end
+      return "@as(u6, @truncate(#{u64_e}))"
+    end
+    bw = ast.type_bit_width_for(lhs_ty, @target_info.ptr_bits)
+    if bw == 8
+      return "@as(u3, @truncate(#{u64_e}))"
+    elsif bw == 16
+      return "@as(u4, @truncate(#{u64_e}))"
+    elsif bw == 32
+      return "@as(u5, @truncate(#{u64_e}))"
+    end
+    "@as(u6, @truncate(#{u64_e}))"
+  end
+
+  def emit_to_string_val(v: ZVal, line: I64) -> String
+    if v.ty.kind == TypeKind.string_t
+      return v.expr
+    end
+    tmp_len = self.fresh("_sl")
+    tmp_ptr = self.fresh("_sp")
+    tmp_str = self.fresh("_ss")
+    self.emit_line("var #{tmp_len}: usize = 0;")
+    if v.ty.kind == TypeKind.bool_t
+      self.emit_line("const #{tmp_ptr} = hl_bool_to_str_len(#{v.expr}, &#{tmp_len});")
+    elsif ast.type_is_signed_int(v.ty)
+      iv = self.coerce_zval(v, ast.type_simple(TypeKind.i64_t), line).expr
+      self.emit_line("const #{tmp_ptr} = hl_i64_to_str_len(#{iv}, &#{tmp_len});")
+    elsif ast.type_is_unsigned_int(v.ty)
+      uv = self.coerce_zval(v, ast.type_simple(TypeKind.u64_t), line).expr
+      self.emit_line("const #{tmp_ptr} = hl_u64_to_str_len(#{uv}, &#{tmp_len});")
+    elsif ast.type_is_float(v.ty)
+      fv = self.coerce_zval(v, ast.type_simple(TypeKind.f64_t), line).expr
+      self.emit_line("const #{tmp_ptr} = hl_f64_to_str_len(#{fv}, &#{tmp_len});")
+    else
+      return "HlStr{}"
+    end
+    self.emit_line("const #{tmp_str} = HlStr{ .ptr = #{tmp_ptr}, .len = #{tmp_len} };")
+    tmp_str
+  end
+
+  def emit_str_lit(text: String) -> ZVal
+    esc = ze_escape_str(text)
+    ZVal.new("HlStr{ .ptr = @constCast((#{esc}).ptr), .len = #{text.len} }", ast.type_simple(TypeKind.string_t), false)
+  end
+
+  def emit_utf16_const(text: String) -> String
+    units = ze_utf8_to_utf16(text)
+    cname = self.fresh("_hl_wstr_")
+    @utf16_consts.push(ZUtf16Const.new(cname, units))
+    cname
+  end
+
+  def find_enum_tag(ed: EnumDecl, vname: String) -> I32
+    i: Usize = 0
+    while i < ed.variants.len
+      if ed.variants[i].name == vname
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find_agg_field(ad: AggDecl, fname: String) -> FieldDecl?
+    i: Usize = 0
+    while i < ad.fields.len
+      if ad.fields[i].name == fname
+        return ad.fields[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_fn_for_expr(e: Expr) -> ZFn?
+    if e.resolved_sym.len > 0
+      fe = self.find_fn_by_sym(e.resolved_sym)
+      if fe != nil
+        return fe
+      end
+    end
+    self.find_fn_in_mod(@cur_mod_id, e.text)
+  end
+
+  def emit_call_args_with_defaults(fe: ZFn, args: Array[Expr], arg_offset: Usize, line: I64) -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < args.len
+      if i + arg_offset < fe.param_tys.len
+        pty = fe.param_tys[i + arg_offset]
+        av = self.emit_expr_expected(args[i], pty)
+        cv = self.coerce_zval(av, pty, line)
+        out.push(cv.expr)
+      else
+        av2 = self.emit_expr_expected(args[i], nil)
+        out.push(av2.expr)
+      end
+      i += 1
+    end
+    fd = fe.ast_decl
+    if fd != nil
+      di = args.len
+      while di + arg_offset < fe.param_tys.len and di < fd.params.len
+        def_ex = fd.params[di].default_val
+        if def_ex != nil
+          saved_m = @cur_mod_id
+          @cur_mod_id = fe.owner_mod
+          pty = fe.param_tys[di + arg_offset]
+          dv = self.emit_expr_expected(def_ex, pty)
+          dc = self.coerce_zval(dv, pty, line)
+          @cur_mod_id = saved_m
+          out.push(dc.expr)
+        end
+        di += 1
+      end
+    end
+    out
+  end
+
+  def emit_numeric_cast(recv: ZVal, name: String) -> ZVal?
+    dst: TypeRef? = nil
+    if name == "to_i8"
+      dst = ast.type_simple(TypeKind.i8_t)
+    elsif name == "to_i16"
+      dst = ast.type_simple(TypeKind.i16_t)
+    elsif name == "to_i32"
+      dst = ast.type_simple(TypeKind.i32_t)
+    elsif name == "to_i64"
+      dst = ast.type_simple(TypeKind.i64_t)
+    elsif name == "to_isize"
+      dst = ast.type_simple(TypeKind.isize_t)
+    elsif name == "to_u8"
+      dst = ast.type_simple(TypeKind.u8_t)
+    elsif name == "to_u16"
+      dst = ast.type_simple(TypeKind.u16_t)
+    elsif name == "to_u32"
+      dst = ast.type_simple(TypeKind.u32_t)
+    elsif name == "to_u64"
+      dst = ast.type_simple(TypeKind.u64_t)
+    elsif name == "to_usize"
+      dst = ast.type_simple(TypeKind.usize_t)
+    elsif name == "to_f32"
+      dst = ast.type_simple(TypeKind.f32_t)
+    elsif name == "to_f64"
+      dst = ast.type_simple(TypeKind.f64_t)
+    end
+    if dst == nil
+      return nil
+    end
+    if dst != nil
+      return self.coerce_zval(recv, dst, 0)
+    end
+    nil
+  end
+
+  def try_eval_target_str_ze(e: Expr) -> String?
+    if e.kind == ExprKind.str_lit
+      return e.text
+    end
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "arch"
+        return @target_info.arch
+      elsif e.aux == "os"
+        return @target_info.os
+      elsif e.aux == "abi"
+        return @target_info.abi
+      end
+    end
+    nil
+  end
+
+  def try_eval_target_cond_ze(e: Expr) -> I32
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "is_windows"
+        if @target_info.os == "windows"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_linux"
+        if @target_info.os == "linux"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_64bit"
+        if @target_info.ptr_bits == 64
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_freestanding"
+        if @target_info.is_freestanding
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_nogc"
+        if @target_info.is_nogc
+          return 1
+        end
+        return 0
+      end
+      return -1
+    end
+    if e.kind == ExprKind.unary and e.uop == UnaryOp.not_op
+      l = e.lhs
+      if l != nil
+        lv = self.try_eval_target_cond_ze(l)
+        if lv == 1
+          return 0
+        elsif lv == 0
+          return 1
+        end
+      end
+      return -1
+    end
+    if e.kind == ExprKind.binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil and r != nil
+        if e.bop == BinOp.and_op
+          lv = self.try_eval_target_cond_ze(l)
+          rv = self.try_eval_target_cond_ze(r)
+          if lv == 0 or rv == 0
+            return 0
+          elsif lv == 1 and rv == 1
+            return 1
+          end
+        elsif e.bop == BinOp.or_op
+          lv = self.try_eval_target_cond_ze(l)
+          rv = self.try_eval_target_cond_ze(r)
+          if lv == 1 or rv == 1
+            return 1
+          elsif lv == 0 and rv == 0
+            return 0
+          end
+        elsif e.bop == BinOp.eq or e.bop == BinOp.neq
+          ls = self.try_eval_target_str_ze(l)
+          rs = self.try_eval_target_str_ze(r)
+          if ls != nil and rs != nil
+            eq_s = (ls == rs)
+            if e.bop == BinOp.neq
+              eq_s = !eq_s
+            end
+            if eq_s
+              return 1
+            end
+            return 0
+          end
+        end
+      end
+    end
+    -1
+  end
+
+  def emit_comptime_expr(e: Expr) -> String
+    match e.kind
+    when .int_lit
+      "#{e.int_val}"
+    when .bool_lit
+      if e.bool_val
+        return "true"
+      end
+      "false"
+    when .str_lit
+      ze_escape_str(e.text)
+    when .unary
+      l = e.lhs
+      if l != nil
+        ls = self.emit_comptime_expr(l)
+        match e.uop
+        when .neg
+          return "(-(#{ls}))"
+        when .not_op
+          return "(!(#{ls}))"
+        when .bit_not
+          return "(~(#{ls}))"
+        else
+          return ls
+        end
+      end
+      "0"
+    when .binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil and r != nil
+        ls = self.emit_comptime_expr(l)
+        rs = self.emit_comptime_expr(r)
+        match e.bop
+        when .add
+          return "((#{ls}) + (#{rs}))"
+        when .sub
+          return "((#{ls}) - (#{rs}))"
+        when .mul
+          return "((#{ls}) * (#{rs}))"
+        when .div
+          return "@divTrunc(#{ls}, #{rs})"
+        when .mod
+          return "@rem(#{ls}, #{rs})"
+        when .eq
+          return "((#{ls}) == (#{rs}))"
+        when .neq
+          return "((#{ls}) != (#{rs}))"
+        when .lt
+          return "((#{ls}) < (#{rs}))"
+        when .lte
+          return "((#{ls}) <= (#{rs}))"
+        when .gt
+          return "((#{ls}) > (#{rs}))"
+        when .gte
+          return "((#{ls}) >= (#{rs}))"
+        when .and_op
+          return "((#{ls}) and (#{rs}))"
+        when .or_op
+          return "((#{ls}) or (#{rs}))"
+        when .bit_and
+          return "((#{ls}) & (#{rs}))"
+        when .bit_or
+          return "((#{ls}) | (#{rs}))"
+        when .bit_xor
+          return "((#{ls}) ^ (#{rs}))"
+        when .shl
+          return "((#{ls}) << (#{rs}))"
+        when .shr
+          return "((#{ls}) >> (#{rs}))"
+        else
+          return "false"
+        end
+      end
+      "false"
+    when .call
+      if e.aux == "sizeof"
+        targ = e.type_arg
+        if targ != nil
+          return "@sizeOf(#{self.zig_type(targ)})"
+        end
+      elsif e.aux == "alignof"
+        targ = e.type_arg
+        if targ != nil
+          return "@alignOf(#{self.zig_type(targ)})"
+        end
+      elsif e.aux == "offsetof"
+        targ = e.type_arg
+        if targ != nil and e.args.len >= 1
+          return "@offsetOf(#{self.zig_type(targ)}, #{ze_escape_str(e.args[0].text)})"
+        end
+      end
+      "0"
+    when .type_call
+      if e.text == "Target" and e.args.len == 0
+        if e.aux == "ptr_bits"
+          return "#{@target_info.ptr_bits}"
+        elsif e.aux == "is_windows"
+          if @target_info.os == "windows"
+            return "true"
+          end
+          return "false"
+        elsif e.aux == "is_linux"
+          if @target_info.os == "linux"
+            return "true"
+          end
+          return "false"
+        elsif e.aux == "is_64bit"
+          if @target_info.ptr_bits == 64
+            return "true"
+          end
+          return "false"
+        elsif e.aux == "is_freestanding"
+          if @target_info.is_freestanding
+            return "true"
+          end
+          return "false"
+        elsif e.aux == "is_nogc"
+          if @target_info.is_nogc
+            return "true"
+          end
+          return "false"
+        elsif e.aux == "arch"
+          return ze_escape_str(@target_info.arch)
+        elsif e.aux == "os"
+          return ze_escape_str(@target_info.os)
+        elsif e.aux == "abi"
+          return ze_escape_str(@target_info.abi)
+        end
+      end
+      "0"
+    else
+      "true"
+    end
+  end
+
+  def emit_const_global_expr(iex: Expr, ty: TypeRef) -> String?
+    if iex.kind == ExprKind.int_lit and ast.type_is_int(ty)
+      return "@as(#{self.zig_type(ty)}, #{iex.int_val})"
+    end
+    if iex.kind == ExprKind.char_lit and ast.type_is_int(ty)
+      return "@as(#{self.zig_type(ty)}, #{iex.int_val})"
+    end
+    if iex.kind == ExprKind.float_lit and ast.type_is_float(ty)
+      return "@as(#{self.zig_type(ty)}, #{iex.float_val})"
+    end
+    if iex.kind == ExprKind.bool_lit and ty.kind == TypeKind.bool_t
+      if iex.bool_val
+        return "true"
+      end
+      return "false"
+    end
+    if iex.kind == ExprKind.nil_lit
+      return self.zig_zero_init(ty)
+    end
+    if iex.kind == ExprKind.str_lit and ty.kind == TypeKind.string_t
+      return "HlStr{ .ptr = @constCast((#{ze_escape_str(iex.text)}).ptr), .len = #{iex.text.len} }"
+    end
+    if iex.kind == ExprKind.unary and iex.uop == UnaryOp.neg
+      inn = iex.lhs
+      if inn != nil
+        if inn.kind == ExprKind.int_lit and ast.type_is_int(ty)
+          return "@as(#{self.zig_type(ty)}, -#{inn.int_val})"
+        end
+        if inn.kind == ExprKind.float_lit and ast.type_is_float(ty)
+          return "@as(#{self.zig_type(ty)}, -#{inn.float_val})"
+        end
+      end
+    end
+    if iex.kind == ExprKind.ident and ty.kind == TypeKind.fn_t and ty.fn_nogc
+      fe = self.find_fn_for_expr(iex)
+      if fe != nil
+        return "&#{fe.z_sym}"
+      end
+    end
+    if iex.kind == ExprKind.type_call
+      if iex.aux == "zero"
+        return self.zig_zero_init(ty)
+      end
+      if ty.kind == TypeKind.named_t
+        en = self.find_enum_by_type(ty)
+        if en != nil and !en.has_payload
+          tg = self.find_enum_tag(en.decl, iex.aux)
+          if tg >= 0
+            return "#{en.z_sym}.#{ze_safe_ident(en.decl.variants[tg.to_usize].name)}"
+          end
+        end
+        if iex.aux == "new"
+          ae = self.find_agg_by_type(ty)
+          if ae != nil and !ae.decl.is_class and !ae.decl.is_union and iex.args.len == ae.decl.fields.len
+            parts = Array[String].new()
+            parts.push("#{ae.z_sym}{ ")
+            ok = true
+            fi: Usize = 0
+            while fi < ae.decl.fields.len
+              fv = self.emit_const_global_expr(iex.args[fi], ae.decl.fields[fi].ty)
+              if fv == nil
+                ok = false
+                break
+              end
+              if fi > 0
+                parts.push(", ")
+              end
+              if fv != nil
+                parts.push(".#{ze_safe_ident(ae.decl.fields[fi].name)} = #{fv}")
+              end
+              fi += 1
+            end
+            if ok
+              parts.push(" }")
+              return ze_join(parts)
+            end
+          end
+        end
+      end
+    end
+    if iex.kind == ExprKind.array_lit and ty.kind == TypeKind.static_array_t
+      et = ty.inner
+      if et != nil and iex.args.len.to_u64 == ty.arr_len
+        parts = Array[String].new()
+        parts.push("#{self.zig_type(ty)}{ ")
+        ok = true
+        ai: Usize = 0
+        while ai < iex.args.len
+          ev = self.emit_const_global_expr(iex.args[ai], et)
+          if ev == nil
+            ok = false
+            break
+          end
+          if ai > 0
+            parts.push(", ")
+          end
+          if ev != nil
+            parts.push(ev)
+          end
+          ai += 1
+        end
+        if ok
+          parts.push(" }")
+          return ze_join(parts)
+        end
+      end
+    end
+    nil
+  end
+
+  def emit_place_ptr(e: Expr) -> ZVal?
+    match e.kind
+    when .ident
+      lv = self.find_local(e.text)
+      if lv != nil
+        return ZVal.new("&#{lv.z_name}", ast.type_ptr(lv.ty), false)
+      end
+      g = self.find_global(e.text)
+      if g != nil
+        return ZVal.new("&#{g.z_sym}", ast.type_ptr(g.ty), false)
+      end
+      return nil
+    when .ivar
+      sa = @cur_self_agg
+      if sa != nil
+        fld = self.find_agg_field(sa.decl, e.text)
+        if fld != nil
+          if sa.decl.is_class or @cur_fn_is_mut
+            return ZVal.new("&_self.?.*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+          end
+          return ZVal.new("&_self.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+        end
+      end
+      return nil
+    when .deref
+      inn = e.lhs
+      if inn != nil
+        pv = self.emit_expr_expected(inn, nil)
+        return pv
+      end
+      return nil
+    when .chain
+      recv_ex = e.lhs
+      if recv_ex != nil and e.aux == "field"
+        rp = self.emit_place_ptr(recv_ex)
+        if rp != nil
+          pty = rp.ty.inner
+          if pty != nil
+            if pty.kind == TypeKind.ptr_t
+              p2 = pty.inner
+              if p2 != nil and p2.kind == TypeKind.named_t
+                ae = self.find_agg_by_type(p2)
+                if ae != nil
+                  fld = self.find_agg_field(ae.decl, e.text)
+                  if fld != nil
+                    return ZVal.new("&((#{rp.expr}).*).*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+                  end
+                end
+              end
+            elsif pty.kind == TypeKind.named_t
+              ae = self.find_agg_by_type(pty)
+              if ae != nil
+                fld = self.find_agg_field(ae.decl, e.text)
+                if fld != nil
+                  if ae.decl.is_class
+                    return ZVal.new("&((#{rp.expr}).*).?.*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+                  end
+                  return ZVal.new("&(#{rp.expr}).*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+                end
+              end
+            end
+          end
+        end
+        rv = self.emit_expr_expected(recv_ex, nil)
+        if rv.ty.kind == TypeKind.ptr_t
+          pinn = rv.ty.inner
+          if pinn != nil
+            ae = self.find_agg_by_type(pinn)
+            if ae != nil
+              fld = self.find_agg_field(ae.decl, e.text)
+              if fld != nil
+                return ZVal.new("&(#{rv.expr}).*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+              end
+            end
+          end
+        elsif rv.ty.kind == TypeKind.named_t
+          ae = self.find_agg_by_type(rv.ty)
+          if ae != nil and ae.decl.is_class
+            fld = self.find_agg_field(ae.decl, e.text)
+            if fld != nil
+              return ZVal.new("&(#{rv.expr}).?.*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+            end
+          end
+        end
+      end
+      return nil
+    when .index
+      recv_ex = e.lhs
+      idx_ex = e.rhs
+      if recv_ex != nil and idx_ex != nil
+        iv = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
+        idx_s = self.emit_to_usize(iv)
+        rp = self.emit_place_ptr(recv_ex)
+        if rp != nil
+          r_inn = rp.ty.inner
+          if r_inn != nil and r_inn.kind == TypeKind.static_array_t
+            et = r_inn.inner
+            if et != nil
+              self.emit_line("hl_bounds_check(#{idx_s}, #{r_inn.arr_len});")
+              return ZVal.new("&(#{rp.expr}).*[#{idx_s}]", ast.type_ptr(et), false)
+            end
+          end
+        end
+        rv = self.emit_expr_expected(recv_ex, nil)
+        if rv.ty.kind == TypeKind.ptr_t
+          et = rv.ty.inner
+          if et != nil
+            return ZVal.new("&(#{rv.expr})[#{idx_s}]", ast.type_ptr(et), false)
+          end
+        elsif rv.ty.kind == TypeKind.slice_t
+          et = rv.ty.inner
+          if et != nil
+            sv = self.fresh("_slv")
+            self.emit_line("const #{sv} = #{rv.expr};")
+            self.emit_line("hl_bounds_check(#{idx_s}, #{sv}.len);")
+            return ZVal.new("&#{sv}.ptr[#{idx_s}]", ast.type_ptr(et), false)
+          end
+        elsif rv.ty.kind == TypeKind.array_t
+          et = rv.ty.inner
+          if et != nil
+            av = self.fresh("_arv")
+            self.emit_line("const #{av} = #{rv.expr}.?;")
+            self.emit_line("hl_bounds_check(#{idx_s}, #{av}.len);")
+            dp = self.fresh("_ardp")
+            self.emit_line("const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{av}.data));")
+            return ZVal.new("&#{dp}[#{idx_s}]", ast.type_ptr(et), false)
+          end
+        end
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  def emit_binop_expr(op: BinOp, lv: ZVal, rv: ZVal, line: I64) -> ZVal
+    if op == BinOp.add and lv.ty.kind == TypeKind.string_t and rv.ty.kind == TypeKind.string_t
+      sa = self.fresh("_sa")
+      sb = self.fresh("_sb")
+      ol = self.fresh("_cl")
+      op_p = self.fresh("_cp")
+      res = self.fresh("_cs")
+      self.emit_line("const #{sa} = #{lv.expr};")
+      self.emit_line("const #{sb} = #{rv.expr};")
+      self.emit_line("var #{ol}: usize = 0;")
+      self.emit_line("const #{op_p} = hl_str_concat_len(#{sa}.ptr, #{sa}.len, #{sb}.ptr, #{sb}.len, &#{ol});")
+      self.emit_line("const #{res} = HlStr{ .ptr = #{op_p}, .len = #{ol} };")
+      return ZVal.new(res, ast.type_simple(TypeKind.string_t), false)
+    end
+
+    if (op == BinOp.eq or op == BinOp.neq) and lv.ty.kind == TypeKind.string_t and rv.ty.kind == TypeKind.string_t
+      sa = self.fresh("_sa")
+      sb = self.fresh("_sb")
+      eqv = self.fresh("_seq")
+      self.emit_line("const #{sa} = #{lv.expr};")
+      self.emit_line("const #{sb} = #{rv.expr};")
+      if op == BinOp.eq
+        self.emit_line("const #{eqv} = hl_str_eq_len(#{sa}.ptr, #{sa}.len, #{sb}.ptr, #{sb}.len);")
+      else
+        self.emit_line("const #{eqv} = !hl_str_eq_len(#{sa}.ptr, #{sa}.len, #{sb}.ptr, #{sb}.len);")
+      end
+      return ZVal.new(eqv, ast.type_simple(TypeKind.bool_t), false)
+    end
+
+    if (op == BinOp.eq or op == BinOp.neq) and (lv.is_nil or rv.is_nil)
+      non_nil = lv
+      if lv.is_nil
+        non_nil = rv
+      end
+      if op == BinOp.eq
+        return ZVal.new("((#{non_nil.expr}) == null)", ast.type_simple(TypeKind.bool_t), false)
+      end
+      return ZVal.new("((#{non_nil.expr}) != null)", ast.type_simple(TypeKind.bool_t), false)
+    end
+
+    if op == BinOp.eq or op == BinOp.neq
+      r_c = self.coerce_zval(rv, lv.ty, line)
+      if op == BinOp.eq
+        return ZVal.new("((#{lv.expr}) == (#{r_c.expr}))", ast.type_simple(TypeKind.bool_t), false)
+      end
+      return ZVal.new("((#{lv.expr}) != (#{r_c.expr}))", ast.type_simple(TypeKind.bool_t), false)
+    end
+
+    if op == BinOp.lt or op == BinOp.lte or op == BinOp.gt or op == BinOp.gte
+      r_c = self.coerce_zval(rv, lv.ty, line)
+      os_s = "<"
+      if op == BinOp.lte
+        os_s = "<="
+      elsif op == BinOp.gt
+        os_s = ">"
+      elsif op == BinOp.gte
+        os_s = ">="
+      end
+      return ZVal.new("((#{lv.expr}) #{os_s} (#{r_c.expr}))", ast.type_simple(TypeKind.bool_t), false)
+    end
+
+    if ast.type_is_float(lv.ty)
+      r_c = self.coerce_zval(rv, lv.ty, line)
+      fs = "+"
+      if op == BinOp.sub
+        fs = "-"
+      elsif op == BinOp.mul
+        fs = "*"
+      elsif op == BinOp.div
+        fs = "/"
+      elsif op == BinOp.mod
+        return ZVal.new("@rem(#{lv.expr}, #{r_c.expr})", lv.ty, false)
+      end
+      return ZVal.new("((#{lv.expr}) #{fs} (#{r_c.expr}))", lv.ty, false)
+    end
+
+    if op == BinOp.shl
+      sh = self.emit_shift_rhs(rv, lv.ty)
+      return ZVal.new("((#{lv.expr}) << #{sh})", lv.ty, false)
+    elsif op == BinOp.shr
+      sh = self.emit_shift_rhs(rv, lv.ty)
+      return ZVal.new("((#{lv.expr}) >> #{sh})", lv.ty, false)
+    end
+
+    r_c = self.coerce_zval(rv, lv.ty, line)
+    match op
+    when .add
+      ZVal.new("((#{lv.expr}) +% (#{r_c.expr}))", lv.ty, false)
+    when .sub
+      ZVal.new("((#{lv.expr}) -% (#{r_c.expr}))", lv.ty, false)
+    when .mul
+      ZVal.new("((#{lv.expr}) *% (#{r_c.expr}))", lv.ty, false)
+    when .div
+      ZVal.new("@divTrunc(#{lv.expr}, #{r_c.expr})", lv.ty, false)
+    when .mod
+      ZVal.new("@rem(#{lv.expr}, #{r_c.expr})", lv.ty, false)
+    when .bit_and
+      ZVal.new("((#{lv.expr}) & (#{r_c.expr}))", lv.ty, false)
+    when .bit_or
+      ZVal.new("((#{lv.expr}) | (#{r_c.expr}))", lv.ty, false)
+    when .bit_xor
+      ZVal.new("((#{lv.expr}) ^ (#{r_c.expr}))", lv.ty, false)
+    else
+      ZVal.new("0", lv.ty, false)
+    end
+  end
+
+  def emit_expr_expected(e: Expr, expected: TypeRef?) -> ZVal
+    inner_exp = expected
+    if inner_exp != nil
+      if inner_exp.kind == TypeKind.opt_t
+        inner_exp = inner_exp.inner
+      end
+    end
+
+    match e.kind
+    when .int_lit
+      ty = ast.type_simple(TypeKind.i64_t)
+      if inner_exp != nil
+        if ast.type_is_int(inner_exp) or ast.type_is_float(inner_exp)
+          ty = inner_exp
+        end
+      end
+      if ast.type_is_float(ty)
+        return ZVal.new("@as(#{self.zig_type(ty)}, #{e.int_val}.0)", ty, false)
+      end
+      if e.int_val < 0 and ast.type_is_unsigned_int(ty)
+        return ZVal.new(self.emit_int_cast_expr("@as(i64, #{e.int_val})", ast.type_simple(TypeKind.i64_t), ty), ty, false)
+      end
+      return ZVal.new("@as(#{self.zig_type(ty)}, #{e.int_val})", ty, false)
+
+    when .float_lit
+      ty = ast.type_simple(TypeKind.f64_t)
+      if inner_exp != nil and inner_exp.kind == TypeKind.f32_t
+        ty = inner_exp
+      end
+      return ZVal.new("@as(#{self.zig_type(ty)}, #{e.float_val})", ty, false)
+
+    when .bool_lit
+      if e.bool_val
+        return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+      end
+      return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+
+    when .char_lit
+      ty = ast.type_simple(TypeKind.u8_t)
+      if inner_exp != nil and ast.type_is_int(inner_exp)
+        ty = inner_exp
+      end
+      return ZVal.new("@as(#{self.zig_type(ty)}, #{e.int_val})", ty, false)
+
+    when .str_lit
+      if inner_exp != nil and inner_exp.kind == TypeKind.ptr_t
+        pi = inner_exp.inner
+        if pi != nil and (pi.kind == TypeKind.u8_t or pi.kind == TypeKind.void_t)
+          esc = ze_escape_str(e.text)
+          if pi.kind == TypeKind.void_t
+            return ZVal.new("@as(?*anyopaque, @ptrCast(@constCast((#{esc}).ptr)))", inner_exp, false)
+          end
+          return ZVal.new("@as([*c]u8, @constCast((#{esc}).ptr))", inner_exp, false)
+        end
+      end
+      return self.emit_str_lit(e.text)
+
+    when .str_interp
+      cur_s = self.emit_str_lit("")
+      if e.args.len > 0
+        v0 = self.emit_expr_expected(e.args[0], nil)
+        s0 = self.emit_to_string_val(v0, e.line)
+        cur_s = ZVal.new(s0, ast.type_simple(TypeKind.string_t), false)
+        ii: Usize = 1
+        while ii < e.args.len
+          vi = self.emit_expr_expected(e.args[ii], nil)
+          si = self.emit_to_string_val(vi, e.line)
+          cur_s = self.emit_binop_expr(BinOp.add, cur_s, ZVal.new(si, ast.type_simple(TypeKind.string_t), false), e.line)
+          ii += 1
+        end
+      end
+      return cur_s
+
+    when .nil_lit
+      if expected != nil
+        return ZVal.new("null", expected, true)
+      end
+      return ZVal.new("null", ast.type_opt(ast.type_simple(TypeKind.void_t)), true)
+
+    when .ident
+      if e.text == "self"
+        sa = @cur_self_agg
+        if sa != nil
+          sty = ast.type_named_mod(sa.decl.name, sa.owner_mod)
+          if !sa.decl.is_class and @cur_fn_is_mut
+            return ZVal.new("_self.?.*", sty, false)
+          end
+          return ZVal.new("_self", sty, false)
+        end
+      end
+      lv = self.find_local(e.text)
+      if lv != nil
+        nr = lv.narrowed
+        if nr != nil
+          if self.opt_uses_npo(nr)
+            return ZVal.new(lv.z_name, nr, false)
+          end
+          return ZVal.new("(#{lv.z_name}).?", nr, false)
+        end
+        return ZVal.new(lv.z_name, lv.ty, false)
+      end
+      g = self.find_global(e.text)
+      if g != nil
+        return ZVal.new(g.z_sym, g.ty, false)
+      end
+      fe = self.find_fn_for_expr(e)
+      if fe != nil
+        if fe.is_nogc or (inner_exp != nil and inner_exp.kind == TypeKind.fn_t and inner_exp.fn_nogc)
+          fty = ast.type_fn(fe.param_tys, fe.ret_ty, true)
+          fty.fn_callconv = fe.callconv
+          return ZVal.new("&#{fe.z_sym}", fty, false)
+        end
+        fty = ast.type_fn(fe.param_tys, fe.ret_ty, false)
+        return ZVal.new("HlClosure{ .fn_ptr = @ptrCast(&#{fe.z_sym}), .env = null }", fty, false)
+      end
+      self.set_err(e.line, "unknown identifier '#{e.text}'")
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .fn_ref
+      fe = self.find_fn_for_expr(e)
+      if fe == nil and e.aux.len > 0
+        im = self.find_import_mod(e.aux)
+        if im >= 0
+          fe = self.find_fn_in_mod(im, e.text)
+        end
+      end
+      if fe != nil
+        if fe.is_nogc or (inner_exp != nil and inner_exp.kind == TypeKind.fn_t and inner_exp.fn_nogc)
+          fty = ast.type_fn(fe.param_tys, fe.ret_ty, true)
+          fty.fn_callconv = fe.callconv
+          return ZVal.new("&#{fe.z_sym}", fty, false)
+        end
+        fty = ast.type_fn(fe.param_tys, fe.ret_ty, false)
+        return ZVal.new("HlClosure{ .fn_ptr = @ptrCast(&#{fe.z_sym}), .env = null }", fty, false)
+      end
+      return ZVal.new("null", ast.type_simple(TypeKind.void_t), true)
+
+    when .ivar
+      sa = @cur_self_agg
+      if sa != nil
+        fld = self.find_agg_field(sa.decl, e.text)
+        if fld != nil
+          if sa.decl.is_class or @cur_fn_is_mut
+            return ZVal.new("_self.?.*.#{ze_safe_ident(fld.name)}", fld.ty, false)
+          end
+          return ZVal.new("_self.#{ze_safe_ident(fld.name)}", fld.ty, false)
+        end
+      end
+      self.set_err(e.line, "unknown ivar '@#{e.text}'")
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .unary
+      lx = e.lhs
+      if lx != nil
+        match e.uop
+        when .addr_of
+          if e.aux == "fn"
+            fe = self.find_fn_for_expr(e)
+            if fe == nil
+              fe = self.find_fn_for_expr(lx)
+            end
+            if fe != nil
+              fty = ast.type_fn(fe.param_tys, fe.ret_ty, true)
+              fty.fn_callconv = fe.callconv
+              return ZVal.new("&#{fe.z_sym}", fty, false)
+            end
+          end
+          pp = self.emit_place_ptr(lx)
+          if pp != nil
+            return pp
+          end
+          v = self.emit_expr_expected(lx, nil)
+          tmp = self.fresh("_addr")
+          self.emit_line("var #{tmp}: #{self.zig_type(v.ty)} = #{v.expr};")
+          self.emit_line("_ = &#{tmp};")
+          return ZVal.new("&#{tmp}", ast.type_ptr(v.ty), false)
+        when .neg
+          v = self.emit_expr_expected(lx, inner_exp)
+          if ast.type_is_float(v.ty)
+            return ZVal.new("(-(#{v.expr}))", v.ty, false)
+          end
+          return ZVal.new("(-%(#{v.expr}))", v.ty, false)
+        when .not_op
+          v = self.emit_expr_expected(lx, ast.type_simple(TypeKind.bool_t))
+          return ZVal.new("(!(#{v.expr}))", ast.type_simple(TypeKind.bool_t), false)
+        when .bit_not
+          v = self.emit_expr_expected(lx, inner_exp)
+          return ZVal.new("(~(#{v.expr}))", v.ty, false)
+        end
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .deref
+      lx = e.lhs
+      if lx != nil
+        pv = self.emit_expr_expected(lx, nil)
+        if pv.ty.kind == TypeKind.ptr_t
+          inn = pv.ty.inner
+          if inn != nil
+            return ZVal.new("(#{pv.expr}).*", inn, false)
+          end
+        end
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .binary
+      lx = e.lhs
+      rx = e.rhs
+      if lx != nil and rx != nil
+        if e.bop == BinOp.and_op
+          res = self.fresh("_and")
+          lv = self.emit_expr_expected(lx, ast.type_simple(TypeKind.bool_t))
+          self.emit_line("var #{res}: bool = false;")
+          self.emit_line("if (#{lv.expr}) {")
+          and_s = Array[ZNarrowSave].new()
+          self.emit_narrow_for_cond(lx, true, and_s)
+          rv = self.emit_expr_expected(rx, ast.type_simple(TypeKind.bool_t))
+          self.restore_narrow(and_s)
+          self.emit_line("  #{res} = #{rv.expr};")
+          self.emit_line("}")
+          return ZVal.new(res, ast.type_simple(TypeKind.bool_t), false)
+        end
+        if e.bop == BinOp.or_op
+          res = self.fresh("_or")
+          lv = self.emit_expr_expected(lx, ast.type_simple(TypeKind.bool_t))
+          self.emit_line("var #{res}: bool = true;")
+          self.emit_line("if (!(#{lv.expr})) {")
+          or_s = Array[ZNarrowSave].new()
+          self.emit_narrow_for_cond(lx, false, or_s)
+          rv = self.emit_expr_expected(rx, ast.type_simple(TypeKind.bool_t))
+          self.restore_narrow(or_s)
+          self.emit_line("  #{res} = #{rv.expr};")
+          self.emit_line("}")
+          return ZVal.new(res, ast.type_simple(TypeKind.bool_t), false)
+        end
+        if e.bop == BinOp.coalesce
+          lv = self.emit_expr_expected(lx, nil)
+          out_ty = lv.ty
+          if lv.ty.kind == TypeKind.opt_t
+            inn = lv.ty.inner
+            if inn != nil
+              out_ty = inn
+            end
+          end
+          tmp_l = self.fresh("_coal_l")
+          res = self.fresh("_coal")
+          self.emit_line("const #{tmp_l} = #{lv.expr};")
+          self.emit_line("var #{res}: #{self.zig_type(out_ty)} = #{self.zig_zero_init(out_ty)};")
+          self.emit_line("if (#{tmp_l} != null) {")
+          if lv.ty.kind == TypeKind.opt_t and !self.opt_uses_npo(out_ty)
+            self.emit_line("  #{res} = #{tmp_l}.?;")
+          else
+            self.emit_line("  #{res} = #{tmp_l};")
+          end
+          self.emit_line("} else {")
+          rv = self.emit_expr_expected(rx, out_ty)
+          rc = self.coerce_zval(rv, out_ty, e.line)
+          self.emit_line("  #{res} = #{rc.expr};")
+          self.emit_line("}")
+          return ZVal.new(res, out_ty, false)
+        end
+
+        if e.aux == "op_overload"
+          mfe = self.find_fn_for_expr(e)
+          if mfe != nil
+            lv = self.emit_expr_expected(lx, mfe.param_tys[0])
+            rv = self.emit_expr_expected(rx, mfe.param_tys[1])
+            lc = self.coerce_zval(lv, mfe.param_tys[0], e.line)
+            rc = self.coerce_zval(rv, mfe.param_tys[1], e.line)
+            if e.bop == BinOp.neq and mfe.short_name == "op_eq"
+              return ZVal.new("(!#{mfe.z_sym}(#{lc.expr}, #{rc.expr}))", ast.type_simple(TypeKind.bool_t), false)
+            end
+            return ZVal.new("#{mfe.z_sym}(#{lc.expr}, #{rc.expr})", mfe.ret_ty, false)
+          end
+        end
+
+        l_exp: TypeRef? = nil
+        if inner_exp != nil and (ast.type_is_int(inner_exp) or ast.type_is_float(inner_exp))
+          if e.bop != BinOp.eq and e.bop != BinOp.neq and e.bop != BinOp.lt and e.bop != BinOp.lte and e.bop != BinOp.gt and e.bop != BinOp.gte
+            l_exp = inner_exp
+          end
+        end
+        lv = self.emit_expr_expected(lx, l_exp)
+        r_exp: TypeRef? = lv.ty
+        if e.bop == BinOp.shl or e.bop == BinOp.shr
+          r_exp = nil
+        end
+        rv = self.emit_expr_expected(rx, r_exp)
+        return self.emit_binop_expr(e.bop, lv, rv, e.line)
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .index
+      lx = e.lhs
+      rx = e.rhs
+      if lx != nil and rx != nil
+        if e.aux == "op_index"
+          mfe = self.find_fn_for_expr(e)
+          if mfe != nil
+            lv = self.emit_expr_expected(lx, mfe.param_tys[0])
+            rv = self.emit_expr_expected(rx, mfe.param_tys[1])
+            return ZVal.new("#{mfe.z_sym}(#{lv.expr}, #{self.coerce_zval(rv, mfe.param_tys[1], e.line).expr})", mfe.ret_ty, false)
+          end
+        end
+        rv = self.emit_expr_expected(lx, nil)
+        iv = self.emit_expr_expected(rx, ast.type_simple(TypeKind.usize_t))
+        idx_s = self.emit_to_usize(iv)
+        if rv.ty.kind == TypeKind.ptr_t
+          et = rv.ty.inner
+          if et != nil
+            return ZVal.new("(#{rv.expr})[#{idx_s}]", et, false)
+          end
+        elsif rv.ty.kind == TypeKind.static_array_t
+          et = rv.ty.inner
+          if et != nil
+            self.emit_line("hl_bounds_check(#{idx_s}, #{rv.ty.arr_len});")
+            return ZVal.new("(#{rv.expr})[#{idx_s}]", et, false)
+          end
+        elsif rv.ty.kind == TypeKind.string_t
+          sv = self.fresh("_sv")
+          self.emit_line("const #{sv} = #{rv.expr};")
+          self.emit_line("hl_bounds_check(#{idx_s}, #{sv}.len);")
+          return ZVal.new("#{sv}.ptr[#{idx_s}]", ast.type_simple(TypeKind.u8_t), false)
+        elsif rv.ty.kind == TypeKind.slice_t
+          et = rv.ty.inner
+          if et != nil
+            sv = self.fresh("_sv")
+            self.emit_line("const #{sv} = #{rv.expr};")
+            self.emit_line("hl_bounds_check(#{idx_s}, #{sv}.len);")
+            return ZVal.new("#{sv}.ptr[#{idx_s}]", et, false)
+          end
+        elsif rv.ty.kind == TypeKind.array_t
+          et = rv.ty.inner
+          if et != nil
+            av = self.fresh("_av")
+            dp = self.fresh("_dp")
+            self.emit_line("const #{av} = #{rv.expr}.?;")
+            self.emit_line("hl_bounds_check(#{idx_s}, #{av}.len);")
+            self.emit_line("const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{av}.data));")
+            return ZVal.new("#{dp}[#{idx_s}]", et, false)
+          end
+        end
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .array_lit
+      et = ast.type_simple(TypeKind.i64_t)
+      is_static = false
+      if inner_exp != nil
+        if inner_exp.kind == TypeKind.static_array_t
+          ii = inner_exp.inner
+          if ii != nil
+            et = ii
+            is_static = true
+          end
+        elsif inner_exp.kind == TypeKind.array_t
+          ii = inner_exp.inner
+          if ii != nil
+            et = ii
+          end
+        end
+      elsif e.inferred_ty != nil
+        it = e.inferred_ty
+        if it != nil
+          if it.kind == TypeKind.array_t
+            ii = it.inner
+            if ii != nil
+              et = ii
+            end
+          elsif it.kind == TypeKind.static_array_t
+            ii = it.inner
+            if ii != nil
+              et = ii
+              is_static = true
+            end
+          end
+        end
+      end
+      if is_static
+        parts = Array[String].new()
+        sa_ty = ast.type_static_array(et, e.args.len.to_u64)
+        parts.push("#{self.zig_type(sa_ty)}{ ")
+        ai: Usize = 0
+        while ai < e.args.len
+          if ai > 0
+            parts.push(", ")
+          end
+          ev = self.emit_expr_expected(e.args[ai], et)
+          parts.push(self.coerce_zval(ev, et, e.line).expr)
+          ai += 1
+        end
+        parts.push(" }")
+        return ZVal.new(ze_join(parts), sa_ty, false)
+      end
+      ap = self.fresh("_arr")
+      dp = self.fresh("_adp")
+      self.emit_line("const #{ap} = hl_array_new(@sizeOf(#{self.zig_type(et)}), #{e.args.len});")
+      if e.args.len > 0
+        self.emit_line("const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{ap}.?.data));")
+        ai: Usize = 0
+        while ai < e.args.len
+          ev = self.emit_expr_expected(e.args[ai], et)
+          self.emit_line("#{dp}[#{ai}] = #{self.coerce_zval(ev, et, e.line).expr};")
+          ai += 1
+        end
+      end
+      return ZVal.new(ap, ast.type_array(et), false)
+
+    when .call
+      return self.emit_call(e, inner_exp)
+
+    when .type_call
+      return self.emit_type_call(e, inner_exp)
+
+    when .chain
+      return self.emit_method_call(e, inner_exp)
+
+    when .match_e
+      return self.emit_match_expr(e, expected, false)
+
+    when .range_e
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .try_op
+      lx = e.lhs
+      if lx != nil
+        v = self.emit_expr_expected(lx, nil)
+        if v.ty.kind == TypeKind.opt_t
+          inn = v.ty.inner
+          if inn != nil
+            tmp = self.fresh("_try")
+            self.emit_line("const #{tmp} = #{v.expr};")
+            self.emit_line("if (#{tmp} == null) { return null; }")
+            if self.opt_uses_npo(inn)
+              return ZVal.new(tmp, inn, false)
+            end
+            return ZVal.new("#{tmp}.?", inn, false)
+          end
+        elsif v.ty.kind == TypeKind.named_t
+          en = self.find_enum_by_type(v.ty)
+          if en != nil and en.has_payload
+            ok_tag = self.find_enum_tag(en.decl, "ok")
+            err_tag = self.find_enum_tag(en.decl, "err")
+            if ok_tag >= 0 and err_tag >= 0
+              tmp = self.fresh("_res")
+              self.emit_line("const #{tmp} = #{v.expr};")
+              self.emit_line("if (#{tmp}.tag != #{ok_tag}) {")
+              ret_en = self.find_enum_by_type(@cur_fn_ret)
+              if ret_en != nil
+                r_err = self.find_enum_tag(ret_en.decl, "err")
+                if r_err >= 0
+                  self.emit_line("  var _re: #{ret_en.z_sym} = #{ret_en.z_sym}{};")
+                  self.emit_line("  _re.tag = #{r_err};")
+                  self.emit_line("  _re.payload.v#{r_err}.p0 = #{tmp}.payload.v#{err_tag}.p0;")
+                  self.emit_line("  return _re;")
+                end
+              end
+              self.emit_line("}")
+              ok_ty = en.decl.variants[ok_tag.to_usize].payload[0]
+              return ZVal.new("#{tmp}.payload.v#{ok_tag}.p0", ok_ty, false)
+            end
+          end
+        end
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+
+    when .closure
+      return self.emit_lambda(e)
+    end
+    ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+  end
+
+  def emit_lambda(e: Expr) -> ZVal
+    lname = self.fresh("_hl_lam_")
+    fparams = Array[String].new()
+    ptys = Array[TypeRef].new()
+    is_nogc_lam = e.cl_nogc or e.cl_inferred_nogc
+    if !is_nogc_lam
+      fparams.push("_env: ?*anyopaque")
+    end
+    pi: Usize = 0
+    while pi < e.cl_params.len
+      pr = e.cl_params[pi]
+      pt = pr.ty ?? ast.type_simple(TypeKind.i64_t)
+      ptys.push(pt)
+      if fparams.len > 0
+        fparams.push(", ")
+      end
+      fparams.push("_p#{pi}: #{self.zig_type(pt)}")
+      pi += 1
+    end
+    rty = ast.type_simple(TypeKind.void_t)
+    lr = e.cl_ret
+    if lr != nil
+      rty = lr
+    end
+
+    # Save current emitter body state and emit lambda function into @extra_top_chunks
+    saved_chunks = @body_chunks
+    saved_locals = @locals
+    saved_ret = @cur_fn_ret
+    saved_term = @terminated
+    @body_chunks = Array[String].new()
+    @locals = Array[ZLocal].new()
+    @cur_fn_ret = rty
+    @terminated = false
+
+    @body_chunks.push("fn #{lname}(#{ze_join(fparams)}) callconv(.c) #{self.zig_type(rty)} {\n")
+    if !is_nogc_lam
+      self.emit_line("_ = _env;")
+    end
+    pi = 0
+    while pi < e.cl_params.len
+      pr = e.cl_params[pi]
+      pt = pr.ty ?? ast.type_simple(TypeKind.i64_t)
+      zn = self.fresh("_v") + "_#{pr.name}"
+      self.emit_line("var #{zn}: #{self.zig_type(pt)} = _p#{pi};")
+      self.emit_line("_ = &#{zn};")
+      @locals.push(ZLocal.new(pr.name, zn, pt, nil))
+      pi += 1
+    end
+    self.emit_stmt_block(e.cl_body, true)
+    if !@terminated
+      if rty.kind != TypeKind.void_t
+        self.emit_line("return #{self.zig_zero_init(rty)};")
+      end
+    end
+    @body_chunks.push("}\n\n")
+    lam_src = ze_join(@body_chunks)
+    @extra_top_chunks.push(lam_src)
+
+    @body_chunks = saved_chunks
+    @locals = saved_locals
+    @cur_fn_ret = saved_ret
+    @terminated = saved_term
+
+    fty = ast.type_fn(ptys, rty, is_nogc_lam)
+    if is_nogc_lam
+      return ZVal.new("&#{lname}", fty, false)
+    end
+    ZVal.new("HlClosure{ .fn_ptr = @ptrCast(&#{lname}), .env = null }", fty, false)
+  end
+
+  def emit_call(e: Expr, inner_exp: TypeRef?) -> ZVal
+    if e.aux == "local_fn"
+      lv = self.find_local(e.text)
+      if lv != nil and lv.ty.kind == TypeKind.fn_t
+        return self.emit_indirect_call(ZVal.new(lv.z_name, lv.ty, false), e.args, e.line)
+      end
+    end
+
+    if e.aux == "puts"
+      av = self.emit_expr_expected(e.args[0], nil)
+      if av.ty.kind == TypeKind.string_t
+        sv = self.fresh("_ps")
+        self.emit_line("const #{sv} = #{av.expr};")
+        return ZVal.new("hl_puts_len(#{sv}.ptr, #{sv}.len)", ast.type_simple(TypeKind.i32_t), false)
+      end
+      return ZVal.new("hl_puts(#{av.expr})", ast.type_simple(TypeKind.i32_t), false)
+    end
+
+    if e.aux == "utf16"
+      cname = self.emit_utf16_const(e.args[0].text)
+      if inner_exp != nil and inner_exp.kind == TypeKind.ptr_t
+        pi_w = inner_exp.inner
+        if pi_w != nil and pi_w.kind == TypeKind.u16_t
+          return ZVal.new("@as([*c]u16, @constCast(&#{cname}))", inner_exp, false)
+        end
+      end
+      st = ast.type_slice(ast.type_simple(TypeKind.u16_t))
+      sname = self.ensure_slice_type(ast.type_simple(TypeKind.u16_t))
+      return ZVal.new("#{sname}{ .ptr = @constCast(&#{cname}), .len = #{cname}.len }", st, false)
+    end
+
+    if e.aux == "sizeof"
+      targ = e.type_arg
+      if targ != nil
+        return ZVal.new("@sizeOf(#{self.zig_type(targ)})", ast.type_simple(TypeKind.usize_t), false)
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.usize_t), false)
+    end
+
+    if e.aux == "alignof"
+      targ = e.type_arg
+      if targ != nil
+        return ZVal.new("@alignOf(#{self.zig_type(targ)})", ast.type_simple(TypeKind.usize_t), false)
+      end
+      return ZVal.new("1", ast.type_simple(TypeKind.usize_t), false)
+    end
+
+    if e.aux == "offsetof"
+      targ = e.type_arg
+      if targ != nil and e.args.len >= 1
+        return ZVal.new("@offsetOf(#{self.zig_type(targ)}, #{ze_escape_str(e.args[0].text)})", ast.type_simple(TypeKind.usize_t), false)
+      end
+      return ZVal.new("0", ast.type_simple(TypeKind.usize_t), false)
+    end
+
+    if e.aux == "bitcast"
+      targ = e.type_arg
+      if targ != nil and e.args.len == 1
+        av = self.emit_expr_expected(e.args[0], nil)
+        return ZVal.new("@as(#{self.zig_type(targ)}, @bitCast(#{av.expr}))", targ, false)
+      end
+    end
+
+    if e.aux == "addr_of" and e.args.len == 1
+      pp = self.emit_place_ptr(e.args[0])
+      if pp != nil
+        return pp
+      end
+      av = self.emit_expr_expected(e.args[0], nil)
+      tmp = self.fresh("_addr")
+      self.emit_line("var #{tmp}: #{self.zig_type(av.ty)} = #{av.expr};")
+      self.emit_line("_ = &#{tmp};")
+      return ZVal.new("&#{tmp}", ast.type_ptr(av.ty), false)
+    end
+
+    if e.aux == "volatile_load" and e.args.len == 1
+      pv = self.emit_expr_expected(e.args[0], nil)
+      if pv.ty.kind == TypeKind.ptr_t
+        inn = pv.ty.inner
+        if inn != nil
+          return ZVal.new("@as(*volatile #{self.zig_type(inn)}, @ptrCast(@alignCast(#{pv.expr}))).*", inn, false)
+        end
+      end
+    end
+
+    if e.aux == "volatile_store" and e.args.len == 2
+      pv = self.emit_expr_expected(e.args[0], nil)
+      if pv.ty.kind == TypeKind.ptr_t
+        inn = pv.ty.inner
+        if inn != nil
+          vv = self.emit_expr_expected(e.args[1], inn)
+          vc = self.coerce_zval(vv, inn, e.line)
+          self.emit_line("@as(*volatile #{self.zig_type(inn)}, @ptrCast(@alignCast(#{pv.expr}))).* = #{vc.expr};")
+          return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+        end
+      end
+    end
+
+    if e.aux == "field_parent_ptr"
+      targ = e.type_arg
+      if targ != nil and e.args.len == 2
+        pv = self.emit_expr_expected(e.args[0], nil)
+        finn = ast.type_simple(TypeKind.u8_t)
+        if pv.ty.kind == TypeKind.ptr_t
+          pi_fp = pv.ty.inner
+          if pi_fp != nil
+            finn = pi_fp
+          end
+        end
+        return ZVal.new("@as([*c]#{self.zig_type(targ)}, @ptrCast(@fieldParentPtr(#{ze_escape_str(e.args[1].text)}, @as(*#{self.zig_type(finn)}, @ptrCast(@alignCast(#{pv.expr}))))))", ast.type_ptr(targ), false)
+      end
+    end
+
+    if e.aux == "asm"
+      rty = ast.type_simple(TypeKind.void_t)
+      ta = e.type_arg
+      if ta != nil
+        rty = ta
+      end
+      if rty.kind == TypeKind.void_t
+        self.emit_line("asm volatile (#{ze_escape_str(e.args[0].text)});")
+        return ZVal.new("{}", rty, false)
+      end
+      return ZVal.new(self.zig_zero_init(rty), rty, false)
+    end
+
+    fe = self.find_fn_for_expr(e)
+    if fe != nil
+      if fe.uses_yield and e.block != nil
+        return self.emit_yield_inline(fe, nil, e.args, e.block, e.line)
+      end
+      cargs = self.emit_call_args_with_defaults(fe, e.args, 0, e.line)
+      call_s = "#{fe.z_sym}(#{self.join_csv(cargs)})"
+      if fe.ret_ty.kind == TypeKind.void_t
+        self.emit_line("#{call_s};")
+        if e.text == "hl_panic" or e.text == "abort" or e.text == "c_abort" or e.text == "exit" or e.text == "c_exit"
+          self.emit_line("unreachable;")
+          @terminated = true
+        end
+        return ZVal.new("{}", fe.ret_ty, false)
+      end
+      res = self.fresh("_r")
+      self.emit_line("const #{res} = #{call_s};")
+      return ZVal.new(res, fe.ret_ty, false)
+    end
+
+    g = self.find_global(e.text)
+    if g != nil and g.ty.kind == TypeKind.fn_t
+      return self.emit_indirect_call(ZVal.new(g.z_sym, g.ty, false), e.args, e.line)
+    end
+
+    self.set_err(e.line, "unknown function '#{e.text}'")
+    ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+  end
+
+  def emit_indirect_call(fnv: ZVal, args: Array[Expr], line: I64) -> ZVal
+    fty = fnv.ty
+    rty = ast.type_simple(TypeKind.void_t)
+    fr = fty.fn_ret
+    if fr != nil
+      rty = fr
+    end
+    cargs = Array[String].new()
+    i: Usize = 0
+    while i < args.len and i < fty.fn_params.len
+      av = self.emit_expr_expected(args[i], fty.fn_params[i])
+      cargs.push(self.coerce_zval(av, fty.fn_params[i], line).expr)
+      i += 1
+    end
+    if fty.fn_nogc
+      call_s = "(#{fnv.expr}).?(#{self.join_csv(cargs)})"
+      if rty.kind == TypeKind.void_t
+        self.emit_line("#{call_s};")
+        return ZVal.new("{}", rty, false)
+      end
+      res = self.fresh("_ic")
+      self.emit_line("const #{res} = #{call_s};")
+      return ZVal.new(res, rty, false)
+    end
+    # GC closure indirect call
+    clv = self.fresh("_cl")
+    self.emit_line("const #{clv} = #{fnv.expr};")
+    pt_s = Array[String].new()
+    pt_s.push("?*anyopaque")
+    pi: Usize = 0
+    while pi < fty.fn_params.len
+      pt_s.push(", ")
+      pt_s.push(self.zig_type(fty.fn_params[pi]))
+      pi += 1
+    end
+    fp_ty = "*const fn (#{ze_join(pt_s)}) callconv(.c) #{self.zig_type(rty)}"
+    all_a = ["#{clv}.env"]
+    ai: Usize = 0
+    while ai < cargs.len
+      all_a.push(cargs[ai])
+      ai += 1
+    end
+    call_s = "@as(#{fp_ty}, @ptrCast(@alignCast(#{clv}.fn_ptr.?)))(" + self.join_csv(all_a) + ")"
+    if rty.kind == TypeKind.void_t
+      self.emit_line("#{call_s};")
+      return ZVal.new("{}", rty, false)
+    end
+    res = self.fresh("_ic")
+    self.emit_line("const #{res} = #{call_s};")
+    ZVal.new(res, rty, false)
+  end
+
+  def emit_type_call(e: Expr, inner_exp: TypeRef?) -> ZVal
+    tname = e.text
+    if tname == "Target" and e.args.len == 0
+      if e.aux == "arch"
+        return self.emit_str_lit(@target_info.arch)
+      elsif e.aux == "os"
+        return self.emit_str_lit(@target_info.os)
+      elsif e.aux == "abi"
+        return self.emit_str_lit(@target_info.abi)
+      elsif e.aux == "ptr_bits"
+        return ZVal.new("@as(i32, #{@target_info.ptr_bits})", ast.type_simple(TypeKind.i32_t), false)
+      elsif e.aux == "is_windows"
+        if @target_info.os == "windows"
+          return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_linux"
+        if @target_info.os == "linux"
+          return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_64bit"
+        if @target_info.ptr_bits == 64
+          return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_freestanding"
+        if @target_info.is_freestanding
+          return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_nogc"
+        if @target_info.is_nogc
+          return ZVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return ZVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      end
+    end
+
+    if tname == "Atomic" and e.aux == "fence"
+      self.emit_line("@fence(.seq_cst);")
+      return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+    end
+
+    if tname == "AtomicU32" or tname == "AtomicU64" or tname == "AtomicI32" or tname == "AtomicI64" or tname == "AtomicUsize" or tname == "AtomicBool"
+      aty = ast.type_named(tname)
+      ity = self.atomic_inner_ty(aty)
+      if e.aux == "new" and e.args.len == 1
+        av = self.emit_expr_expected(e.args[0], ity)
+        return ZVal.new(self.coerce_zval(av, ity, e.line).expr, aty, false)
+      end
+      return ZVal.new(self.zig_zero_init(ity), aty, false)
+    end
+
+    if tname == "Heap"
+      if e.aux == "alloc"
+        targ = e.type_arg
+        if targ != nil
+          p = self.fresh("_hp")
+          self.emit_line("const #{p}: [*c]#{self.zig_type(targ)} = @ptrCast(@alignCast(hl_manual_alloc(@sizeOf(#{self.zig_type(targ)}))));")
+          return ZVal.new(p, ast.type_ptr(targ), false)
+        end
+      elsif e.aux == "alloc_slice"
+        targ = e.type_arg
+        if targ != nil and e.args.len == 1
+          lv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t))
+          ls = self.emit_to_usize(lv)
+          ln = self.fresh("_hln")
+          p = self.fresh("_hsp")
+          sname = self.ensure_slice_type(targ)
+          self.emit_line("const #{ln}: usize = #{ls};")
+          self.emit_line("const #{p}: [*c]#{self.zig_type(targ)} = @ptrCast(@alignCast(hl_manual_alloc(#{ln} *% @sizeOf(#{self.zig_type(targ)}))));")
+          return ZVal.new("#{sname}{ .ptr = #{p}, .len = #{ln} }", ast.type_slice(targ), false)
+        end
+      elsif e.aux == "free" and e.args.len == 1
+        av = self.emit_expr_expected(e.args[0], nil)
+        if av.ty.kind == TypeKind.slice_t
+          self.emit_line("hl_manual_free(@ptrCast(#{av.expr}.ptr));")
+        else
+          self.emit_line("hl_manual_free(@ptrCast(#{av.expr}));")
+        end
+        return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+      end
+    end
+
+    if tname == "Embed" and e.args.len == 1
+      rel = e.args[0].text
+      base_dir = ze_path_dirname(@mods[@cur_mod_id.to_usize].file_path)
+      full_p = rel
+      if base_dir != "." and !os.file_exists(rel)
+        full_p = "#{base_dir}/#{rel}"
+      end
+      raw = os.read_file(full_p)
+      if raw == nil
+        self.set_err(e.line, "cannot read embedded file '#{rel}'")
+        return self.emit_str_lit("")
+      end
+      if raw != nil
+        cname = self.fresh("_hl_emb_")
+        @embed_consts.push(ZEmbedConst.new(cname, raw))
+        if e.aux == "str"
+          return ZVal.new("HlStr{ .ptr = @constCast(&#{cname}), .len = #{raw.len} }", ast.type_simple(TypeKind.string_t), false)
+        elsif e.aux == "bytes"
+          sname = self.ensure_slice_type(ast.type_simple(TypeKind.u8_t))
+          return ZVal.new("#{sname}{ .ptr = @constCast(&#{cname}), .len = #{raw.len} }", ast.type_slice(ast.type_simple(TypeKind.u8_t)), false)
+        end
+      end
+    end
+
+    if tname == "Array" and e.aux == "new"
+      et: TypeRef? = nil
+      rt_a = e.recv_type
+      if rt_a != nil and rt_a.kind == TypeKind.array_t
+        et = rt_a.inner
+      end
+      if et == nil
+        et = e.type_arg
+      end
+      if et == nil and inner_exp != nil and inner_exp.kind == TypeKind.array_t
+        et = inner_exp.inner
+      end
+      if et != nil
+        ap = self.fresh("_arr")
+        self.emit_line("const #{ap} = hl_array_new(@sizeOf(#{self.zig_type(et)}), 0);")
+        return ZVal.new(ap, ast.type_array(et), false)
+      end
+    end
+
+    if tname == "StaticArray" and e.aux == "zero"
+      et: TypeRef? = nil
+      al: U64 = 0
+      rt_sa = e.recv_type
+      if rt_sa != nil and rt_sa.kind == TypeKind.static_array_t
+        et = rt_sa.inner
+        al = rt_sa.arr_len
+      end
+      if et == nil and inner_exp != nil and inner_exp.kind == TypeKind.static_array_t
+        et = inner_exp.inner
+        al = inner_exp.arr_len
+      end
+      if et != nil
+        saty = ast.type_static_array(et, al)
+        return ZVal.new(self.zig_zero_init(saty), saty, false)
+      end
+    end
+
+    if tname == "String"
+      if e.aux == "from_cstr" and e.args.len == 1
+        pv = self.emit_expr_expected(e.args[0], ast.type_ptr(ast.type_simple(TypeKind.u8_t)))
+        p = self.fresh("_cs")
+        ln = self.fresh("_cl")
+        cp = self.fresh("_cd")
+        self.emit_line("const #{p} = #{pv.expr};")
+        self.emit_line("const #{ln} = hl_cstr_len(#{p});")
+        self.emit_line("const #{cp} = hl_str_from_bytes(#{p}, #{ln});")
+        return ZVal.new("HlStr{ .ptr = #{cp}, .len = #{ln} }", ast.type_simple(TypeKind.string_t), false)
+      elsif e.aux == "from_bytes" and e.args.len == 2
+        pv = self.emit_expr_expected(e.args[0], ast.type_ptr(ast.type_simple(TypeKind.u8_t)))
+        lv = self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t))
+        ln = self.fresh("_bl")
+        cp = self.fresh("_bd")
+        self.emit_line("const #{ln}: usize = #{self.emit_to_usize(lv)};")
+        self.emit_line("const #{cp} = hl_str_from_bytes(#{pv.expr}, #{ln});")
+        return ZVal.new("HlStr{ .ptr = #{cp}, .len = #{ln} }", ast.type_simple(TypeKind.string_t), false)
+      end
+    end
+
+    # Module-qualified call or type
+    imp_mod = self.find_import_mod(tname)
+    if imp_mod >= 0
+      fe = self.find_fn_for_expr(e)
+      if fe == nil
+        fe = self.find_fn_in_mod(imp_mod, e.aux)
+      end
+      if fe != nil
+        if fe.uses_yield and e.block != nil
+          return self.emit_yield_inline(fe, nil, e.args, e.block, e.line)
+        end
+        cargs = self.emit_call_args_with_defaults(fe, e.args, 0, e.line)
+        call_s = "#{fe.z_sym}(#{self.join_csv(cargs)})"
+        if fe.ret_ty.kind == TypeKind.void_t
+          self.emit_line("#{call_s};")
+          return ZVal.new("{}", fe.ret_ty, false)
+        end
+        res = self.fresh("_mr")
+        self.emit_line("const #{res} = #{call_s};")
+        return ZVal.new(res, fe.ret_ty, false)
+      end
+      g_imp = self.find_global_in_mod(imp_mod, e.aux)
+      if g_imp != nil
+        return ZVal.new(g_imp.z_sym, g_imp.ty, false)
+      end
+    end
+
+    # Enum variant or Enum.from_raw
+    ity = e.inferred_ty
+    en: ZEnum? = nil
+    if ity != nil
+      en = self.find_enum_by_type(ity)
+    else
+      en = self.find_visible_enum(tname)
+    end
+    if en != nil
+      out_ety = ast.type_named_mod(en.decl.name, en.owner_mod)
+      if e.aux == "from_raw" and !en.has_payload and e.args.len == 1
+        rv = self.emit_expr_expected(e.args[0], nil)
+        repr_tr = self.enum_repr_type_ref(en.repr_type)
+        rc = self.coerce_zval(rv, repr_tr, e.line)
+        return ZVal.new("@as(#{en.z_sym}, @enumFromInt(#{rc.expr}))", out_ety, false)
+      end
+      tag = self.find_enum_tag(en.decl, e.aux)
+      if tag >= 0
+        if !en.has_payload
+          return ZVal.new("#{en.z_sym}.#{ze_safe_ident(en.decl.variants[tag.to_usize].name)}", out_ety, false)
+        end
+        ev = self.fresh("_ev")
+        self.emit_line("var #{ev}: #{en.z_sym} = #{en.z_sym}{};")
+        self.emit_line("#{ev}.tag = #{tag};")
+        vdecl = en.decl.variants[tag.to_usize]
+        if vdecl.payload.len > 0
+          pi: Usize = 0
+          while pi < vdecl.payload.len and pi < e.args.len
+            av = self.emit_expr_expected(e.args[pi], vdecl.payload[pi])
+            ac = self.coerce_zval(av, vdecl.payload[pi], e.line)
+            self.emit_line("#{ev}.payload.v#{tag}.p#{pi} = #{ac.expr};")
+            pi += 1
+          end
+        end
+        return ZVal.new(ev, out_ety, false)
+      end
+    end
+
+    # Struct / Union / Class constructor or static method
+    ae: ZAgg? = nil
+    if ity != nil
+      ae = self.find_agg_by_type(ity)
+    else
+      ae = self.find_visible_agg(tname)
+    end
+    if ae != nil
+      aty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
+      if e.aux == "zero" and !ae.decl.is_class
+        return ZVal.new(self.zig_zero_init(aty), aty, false)
+      end
+      if e.aux == "new"
+        if ae.decl.is_class
+          obj = self.fresh("_obj")
+          self.emit_line("const #{obj}: ?*#{ae.z_sym} = @ptrCast(@alignCast(hl_gc_alloc(@sizeOf(#{ae.z_sym}))));")
+          self.emit_line("#{obj}.?.* = #{ae.z_sym}{};")
+          init_fe = self.find_method(ae, "initialize")
+          if init_fe != nil
+            cargs = self.emit_call_args_with_defaults(init_fe, e.args, 1, e.line)
+            all_a = [obj]
+            ci: Usize = 0
+            while ci < cargs.len
+              all_a.push(cargs[ci])
+              ci += 1
+            end
+            self.emit_line("#{init_fe.z_sym}(#{self.join_csv(all_a)});")
+          else
+            fi: Usize = 0
+            while fi < ae.decl.fields.len and fi < e.args.len
+              av = self.emit_expr_expected(e.args[fi], ae.decl.fields[fi].ty)
+              ac = self.coerce_zval(av, ae.decl.fields[fi].ty, e.line)
+              self.emit_line("#{obj}.?.*.#{ze_safe_ident(ae.decl.fields[fi].name)} = #{ac.expr};")
+              fi += 1
+            end
+          end
+          return ZVal.new(obj, aty, false)
+        end
+        # Value struct
+        sv = self.fresh("_st")
+        self.emit_line("var #{sv}: #{ae.z_sym} = #{ae.z_sym}{};")
+        init_fe = self.find_method(ae, "initialize")
+        if init_fe != nil
+          cargs = self.emit_call_args_with_defaults(init_fe, e.args, 1, e.line)
+          all_a = ["&#{sv}"]
+          ci: Usize = 0
+          while ci < cargs.len
+            all_a.push(cargs[ci])
+            ci += 1
+          end
+          self.emit_line("#{init_fe.z_sym}(#{self.join_csv(all_a)});")
+        else
+          fi: Usize = 0
+          while fi < ae.decl.fields.len and fi < e.args.len
+            av = self.emit_expr_expected(e.args[fi], ae.decl.fields[fi].ty)
+            ac = self.coerce_zval(av, ae.decl.fields[fi].ty, e.line)
+            self.emit_line("#{sv}.#{ze_safe_ident(ae.decl.fields[fi].name)} = #{ac.expr};")
+            fi += 1
+          end
+        end
+        return ZVal.new(sv, aty, false)
+      end
+    end
+
+    self.set_err(e.line, "unsupported type call '#{tname}.#{e.aux}'")
+    ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+  end
+
+  def emit_method_call(e: Expr, inner_exp: TypeRef?) -> ZVal
+    recv_ex = e.lhs
+    if recv_ex == nil
+      return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+    end
+
+    # Module-qualified function call or global access (`mod_alias.fn(...)` / `mod_alias.global`)
+    if recv_ex.kind == ExprKind.ident
+      imp_mod = self.find_import_mod(recv_ex.text)
+      if imp_mod >= 0
+        fe_m = self.find_fn_for_expr(e)
+        if fe_m == nil
+          fe_m = self.find_fn_in_mod(imp_mod, e.text)
+        end
+        if fe_m != nil
+          if fe_m.uses_yield and e.block != nil
+            return self.emit_yield_inline(fe_m, nil, e.args, e.block, e.line)
+          end
+          cargs_m = self.emit_call_args_with_defaults(fe_m, e.args, 0, e.line)
+          call_m = "#{fe_m.z_sym}(#{self.join_csv(cargs_m)})"
+          if fe_m.ret_ty.kind == TypeKind.void_t
+            self.emit_line("#{call_m};")
+            return ZVal.new("{}", fe_m.ret_ty, false)
+          end
+          res_m = self.fresh("_mr")
+          self.emit_line("const #{res_m} = #{call_m};")
+          return ZVal.new(res_m, fe_m.ret_ty, false)
+        end
+        g_m = self.find_global_in_mod(imp_mod, e.text)
+        if g_m != nil
+          return ZVal.new(g_m.z_sym, g_m.ty, false)
+        end
+      end
+    end
+
+    # Special: mut method on value struct needs pointer to place
+    if e.aux == "method"
+      mfe_chk = self.find_fn_for_expr(e)
+      if mfe_chk != nil and mfe_chk.is_mut
+        oa = mfe_chk.owner_agg
+        if oa != nil and !oa.decl.is_class
+          rp = self.emit_place_ptr(recv_ex)
+          self_arg = ""
+          if rp != nil
+            if rp.ty.kind == TypeKind.ptr_t
+              r_inn = rp.ty.inner
+              if r_inn != nil and r_inn.kind == TypeKind.ptr_t
+                self_arg = "(#{rp.expr}).*"
+              else
+                self_arg = rp.expr
+              end
+            end
+          end
+          if self_arg.len == 0
+            rv_m = self.emit_expr_expected(recv_ex, nil)
+            if rv_m.ty.kind == TypeKind.ptr_t
+              self_arg = rv_m.expr
+            else
+              tmp = self.fresh("_ms")
+              self.emit_line("var #{tmp}: #{self.zig_type(rv_m.ty)} = #{rv_m.expr};")
+              self_arg = "&#{tmp}"
+            end
+          end
+          cargs = self.emit_call_args_with_defaults(mfe_chk, e.args, 1, e.line)
+          all_a = [self_arg]
+          ci: Usize = 0
+          while ci < cargs.len
+            all_a.push(cargs[ci])
+            ci += 1
+          end
+          call_s = "#{mfe_chk.z_sym}(#{self.join_csv(all_a)})"
+          if mfe_chk.ret_ty.kind == TypeKind.void_t
+            self.emit_line("#{call_s};")
+            return ZVal.new("{}", mfe_chk.ret_ty, false)
+          end
+          res = self.fresh("_mr")
+          self.emit_line("const #{res} = #{call_s};")
+          return ZVal.new(res, mfe_chk.ret_ty, false)
+        end
+      end
+    end
+
+    # Special: StaticArray.as_slice needs address of array place
+    if e.text == "as_slice" and e.args.len == 0
+      rp = self.emit_place_ptr(recv_ex)
+      if rp != nil
+        r_inn = rp.ty.inner
+        if r_inn != nil and r_inn.kind == TypeKind.static_array_t
+          et = r_inn.inner
+          if et != nil
+            sname = self.ensure_slice_type(et)
+            return ZVal.new("#{sname}{ .ptr = &(#{rp.expr}).*[0], .len = #{r_inn.arr_len} }", ast.type_slice(et), false)
+          end
+        end
+      end
+    end
+
+    recv = self.emit_expr_expected(recv_ex, nil)
+
+    # Atomic pointer methods
+    if recv.ty.kind == TypeKind.ptr_t
+      pinn = recv.ty.inner
+      if pinn != nil and self.is_atomic_type(pinn)
+        ity = self.atomic_inner_ty(pinn)
+        zt = self.zig_type(ity)
+        ap = "@as(*#{zt}, @ptrCast(@alignCast(#{recv.expr})))"
+        if e.text == "load"
+          return ZVal.new("@atomicLoad(#{zt}, #{ap}, .seq_cst)", ity, false)
+        elsif e.text == "store" and e.args.len >= 1
+          vv = self.emit_expr_expected(e.args[0], ity)
+          self.emit_line("@atomicStore(#{zt}, #{ap}, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst);")
+          return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+        elsif e.text == "fetch_add" and e.args.len >= 1
+          vv = self.emit_expr_expected(e.args[0], ity)
+          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Add, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+        elsif e.text == "fetch_sub" and e.args.len >= 1
+          vv = self.emit_expr_expected(e.args[0], ity)
+          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Sub, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+        elsif e.text == "swap" and e.args.len >= 1
+          vv = self.emit_expr_expected(e.args[0], ity)
+          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Xchg, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+        elsif e.text == "compare_exchange" and e.args.len >= 2
+          ev = self.emit_expr_expected(e.args[0], ity)
+          dv = self.emit_expr_expected(e.args[1], ity)
+          return ZVal.new("(@cmpxchgStrong(#{zt}, #{ap}, #{self.coerce_zval(ev, ity, e.line).expr}, #{self.coerce_zval(dv, ity, e.line).expr}, .seq_cst, .seq_cst) == null)", ast.type_simple(TypeKind.bool_t), false)
+        end
+      end
+    end
+
+    # Arena methods
+    if recv.ty.kind == TypeKind.arena_t
+      targ = e.type_arg
+      if targ != nil
+        if e.text == "alloc" and e.args.len == 0
+          p = self.fresh("_ap")
+          self.emit_line("const #{p}: [*c]#{self.zig_type(targ)} = @ptrCast(@alignCast(hl_arena_alloc(#{recv.expr}, @sizeOf(#{self.zig_type(targ)}), @alignOf(#{self.zig_type(targ)}))));")
+          return ZVal.new(p, ast.type_ptr(targ), false)
+        elsif e.text == "alloc_slice" and e.args.len == 1
+          cv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t))
+          ln = self.fresh("_aln")
+          p = self.fresh("_asp")
+          sname = self.ensure_slice_type(targ)
+          self.emit_line("const #{ln}: usize = #{self.emit_to_usize(cv)};")
+          self.emit_line("const #{p}: [*c]#{self.zig_type(targ)} = @ptrCast(@alignCast(hl_arena_alloc(#{recv.expr}, #{ln} *% @sizeOf(#{self.zig_type(targ)}), @alignOf(#{self.zig_type(targ)}))));")
+          return ZVal.new("#{sname}{ .ptr = #{p}, .len = #{ln} }", ast.type_slice(targ), false)
+        end
+      end
+    end
+
+    # Pointer methods
+    if recv.ty.kind == TypeKind.ptr_t
+      if e.text == "as_ptr" and e.args.len == 0
+        targ = e.type_arg
+        if targ != nil
+          dt = ast.type_ptr(targ)
+          if targ.kind == TypeKind.void_t
+            return ZVal.new("@as(?*anyopaque, @ptrCast(#{recv.expr}))", dt, false)
+          end
+          return ZVal.new("@as(#{self.zig_type(dt)}, @ptrCast(@alignCast(#{recv.expr})))", dt, false)
+        end
+      elsif e.text == "as_fn" and e.args.len == 0
+        targ = e.type_arg
+        if targ != nil
+          return ZVal.new("@as(#{self.zig_type(targ)}, @ptrCast(@alignCast(#{recv.expr})))", targ, false)
+        end
+      elsif e.text == "to_usize" and e.args.len == 0
+        return ZVal.new("@intFromPtr(#{recv.expr})", ast.type_simple(TypeKind.usize_t), false)
+      elsif e.text == "to_isize" and e.args.len == 0
+        return ZVal.new("@as(isize, @bitCast(@intFromPtr(#{recv.expr})))", ast.type_simple(TypeKind.isize_t), false)
+      elsif e.text == "to_u64" and e.args.len == 0
+        return ZVal.new("@as(u64, @intFromPtr(#{recv.expr}))", ast.type_simple(TypeKind.u64_t), false)
+      elsif e.text == "offset" and e.args.len == 1
+        dv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.isize_t))
+        ds = self.coerce_zval(dv, ast.type_simple(TypeKind.isize_t), e.line).expr
+        dvar = self.fresh("_off")
+        pvar = self.fresh("_op")
+        self.emit_line("const #{dvar}: isize = #{ds};")
+        self.emit_line("const #{pvar} = if (#{dvar} >= 0) (#{recv.expr}) + @as(usize, @intCast(#{dvar})) else (#{recv.expr}) - @as(usize, @intCast(-#{dvar}));")
+        return ZVal.new(pvar, recv.ty, false)
+      end
+    end
+
+    # Integer as_ptr
+    if ast.type_is_int(recv.ty) and e.text == "as_ptr" and e.args.len == 0
+      targ = e.type_arg
+      if targ != nil
+        dt = ast.type_ptr(targ)
+        us = self.emit_to_usize(recv)
+        uvar = self.fresh("_ia")
+        self.emit_line("const #{uvar}: usize = #{us};")
+        return ZVal.new("(if (#{uvar} == 0) null else @as(#{self.zig_type(dt)}, @ptrFromInt(#{uvar})))", dt, false)
+      end
+    end
+
+    # String methods
+    if recv.ty.kind == TypeKind.string_t
+      if e.text == "len" and e.args.len == 0
+        return ZVal.new("(#{recv.expr}).len", ast.type_simple(TypeKind.usize_t), false)
+      elsif (e.text == "cstr" or e.text == "ptr") and e.args.len == 0
+        return ZVal.new("(#{recv.expr}).ptr", ast.type_ptr(ast.type_simple(TypeKind.u8_t)), false)
+      elsif e.text == "slice" and e.args.len == 2
+        sv = self.fresh("_ss")
+        a_v = self.emit_to_usize(self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t)))
+        b_v = self.emit_to_usize(self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t)))
+        sname = self.ensure_slice_type(ast.type_simple(TypeKind.u8_t))
+        self.emit_line("const #{sv} = #{recv.expr};")
+        self.emit_line("hl_slice_check(#{a_v}, #{b_v}, #{sv}.len);")
+        return ZVal.new("#{sname}{ .ptr = #{sv}.ptr + #{a_v}, .len = (#{b_v}) -% (#{a_v}) }", ast.type_slice(ast.type_simple(TypeKind.u8_t)), false)
+      elsif (e.text == "each" or e.text == "each_with_index") and e.block != nil
+        return self.emit_each_block(recv, e.block, e.text == "each_with_index")
+      end
+    end
+
+    # Slice methods
+    if recv.ty.kind == TypeKind.slice_t
+      et = recv.ty.inner
+      if et != nil
+        if e.text == "len" and e.args.len == 0
+          return ZVal.new("(#{recv.expr}).len", ast.type_simple(TypeKind.usize_t), false)
+        elsif e.text == "ptr" and e.args.len == 0
+          return ZVal.new("(#{recv.expr}).ptr", ast.type_ptr(et), false)
+        elsif e.text == "to_string" and e.args.len == 0 and et.kind == TypeKind.u8_t
+          sv = self.fresh("_sl")
+          cp = self.fresh("_sc")
+          self.emit_line("const #{sv} = #{recv.expr};")
+          self.emit_line("const #{cp} = hl_str_from_bytes(#{sv}.ptr, #{sv}.len);")
+          return ZVal.new("HlStr{ .ptr = #{cp}, .len = #{sv}.len }", ast.type_simple(TypeKind.string_t), false)
+        elsif e.text == "slice" and e.args.len == 2
+          sv = self.fresh("_sl")
+          a_v = self.emit_to_usize(self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t)))
+          b_v = self.emit_to_usize(self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t)))
+          sname = self.ensure_slice_type(et)
+          self.emit_line("const #{sv} = #{recv.expr};")
+          self.emit_line("hl_slice_check(#{a_v}, #{b_v}, #{sv}.len);")
+          return ZVal.new("#{sname}{ .ptr = #{sv}.ptr + #{a_v}, .len = (#{b_v}) -% (#{a_v}) }", recv.ty, false)
+        elsif (e.text == "each" or e.text == "each_with_index") and e.block != nil
+          return self.emit_each_block(recv, e.block, e.text == "each_with_index")
+        end
+      end
+    end
+
+    # StaticArray methods
+    if recv.ty.kind == TypeKind.static_array_t
+      et = recv.ty.inner
+      if et != nil
+        if e.text == "len" and e.args.len == 0
+          return ZVal.new("@as(usize, #{recv.ty.arr_len})", ast.type_simple(TypeKind.usize_t), false)
+        elsif e.text == "as_slice" and e.args.len == 0
+          tmp = self.fresh("_sa")
+          sname = self.ensure_slice_type(et)
+          self.emit_line("var #{tmp} = #{recv.expr};")
+          return ZVal.new("#{sname}{ .ptr = &#{tmp}[0], .len = #{recv.ty.arr_len} }", ast.type_slice(et), false)
+        elsif (e.text == "each" or e.text == "each_with_index") and e.block != nil
+          return self.emit_each_block(recv, e.block, e.text == "each_with_index")
+        end
+      end
+    end
+
+    # Array methods
+    if recv.ty.kind == TypeKind.array_t
+      et = recv.ty.inner
+      if et != nil
+        if e.text == "len" and e.args.len == 0
+          return ZVal.new("(#{recv.expr}).?.len", ast.type_simple(TypeKind.usize_t), false)
+        elsif e.text == "cap" and e.args.len == 0
+          return ZVal.new("(#{recv.expr}).?.cap", ast.type_simple(TypeKind.usize_t), false)
+        elsif e.text == "as_slice" and e.args.len == 0
+          av = self.fresh("_av")
+          sname = self.ensure_slice_type(et)
+          self.emit_line("const #{av} = #{recv.expr}.?;")
+          return ZVal.new("#{sname}{ .ptr = @ptrCast(@alignCast(#{av}.data)), .len = #{av}.len }", ast.type_slice(et), false)
+        elsif e.text == "push" and e.args.len == 1
+          vv = self.emit_expr_expected(e.args[0], et)
+          vc = self.coerce_zval(vv, et, e.line)
+          sp = self.fresh("_ps")
+          self.emit_line("const #{sp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(hl_array_push_slot(#{recv.expr}, @sizeOf(#{self.zig_type(et)}))));")
+          self.emit_line("#{sp}[0] = #{vc.expr};")
+          return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+        elsif e.text == "pop" and e.args.len == 0
+          opt_ty = et
+          if et.kind != TypeKind.opt_t
+            opt_ty = ast.type_opt(et)
+          end
+          sp = self.fresh("_pp")
+          res = self.fresh("_pv")
+          self.emit_line("const #{sp} = hl_array_pop_slot(#{recv.expr}, @sizeOf(#{self.zig_type(et)}));")
+          self.emit_line("var #{res}: #{self.zig_type(opt_ty)} = null;")
+          self.emit_line("if (#{sp} != null) { #{res} = @as([*c]#{self.zig_type(et)}, @ptrCast(@alignCast(#{sp})))[0]; }")
+          return ZVal.new(res, opt_ty, false)
+        elsif e.text == "slice" and e.args.len == 2
+          av = self.fresh("_av")
+          a_v = self.emit_to_usize(self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t)))
+          b_v = self.emit_to_usize(self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t)))
+          sname = self.ensure_slice_type(et)
+          dp = self.fresh("_dp")
+          self.emit_line("const #{av} = #{recv.expr}.?;")
+          self.emit_line("hl_slice_check(#{a_v}, #{b_v}, #{av}.len);")
+          self.emit_line("const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{av}.data));")
+          return ZVal.new("#{sname}{ .ptr = #{dp} + #{a_v}, .len = (#{b_v}) -% (#{a_v}) }", ast.type_slice(et), false)
+        elsif (e.text == "each" or e.text == "each_with_index") and e.block != nil
+          return self.emit_each_block(recv, e.block, e.text == "each_with_index")
+        end
+      end
+    end
+
+    # Numeric casts
+    if ast.type_is_numeric(recv.ty) and e.args.len == 0
+      nc = self.emit_numeric_cast(recv, e.text)
+      if nc != nil
+        return nc
+      end
+    end
+
+    # Payloadless enum integer casts
+    if recv.ty.kind == TypeKind.named_t and e.args.len == 0
+      en_nc = self.find_enum_by_type(recv.ty)
+      if en_nc != nil and !en_nc.has_payload
+        repr_tr = self.enum_repr_type_ref(en_nc.repr_type)
+        raw_v = ZVal.new("@intFromEnum(#{recv.expr})", repr_tr, false)
+        nc_e = self.emit_numeric_cast(raw_v, e.text)
+        if nc_e != nil
+          return nc_e
+        end
+      end
+    end
+
+    # Struct / Class / Ptr[Struct] field or method
+    if e.aux == "field" or e.aux == "field_fn" or e.aux == "method"
+      agg_ty: TypeRef? = nil
+      agg_is_ptr = false
+      if recv.ty.kind == TypeKind.named_t
+        agg_ty = recv.ty
+      elsif recv.ty.kind == TypeKind.ptr_t
+        pi = recv.ty.inner
+        if pi != nil and pi.kind == TypeKind.named_t
+          agg_ty = pi
+          agg_is_ptr = true
+        end
+      end
+      if agg_ty != nil
+        ae = self.find_agg_by_type(agg_ty)
+        if ae != nil
+          if e.aux == "field" or e.aux == "field_fn"
+            fld = self.find_agg_field(ae.decl, e.text)
+            if fld != nil
+              fexpr = ""
+              if agg_is_ptr
+                fexpr = "(#{recv.expr})[0].#{ze_safe_ident(fld.name)}"
+              elsif ae.decl.is_class
+                fexpr = "(#{recv.expr}).?.*.#{ze_safe_ident(fld.name)}"
+              else
+                fexpr = "(#{recv.expr}).#{ze_safe_ident(fld.name)}"
+              end
+              fval = ZVal.new(fexpr, fld.ty, false)
+              if e.aux == "field_fn"
+                return self.emit_indirect_call(fval, e.args, e.line)
+              end
+              return fval
+            end
+          end
+
+          if e.aux == "method"
+            mfe = self.find_fn_for_expr(e)
+            if mfe == nil
+              mfe = self.find_method(ae, e.text)
+            end
+            if mfe != nil
+              self_expr = recv.expr
+              if agg_is_ptr and !ae.decl.is_class and !mfe.is_mut
+                self_expr = "(#{recv.expr})[0]"
+              end
+              if mfe.uses_yield and e.block != nil
+                return self.emit_yield_inline(mfe, ZVal.new(self_expr, agg_ty, false), e.args, e.block, e.line)
+              end
+              cargs = self.emit_call_args_with_defaults(mfe, e.args, 1, e.line)
+              all_a = [self_expr]
+              ci: Usize = 0
+              while ci < cargs.len
+                all_a.push(cargs[ci])
+                ci += 1
+              end
+              call_s = "#{mfe.z_sym}(#{self.join_csv(all_a)})"
+              if mfe.ret_ty.kind == TypeKind.void_t
+                self.emit_line("#{call_s};")
+                return ZVal.new("{}", mfe.ret_ty, false)
+              end
+              res = self.fresh("_mr")
+              self.emit_line("const #{res} = #{call_s};")
+              return ZVal.new(res, mfe.ret_ty, false)
+            end
+          end
+        end
+      end
+    end
+
+    # UFCS free function
+    if e.aux == "ufcs"
+      fe = self.find_fn_for_expr(e)
+      if fe != nil and fe.param_tys.len >= 1
+        rc = self.coerce_zval(recv, fe.param_tys[0], e.line)
+        cargs = self.emit_call_args_with_defaults(fe, e.args, 1, e.line)
+        all_a = [rc.expr]
+        ci: Usize = 0
+        while ci < cargs.len
+          all_a.push(cargs[ci])
+          ci += 1
+        end
+        call_s = "#{fe.z_sym}(#{self.join_csv(all_a)})"
+        if fe.ret_ty.kind == TypeKind.void_t
+          self.emit_line("#{call_s};")
+          return ZVal.new("{}", fe.ret_ty, false)
+        end
+        res = self.fresh("_ur")
+        self.emit_line("const #{res} = #{call_s};")
+        return ZVal.new(res, fe.ret_ty, false)
+      end
+    end
+
+    self.set_err(e.line, "unsupported method call '.#{e.text}'")
+    ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+  end
+
+  def emit_each_block(recv: ZVal, blk: DoBlock?, with_idx: Bool) -> ZVal
+    if blk == nil
+      return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+    end
+    if blk != nil
+      elem_ty = ast.type_simple(TypeKind.u8_t)
+      iv = self.fresh("_ei")
+      lv = self.fresh("_elen")
+      dp = self.fresh("_edp")
+      self.emit_line("{")
+      if recv.ty.kind == TypeKind.string_t
+        sv = self.fresh("_es")
+        self.emit_line("  const #{sv} = #{recv.expr};")
+        self.emit_line("  const #{dp} = #{sv}.ptr;")
+        self.emit_line("  const #{lv}: usize = #{sv}.len;")
+      elsif recv.ty.kind == TypeKind.slice_t
+        et = recv.ty.inner
+        if et != nil
+          elem_ty = et
+          sv = self.fresh("_es")
+          self.emit_line("  const #{sv} = #{recv.expr};")
+          self.emit_line("  const #{dp} = #{sv}.ptr;")
+          self.emit_line("  const #{lv}: usize = #{sv}.len;")
+        end
+      elsif recv.ty.kind == TypeKind.array_t
+        et = recv.ty.inner
+        if et != nil
+          elem_ty = et
+          av = self.fresh("_ea")
+          self.emit_line("  const #{av} = #{recv.expr}.?;")
+          self.emit_line("  const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{av}.data));")
+          self.emit_line("  const #{lv}: usize = #{av}.len;")
+        end
+      elsif recv.ty.kind == TypeKind.static_array_t
+        et = recv.ty.inner
+        if et != nil
+          elem_ty = et
+          sv = self.fresh("_ea")
+          self.emit_line("  var #{sv} = #{recv.expr};")
+          self.emit_line("  const #{dp}: [*c]#{self.zig_type(et)} = &#{sv}[0];")
+          self.emit_line("  const #{lv}: usize = #{recv.ty.arr_len};")
+        end
+      end
+      self.emit_line("  var #{iv}: usize = 0;")
+      self.emit_line("  while (#{iv} < #{lv}) : (#{iv} +%= 1) {")
+      saved_loc = @locals.len
+      if blk.params.len > 0
+        en = self.fresh("_v") + "_#{blk.params[0]}"
+        self.emit_line("    var #{en}: #{self.zig_type(elem_ty)} = #{dp}[#{iv}];")
+        self.emit_line("    _ = &#{en};")
+        @locals.push(ZLocal.new(blk.params[0], en, elem_ty, nil))
+      end
+      if with_idx and blk.params.len > 1
+        inm = self.fresh("_v") + "_#{blk.params[1]}"
+        self.emit_line("    var #{inm}: usize = #{iv};")
+        self.emit_line("    _ = &#{inm};")
+        @locals.push(ZLocal.new(blk.params[1], inm, ast.type_simple(TypeKind.usize_t), nil))
+      end
+      self.emit_stmt_block(blk.body, false)
+      while @locals.len > saved_loc
+        _ = @locals.pop
+      end
+      self.emit_line("  }")
+      self.emit_line("}")
+    end
+    ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+  end
+
+  def emit_yield_inline(fe: ZFn, self_v: ZVal?, args: Array[Expr], blk: DoBlock?, line: I64) -> ZVal
+    # Simple single-level yield expansion for H iterators
+    fd = fe.ast_decl
+    if fd == nil or blk == nil
+      return ZVal.new("{}", fe.ret_ty, false)
+    end
+    if fd != nil and blk != nil
+      saved_loc = @locals.len
+      saved_mod = @cur_mod_id
+      self.emit_line("{")
+      p_off: Usize = 0
+      if self_v != nil
+        p_off = 1
+      end
+      cargs = self.emit_call_args_with_defaults(fe, args, p_off, line)
+      @cur_mod_id = fe.owner_mod
+      pi: Usize = 0
+      while pi < fd.params.len and pi < cargs.len
+        pr = fd.params[pi]
+        pty = fe.param_tys[pi + p_off]
+        zn = self.fresh("_yp") + "_#{pr.name}"
+        self.emit_line("var #{zn}: #{self.zig_type(pty)} = #{cargs[pi]};")
+        self.emit_line("_ = &#{zn};")
+        @locals.push(ZLocal.new(pr.name, zn, pty, nil))
+        pi += 1
+      end
+      self.emit_yield_stmts(fd.body, blk, saved_mod)
+      while @locals.len > saved_loc
+        _ = @locals.pop
+      end
+      @cur_mod_id = saved_mod
+      self.emit_line("}")
+    end
+    ZVal.new("{}", fe.ret_ty, false)
+  end
+
+  def emit_yield_stmts(stmts: Array[Stmt], blk: DoBlock, caller_mod: I32) -> Void
+    i: Usize = 0
+    while i < stmts.len and !self.has_err()
+      st = stmts[i]
+      if st.kind == StmtKind.yield_s
+        saved_loc = @locals.len
+        saved_mod = @cur_mod_id
+        yvals = Array[ZVal].new()
+        yi: Usize = 0
+        while yi < st.args.len
+          yvals.push(self.emit_expr_expected(st.args[yi], nil))
+          yi += 1
+        end
+        @cur_mod_id = caller_mod
+        self.emit_line("{")
+        bi: Usize = 0
+        while bi < blk.params.len and bi < yvals.len
+          bn = self.fresh("_yb") + "_#{blk.params[bi]}"
+          self.emit_line("var #{bn}: #{self.zig_type(yvals[bi].ty)} = #{yvals[bi].expr};")
+          self.emit_line("_ = &#{bn};")
+          @locals.push(ZLocal.new(blk.params[bi], bn, yvals[bi].ty, nil))
+          bi += 1
+        end
+        self.emit_stmt_block(blk.body, false)
+        while @locals.len > saved_loc
+          _ = @locals.pop
+        end
+        self.emit_line("}")
+        @cur_mod_id = saved_mod
+      else
+        self.emit_stmt(st, false)
+      end
+      i += 1
+    end
+  end
+
+  def join_csv(items: Array[String]) -> String
+    out = Array[String].new()
+    i: Usize = 0
+    while i < items.len
+      if i > 0
+        out.push(", ")
+      end
+      out.push(items[i])
+      i += 1
+    end
+    ze_join(out)
+  end
+
+  def emit_narrow_for_cond(cond: Expr, is_then: Bool, saves: Array[ZNarrowSave]) -> Void
+    if cond.kind == ExprKind.binary
+      if cond.bop == BinOp.and_op and is_then
+        lx = cond.lhs
+        rx = cond.rhs
+        if lx != nil
+          self.emit_narrow_for_cond(lx, true, saves)
+        end
+        if rx != nil
+          self.emit_narrow_for_cond(rx, true, saves)
+        end
+        return
+      end
+      if cond.bop == BinOp.or_op and !is_then
+        lx = cond.lhs
+        rx = cond.rhs
+        if lx != nil
+          self.emit_narrow_for_cond(lx, false, saves)
+        end
+        if rx != nil
+          self.emit_narrow_for_cond(rx, false, saves)
+        end
+        return
+      end
+      if cond.bop == BinOp.neq or cond.bop == BinOp.eq
+        lx = cond.lhs
+        rx = cond.rhs
+        if lx != nil and rx != nil
+          var_ex: Expr? = nil
+          if lx.kind == ExprKind.ident and rx.kind == ExprKind.nil_lit
+            var_ex = lx
+          elsif rx.kind == ExprKind.ident and lx.kind == ExprKind.nil_lit
+            var_ex = rx
+          end
+          if var_ex != nil
+            lv = self.find_local(var_ex.text)
+            if lv != nil and lv.ty.kind == TypeKind.opt_t
+              non_nil_branch = (cond.bop == BinOp.neq and is_then) or (cond.bop == BinOp.eq and !is_then)
+              if non_nil_branch
+                inn = lv.ty.inner
+                if inn != nil
+                  saves.push(ZNarrowSave.new(lv, lv.narrowed))
+                  lv.narrowed = inn
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  def restore_narrow(saves: Array[ZNarrowSave]) -> Void
+    i = saves.len
+    while i > 0
+      i -= 1
+      saves[i].lv.narrowed = saves[i].prev
+    end
+  end
+
+  def emit_stmt_block(stmts: Array[Stmt], is_fn_tail: Bool) -> Void
+    saved_loc = @locals.len
+    i: Usize = 0
+    while i < stmts.len and !self.has_err() and !@terminated
+      is_last = is_fn_tail and (i + 1 == stmts.len)
+      self.emit_stmt(stmts[i], is_last)
+      i += 1
+    end
+    while @locals.len > saved_loc
+      _ = @locals.pop
+    end
+  end
+
+  def emit_match_expr(e: Expr, expected: TypeRef?, is_tail: Bool) -> ZVal
+    sx = e.lhs
+    if sx == nil
+      return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+    end
+    sv = self.emit_expr_expected(sx, nil)
+    svar = self.fresh("_ms")
+    out_ty = ast.type_simple(TypeKind.void_t)
+    it_m = e.inferred_ty
+    if it_m != nil
+      out_ty = it_m
+    elsif expected != nil
+      out_ty = expected
+    end
+    need_res = !is_tail and out_ty.kind != TypeKind.void_t
+    rvar = self.fresh("_mr")
+    if need_res
+      self.emit_line("var #{rvar}: #{self.zig_type(out_ty)} = #{self.zig_zero_init(out_ty)};")
+      self.emit_line("_ = &#{rvar};")
+    end
+    self.emit_line("{")
+    self.emit_line("  const #{svar} = #{sv.expr};")
+    scrut_en = self.find_enum_by_type(sv.ty)
+    all_term = true
+    ai: Usize = 0
+    while ai < e.arms.len
+      arm = e.arms[ai]
+      conds = Array[String].new()
+      bind_tag: I32 = -1
+      bind_names = Array[String].new()
+      pi: Usize = 0
+      while pi < arm.patterns.len
+        pat = arm.patterns[pi]
+        if pat.is_enum_pat and scrut_en != nil
+          tag = self.find_enum_tag(scrut_en.decl, pat.variant_name)
+          if tag >= 0
+            if scrut_en.has_payload
+              conds.push("(#{svar}.tag == #{tag})")
+              if pat.bindings.len > 0
+                bind_tag = tag
+                bind_names = pat.bindings
+              end
+            else
+              conds.push("(#{svar} == #{scrut_en.z_sym}.#{ze_safe_ident(scrut_en.decl.variants[tag.to_usize].name)})")
+            end
+          end
+        else
+          pe = pat.expr
+          if pe != nil
+            pv = self.emit_expr_expected(pe, sv.ty)
+            if sv.ty.kind == TypeKind.string_t
+              conds.push("hl_str_eq_len(#{svar}.ptr, #{svar}.len, #{pv.expr}.ptr, #{pv.expr}.len)")
+            else
+              pc = self.coerce_zval(pv, sv.ty, e.line)
+              conds.push("(#{svar} == #{pc.expr})")
+            end
+          end
+        end
+        pi += 1
+      end
+      cond_str = "false"
+      if conds.len > 0
+        cparts = Array[String].new()
+        ci: Usize = 0
+        while ci < conds.len
+          if ci > 0
+            cparts.push(" or ")
+          end
+          cparts.push(conds[ci])
+          ci += 1
+        end
+        cond_str = ze_join(cparts)
+      end
+      if ai == 0
+        self.emit_line("  if (#{cond_str}) {")
+      else
+        self.emit_line("  } else if (#{cond_str}) {")
+      end
+      saved_loc = @locals.len
+      if bind_tag >= 0 and scrut_en != nil
+        vdecl = scrut_en.decl.variants[bind_tag.to_usize]
+        bi: Usize = 0
+        while bi < bind_names.len and bi < vdecl.payload.len
+          bn = self.fresh("_mb") + "_#{bind_names[bi]}"
+          bty = vdecl.payload[bi]
+          self.emit_line("    var #{bn}: #{self.zig_type(bty)} = #{svar}.payload.v#{bind_tag}.p#{bi};")
+          self.emit_line("    _ = &#{bn};")
+          @locals.push(ZLocal.new(bind_names[bi], bn, bty, nil))
+          bi += 1
+        end
+      end
+      @terminated = false
+      if need_res
+        self.emit_stmt_block_into(arm.body, rvar, out_ty)
+      else
+        self.emit_stmt_block(arm.body, is_tail)
+      end
+      if !@terminated
+        all_term = false
+      end
+      while @locals.len > saved_loc
+        _ = @locals.pop
+      end
+      ai += 1
+    end
+    if e.has_else
+      if e.arms.len > 0
+        self.emit_line("  } else {")
+      end
+      @terminated = false
+      if need_res
+        self.emit_stmt_block_into(e.else_body, rvar, out_ty)
+      else
+        self.emit_stmt_block(e.else_body, is_tail)
+      end
+      if !@terminated
+        all_term = false
+      end
+    else
+      all_term = false
+    end
+    if e.arms.len > 0
+      self.emit_line("  }")
+    end
+    self.emit_line("}")
+    if is_tail
+      @terminated = all_term
+    else
+      @terminated = false
+    end
+    if need_res
+      return ZVal.new(rvar, out_ty, false)
+    end
+    ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+  end
+
+  def emit_stmt_block_into(stmts: Array[Stmt], dst_var: String, dst_ty: TypeRef) -> Void
+    saved_loc = @locals.len
+    i: Usize = 0
+    while i < stmts.len and !self.has_err() and !@terminated
+      st = stmts[i]
+      if i + 1 == stmts.len and st.kind == StmtKind.expr_s
+        ex = st.expr
+        if ex != nil
+          v = self.emit_expr_expected(ex, dst_ty)
+          vc = self.coerce_zval(v, dst_ty, st.line)
+          self.emit_line("#{dst_var} = #{vc.expr};")
+        end
+      else
+        self.emit_stmt(st, false)
+      end
+      i += 1
+    end
+    while @locals.len > saved_loc
+      _ = @locals.pop
+    end
+  end
+
+  def emit_stmt(st: Stmt, is_tail: Bool) -> Void
+    match st.kind
+    when .var_assign
+      v_ex = st.expr
+      if v_ex != nil
+        if st.name == "_"
+          v = self.emit_expr_expected(v_ex, nil)
+          if v.ty.kind != TypeKind.void_t
+            self.emit_line("_ = #{v.expr};")
+          end
+          return
+        end
+        if st.type_ann == nil
+          existing = self.find_local(st.name)
+          if existing != nil
+            v = self.emit_expr_expected(v_ex, existing.ty)
+            vc = self.coerce_zval(v, existing.ty, st.line)
+            self.emit_line("#{existing.z_name} = #{vc.expr};")
+            return
+          end
+          eg = self.find_global(st.name)
+          if eg != nil
+            v = self.emit_expr_expected(v_ex, eg.ty)
+            vc = self.coerce_zval(v, eg.ty, st.line)
+            self.emit_line("#{eg.z_sym} = #{vc.expr};")
+            return
+          end
+        end
+        v = self.emit_expr_expected(v_ex, st.type_ann)
+        lty = v.ty
+        ta = st.type_ann
+        if ta != nil
+          lty = ta
+          v = self.coerce_zval(v, lty, st.line)
+        end
+        zn = self.fresh("_v") + "_#{st.name}"
+        self.emit_line("var #{zn}: #{self.zig_type(lty)} = #{v.expr};")
+        self.emit_line("_ = &#{zn};")
+        @locals.push(ZLocal.new(st.name, zn, lty, nil))
+      end
+
+    when .ivar_assign
+      vx = st.expr
+      sa = @cur_self_agg
+      if vx != nil and sa != nil
+        fld = self.find_agg_field(sa.decl, st.name)
+        if fld != nil
+          v = self.emit_expr_expected(vx, fld.ty)
+          vc = self.coerce_zval(v, fld.ty, st.line)
+          if sa.decl.is_class or @cur_fn_is_mut
+            self.emit_line("_self.?.*.#{ze_safe_ident(fld.name)} = #{vc.expr};")
+          else
+            self.emit_line("_self.#{ze_safe_ident(fld.name)} = #{vc.expr};")
+          end
+        end
+      end
+
+    when .field_assign
+      tx = st.target
+      vx = st.expr
+      if tx != nil and vx != nil
+        fex = ast.expr_chain(tx, st.name, false, nil, Array[Expr].new(), nil, false, st.line)
+        fex.aux = "field"
+        pp = self.emit_place_ptr(fex)
+        if pp != nil
+          p_inn = pp.ty.inner
+          if p_inn != nil
+            rv = self.emit_expr_expected(vx, p_inn)
+            rc = self.coerce_zval(rv, p_inn, st.line)
+            self.emit_line("(#{pp.expr}).* = #{rc.expr};")
+          end
+        end
+      end
+
+    when .deref_assign
+      tx = st.target
+      vx = st.expr
+      if tx != nil and vx != nil
+        pv = self.emit_expr_expected(tx, nil)
+        if pv.ty.kind == TypeKind.ptr_t
+          p_inn = pv.ty.inner
+          if p_inn != nil
+            rv = self.emit_expr_expected(vx, p_inn)
+            rc = self.coerce_zval(rv, p_inn, st.line)
+            self.emit_line("(#{pv.expr}).* = #{rc.expr};")
+          end
+        end
+      end
+
+    when .index_assign
+      tx = st.target
+      ix = st.index_expr
+      vx = st.expr
+      if tx != nil and ix != nil and vx != nil
+        iex = ast.expr_index(tx, ix, st.line)
+        pp = self.emit_place_ptr(iex)
+        if pp != nil
+          p_inn = pp.ty.inner
+          if p_inn != nil
+            rv = self.emit_expr_expected(vx, p_inn)
+            rc = self.coerce_zval(rv, p_inn, st.line)
+            self.emit_line("(#{pp.expr}).* = #{rc.expr};")
+          end
+        end
+      end
+
+    when .expr_s
+      ex = st.expr
+      if ex != nil
+        if ex.kind == ExprKind.match_e
+          if is_tail and @cur_fn_ret.kind != TypeKind.void_t
+            _ = self.emit_match_expr(ex, @cur_fn_ret, true)
+          else
+            _ = self.emit_match_expr(ex, nil, is_tail)
+          end
+          return
+        end
+        if is_tail and @cur_fn_ret.kind != TypeKind.void_t
+          v = self.emit_expr_expected(ex, @cur_fn_ret)
+          vc = self.coerce_zval(v, @cur_fn_ret, st.line)
+          self.emit_line("return #{vc.expr};")
+          @terminated = true
+        else
+          v = self.emit_expr_expected(ex, nil)
+          if v.ty.kind != TypeKind.void_t
+            self.emit_line("_ = #{v.expr};")
+          end
+        end
+      end
+
+    when .return_s
+      ex = st.expr
+      if ex != nil
+        v = self.emit_expr_expected(ex, @cur_fn_ret)
+        vc = self.coerce_zval(v, @cur_fn_ret, st.line)
+        self.emit_line("return #{vc.expr};")
+      else
+        self.emit_line("return;")
+      end
+      @terminated = true
+
+    when .if_s
+      cx = st.expr
+      if cx != nil
+        ct_c = self.try_eval_target_cond_ze(cx)
+        if ct_c == 1
+          self.emit_line("{")
+          self.emit_stmt_block(st.then_body, is_tail)
+          self.emit_line("}")
+          return
+        elsif ct_c == 0
+          if st.else_body.len > 0
+            self.emit_line("{")
+            self.emit_stmt_block(st.else_body, is_tail)
+            self.emit_line("}")
+          end
+          return
+        end
+        cv = self.emit_expr_expected(cx, ast.type_simple(TypeKind.bool_t))
+        self.emit_line("if (#{cv.expr}) {")
+        saves_t = Array[ZNarrowSave].new()
+        self.emit_narrow_for_cond(cx, true, saves_t)
+        self.emit_stmt_block(st.then_body, is_tail)
+        t_term = @terminated
+        self.restore_narrow(saves_t)
+        @terminated = false
+        e_term = false
+        if st.else_body.len > 0
+          self.emit_line("} else {")
+          saves_e = Array[ZNarrowSave].new()
+          self.emit_narrow_for_cond(cx, false, saves_e)
+          self.emit_stmt_block(st.else_body, is_tail)
+          e_term = @terminated
+          self.restore_narrow(saves_e)
+        end
+        self.emit_line("}")
+        if t_term and !e_term
+          post_s = Array[ZNarrowSave].new()
+          self.emit_narrow_for_cond(cx, false, post_s)
+        elsif e_term and !t_term
+          post_s2 = Array[ZNarrowSave].new()
+          self.emit_narrow_for_cond(cx, true, post_s2)
+        end
+        @terminated = t_term and e_term
+      end
+
+    when .while_s
+      cx = st.expr
+      if cx != nil
+        self.emit_line("while (true) {")
+        cv = self.emit_expr_expected(cx, ast.type_simple(TypeKind.bool_t))
+        self.emit_line("  if (!(#{cv.expr})) break;")
+        saves_w = Array[ZNarrowSave].new()
+        self.emit_narrow_for_cond(cx, true, saves_w)
+        self.emit_stmt_block(st.then_body, false)
+        self.restore_narrow(saves_w)
+        @terminated = false
+        self.emit_line("}")
+      end
+
+    when .for_s
+      ix = st.expr
+      if ix != nil
+        if ix.kind == ExprKind.range_e
+          sx = ix.lhs
+          ex = ix.rhs
+          if sx != nil and ex != nil
+            sv = self.emit_expr_expected(sx, nil)
+            ev = self.emit_expr_expected(ex, sv.ty)
+            ec = self.coerce_zval(ev, sv.ty, st.line)
+            ivar = self.fresh("_fi")
+            evar = self.fresh("_fe")
+            self.emit_line("{")
+            self.emit_line("  var #{ivar}: #{self.zig_type(sv.ty)} = #{sv.expr};")
+            self.emit_line("  const #{evar}: #{self.zig_type(sv.ty)} = #{ec.expr};")
+            cmp_op = "<"
+            if ix.bool_val
+              cmp_op = "<="
+            end
+            self.emit_line("  while (#{ivar} #{cmp_op} #{evar}) : (#{ivar} +%= 1) {")
+            saved_loc = @locals.len
+            zn = self.fresh("_v") + "_#{st.name}"
+            self.emit_line("    var #{zn}: #{self.zig_type(sv.ty)} = #{ivar};")
+            self.emit_line("    _ = &#{zn};")
+            @locals.push(ZLocal.new(st.name, zn, sv.ty, nil))
+            self.emit_stmt_block(st.then_body, false)
+            @terminated = false
+            while @locals.len > saved_loc
+              _ = @locals.pop
+            end
+            self.emit_line("  }")
+            self.emit_line("}")
+          end
+        else
+          iv = self.emit_expr_expected(ix, nil)
+          elem_ty = ast.type_simple(TypeKind.u8_t)
+          idx_v = self.fresh("_fi")
+          len_v = self.fresh("_fl")
+          dp_v = self.fresh("_fdp")
+          self.emit_line("{")
+          if iv.ty.kind == TypeKind.string_t
+            sv = self.fresh("_fs")
+            self.emit_line("  const #{sv} = #{iv.expr};")
+            self.emit_line("  const #{dp_v} = #{sv}.ptr;")
+            self.emit_line("  const #{len_v}: usize = #{sv}.len;")
+          elsif iv.ty.kind == TypeKind.slice_t
+            et = iv.ty.inner
+            if et != nil
+              elem_ty = et
+              sv = self.fresh("_fs")
+              self.emit_line("  const #{sv} = #{iv.expr};")
+              self.emit_line("  const #{dp_v} = #{sv}.ptr;")
+              self.emit_line("  const #{len_v}: usize = #{sv}.len;")
+            end
+          elsif iv.ty.kind == TypeKind.array_t
+            et = iv.ty.inner
+            if et != nil
+              elem_ty = et
+              av = self.fresh("_fa")
+              self.emit_line("  const #{av} = #{iv.expr}.?;")
+              self.emit_line("  const #{dp_v}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{av}.data));")
+              self.emit_line("  const #{len_v}: usize = #{av}.len;")
+            end
+          elsif iv.ty.kind == TypeKind.static_array_t
+            et = iv.ty.inner
+            if et != nil
+              elem_ty = et
+              sv = self.fresh("_fa")
+              self.emit_line("  var #{sv} = #{iv.expr};")
+              self.emit_line("  const #{dp_v}: [*c]#{self.zig_type(et)} = &#{sv}[0];")
+              self.emit_line("  const #{len_v}: usize = #{iv.ty.arr_len};")
+            end
+          end
+          self.emit_line("  var #{idx_v}: usize = 0;")
+          self.emit_line("  while (#{idx_v} < #{len_v}) : (#{idx_v} +%= 1) {")
+          saved_loc = @locals.len
+          zn = self.fresh("_v") + "_#{st.name}"
+          self.emit_line("    var #{zn}: #{self.zig_type(elem_ty)} = #{dp_v}[#{idx_v}];")
+          self.emit_line("    _ = &#{zn};")
+          @locals.push(ZLocal.new(st.name, zn, elem_ty, nil))
+          self.emit_stmt_block(st.then_body, false)
+          @terminated = false
+          while @locals.len > saved_loc
+            _ = @locals.pop
+          end
+          self.emit_line("  }")
+          self.emit_line("}")
+        end
+      end
+
+    when .break_s
+      self.emit_line("break;")
+      @terminated = true
+
+    when .next_s
+      self.emit_line("continue;")
+      @terminated = true
+
+    when .defer_s
+      ex = st.expr
+      if ex != nil
+        self.emit_line("defer {")
+        v = self.emit_expr_expected(ex, nil)
+        if v.ty.kind != TypeKind.void_t
+          self.emit_line("  _ = #{v.expr};")
+        end
+        self.emit_line("}")
+      end
+
+    when .with_arena_s
+      sx = st.expr
+      if sx != nil
+        sv = self.emit_expr_expected(sx, ast.type_simple(TypeKind.usize_t))
+        an = self.fresh("_ar") + "_#{st.name}"
+        self.emit_line("{")
+        self.emit_line("  const #{an} = hl_arena_create(#{self.emit_to_usize(sv)});")
+        self.emit_line("  defer hl_arena_destroy(#{an});")
+        saved_loc = @locals.len
+        @locals.push(ZLocal.new(st.name, an, ast.type_simple(TypeKind.arena_t), nil))
+        self.emit_stmt_block(st.then_body, is_tail)
+        @terminated = false
+        while @locals.len > saved_loc
+          _ = @locals.pop
+        end
+        self.emit_line("}")
+      end
+
+    when .yield_s
+      # Handled inside emit_yield_stmts
+    end
+  end
+
+  def ty_is_c_abi_safe(ty: TypeRef) -> Bool
+    match ty.kind
+    when .static_array_t
+      false
+    when .opt_t
+      inn = ty.inner
+      if inn != nil
+        return self.opt_uses_npo(inn)
+      end
+      false
+    else
+      true
+    end
+  end
+
+  def fn_sig_is_c_abi(fe: ZFn) -> Bool
+    if !self.ty_is_c_abi_safe(fe.ret_ty)
+      return false
+    end
+    pi: Usize = 0
+    while pi < fe.param_tys.len
+      if !self.ty_is_c_abi_safe(fe.param_tys[pi])
+        return false
+      end
+      pi += 1
+    end
+    true
+  end
+
+  def emit_fn_sig(fe: ZFn, is_extern_decl: Bool) -> String
+    parts = Array[String].new()
+    if is_extern_decl
+      parts.push("extern fn ")
+      parts.push(fe.z_sym)
+    else
+      if fe.is_export
+        parts.push("pub export fn ")
+        parts.push(fe.z_sym)
+      else
+        parts.push("pub fn ")
+        parts.push(fe.z_sym)
+      end
+    end
+    parts.push("(")
+    pi: Usize = 0
+    while pi < fe.param_tys.len
+      if pi > 0
+        parts.push(", ")
+      end
+      pty = fe.param_tys[pi]
+      if !is_extern_decl
+        if pi == 0 and fe.owner_agg != nil
+          oa = fe.owner_agg
+          if oa != nil and !oa.decl.is_class and fe.is_mut
+            parts.push("_self: ?*#{oa.z_sym}")
+          else
+            parts.push("_self: #{self.zig_type(pty)}")
+          end
+        else
+          parts.push("_p#{pi}: #{self.zig_type(pty)}")
+        end
+      else
+        parts.push(self.zig_type(pty))
+      end
+      pi += 1
+    end
+    if fe.is_variadic
+      if fe.param_tys.len > 0
+        parts.push(", ")
+      end
+      parts.push("...")
+    end
+    parts.push(")")
+    if is_extern_decl or fe.is_export or fe.callconv.len > 0 or (fe.is_nogc and self.fn_sig_is_c_abi(fe))
+      parts.push(" callconv(#{ze_callconv_str(fe.callconv, @target_info)})")
+    end
+    if !is_extern_decl and fe.section.len > 0
+      parts.push(" linksection(#{ze_escape_str(fe.section)})")
+    end
+    parts.push(" ")
+    parts.push(self.zig_type(fe.ret_ty))
+    ze_join(parts)
+  end
+
+  def emit_fn_body(fe: ZFn, fd: FnDecl) -> Void
+    @cur_mod_id = fe.owner_mod
+    @cur_self_agg = fe.owner_agg
+    @cur_fn_ret = fe.ret_ty
+    @cur_fn_is_mut = fe.is_mut
+    @locals = Array[ZLocal].new()
+    @terminated = false
+
+    self.emit(self.emit_fn_sig(fe, false))
+    self.emit(" {\n")
+
+    p_offset: Usize = 0
+    oa = fe.owner_agg
+    if oa != nil
+      p_offset = 1
+      self.emit_line("_ = &_self;")
+    end
+
+    pi: Usize = 0
+    while pi < fd.params.len
+      pr = fd.params[pi]
+      pty = fe.param_tys[pi + p_offset]
+      pidx = pi + p_offset
+      pname = "_p#{pidx}"
+      if pr.is_ivar and oa != nil
+        if oa.decl.is_class or fe.is_mut
+          self.emit_line("_self.?.*.#{ze_safe_ident(pr.name)} = #{pname};")
+        else
+          self.emit_line("_self.#{ze_safe_ident(pr.name)} = #{pname};")
+        end
+      end
+      zn = self.fresh("_v") + "_#{pr.name}"
+      self.emit_line("var #{zn}: #{self.zig_type(pty)} = #{pname};")
+      self.emit_line("_ = &#{zn};")
+      @locals.push(ZLocal.new(pr.name, zn, pty, nil))
+      pi += 1
+    end
+
+    self.emit_stmt_block(fd.body, true)
+
+    if !@terminated
+      if fe.ret_ty.kind != TypeKind.void_t
+        self.emit_line("return #{self.zig_zero_init(fe.ret_ty)};")
+      end
+    end
+    self.emit("}\n\n")
+
+    # Export aliases
+    ai: Usize = 0
+    while ai < fe.export_aliases.len
+      al = fe.export_aliases[ai]
+      self.emit("comptime {\n    @export(&#{fe.z_sym}, .{ .name = #{ze_escape_str(al)}, .linkage = .strong });\n}\n\n")
+      ai += 1
+    end
+  end
+
+  def has_defined_fn(sym: String) -> Bool
+    i: Usize = 0
+    while i < @fns.len
+      if !@fns[i].is_extern and @fns[i].z_sym == sym
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def emit_checked(tc: TypeChecker, mods: Array[ModuleAst]) -> String?
+    @mods = mods
+
+    # Register enums
+    ei: Usize = 0
+    while ei < tc.enums.len
+      te = tc.enums[ei]
+      m = @mods[te.owner_mod.to_usize]
+      zsym = "E_#{m.name}__#{te.decl.name}"
+      @enums.push(ZEnum.new(te.owner_mod, zsym, te.decl, te.has_payload, te.repr_type, te.disc_vals))
+      ei += 1
+    end
+
+    # Register aggregates
+    ai: Usize = 0
+    while ai < tc.aggs.len
+      ta = tc.aggs[ai]
+      zsym = "T_#{ta.sym_name}"
+      @aggs.push(ZAgg.new(ta.owner_mod, ta.sym_name, zsym, ta.decl))
+      ai += 1
+    end
+
+    # Register globals
+    gi: Usize = 0
+    while gi < tc.globals.len
+      tg = tc.globals[gi]
+      m = @mods[tg.owner_mod.to_usize]
+      zsym = "G_#{m.name}__#{tg.name}"
+      if tg.is_extern
+        zsym = tg.export_name
+      elsif tg.is_export and tg.export_name.len > 0
+        zsym = tg.export_name
+      end
+      @globals.push(ZGlobal.new(
+        tg.owner_mod, tg.name, zsym, tg.ty, tg.is_const,
+        tg.is_export, tg.export_name, tg.export_aliases, tg.is_extern,
+        tg.is_thread_local, tg.align_bytes, tg.section, tg.init_expr
+      ))
+      gi += 1
+    end
+
+    # Register functions
+    fi: Usize = 0
+    while fi < tc.fns.len
+      tf = tc.fns[fi]
+      z_agg: ZAgg? = nil
+      toa = tf.owner_agg
+      if toa != nil
+        z_agg = self.find_agg_in_mod(toa.owner_mod, toa.decl.name)
+      end
+      zsym = "F_#{tf.sym_name}"
+      is_exp = tf.is_export
+      if tf.is_extern
+        zsym = tf.sym_name
+      elsif tf.is_export and tf.export_name.len > 0
+        zsym = tf.export_name
+      elsif z_agg == nil and tf.is_nogc and tf.sym_name.len >= 3 and tf.sym_name[0] == 'h' and tf.sym_name[1] == 'l' and tf.sym_name[2] == '_'
+        zsym = tf.sym_name
+        is_exp = true
+      end
+      fe = ZFn.new(
+        tf.owner_mod, tf.short_name, tf.sym_name, zsym, tf.param_tys, tf.ret_ty,
+        tf.is_extern, tf.is_variadic, tf.is_mut, tf.is_nogc,
+        is_exp, tf.export_name, tf.export_aliases, tf.callconv, tf.section,
+        tf.uses_yield, tf.ast_decl, z_agg
+      )
+      @fns.push(fe)
+      if tf.sym_name == "__hl_user_main"
+        @has_user_main = true
+        @user_main_fn = fe
+      end
+      fi += 1
+    end
+
+    # Emit function bodies first to discover all Slice/UTF-16/Embed types
+    fi = 0
+    while fi < @fns.len and !self.has_err()
+      fe = @fns[fi]
+      if !fe.is_extern and !fe.uses_yield
+        fd = fe.ast_decl
+        if fd != nil
+          self.emit_fn_body(fe, fd)
+        end
+      end
+      fi += 1
+    end
+    if self.has_err()
+      return nil
+    end
+
+    # Emit C-ABI main() entry point if not library mode and user main exists
+    if !@lib_mode and @has_user_main
+      self.emit("fn __hl_c_main(argc: i32, argv: ?[*]?[*]u8) callconv(.c) i32 {\n")
+      if !@no_gc_mode
+        self.emit_line("hl_init_args(argc, @ptrCast(argv));")
+      else
+        self.emit_line("_ = argc;")
+        self.emit_line("_ = argv;")
+      end
+      rgi: Usize = 0
+      while rgi < @globals.len
+        rg = @globals[rgi]
+        if !rg.is_extern
+          @cur_mod_id = rg.owner_mod
+          if !@no_gc_mode and self.type_may_hold_gc_ptr(rg.ty)
+            self.emit_line("hl_gc_add_root(@ptrCast(&#{rg.z_sym}), @sizeOf(@TypeOf(#{rg.z_sym})));")
+          end
+          iex = rg.init_expr
+          if iex != nil and !rg.is_const
+            cinit = self.emit_const_global_expr(iex, rg.ty)
+            if cinit == nil
+              @locals = Array[ZLocal].new()
+              @terminated = false
+              iv = self.emit_expr_expected(iex, rg.ty)
+              ic = self.coerce_zval(iv, rg.ty, 0)
+              self.emit_line("#{rg.z_sym} = #{ic.expr};")
+            end
+          end
+        end
+        rgi += 1
+      end
+      um = @user_main_fn
+      if um != nil
+        if um.ret_ty.kind == TypeKind.void_t
+          self.emit_line("#{um.z_sym}();")
+          self.emit_line("return 0;")
+        else
+          self.emit_line("return @as(i32, @intCast(#{um.z_sym}()));")
+        end
+      else
+        self.emit_line("return 0;")
+      end
+      self.emit("}\n")
+      self.emit("comptime { @export(&__hl_c_main, .{ .name = \"main\", .linkage = .strong }); }\n")
+    end
+
+    if self.has_err()
+      return nil
+    end
+
+    # Assemble header + runtime types + helpers + enums + structs + globals + externs + functions
+    hdr = Array[String].new()
+    hdr.push("// Generated by hlc --emit-zig\n\n")
+
+    hdr.push("pub const HlArray = extern struct {\n    data: ?*anyopaque = null,\n    len: usize = 0,\n    cap: usize = 0,\n};\n\n")
+    hdr.push("pub const HlStr = extern struct {\n    ptr: [*c]u8 = null,\n    len: usize = 0,\n};\n\n")
+    hdr.push("pub const HlClosure = extern struct {\n    fn_ptr: ?*anyopaque = null,\n    env: ?*anyopaque = null,\n};\n\n")
+
+    # Runtime declarations or freestanding/nogc inline helpers
+    if !@no_gc_mode
+      if !self.has_defined_fn("hl_init_args")
+        hdr.push("extern fn hl_init_args(argc: i32, argv: ?*anyopaque) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_gc_alloc")
+        hdr.push("extern fn hl_gc_alloc(size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_gc_alloc_atomic")
+        hdr.push("extern fn hl_gc_alloc_atomic(size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_gc_add_root")
+        hdr.push("extern fn hl_gc_add_root(ptr: ?*anyopaque, size: usize) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_manual_alloc")
+        hdr.push("extern fn hl_manual_alloc(size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_manual_free")
+        hdr.push("extern fn hl_manual_free(ptr: ?*anyopaque) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_array_new")
+        hdr.push("extern fn hl_array_new(elem_size: usize, init_len: usize) callconv(.c) ?*HlArray;\n")
+      end
+      if !self.has_defined_fn("hl_array_push_slot")
+        hdr.push("extern fn hl_array_push_slot(arr: ?*HlArray, elem_size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_array_pop_slot")
+        hdr.push("extern fn hl_array_pop_slot(arr: ?*HlArray, elem_size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_bounds_check")
+        hdr.push("extern fn hl_bounds_check(index: usize, len: usize) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_slice_check")
+        hdr.push("extern fn hl_slice_check(start: usize, stop: usize, len: usize) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_arena_create")
+        hdr.push("extern fn hl_arena_create(initial_cap: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_arena_alloc")
+        hdr.push("extern fn hl_arena_alloc(arena: ?*anyopaque, size: usize, align_bytes: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_arena_destroy")
+        hdr.push("extern fn hl_arena_destroy(arena: ?*anyopaque) callconv(.c) void;\n")
+      end
+      if !self.has_defined_fn("hl_str_concat_len")
+        hdr.push("extern fn hl_str_concat_len(a_ptr: [*c]u8, a_len: usize, b_ptr: [*c]u8, b_len: usize, out_len: *usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_str_eq_len")
+        hdr.push("extern fn hl_str_eq_len(a_ptr: [*c]u8, a_len: usize, b_ptr: [*c]u8, b_len: usize) callconv(.c) bool;\n")
+      end
+      if !self.has_defined_fn("hl_i64_to_str_len")
+        hdr.push("extern fn hl_i64_to_str_len(val: i64, out_len: *usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_u64_to_str_len")
+        hdr.push("extern fn hl_u64_to_str_len(val: u64, out_len: *usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_f64_to_str_len")
+        hdr.push("extern fn hl_f64_to_str_len(val: f64, out_len: *usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_bool_to_str_len")
+        hdr.push("extern fn hl_bool_to_str_len(val: bool, out_len: *usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_str_from_bytes")
+        hdr.push("extern fn hl_str_from_bytes(ptr: [*c]u8, len: usize) callconv(.c) [*c]u8;\n")
+      end
+      if !self.has_defined_fn("hl_cstr_len")
+        hdr.push("extern fn hl_cstr_len(s: [*c]u8) callconv(.c) usize;\n")
+      end
+      if !self.has_defined_fn("hl_puts")
+        hdr.push("extern fn hl_puts(s: [*c]u8) callconv(.c) i32;\n")
+      end
+      if !self.has_defined_fn("hl_puts_len")
+        hdr.push("extern fn hl_puts_len(ptr: [*c]u8, len: usize) callconv(.c) i32;\n")
+      end
+      hdr.push("\n")
+    else
+      hdr.push("fn hl_bounds_check(index: usize, len: usize) void {\n    if (index >= len) @trap();\n}\n\n")
+      hdr.push("fn hl_slice_check(start: usize, stop: usize, len: usize) void {\n    if (start > stop or stop > len) @trap();\n}\n\n")
+      hdr.push("fn hl_str_eq_len(a_ptr: [*c]u8, a_len: usize, b_ptr: [*c]u8, b_len: usize) bool {\n    if (a_len != b_len) return false;\n    var i: usize = 0;\n    while (i < a_len) : (i += 1) {\n        if (a_ptr[i] != b_ptr[i]) return false;\n    }\n    return true;\n}\n\n")
+      hdr.push("fn hl_cstr_len(s: [*c]u8) usize {\n    var i: usize = 0;\n    while (s[i] != 0) : (i += 1) {}\n    return i;\n}\n\n")
+      if !@freestanding_mode
+        hdr.push("extern fn calloc(n: usize, sz: usize) callconv(.c) ?*anyopaque;\n")
+        hdr.push("extern fn free(p: ?*anyopaque) callconv(.c) void;\n")
+        hdr.push("extern fn puts(s: [*c]const u8) callconv(.c) i32;\n")
+        hdr.push("extern fn printf(fmt: [*c]const u8, ...) callconv(.c) i32;\n")
+        hdr.push("fn hl_manual_alloc(sz: usize) ?*anyopaque {\n    const n: usize = if (sz == 0) 1 else sz;\n    const p = calloc(1, n);\n    if (p == null) @trap();\n    return p;\n}\n")
+        hdr.push("fn hl_manual_free(p: ?*anyopaque) void { free(p); }\n")
+        hdr.push("fn hl_puts(s: [*c]u8) i32 { return puts(s); }\n")
+        hdr.push("fn hl_puts_len(ptr: [*c]u8, len: usize) i32 { return printf(\"%.*s\\n\", @as(i32, @intCast(len)), ptr); }\n\n")
+      end
+    end
+
+    # Module global_asm blocks
+    gmi: Usize = 0
+    while gmi < @mods.len
+      gm = @mods[gmi]
+      gai: Usize = 0
+      while gai < gm.global_asms.len
+        hdr.push("comptime { asm (#{ze_escape_str(gm.global_asms[gai])}); }\n")
+        gai += 1
+      end
+      gmi += 1
+    end
+
+    # Slice wrapper structs
+    si: Usize = 0
+    while si < @slice_types.len
+      st = @slice_types[si]
+      @cur_mod_id = 0
+      hdr.push("pub const HlSlice_#{st.mangled} = extern struct {\n    ptr: [*c]#{self.zig_type(st.inner)} = null,\n    len: usize = 0,\n};\n\n")
+      si += 1
+    end
+
+    # UTF-16 constants
+    wi: Usize = 0
+    while wi < @utf16_consts.len
+      wc = @utf16_consts[wi]
+      hdr.push("const #{wc.name} = [_:0]u16{ ")
+      ui: Usize = 0
+      while ui < wc.units.len
+        if ui > 0
+          hdr.push(", ")
+        end
+        hdr.push("#{wc.units[ui]}")
+        ui += 1
+      end
+      hdr.push(" };\n")
+      wi += 1
+    end
+    if @utf16_consts.len > 0
+      hdr.push("\n")
+    end
+
+    # Embedded binary constants
+    ebi: Usize = 0
+    while ebi < @embed_consts.len
+      ec = @embed_consts[ebi]
+      hdr.push("const #{ec.name} = [_:0]u8{ ")
+      bi: Usize = 0
+      while bi < ec.data.len
+        if bi > 0
+          hdr.push(", ")
+        end
+        hdr.push("#{ec.data[bi]}")
+        bi += 1
+      end
+      hdr.push(" };\n")
+      ebi += 1
+    end
+    if @embed_consts.len > 0
+      hdr.push("\n")
+    end
+
+    # Enums
+    ei = 0
+    while ei < @enums.len
+      en = @enums[ei]
+      @cur_mod_id = en.owner_mod
+      if !en.has_payload
+        hdr.push("pub const #{en.z_sym} = enum(#{self.enum_repr_zig_type(en.repr_type)}) {\n")
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          dv: I64 = vi.to_i64
+          if vi < en.disc_vals.len
+            dv = en.disc_vals[vi]
+          end
+          hdr.push("    #{ze_safe_ident(en.decl.variants[vi].name)} = #{dv},\n")
+          vi += 1
+        end
+        hdr.push("    _,\n};\n\n")
+      else
+        hdr.push("pub const #{en.z_sym} = extern struct {\n    tag: i32 = 0,\n    payload: extern union {\n")
+        any_p = false
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          vd = en.decl.variants[vi]
+          if vd.payload.len > 0
+            any_p = true
+            hdr.push("        v#{vi}: extern struct { ")
+            pi: Usize = 0
+            while pi < vd.payload.len
+              if pi > 0
+                hdr.push(", ")
+              end
+              hdr.push("p#{pi}: #{self.zig_type(vd.payload[pi])} = #{self.zig_zero_init(vd.payload[pi])}")
+              pi += 1
+            end
+            hdr.push(" },\n")
+          end
+          vi += 1
+        end
+        if !any_p
+          hdr.push("        _empty: u8,\n")
+        end
+        hdr.push("    } = .{ ")
+        if any_p
+          vi2: Usize = 0
+          while vi2 < en.decl.variants.len
+            if en.decl.variants[vi2].payload.len > 0
+              hdr.push(".v#{vi2} = .{}")
+              break
+            end
+            vi2 += 1
+          end
+        else
+          hdr.push("._empty = 0")
+        end
+        hdr.push(" },\n};\n\n")
+      end
+      ei += 1
+    end
+
+    # Structs / Unions / Classes
+    ai = 0
+    while ai < @aggs.len
+      a = @aggs[ai]
+      @cur_mod_id = a.owner_mod
+      if a.decl.is_union
+        hdr.push("pub const #{a.z_sym} = extern union {\n")
+        if a.decl.fields.len == 0
+          hdr.push("    _empty: u8,\n")
+        else
+          fi2: Usize = 0
+          while fi2 < a.decl.fields.len
+            fld = a.decl.fields[fi2]
+            hdr.push("    #{ze_safe_ident(fld.name)}: #{self.zig_type(fld.ty)},\n")
+            fi2 += 1
+          end
+        end
+        hdr.push("};\n\n")
+      else
+        hdr.push("pub const #{a.z_sym} = extern struct {\n")
+        if a.decl.fields.len == 0
+          hdr.push("    _empty: u8 = 0,\n")
+        else
+          fi2: Usize = 0
+          while fi2 < a.decl.fields.len
+            fld = a.decl.fields[fi2]
+            al_s = ""
+            if a.decl.is_packed
+              al_s = " align(1)"
+            elsif fi2 == 0 and a.decl.align_bytes > 0
+              al_s = " align(#{a.decl.align_bytes})"
+            end
+            hdr.push("    #{ze_safe_ident(fld.name)}: #{self.zig_type(fld.ty)}#{al_s} = #{self.zig_zero_init(fld.ty)},\n")
+            fi2 += 1
+          end
+        end
+        hdr.push("};\n\n")
+      end
+      ai += 1
+    end
+
+    # Module-level static_asserts
+    smi: Usize = 0
+    while smi < @mods.len
+      sm = @mods[smi]
+      @cur_mod_id = sm.id
+      sai: Usize = 0
+      while sai < sm.static_asserts.len
+        sa = sm.static_asserts[sai]
+        if sa.args.len >= 1
+          c_s = self.emit_comptime_expr(sa.args[0])
+          m_s = "\"static_assert failed\""
+          if sa.args.len >= 2 and sa.args[1].kind == ExprKind.str_lit
+            m_s = ze_escape_str(sa.args[1].text)
+          end
+          hdr.push("comptime { if (!(#{c_s})) @compileError(#{m_s}); }\n")
+        end
+        sai += 1
+      end
+      smi += 1
+    end
+    hdr.push("\n")
+
+    # Extern function prototypes (deduplicated)
+    seen_ext = Array[String].new()
+    fi = 0
+    while fi < @fns.len
+      fe = @fns[fi]
+      if fe.is_extern and !ze_is_runtime_preamble_sym(fe.sym_name)
+        if !@no_gc_mode or (fe.sym_name != "calloc" and fe.sym_name != "free" and fe.sym_name != "puts" and fe.sym_name != "printf")
+          dup = false
+          sei: Usize = 0
+          while sei < seen_ext.len
+            if seen_ext[sei] == fe.sym_name
+              dup = true
+              break
+            end
+            sei += 1
+          end
+          if !dup
+            seen_ext.push(fe.sym_name)
+            @cur_mod_id = fe.owner_mod
+            hdr.push(self.emit_fn_sig(fe, true))
+            hdr.push(";\n")
+          end
+        end
+      end
+      fi += 1
+    end
+    hdr.push("\n")
+
+    # Globals
+    gi = 0
+    while gi < @globals.len
+      g = @globals[gi]
+      @cur_mod_id = g.owner_mod
+      if g.is_extern
+        hdr.push("extern var #{g.z_sym}: #{self.zig_type(g.ty)};\n")
+      else
+        al_s = ""
+        if g.align_bytes > 0
+          al_s = " align(#{g.align_bytes})"
+        end
+        sec_s = ""
+        if g.section.len > 0
+          sec_s = " linksection(#{ze_escape_str(g.section)})"
+        end
+        init_s = self.zig_zero_init(g.ty)
+        iex = g.init_expr
+        if iex != nil
+          cinit = self.emit_const_global_expr(iex, g.ty)
+          if cinit != nil
+            init_s = cinit
+          end
+        end
+        if g.is_const
+          if g.is_export
+            hdr.push("pub export const #{g.z_sym}: #{self.zig_type(g.ty)}#{al_s}#{sec_s} = #{init_s};\n")
+          else
+            hdr.push("pub const #{g.z_sym}: #{self.zig_type(g.ty)}#{al_s}#{sec_s} = #{init_s};\n")
+          end
+        else
+          tl_s = ""
+          if g.is_thread_local
+            tl_s = "threadlocal "
+          end
+          exp_s = ""
+          if g.is_export
+            exp_s = "export "
+          end
+          hdr.push("pub #{exp_s}#{tl_s}var #{g.z_sym}: #{self.zig_type(g.ty)}#{al_s}#{sec_s} = #{init_s};\n")
+        end
+        gai2: Usize = 0
+        while gai2 < g.export_aliases.len
+          hdr.push("comptime { @export(&#{g.z_sym}, .{ .name = #{ze_escape_str(g.export_aliases[gai2])}, .linkage = .strong }); }\n")
+          gai2 += 1
+        end
+      end
+      gi += 1
+    end
+    hdr.push("\n")
+
+    # Lambda functions
+    eti: Usize = 0
+    while eti < @extra_top_chunks.len
+      hdr.push(@extra_top_chunks[eti])
+      eti += 1
+    end
+
+    # Function bodies
+    bi: Usize = 0
+    while bi < @body_chunks.len
+      hdr.push(@body_chunks[bi])
+      bi += 1
+    end
+
+    ze_join(hdr)
+  end
+end

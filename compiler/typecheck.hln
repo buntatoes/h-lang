@@ -45,10 +45,14 @@ class TcEnum
   owner_mod: I32
   decl: EnumDecl
   has_payload: Bool
+  repr_type: String
+  disc_vals: Array[I64]
   orig_name: String
   orig_args: Array[TypeRef]
 
   def initialize(@owner_mod: I32, @decl: EnumDecl, @has_payload: Bool)
+    @repr_type = decl.repr_type
+    @disc_vals = Array[I64].new()
     @orig_name = ""
     @orig_args = Array[TypeRef].new()
   end
@@ -74,17 +78,25 @@ class TcGlobal
   is_const: Bool
   is_export: Bool
   export_name: String
+  export_aliases: Array[String]
   is_extern: Bool
   is_thread_local: Bool
   align_bytes: U32
+  visibility: String
+  section: String
+  is_used: Bool
   init_expr: Expr?
 
   def initialize(@owner_mod: I32, @name: String, @ty: TypeRef, @is_const: Bool, @init_expr: Expr?)
     @is_export = false
     @export_name = ""
+    @export_aliases = Array[String].new()
     @is_extern = false
     @is_thread_local = false
     @align_bytes = 0
+    @visibility = ""
+    @section = ""
+    @is_used = false
   end
 end
 
@@ -127,7 +139,11 @@ class TcFn
   is_nogc: Bool
   is_export: Bool
   export_name: String
+  export_aliases: Array[String]
   callconv: String
+  visibility: String
+  section: String
+  is_used: Bool
   uses_yield: Bool
   ast_decl: FnDecl?
   owner_agg: TcAgg?
@@ -151,7 +167,11 @@ class TcFn
   )
     @is_export = false
     @export_name = ""
+    @export_aliases = Array[String].new()
     @callconv = ""
+    @visibility = ""
+    @section = ""
+    @is_used = false
     @fn_id = -1
     @subst_names = Array[String].new()
     @subst_vals = Array[TypeRef].new()
@@ -499,6 +519,8 @@ class TypeChecker
   in_yield: Bool
   active_yield: TcActiveYield?
   no_gc_mode: Bool
+  freestanding_mode: Bool
+  target_info: TargetInfo
   diags: Array[TcDiag]
   err_ty: TypeRef
 
@@ -527,12 +549,275 @@ class TypeChecker
     @in_yield = false
     @active_yield = nil
     @no_gc_mode = false
+    @freestanding_mode = false
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
     @diags = Array[TcDiag].new()
     @err_ty = ast.type_named("__hl_err_t")
   end
 
   def enable_no_gc() -> Void
     @no_gc_mode = true
+    @target_info.is_nogc = true
+  end
+
+  def enable_freestanding() -> Void
+    @freestanding_mode = true
+    @no_gc_mode = true
+    @target_info.is_freestanding = true
+    @target_info.is_nogc = true
+  end
+
+  def set_target_triple(triple: String) -> Void
+    prev_flags = @target_info.flags
+    @target_info = ast.parse_target_triple(triple, os.os_name(), os.arch_name())
+    @target_info.is_nogc = @no_gc_mode
+    @target_info.is_freestanding = @freestanding_mode
+    @target_info.flags = prev_flags
+  end
+
+  def add_cfg_flag(flag: String) -> Void
+    @target_info.add_flag(flag)
+  end
+
+  def filter_module_cfgs() -> Void
+    mi: Usize = 0
+    while mi < @mods.len
+      m = @mods[mi]
+      new_ifaces = Array[InterfaceDecl].new()
+      ii: Usize = 0
+      while ii < m.interfaces.len
+        if ast.eval_cfg(m.interfaces[ii].cfg, @target_info)
+          new_ifaces.push(m.interfaces[ii])
+        end
+        ii += 1
+      end
+      m.interfaces = new_ifaces
+
+      new_enums = Array[EnumDecl].new()
+      ei: Usize = 0
+      while ei < m.enums.len
+        if ast.eval_cfg(m.enums[ei].cfg, @target_info)
+          new_enums.push(m.enums[ei])
+        end
+        ei += 1
+      end
+      m.enums = new_enums
+
+      new_aggs = Array[AggDecl].new()
+      ai: Usize = 0
+      while ai < m.aggs.len
+        ad = m.aggs[ai]
+        if ast.eval_cfg(ad.cfg, @target_info)
+          new_ms = Array[FnDecl].new()
+          mj: Usize = 0
+          while mj < ad.methods.len
+            if ast.eval_cfg(ad.methods[mj].cfg, @target_info)
+              new_ms.push(ad.methods[mj])
+            end
+            mj += 1
+          end
+          ad.methods = new_ms
+          new_aggs.push(ad)
+        end
+        ai += 1
+      end
+      m.aggs = new_aggs
+
+      new_globs = Array[GlobalDecl].new()
+      gi: Usize = 0
+      while gi < m.globals.len
+        if ast.eval_cfg(m.globals[gi].cfg, @target_info)
+          new_globs.push(m.globals[gi])
+        end
+        gi += 1
+      end
+      m.globals = new_globs
+
+      new_exts = Array[ExternDecl].new()
+      xi: Usize = 0
+      while xi < m.externs.len
+        if ast.eval_cfg(m.externs[xi].cfg, @target_info)
+          new_exts.push(m.externs[xi])
+        end
+        xi += 1
+      end
+      m.externs = new_exts
+
+      new_fns = Array[FnDecl].new()
+      fi: Usize = 0
+      while fi < m.fns.len
+        if ast.eval_cfg(m.fns[fi].cfg, @target_info)
+          new_fns.push(m.fns[fi])
+        end
+        fi += 1
+      end
+      m.fns = new_fns
+
+      new_gasms = Array[String].new()
+      new_gasm_cfgs = Array[CfgExpr?].new()
+      gai: Usize = 0
+      while gai < m.global_asms.len
+        gcfg: CfgExpr? = nil
+        if gai < m.global_asm_cfgs.len
+          gcfg = m.global_asm_cfgs[gai]
+        end
+        if ast.eval_cfg(gcfg, @target_info)
+          new_gasms.push(m.global_asms[gai])
+          new_gasm_cfgs.push(nil)
+        end
+        gai += 1
+      end
+      m.global_asms = new_gasms
+      m.global_asm_cfgs = new_gasm_cfgs
+
+      new_sas = Array[Expr].new()
+      new_sa_cfgs = Array[CfgExpr?].new()
+      sai: Usize = 0
+      while sai < m.static_asserts.len
+        scfg: CfgExpr? = nil
+        if sai < m.static_assert_cfgs.len
+          scfg = m.static_assert_cfgs[sai]
+        end
+        if ast.eval_cfg(scfg, @target_info)
+          new_sas.push(m.static_asserts[sai])
+          new_sa_cfgs.push(nil)
+        end
+        sai += 1
+      end
+      m.static_asserts = new_sas
+      m.static_assert_cfgs = new_sa_cfgs
+
+      mi += 1
+    end
+  end
+
+  def try_eval_target_str(e: Expr) -> String?
+    if e.kind == ExprKind.str_lit
+      return e.text
+    end
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "arch"
+        return @target_info.arch
+      elsif e.aux == "os"
+        return @target_info.os
+      elsif e.aux == "abi"
+        return @target_info.abi
+      end
+    end
+    nil
+  end
+
+  def try_eval_target_int(e: Expr) -> I64?
+    if e.kind == ExprKind.int_lit
+      return e.int_val
+    end
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "ptr_bits"
+        return @target_info.ptr_bits.to_i64
+      end
+    end
+    nil
+  end
+
+  def try_eval_target_cond(e: Expr) -> I32
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "is_windows"
+        if @target_info.os == "windows"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_linux"
+        if @target_info.os == "linux"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_64bit"
+        if @target_info.ptr_bits == 64
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_freestanding"
+        if @target_info.is_freestanding
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_nogc"
+        if @target_info.is_nogc
+          return 1
+        end
+        return 0
+      end
+      return -1
+    end
+    if e.kind == ExprKind.unary and e.uop == UnaryOp.not_op
+      l = e.lhs
+      if l != nil
+        lv = self.try_eval_target_cond(l)
+        if lv == 1
+          return 0
+        elsif lv == 0
+          return 1
+        end
+      end
+      return -1
+    end
+    if e.kind == ExprKind.binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil
+        if r != nil
+          if e.bop == BinOp.and_op
+            lv = self.try_eval_target_cond(l)
+            rv = self.try_eval_target_cond(r)
+            if lv == 0 or rv == 0
+              return 0
+            elsif lv == 1 and rv == 1
+              return 1
+            end
+            return -1
+          elsif e.bop == BinOp.or_op
+            lv = self.try_eval_target_cond(l)
+            rv = self.try_eval_target_cond(r)
+            if lv == 1 or rv == 1
+              return 1
+            elsif lv == 0 and rv == 0
+              return 0
+            end
+            return -1
+          elsif e.bop == BinOp.eq or e.bop == BinOp.neq
+            ls = self.try_eval_target_str(l)
+            rs = self.try_eval_target_str(r)
+            if ls != nil
+              if rs != nil
+                eq_s = (ls == rs)
+                if e.bop == BinOp.neq
+                  eq_s = !eq_s
+                end
+                if eq_s
+                  return 1
+                end
+                return 0
+              end
+            end
+            li = self.try_eval_target_int(l)
+            ri = self.try_eval_target_int(r)
+            if li != nil
+              if ri != nil
+                eq_i = (li == ri)
+                if e.bop == BinOp.neq
+                  eq_i = !eq_i
+                end
+                if eq_i
+                  return 1
+                end
+                return 0
+              end
+            end
+          end
+        end
+      end
+    end
+    -1
   end
 
   def mod_is_std(m: ModuleAst) -> Bool
@@ -1706,6 +1991,7 @@ class TypeChecker
 
   def check_modules(mods: Array[ModuleAst]) -> Void
     @mods = mods
+    self.filter_module_cfgs()
 
     # Pass 1a: Pre-register interfaces, generic templates, concrete enums, concrete structs/classes
     mi: Usize = 0
@@ -1724,6 +2010,7 @@ class TypeChecker
           @gen_enums.push(TcGenEnum.new(m.id, ed))
         else
           has_pay = false
+          has_expl_disc = false
           vs_copy = Array[EnumVariantDecl].new()
           vi: Usize = 0
           while vi < ed.variants.len
@@ -1734,12 +2021,44 @@ class TypeChecker
               vp.push(ed.variants[vi].payload[pi])
               pi += 1
             end
-            vs_copy.push(EnumVariantDecl.new(ed.variants[vi].name, vp))
+            if ed.variants[vi].has_val
+              has_expl_disc = true
+            end
+            evc = EnumVariantDecl.new(ed.variants[vi].name, vp)
+            evc.has_val = ed.variants[vi].has_val
+            evc.disc_val = ed.variants[vi].disc_val
+            vs_copy.push(evc)
             vi += 1
           end
+          if has_pay and (ed.repr_type.len > 0 or has_expl_disc)
+            self.add_err(ed.line, "payload enum '#{ed.name}' cannot use integer @[repr(...)] or explicit discriminant values")
+          end
           ed_copy = EnumDecl.new(ed.name, vs_copy)
+          ed_copy.repr_type = ed.repr_type
           ed_copy.line = ed.line
-          @enums.push(TcEnum.new(m.id, ed_copy, has_pay))
+          tce = TcEnum.new(m.id, ed_copy, has_pay)
+          next_dv: I64 = 0
+          vi = 0
+          while vi < vs_copy.len
+            dv = next_dv
+            if vs_copy[vi].has_val
+              dv = vs_copy[vi].disc_val
+            end
+            if !has_pay
+              dj: Usize = 0
+              while dj < tce.disc_vals.len
+                if tce.disc_vals[dj] == dv
+                  self.add_err(ed.line, "duplicate enum discriminant value #{dv} in '#{ed.name}'")
+                  break
+                end
+                dj += 1
+              end
+            end
+            tce.disc_vals.push(dv)
+            next_dv = dv + 1
+            vi += 1
+          end
+          @enums.push(tce)
         end
         ei += 1
       end
@@ -1836,9 +2155,13 @@ class TypeChecker
         if tg != nil
           tg.is_export = gd.is_export
           tg.export_name = gd.export_name
+          tg.export_aliases = gd.export_aliases
           tg.is_extern = gd.is_extern
           tg.is_thread_local = gd.is_thread_local
           tg.align_bytes = gd.align_bytes
+          tg.visibility = gd.visibility
+          tg.section = gd.section
+          tg.is_used = gd.is_used
           @globals.push(tg)
         end
         gi += 1
@@ -1951,7 +2274,11 @@ class TypeChecker
           fn_new = TcFn.new(m.id, fd.name, sym, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil)
           fn_new.is_export = fd.is_export
           fn_new.export_name = fd.export_name
+          fn_new.export_aliases = fd.export_aliases
           fn_new.callconv = fd.callconv
+          fn_new.visibility = fd.visibility
+          fn_new.section = fd.section
+          fn_new.is_used = fd.is_used
           fn_new.fn_id = @fns.len.to_i32
           @fns.push(fn_new)
         end
@@ -2285,6 +2612,15 @@ class TypeChecker
   def check_if_stmt(st: Stmt, implicit_ret: Bool, post_saves: Array[TcNarrowSave]) -> Bool
     cond_ex = st.expr
     if cond_ex != nil
+      tcond = self.try_eval_target_cond(cond_ex)
+      if tcond == 1
+        _ = self.check_expr(cond_ex, ast.type_simple(TypeKind.bool_t))
+        return self.check_stmt_list(st.then_body, implicit_ret)
+      elsif tcond == 0
+        _ = self.check_expr(cond_ex, ast.type_simple(TypeKind.bool_t))
+        return self.check_stmt_list(st.else_body, implicit_ret)
+      end
+
       then_vars = Array[TcLocal].new()
       else_vars = Array[TcLocal].new()
       self.collect_narrowings(cond_ex, then_vars, else_vars)
@@ -2737,6 +3073,9 @@ class TypeChecker
       false
 
     when .with_arena_s
+      if @freestanding_mode
+        self.add_err(st.line, "'with_arena' requires libc malloc/free and is forbidden in --freestanding mode")
+      end
       sz = st.expr
       if sz != nil
         _ = self.check_expr(sz, ast.type_simple(TypeKind.usize_t))
@@ -3182,7 +3521,7 @@ class TypeChecker
       self.check_binary(e)
 
     when .call
-      self.check_call(e)
+      self.check_call(e, inner_exp)
 
     when .type_call
       self.check_type_call(e)
@@ -3758,7 +4097,7 @@ class TypeChecker
     @err_ty
   end
 
-  def check_call(e: Expr) -> TypeRef
+  def check_call(e: Expr, inner_exp: TypeRef?) -> TypeRef
     lv = self.find_local(e.text)
     if lv != nil
       e.aux = "local_fn"
@@ -3787,6 +4126,9 @@ class TypeChecker
     end
 
     if e.text == "puts"
+      if @freestanding_mode
+        self.add_err(e.line, "'puts' requires libc stdout and is forbidden in --freestanding mode")
+      end
       e.aux = "puts"
       if e.args.len != 1
         self.add_err(e.line, "puts expects 1 argument")
@@ -3794,6 +4136,25 @@ class TypeChecker
         _ = self.check_expr(e.args[0], nil)
       end
       return ast.type_simple(TypeKind.i32_t)
+    end
+
+    if e.text == "utf16"
+      e.aux = "utf16"
+      if e.type_args.len != 0 or e.args.len != 1 or e.args[0].kind != ExprKind.str_lit
+        self.add_err(e.line, "utf16 expects a single plain string literal argument: utf16(\"...\")")
+        return ast.type_slice(ast.type_simple(TypeKind.u16_t))
+      end
+      if inner_exp != nil
+        if inner_exp.kind == TypeKind.ptr_t
+          pi_w = inner_exp.inner
+          if pi_w != nil
+            if pi_w.kind == TypeKind.u16_t
+              return inner_exp
+            end
+          end
+        end
+      end
+      return ast.type_slice(ast.type_simple(TypeKind.u16_t))
     end
 
     if e.text == "sizeof"
@@ -4048,6 +4409,18 @@ class TypeChecker
       end
     end
 
+    if tname == "Target" and e.args.len == 0
+      if e.aux == "arch" or e.aux == "os" or e.aux == "abi"
+        return ast.type_simple(TypeKind.string_t)
+      elsif e.aux == "ptr_bits"
+        return ast.type_simple(TypeKind.i32_t)
+      elsif e.aux == "is_windows" or e.aux == "is_linux" or e.aux == "is_64bit" or e.aux == "is_freestanding" or e.aux == "is_nogc"
+        return ast.type_simple(TypeKind.bool_t)
+      end
+      self.add_err(e.line, "unknown Target property '#{e.aux}'")
+      return @err_ty
+    end
+
     if tname == "Atomic"
       if e.aux == "fence"
         if e.args.len > 1
@@ -4067,6 +4440,9 @@ class TypeChecker
     end
 
     if tname == "Heap"
+      if @freestanding_mode
+        self.add_err(e.line, "Heap.#{e.aux} requires libc malloc/free and is forbidden in --freestanding mode")
+      end
       if e.aux == "alloc"
         tr = e.type_arg
         if tr != nil
@@ -4160,6 +4536,21 @@ class TypeChecker
       en = self.find_visible_enum(tname, e.line)
     end
     if en != nil
+      if e.aux == "from_raw"
+        if en.has_payload
+          self.add_err(e.line, "#{tname}.from_raw is only valid on payloadless enums")
+          return ast.type_named_mod(en.decl.name, en.owner_mod)
+        end
+        if e.args.len != 1
+          self.add_err(e.line, "#{tname}.from_raw expects 1 integer argument")
+          return ast.type_named_mod(en.decl.name, en.owner_mod)
+        end
+        rt_raw = self.check_expr(e.args[0], nil)
+        if !self.is_err_ty(rt_raw) and !ast.type_is_int(rt_raw)
+          self.add_err(e.line, "#{tname}.from_raw argument must be an integer")
+        end
+        return ast.type_named_mod(en.decl.name, en.owner_mod)
+      end
       tag = self.find_enum_tag(en.decl, e.aux)
       if tag < 0
         self.add_err(e.line, "unknown variant '#{e.aux}' on enum #{tname}")
@@ -4328,6 +4719,8 @@ class TypeChecker
       return ast.type_simple(TypeKind.i32_t)
     elsif name == "to_i64"
       return ast.type_simple(TypeKind.i64_t)
+    elsif name == "to_isize"
+      return ast.type_simple(TypeKind.isize_t)
     elsif name == "to_u8"
       return ast.type_simple(TypeKind.u8_t)
     elsif name == "to_u16"
@@ -4441,6 +4834,9 @@ class TypeChecker
       if e.args.len == 0
         if e.text == "to_usize"
           return ast.type_simple(TypeKind.usize_t)
+        end
+        if e.text == "to_isize"
+          return ast.type_simple(TypeKind.isize_t)
         end
         if e.text == "to_u64"
           return ast.type_simple(TypeKind.u64_t)
@@ -4560,6 +4956,9 @@ class TypeChecker
         if e.text == "to_usize"
           return ast.type_simple(TypeKind.usize_t)
         end
+        if e.text == "to_isize"
+          return ast.type_simple(TypeKind.isize_t)
+        end
         if e.text == "to_u64"
           return ast.type_simple(TypeKind.u64_t)
         end
@@ -4651,6 +5050,20 @@ class TypeChecker
       nc = self.check_numeric_cast(e.text)
       if nc != nil
         return nc
+      end
+    end
+
+    if rty.kind == TypeKind.named_t and e.args.len == 0
+      en_c = self.find_enum_by_type(rty)
+      if en_c != nil
+        if !en_c.has_payload
+          nc_e = self.check_numeric_cast(e.text)
+          if nc_e != nil
+            if ast.type_is_int(nc_e)
+              return nc_e
+            end
+          end
+        end
       end
     end
 

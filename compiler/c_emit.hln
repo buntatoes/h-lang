@@ -4,6 +4,7 @@
 
 import ast
 import typecheck
+import os
 
 class CVal
   expr: String
@@ -55,8 +56,12 @@ class CEnum
   owner_mod: I32
   c_sym: String
   decl: EnumDecl
+  repr_type: String
+  disc_vals: Array[I64]
 
   def initialize(@owner_mod: I32, @c_sym: String, @decl: EnumDecl)
+    @repr_type = decl.repr_type
+    @disc_vals = Array[I64].new()
   end
 end
 
@@ -80,6 +85,7 @@ class CFn
   is_extern: Bool
   is_variadic: Bool
   is_mut: Bool
+  is_export: Bool
   ast_decl: FnDecl?
   owner_agg: CAgg?
 
@@ -96,6 +102,7 @@ class CFn
     @ast_decl: FnDecl?,
     @owner_agg: CAgg?
   )
+    @is_export = false
   end
 end
 
@@ -239,6 +246,10 @@ class CEmitter
   terminated: Bool
   has_user_main: Bool
   user_main_fn: CFn?
+  no_gc_mode: Bool
+  freestanding_mode: Bool
+  lib_mode: Bool
+  target_info: TargetInfo
   err_msg: String?
 
   def initialize()
@@ -260,7 +271,56 @@ class CEmitter
     @terminated = false
     @has_user_main = false
     @user_main_fn = nil
+    @no_gc_mode = false
+    @freestanding_mode = false
+    @lib_mode = false
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
     @err_msg = nil
+  end
+
+  def enable_no_gc() -> Void
+    @no_gc_mode = true
+    @target_info.is_nogc = true
+  end
+
+  def enable_freestanding() -> Void
+    @freestanding_mode = true
+    @no_gc_mode = true
+    @target_info.is_freestanding = true
+    @target_info.is_nogc = true
+  end
+
+  def enable_lib_mode() -> Void
+    @lib_mode = true
+  end
+
+  def set_target_info(ti: TargetInfo) -> Void
+    @target_info = ti
+    @no_gc_mode = ti.is_nogc
+    @freestanding_mode = ti.is_freestanding
+  end
+
+  def enum_c_repr_type(repr_s: String) -> String
+    if repr_s == "U8"
+      return "uint8_t"
+    elsif repr_s == "I8"
+      return "int8_t"
+    elsif repr_s == "U16"
+      return "uint16_t"
+    elsif repr_s == "I16"
+      return "int16_t"
+    elsif repr_s == "U32"
+      return "uint32_t"
+    elsif repr_s == "U64"
+      return "uint64_t"
+    elsif repr_s == "I64"
+      return "int64_t"
+    elsif repr_s == "Usize"
+      return "size_t"
+    elsif repr_s == "Isize"
+      return "intptr_t"
+    end
+    "int32_t"
   end
 
   def set_err(line: I64, msg: String) -> Void
@@ -510,6 +570,8 @@ class CEmitter
       "int32_t"
     when .i64_t
       "int64_t"
+    when .isize_t
+      "intptr_t"
     when .u8_t
       "uint8_t"
     when .u16_t
@@ -574,7 +636,7 @@ class CEmitter
     match ty.kind
     when .bool_t
       "false"
-    when .i8_t, .i16_t, .i32_t, .i64_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t
+    when .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t
       "0"
     when .f32_t, .f64_t
       "0.0"
@@ -609,7 +671,7 @@ class CEmitter
 
   def type_may_hold_gc_ptr(ty: TypeRef) -> Bool
     match ty.kind
-    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t
       false
     when .opt_t
       inn = ty.inner
@@ -1564,7 +1626,12 @@ class CEmitter
       self.emit_line("bool #{al} = #{lv.expr};")
       self.emit_line("bool #{res} = false;")
       self.emit_line("if (#{al}) {")
+      and_then_n = Array[CLocal].new()
+      and_else_n = Array[CLocal].new()
+      self.collect_narrowings(lhs, and_then_n, and_else_n)
+      saved_and_n = self.apply_narrowings(and_then_n)
       rv = self.emit_expr_expected(rhs, bool_t)
+      self.restore_narrowings(saved_and_n)
       self.emit_line("#{res} = #{rv.expr};")
       self.emit_line("}")
       return CVal.new(res, bool_t, false)
@@ -1577,7 +1644,12 @@ class CEmitter
       self.emit_line("bool #{ol} = #{lv.expr};")
       self.emit_line("bool #{res} = true;")
       self.emit_line("if (!#{ol}) {")
+      or_then_n = Array[CLocal].new()
+      or_else_n = Array[CLocal].new()
+      self.collect_narrowings(lhs, or_then_n, or_else_n)
+      saved_or_n = self.apply_narrowings(or_else_n)
       rv = self.emit_expr_expected(rhs, bool_t)
+      self.restore_narrowings(saved_or_n)
       self.emit_line("#{res} = #{rv.expr};")
       self.emit_line("}")
       return CVal.new(res, bool_t, false)
@@ -1868,6 +1940,43 @@ class CEmitter
       end
     end
 
+    if target_tname == "Target" and e.args.len == 0
+      if e.aux == "arch"
+        return CVal.new("((HlString){ (uint8_t *)#{ce_escape_cstr(@target_info.arch)}, #{@target_info.arch.len}ULL })", ast.type_simple(TypeKind.string_t), false)
+      elsif e.aux == "os"
+        return CVal.new("((HlString){ (uint8_t *)#{ce_escape_cstr(@target_info.os)}, #{@target_info.os.len}ULL })", ast.type_simple(TypeKind.string_t), false)
+      elsif e.aux == "abi"
+        return CVal.new("((HlString){ (uint8_t *)#{ce_escape_cstr(@target_info.abi)}, #{@target_info.abi.len}ULL })", ast.type_simple(TypeKind.string_t), false)
+      elsif e.aux == "ptr_bits"
+        return CVal.new("((int32_t)#{@target_info.ptr_bits})", ast.type_simple(TypeKind.i32_t), false)
+      elsif e.aux == "is_windows"
+        if @target_info.os == "windows"
+          return CVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return CVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_linux"
+        if @target_info.os == "linux"
+          return CVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return CVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_64bit"
+        if @target_info.ptr_bits == 64
+          return CVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return CVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_freestanding"
+        if @target_info.is_freestanding
+          return CVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return CVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      elsif e.aux == "is_nogc"
+        if @target_info.is_nogc
+          return CVal.new("true", ast.type_simple(TypeKind.bool_t), false)
+        end
+        return CVal.new("false", ast.type_simple(TypeKind.bool_t), false)
+      end
+    end
+
     if target_tname == "String" and e.aux == "from_cstr" and e.args.len == 1
       pv = self.emit_expr_expected(e.args[0], ast.type_ptr(ast.type_simple(TypeKind.u8_t)))
       ln = self.fresh("_cl")
@@ -1898,10 +2007,18 @@ class CEmitter
       en = self.find_visible_enum(target_tname)
     end
     if en != nil
+      if e.aux == "from_raw" and e.args.len == 1
+        rv_raw = self.emit_expr_expected(e.args[0], nil)
+        return CVal.new("((#{en.c_sym})(#{rv_raw.expr}))", ast.type_named_mod(en.decl.name, en.owner_mod), false)
+      end
       vi: Usize = 0
       while vi < en.decl.variants.len
         if en.decl.variants[vi].name == e.aux
-          return CVal.new("((#{en.c_sym})#{vi})", ast.type_named_mod(en.decl.name, en.owner_mod), false)
+          dv: I64 = vi.to_i64
+          if vi < en.disc_vals.len
+            dv = en.disc_vals[vi]
+          end
+          return CVal.new("((#{en.c_sym})#{dv}LL)", ast.type_named_mod(en.decl.name, en.owner_mod), false)
         end
         vi += 1
       end
@@ -2038,6 +2155,9 @@ class CEmitter
       if e.args.len == 0 and e.text == "to_usize"
         return CVal.new("((size_t)(uintptr_t)(#{recv.expr}))", ast.type_simple(TypeKind.usize_t), false)
       end
+      if e.args.len == 0 and e.text == "to_isize"
+        return CVal.new("((intptr_t)(#{recv.expr}))", ast.type_simple(TypeKind.isize_t), false)
+      end
       if e.args.len == 0 and e.text == "to_u64"
         return CVal.new("((uint64_t)(uintptr_t)(#{recv.expr}))", ast.type_simple(TypeKind.u64_t), false)
       end
@@ -2155,6 +2275,8 @@ class CEmitter
         conv = ast.type_simple(TypeKind.i32_t)
       elsif e.text == "to_i64"
         conv = ast.type_simple(TypeKind.i64_t)
+      elsif e.text == "to_isize"
+        conv = ast.type_simple(TypeKind.isize_t)
       elsif e.text == "to_u8"
         conv = ast.type_simple(TypeKind.u8_t)
       elsif e.text == "to_u16"
@@ -2440,10 +2562,10 @@ class CEmitter
 
   def emit_fn_sig(fe: CFn) -> String
     parts = Array[String].new()
-    if !fe.is_extern
-      parts.push("static ")
-    else
+    if fe.is_extern
       parts.push("extern ")
+    elsif !fe.is_export
+      parts.push("static ")
     end
     parts.push(self.c_type(fe.ret_ty))
     parts.push(" ")
@@ -2515,11 +2637,10 @@ class CEmitter
       pname = "_p#{pidx}"
       if pr.is_ivar
         self.emit_line("_self->f_#{pr.name} = #{pname};")
-      else
-        cname = self.fresh("_v") + "_#{pr.name}"
-        self.emit_line("#{self.c_type(pty)} #{cname} = #{pname};")
-        @locals.push(CLocal.new(pr.name, cname, pty, nil))
       end
+      cname = self.fresh("_v") + "_#{pr.name}"
+      self.emit_line("#{self.c_type(pty)} #{cname} = #{pname};")
+      @locals.push(CLocal.new(pr.name, cname, pty, nil))
       pi += 1
     end
 
@@ -2560,7 +2681,10 @@ class CEmitter
       end
       m = @mods[te.owner_mod.to_usize]
       csym = "Hlt_#{m.name}__#{te.decl.name}"
-      @enums.push(CEnum.new(te.owner_mod, csym, te.decl))
+      cen = CEnum.new(te.owner_mod, csym, te.decl)
+      cen.repr_type = te.repr_type
+      cen.disc_vals = te.disc_vals
+      @enums.push(cen)
       ei += 1
     end
 
@@ -2589,9 +2713,14 @@ class CEmitter
       end
       csym = tf.sym_name
       if !tf.is_extern
-        csym = "hlf_#{tf.sym_name}"
+        if tf.is_export and tf.export_name.len > 0
+          csym = tf.export_name
+        else
+          csym = "hlf_#{tf.sym_name}"
+        end
       end
       fe = CFn.new(tf.owner_mod, tf.short_name, tf.sym_name, csym, tf.param_tys, tf.ret_ty, tf.is_extern, tf.is_variadic, tf.is_mut, tf.ast_decl, ce_agg)
+      fe.is_export = tf.is_export
       @fns.push(fe)
       if tf.sym_name == "__hl_user_main"
         @has_user_main = true
@@ -2617,14 +2746,18 @@ class CEmitter
     end
 
     # Emit C main()
-    if @has_user_main
+    if !@lib_mode and @has_user_main
       self.emit("int main(int argc, char **argv) {\n")
-      self.emit_line("hl_init_args((int32_t)argc, argv);")
+      if !@no_gc_mode
+        self.emit_line("hl_init_args((int32_t)argc, argv);")
+      else
+        self.emit_line("(void)argc; (void)argv;")
+      end
       rgi: Usize = 0
       while rgi < @globals.len
         rg = @globals[rgi]
         @cur_mod_id = rg.owner_mod
-        if self.type_may_hold_gc_ptr(rg.ty)
+        if !@no_gc_mode and self.type_may_hold_gc_ptr(rg.ty)
           self.emit_line("hl_gc_add_root((void *)&#{rg.c_sym}, sizeof(#{rg.c_sym}));")
         end
         iex = rg.init_expr
@@ -2700,7 +2833,7 @@ class CEmitter
     # Enums
     ei = 0
     while ei < @enums.len
-      hdr.push("typedef int32_t #{@enums[ei].c_sym};\n")
+      hdr.push("typedef #{self.enum_c_repr_type(@enums[ei].repr_type)} #{@enums[ei].c_sym};\n")
       ei += 1
     end
     hdr.push("\n")

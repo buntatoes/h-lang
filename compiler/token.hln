@@ -78,6 +78,12 @@ enum TokenKind
   minus_eq
   star_eq
   slash_eq
+  percent_eq
+  amp_eq
+  pipe_eq
+  caret_eq
+  shl_eq
+  shr_eq
   eq_eq
   bang_eq
   lt

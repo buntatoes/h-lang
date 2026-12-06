@@ -14,6 +14,7 @@ extern "C" def c_file_exists(path: Ptr[U8]) -> I32 = "hl_file_exists"
 extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
 extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
 extern "C" def c_os_name() -> Ptr[U8] = "hl_os_name"
+extern "C" def c_arch_name() -> Ptr[U8] = "hl_arch_name"
 extern "C" def c_temp_dir(buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_temp_dir"
 extern "C" def c_mkdir(path: Ptr[U8], mode: I32) -> I32 = "hl_mkdir"
 extern "C" def c_rmdir(path: Ptr[U8]) -> I32 = "hl_fs_rmdir"
@@ -113,6 +114,10 @@ end
 
 def os_name() -> String
   String.from_cstr(c_os_name())
+end
+
+def arch_name() -> String
+  String.from_cstr(c_arch_name())
 end
 
 def temp_dir() -> String

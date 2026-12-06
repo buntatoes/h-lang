@@ -3,7 +3,7 @@
 # Set LLVM_STATIC=1 (recommended on Ubuntu/Debian CI) to link LLVM statically into hlc.
 set -eu
 
-VERSION="${1:-0.3.1}"
+VERSION="${1:-0.3.2}"
 OUT_DIR="${2:-dist}"
 LLVM_STATIC="${LLVM_STATIC:-0}"
 
@@ -45,7 +45,7 @@ if [ "$LLVM_STATIC" = "1" ]; then
   HLC_OBJ="$STAGE_ROOT/hlc_release.o"
   "$BUILD_DIR/bin/hlc" -c -O2 "$REPO_ROOT/compiler/" -o "$HLC_OBJ"
   LLVM_LDFLAGS="$("$LLVM_CFG" --link-static --ldflags)"
-  LLVM_LIBS="$("$LLVM_CFG" --link-static --libs x86 aarch64 core passes analysis target mc bitwriter)"
+  LLVM_LIBS="$("$LLVM_CFG" --link-static --libs x86 aarch64 arm core passes analysis target mc bitwriter)"
   LLVM_SYSLIBS="$("$LLVM_CFG" --link-static --system-libs)"
   # shellcheck disable=SC2086
   g++ "$HLC_OBJ" "$BUILD_DIR/lib/libhl_runtime_h.o" \

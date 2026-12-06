@@ -67,14 +67,26 @@ def token_to_compound_op(k: TokenKind) -> BinOp
     BinOp.sub
   when .star_eq
     BinOp.mul
-  else
+  when .slash_eq
     BinOp.div
+  when .percent_eq
+    BinOp.mod
+  when .amp_eq
+    BinOp.bit_and
+  when .pipe_eq
+    BinOp.bit_or
+  when .caret_eq
+    BinOp.bit_xor
+  when .shl_eq
+    BinOp.shl
+  else
+    BinOp.shr
   end
 end
 
 def is_assign_tok(k: TokenKind) -> Bool
   match k
-  when .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq
+  when .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq
     true
   else
     false
@@ -82,13 +94,30 @@ def is_assign_tok(k: TokenKind) -> Bool
 end
 
 def is_valid_callconv(cc: String, allow_naked: Bool) -> Bool
-  if cc == "c" or cc == "C" or cc == "win64" or cc == "sysv64" or cc == "winapi" or cc == "stdcall" or cc == "vectorcall"
+  if cc == "c" or cc == "C" or cc == "win64" or cc == "sysv64" or cc == "winapi" or cc == "stdcall" or cc == "thiscall" or cc == "vectorcall"
     return true
   end
   if allow_naked and cc == "naked"
     return true
   end
   false
+end
+
+def is_int_repr_name(name: String) -> Bool
+  name == "U8" or name == "U16" or name == "U32" or name == "U64" or name == "Usize" or name == "I8" or name == "I16" or name == "I32" or name == "I64" or name == "Isize"
+end
+
+def combine_cfg(prev: CfgExpr?, next_c: CfgExpr) -> CfgExpr
+  if prev == nil
+    return next_c
+  end
+  if prev != nil
+    args = Array[CfgExpr].new()
+    args.push(prev)
+    args.push(next_c)
+    return CfgExpr.new(CfgKind.all_op, "", "", 0, args)
+  end
+  next_c
 end
 
 def is_power_of_two_align(n: I64) -> Bool
@@ -163,6 +192,55 @@ class Parser
     self.advance()
   end
 
+  def parse_cfg_expr() -> CfgExpr
+    self.skip_newlines()
+    if self.cur().kind == TokenKind.kw_not or (self.cur().kind == TokenKind.ident and self.cur().lexeme == "not")
+      _ = self.advance()
+      _ = self.expect(TokenKind.lparen, "expected '(' after cfg not")
+      inner = self.parse_cfg_expr()
+      self.skip_newlines()
+      _ = self.expect(TokenKind.rparen, "expected ')' after cfg not(...)")
+      args = Array[CfgExpr].new()
+      args.push(inner)
+      return CfgExpr.new(CfgKind.not_op, "not", "", 0, args)
+    end
+    kname = self.expect(TokenKind.ident, "expected cfg predicate identifier").lexeme
+    if (kname == "all" or kname == "any") and self.cur().kind == TokenKind.lparen
+      _ = self.advance()
+      self.skip_newlines()
+      args = Array[CfgExpr].new()
+      while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
+        args.push(self.parse_cfg_expr())
+        self.skip_newlines()
+        if self.cur().kind == TokenKind.comma
+          _ = self.advance()
+          self.skip_newlines()
+        else
+          break
+        end
+      end
+      _ = self.expect(TokenKind.rparen, "expected ')' after cfg combinator")
+      if kname == "all"
+        return CfgExpr.new(CfgKind.all_op, "all", "", 0, args)
+      end
+      return CfgExpr.new(CfgKind.any_op, "any", "", 0, args)
+    end
+    if self.cur().kind == TokenKind.eq
+      _ = self.advance()
+      if self.cur().kind == TokenKind.string_lit
+        sv = self.advance().lexeme
+        return CfgExpr.new(CfgKind.kv_str, kname, sv, 0, Array[CfgExpr].new())
+      elsif self.cur().kind == TokenKind.int_lit
+        iv = parse_int_lexeme(self.advance().lexeme)
+        return CfgExpr.new(CfgKind.kv_int, kname, "", iv, Array[CfgExpr].new())
+      else
+        self.set_err("expected string or integer literal in cfg(#{kname} = ...)")
+        return CfgExpr.new(CfgKind.flag, kname, "", 0, Array[CfgExpr].new())
+      end
+    end
+    CfgExpr.new(CfgKind.flag, kname, "", 0, Array[CfgExpr].new())
+  end
+
   def parse_module(mod_id: I32, mod_name: String, file_path: String, is_entry: Bool) -> ModuleAst
     imports = Array[ImportDecl].new()
     import_ids = Array[I32].new()
@@ -173,45 +251,26 @@ class Parser
     globals = Array[GlobalDecl].new()
     fns = Array[FnDecl].new()
     global_asms = Array[String].new()
+    global_asm_cfgs = Array[CfgExpr?].new()
     static_asserts = Array[Expr].new()
+    static_assert_cfgs = Array[CfgExpr?].new()
 
     self.skip_seps()
     while self.cur().kind != TokenKind.eof and !self.has_err()
-      if self.cur().kind == TokenKind.kw_import
-        imports.push(self.parse_import())
-        self.skip_seps()
-        next
-      end
-
-      if self.cur().kind == TokenKind.ident and self.cur().lexeme == "global_asm" and self.peek(1).kind == TokenKind.lparen
-        _ = self.advance()
-        _ = self.expect(TokenKind.lparen, "expected '(' after global_asm")
-        self.skip_newlines()
-        ga_str = self.expect(TokenKind.string_lit, "expected assembly string literal in global_asm(...)").lexeme
-        self.skip_newlines()
-        _ = self.expect(TokenKind.rparen, "expected ')' after global_asm string")
-        global_asms.push(ga_str)
-        self.skip_seps()
-        next
-      end
-
-      if self.cur().kind == TokenKind.ident and self.cur().lexeme == "static_assert" and self.peek(1).kind == TokenKind.lparen
-        sa_ln = self.cur().line
-        _ = self.advance()
-        sa_args = self.parse_arg_list()
-        static_asserts.push(ast.expr_call("static_assert", sa_args, nil, sa_ln))
-        self.skip_seps()
-        next
-      end
-
       is_nogc = false
       repr_c = false
+      repr_int = ""
       is_packed = false
       align_bytes: U32 = 0
       is_export = false
       export_name = ""
+      export_aliases = Array[String].new()
       callconv = ""
       is_thread_local = false
+      visibility = ""
+      section = ""
+      is_used = false
+      cfg_expr: CfgExpr? = nil
 
       while self.cur().kind == TokenKind.attr_open and !self.has_err()
         _ = self.advance()
@@ -220,13 +279,15 @@ class Parser
           is_nogc = true
         elsif attr.lexeme == "repr"
           _ = self.expect(TokenKind.lparen, "expected '(' after repr")
-          mode = self.expect(TokenKind.type_ident, "expected 'C' in repr(C)")
+          mode = self.expect(TokenKind.type_ident, "expected 'C' or integer type in @[repr(...)]")
           if mode.lexeme == "C"
             repr_c = true
+          elsif is_int_repr_name(mode.lexeme)
+            repr_int = mode.lexeme
           else
-            self.set_err("only @[repr(C)] is supported")
+            self.set_err("unsupported @[repr(#{mode.lexeme})]; expected C or U8..U64/Usize/I8..I64/Isize")
           end
-          _ = self.expect(TokenKind.rparen, "expected ')' after repr(C)")
+          _ = self.expect(TokenKind.rparen, "expected ')' after @[repr(...)]")
         elsif attr.lexeme == "packed"
           is_packed = true
           repr_c = true
@@ -241,15 +302,20 @@ class Parser
           end
           _ = self.expect(TokenKind.rparen, "expected ')' after @[align(N)]")
         elsif attr.lexeme == "export"
-          is_export = true
+          esym = ""
           if self.cur().kind == TokenKind.lparen
             _ = self.advance()
             esym = self.expect(TokenKind.string_lit, "expected symbol string in @[export(\"name\")]").lexeme
             if esym.len == 0
               self.set_err("@[export] symbol name cannot be empty")
             end
-            export_name = esym
             _ = self.expect(TokenKind.rparen, "expected ')' after @[export(\"name\")]")
+          end
+          if !is_export
+            is_export = true
+            export_name = esym
+          elsif esym.len > 0
+            export_aliases.push(esym)
           end
         elsif attr.lexeme == "callconv"
           _ = self.expect(TokenKind.lparen, "expected '(' after callconv")
@@ -261,6 +327,30 @@ class Parser
           _ = self.expect(TokenKind.rparen, "expected ')' after @[callconv(...)]")
         elsif attr.lexeme == "thread_local"
           is_thread_local = true
+        elsif attr.lexeme == "visibility"
+          _ = self.expect(TokenKind.lparen, "expected '(' after visibility")
+          vtok = self.expect(TokenKind.string_lit, "expected visibility string in @[visibility(...)]").lexeme
+          if vtok != "default" and vtok != "hidden" and vtok != "protected"
+            self.set_err("unsupported visibility '#{vtok}'; expected default, hidden, or protected")
+          end
+          visibility = vtok
+          _ = self.expect(TokenKind.rparen, "expected ')' after @[visibility(...)]")
+        elsif attr.lexeme == "section"
+          _ = self.expect(TokenKind.lparen, "expected '(' after section")
+          stok = self.expect(TokenKind.string_lit, "expected section name string in @[section(...)]").lexeme
+          if stok.len == 0
+            self.set_err("@[section] name cannot be empty")
+          end
+          section = stok
+          _ = self.expect(TokenKind.rparen, "expected ')' after @[section(...)]")
+        elsif attr.lexeme == "used"
+          is_used = true
+        elsif attr.lexeme == "cfg"
+          _ = self.expect(TokenKind.lparen, "expected '(' after cfg")
+          ce = self.parse_cfg_expr()
+          self.skip_newlines()
+          _ = self.expect(TokenKind.rparen, "expected ')' after @[cfg(...)]")
+          cfg_expr = combine_cfg(cfg_expr, ce)
         else
           self.set_err("unsupported attribute '#{attr.lexeme}'")
         end
@@ -273,6 +363,37 @@ class Parser
       end
 
       k = self.cur().kind
+      if k == TokenKind.kw_import
+        imp = self.parse_import()
+        imp.cfg = cfg_expr
+        imports.push(imp)
+        self.skip_seps()
+        next
+      end
+
+      if k == TokenKind.ident and self.cur().lexeme == "global_asm" and self.peek(1).kind == TokenKind.lparen
+        _ = self.advance()
+        _ = self.expect(TokenKind.lparen, "expected '(' after global_asm")
+        self.skip_newlines()
+        ga_str = self.expect(TokenKind.string_lit, "expected assembly string literal in global_asm(...)").lexeme
+        self.skip_newlines()
+        _ = self.expect(TokenKind.rparen, "expected ')' after global_asm string")
+        global_asms.push(ga_str)
+        global_asm_cfgs.push(cfg_expr)
+        self.skip_seps()
+        next
+      end
+
+      if k == TokenKind.ident and self.cur().lexeme == "static_assert" and self.peek(1).kind == TokenKind.lparen
+        sa_ln = self.cur().line
+        _ = self.advance()
+        sa_args = self.parse_arg_list()
+        static_asserts.push(ast.expr_call("static_assert", sa_args, nil, sa_ln))
+        static_assert_cfgs.push(cfg_expr)
+        self.skip_seps()
+        next
+      end
+
       if k == TokenKind.kw_extern
         _ = self.expect(TokenKind.kw_extern, "expected 'extern'")
         abi_tok = self.expect(TokenKind.string_lit, "expected ABI string after 'extern'")
@@ -285,6 +406,7 @@ class Parser
         end
         if self.cur().kind == TokenKind.kw_def
           ed = self.parse_extern_fn(ext_cc)
+          ed.cfg = cfg_expr
           externs.push(ed)
         elsif self.cur().kind == TokenKind.kw_const or (self.cur().kind == TokenKind.ident and self.peek(1).kind == TokenKind.colon)
           gln_e = self.cur().line
@@ -307,6 +429,10 @@ class Parser
           gd_e.export_name = ext_sym
           gd_e.is_thread_local = is_thread_local
           gd_e.align_bytes = align_bytes
+          gd_e.visibility = visibility
+          gd_e.section = section
+          gd_e.is_used = is_used
+          gd_e.cfg = cfg_expr
           gd_e.line = gln_e
           globals.push(gd_e)
         else
@@ -314,27 +440,45 @@ class Parser
           break
         end
       elsif k == TokenKind.kw_interface
-        interfaces.push(self.parse_interface())
+        id_d = self.parse_interface()
+        id_d.cfg = cfg_expr
+        interfaces.push(id_d)
       elsif k == TokenKind.kw_enum
-        enums.push(self.parse_enum())
+        ed_e = self.parse_enum()
+        ed_e.repr_type = repr_int
+        ed_e.cfg = cfg_expr
+        enums.push(ed_e)
       elsif k == TokenKind.kw_struct
+        if repr_int.len > 0
+          self.set_err("@[repr(#{repr_int})] is only valid on payloadless enum, not struct")
+        end
         ad_s = self.parse_agg(false, false, repr_c)
         ad_s.is_packed = is_packed
         ad_s.align_bytes = align_bytes
+        ad_s.cfg = cfg_expr
         aggs.push(ad_s)
       elsif k == TokenKind.kw_union
         if is_packed
           self.set_err("@[packed] is not valid on union")
         end
+        if repr_int.len > 0
+          self.set_err("@[repr(#{repr_int})] is only valid on payloadless enum, not union")
+        end
         ad_u = self.parse_agg(false, true, true)
         ad_u.is_union = true
         ad_u.align_bytes = align_bytes
+        ad_u.cfg = cfg_expr
         aggs.push(ad_u)
       elsif k == TokenKind.kw_class
         if is_packed or align_bytes > 0
           self.set_err("@[packed] and @[align] are only valid on struct or union, not class")
         end
-        aggs.push(self.parse_agg(true, false, repr_c))
+        if repr_int.len > 0
+          self.set_err("@[repr(#{repr_int})] is only valid on payloadless enum, not class")
+        end
+        ad_c = self.parse_agg(true, false, repr_c)
+        ad_c.cfg = cfg_expr
+        aggs.push(ad_c)
       elsif k == TokenKind.kw_def
         if callconv == "naked"
           is_nogc = true
@@ -342,7 +486,12 @@ class Parser
         fd = self.parse_fn(is_nogc, false)
         fd.is_export = is_export
         fd.export_name = export_name
+        fd.export_aliases = export_aliases
         fd.callconv = callconv
+        fd.visibility = visibility
+        fd.section = section
+        fd.is_used = is_used
+        fd.cfg = cfg_expr
         if fd.type_params.len > 0 and is_export
           self.set_err("@[export] cannot be applied directly to a generic function")
         end
@@ -364,8 +513,13 @@ class Parser
         gd.has_ty = has_gty
         gd.is_export = is_export
         gd.export_name = export_name
+        gd.export_aliases = export_aliases
         gd.is_thread_local = is_thread_local
         gd.align_bytes = align_bytes
+        gd.visibility = visibility
+        gd.section = section
+        gd.is_used = is_used
+        gd.cfg = cfg_expr
         gd.init_expr = ginit
         gd.line = gln
         globals.push(gd)
@@ -380,8 +534,13 @@ class Parser
         gd.has_ty = true
         gd.is_export = is_export
         gd.export_name = export_name
+        gd.export_aliases = export_aliases
         gd.is_thread_local = is_thread_local
         gd.align_bytes = align_bytes
+        gd.visibility = visibility
+        gd.section = section
+        gd.is_used = is_used
+        gd.cfg = cfg_expr
         gd.init_expr = ginit
         gd.line = gln
         globals.push(gd)
@@ -395,7 +554,9 @@ class Parser
     m = ModuleAst.new(mod_id, mod_name, file_path, is_entry, imports, import_ids, externs, enums, aggs, globals, fns)
     m.interfaces = interfaces
     m.global_asms = global_asms
+    m.global_asm_cfgs = global_asm_cfgs
     m.static_asserts = static_asserts
+    m.static_assert_cfgs = static_assert_cfgs
     m
   end
 
@@ -579,6 +740,8 @@ class Parser
       base = ast.type_simple(TypeKind.i32_t)
     elsif t.lexeme == "I64"
       base = ast.type_simple(TypeKind.i64_t)
+    elsif t.lexeme == "Isize"
+      base = ast.type_simple(TypeKind.isize_t)
     elsif t.lexeme == "U8"
       base = ast.type_simple(TypeKind.u8_t)
     elsif t.lexeme == "U16"
@@ -708,6 +871,8 @@ class Parser
     while self.cur().kind != TokenKind.kw_end and self.cur().kind != TokenKind.eof and !self.has_err()
       vname = self.expect(TokenKind.ident, "expected enum variant name").lexeme
       payload = Array[TypeRef].new()
+      has_val = false
+      disc_val: I64 = 0
       if self.cur().kind == TokenKind.lparen
         _ = self.advance()
         self.skip_newlines()
@@ -722,8 +887,24 @@ class Parser
           end
         end
         _ = self.expect(TokenKind.rparen, "expected ')' after enum variant payload")
+      elsif self.cur().kind == TokenKind.eq
+        _ = self.advance()
+        neg_disc = false
+        if self.cur().kind == TokenKind.minus
+          neg_disc = true
+          _ = self.advance()
+        end
+        dtok = self.expect(TokenKind.int_lit, "expected integer discriminant value after '='")
+        disc_val = parse_int_lexeme(dtok.lexeme)
+        if neg_disc
+          disc_val = -disc_val
+        end
+        has_val = true
       end
-      variants.push(EnumVariantDecl.new(vname, payload))
+      evd = EnumVariantDecl.new(vname, payload)
+      evd.has_val = has_val
+      evd.disc_val = disc_val
+      variants.push(evd)
       self.skip_seps()
     end
     _ = self.expect(TokenKind.kw_end, "expected 'end' to close enum")
@@ -763,11 +944,18 @@ class Parser
 
     while self.cur().kind != TokenKind.kw_end and self.cur().kind != TokenKind.eof and !self.has_err()
       m_nogc = false
+      m_cfg: CfgExpr? = nil
       while self.cur().kind == TokenKind.attr_open and !self.has_err()
         _ = self.advance()
         attr = self.expect(TokenKind.ident, "expected attribute name")
         if attr.lexeme == "nogc"
           m_nogc = true
+        elsif attr.lexeme == "cfg"
+          _ = self.expect(TokenKind.lparen, "expected '(' after cfg")
+          mce = self.parse_cfg_expr()
+          self.skip_newlines()
+          _ = self.expect(TokenKind.rparen, "expected ')' after @[cfg(...)]")
+          m_cfg = combine_cfg(m_cfg, mce)
         else
           self.set_err("unsupported method attribute '#{attr.lexeme}'")
         end
@@ -777,9 +965,13 @@ class Parser
 
       if self.cur().kind == TokenKind.kw_mut
         _ = self.advance()
-        methods.push(self.parse_fn(m_nogc, true))
+        mfd = self.parse_fn(m_nogc, true)
+        mfd.cfg = m_cfg
+        methods.push(mfd)
       elsif self.cur().kind == TokenKind.kw_def
-        methods.push(self.parse_fn(m_nogc, false))
+        mfd2 = self.parse_fn(m_nogc, false)
+        mfd2.cfg = m_cfg
+        methods.push(mfd2)
       elsif self.cur().kind == TokenKind.ident and self.peek(1).kind == TokenKind.colon
         fname = self.advance().lexeme
         _ = self.advance()

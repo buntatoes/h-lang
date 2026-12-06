@@ -627,8 +627,8 @@ fi
 
 echo "=== 9. Systems ABI, --no-gc libraries, inline/external asm, and negative typecheck gates ==="
 ver_out="$("$HLC" --version)"
-if [ "$ver_out" != "hlc 0.3.1" ]; then
-  echo "FAIL: expected 'hlc 0.3.1' from --version, got '$ver_out'" >&2
+if [ "$ver_out" != "hlc 0.3.2" ]; then
+  echo "FAIL: expected 'hlc 0.3.2' from --version, got '$ver_out'" >&2
   exit 1
 fi
 
@@ -898,8 +898,8 @@ echo "  --no-gc static-lib (.a), shared (.so), .rodata COM vtable, win64 ABI, na
 echo "=== 10. Verified TLS 1.3 client & SHA-256 package manager (hlpkg seed/pin/sync/drop + hl-lsp) ==="
 HLPKG="$BUILD_DIR/bin/hlpkg"
 pkg_ver="$("$HLPKG" --version)"
-if [ "$pkg_ver" != "hlpkg 0.3.1" ]; then
-  echo "FAIL: expected 'hlpkg 0.3.1', got '$pkg_ver'" >&2
+if [ "$pkg_ver" != "hlpkg 0.3.2" ]; then
+  echo "FAIL: expected 'hlpkg 0.3.2', got '$pkg_ver'" >&2
   exit 1
 fi
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -1210,5 +1210,517 @@ PY
   grep -Fq 'local_math = "../local_math"' "$TMP_DIR/ws/demo_app/h.toml"
   echo "  hlpkg seed/pin/sync/drop, SHA-256 h.lock tamper check, offline builds, and hl-lsp passed"
 fi
+
+echo "=== 11. ARM (aarch64 + armv7a), x86 (i686), C ABI struct interop, --freestanding, visibility/section/aliases ==="
+
+# 11a. Host C <-> H SysV64 struct-by-value ABI interop, visibility, section, used, and export aliases
+cat << 'EOF' > "$TMP_DIR/abi_interop_lib.hln"
+@[repr(C)]
+struct Small4
+  a: U16
+  b: U16
+end
+
+@[repr(C)]
+struct Mixed16
+  tag: U32
+  pad: U32
+  weight: F64
+end
+
+@[repr(C)]
+struct FloatPair
+  x: F32
+  y: F32
+end
+
+@[repr(C)]
+struct Big24
+  a: I64
+  b: I64
+  c: I64
+end
+
+@[export("hl_abi_small4")]
+@[export("hl_abi_small4_alias")]
+@[nogc]
+def abi_small4(s: Small4) -> Small4
+  Small4.new(s.a + 5, s.b + 9)
+end
+
+@[export("hl_abi_mixed16")]
+@[nogc]
+def abi_mixed16(s: Mixed16) -> Mixed16
+  Mixed16.new(s.tag + 1, s.pad + 2, s.weight + 1.5)
+end
+
+@[export("hl_abi_fpair")]
+@[nogc]
+def abi_fpair(p: FloatPair) -> FloatPair
+  FloatPair.new(p.x * 2.0, p.y * 3.0)
+end
+
+@[export("hl_abi_big24")]
+@[nogc]
+def abi_big24(v: Big24, k: I64) -> Big24
+  Big24.new(v.a * k, v.b * k + 1, v.c * k + 2)
+end
+
+@[visibility("hidden")]
+@[nogc]
+def abi_hidden_helper(x: I64) -> I64
+  x + 77
+end
+
+@[export("hl_abi_call_hidden")]
+@[nogc]
+def abi_call_hidden(x: I64) -> I64
+  abi_hidden_helper(x)
+end
+
+@[section(".hlcustom")]
+@[used]
+@[export("hl_custom_sec_magic")]
+const hl_custom_sec_magic_val: U64 = 0xCAFEBABE12345678
+EOF
+
+"$HLC" --no-gc --shared --visibility hidden "$TMP_DIR/abi_interop_lib.hln" -o "$TMP_DIR/libabi_interop.so"
+"$HLC" --no-gc --static-lib --visibility hidden "$TMP_DIR/abi_interop_lib.hln" -o "$TMP_DIR/libabi_interop.a"
+"$HLC" --no-gc --visibility hidden --emit-llvm "$TMP_DIR/abi_interop_lib.hln" > "$TMP_DIR/abi_interop_lib.ll"
+grep -Fq 'llvm.compiler.used' "$TMP_DIR/abi_interop_lib.ll"
+grep -Fq '@hl_abi_small4_alias = alias' "$TMP_DIR/abi_interop_lib.ll"
+if readelf -S "$TMP_DIR/libabi_interop.so" | grep -Fq '.hlcustom'; then
+  :
+else
+  echo "FAIL: expected custom section .hlcustom in libabi_interop.so" >&2
+  exit 1
+fi
+if nm -D --defined-only "$TMP_DIR/libabi_interop.so" | grep -Fq 'abi_hidden_helper'; then
+  echo "FAIL: hidden helper unexpectedly exported in dynamic symbol table" >&2
+  exit 1
+fi
+
+cat << 'EOF' > "$TMP_DIR/abi_c_host.c"
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { uint16_t a, b; } Small4;
+typedef struct { uint32_t tag, pad; double weight; } Mixed16;
+typedef struct { float x, y; } FloatPair;
+typedef struct { int64_t a, b, c; } Big24;
+
+extern Small4 hl_abi_small4(Small4);
+extern Small4 hl_abi_small4_alias(Small4);
+extern Mixed16 hl_abi_mixed16(Mixed16);
+extern FloatPair hl_abi_fpair(FloatPair);
+extern Big24 hl_abi_big24(Big24, int64_t);
+extern int64_t hl_abi_call_hidden(int64_t);
+extern const uint64_t hl_custom_sec_magic;
+
+int main(void) {
+    Small4 s1 = hl_abi_small4((Small4){10, 20});
+    Small4 s2 = hl_abi_small4_alias((Small4){1, 2});
+    Mixed16 m = hl_abi_mixed16((Mixed16){7, 8, 2.5});
+    FloatPair fp = hl_abi_fpair((FloatPair){1.5f, 2.5f});
+    Big24 b = hl_abi_big24((Big24){2, 3, 4}, 10);
+    int64_t h = hl_abi_call_hidden(5);
+    printf("%u,%u %u,%u %u,%u,%.1f %.1f,%.1f %lld,%lld,%lld %lld %llx\n",
+        s1.a, s1.b, s2.a, s2.b,
+        m.tag, m.pad, m.weight,
+        (double)fp.x, (double)fp.y,
+        (long long)b.a, (long long)b.b, (long long)b.c,
+        (long long)h, (unsigned long long)hl_custom_sec_magic);
+    return 0;
+}
+EOF
+gcc -std=c11 -O2 -Wall -Wextra -Werror "$TMP_DIR/abi_c_host.c" "$TMP_DIR/libabi_interop.a" -o "$TMP_DIR/abi_c_host"
+abi_out="$("$TMP_DIR/abi_c_host")"
+if [ "$abi_out" != "15,29 6,11 8,10,4.0 3.0,7.5 20,31,42 82 cafebabe12345678" ]; then
+  echo "FAIL: C<->H SysV64 ABI interop got '$abi_out'" >&2
+  exit 1
+fi
+
+# 11b. Freestanding zero-libc Linux binary (--freestanding --no-pic --visibility hidden)
+cat << 'EOF' > "$TMP_DIR/freestanding_exit.hln"
+static_assert(Target.is_freestanding, "must be freestanding")
+static_assert(Target.is_nogc, "freestanding implies nogc")
+
+@[section(".rodata.fs_tag")]
+@[used]
+const fs_tag_val: U32 = 0x564F444B
+
+@[nogc]
+def compute_code(base: I64) -> I64
+  v = base
+  v <<= 1
+  v |= 2
+  arr = StaticArray[I64, 2].zero()
+  arr[0] = v
+  arr[1] = 0
+  arr[0]
+end
+
+@[cfg(arch = "x86_64")]
+@[export("_start")]
+@[nogc]
+def entry_start() -> Void
+  code = compute_code(20)
+  _ = asm[I64]("syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}", 231, code)
+end
+
+@[cfg(arch = "aarch64")]
+@[export("_start")]
+@[nogc]
+def entry_start() -> Void
+  code = compute_code(20)
+  _ = asm[I64]("svc #0", "={x0},{x8},{x0},~{memory}", 94, code)
+end
+EOF
+
+"$HLC" --freestanding --no-pic --visibility hidden --emit-llvm "$TMP_DIR/freestanding_exit.hln" > "$TMP_DIR/freestanding_exit.ll"
+grep -Fq 'noredzone' "$TMP_DIR/freestanding_exit.ll"
+grep -Fq 'llvm.trap' "$TMP_DIR/freestanding_exit.ll"
+"$HLC" --freestanding --no-pic --visibility hidden -static -Wl,-e,_start "$TMP_DIR/freestanding_exit.hln" -o "$TMP_DIR/freestanding_exit"
+if nm -u "$TMP_DIR/freestanding_exit" | grep -q '.'; then
+  echo "FAIL: freestanding binary has undefined external symbols" >&2
+  nm -u "$TMP_DIR/freestanding_exit" >&2
+  exit 1
+fi
+set +e
+"$TMP_DIR/freestanding_exit"
+fs_rc="$?"
+set -e
+if [ "$fs_rc" -ne 42 ]; then
+  echo "FAIL: freestanding binary exited with $fs_rc, expected 42" >&2
+  exit 1
+fi
+
+# 11c. ARM64 (aarch64-linux-gnu) cross-compilation, AAPCS64 C<->H ABI interop, full GC runtime, and qemu-aarch64 execution
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+  cat << 'EOF' > "$TMP_DIR/arm64_abi_lib.hln"
+static_assert(Target.arch == "aarch64", "target must be aarch64")
+static_assert(Target.ptr_bits == 64, "aarch64 must be 64-bit")
+static_assert(sizeof[Usize]() == 8, "aarch64 Usize is 8")
+static_assert(sizeof[Isize]() == 8, "aarch64 Isize is 8")
+
+@[repr(U32)]
+enum ArmStatus
+  ok = 0
+  busy = 0x10
+  err_io = 0x80000005
+end
+
+@[repr(C)]
+struct ArmHfa4
+  a: F32
+  b: F32
+  c: F32
+  d: F32
+end
+
+@[repr(C)]
+struct ArmPair16
+  lo: U64
+  hi: U64
+end
+
+@[repr(C)]
+struct ArmBig24
+  x: I64
+  y: I64
+  z: I64
+end
+
+@[export("arm_hfa4")]
+@[nogc]
+def arm_hfa4(v: ArmHfa4) -> ArmHfa4
+  ArmHfa4.new(v.a + 1.0, v.b + 2.0, v.c + 3.0, v.d + 4.0)
+end
+
+@[export("arm_pair16")]
+@[nogc]
+def arm_pair16(p: ArmPair16) -> ArmPair16
+  lo = p.lo
+  lo ^= 0xFF
+  ArmPair16.new(lo, p.hi + 7)
+end
+
+@[export("arm_big24")]
+@[nogc]
+def arm_big24(b: ArmBig24, scale: I64) -> ArmBig24
+  ArmBig24.new(b.x * scale, b.y * scale, b.z * scale)
+end
+
+@[export("arm_asm_and_utf16")]
+@[nogc]
+def arm_asm_and_utf16(a: I64, b: I64) -> I64
+  sum = asm[I64]("add $0, $1, $2", "=r,r,r", a, b)
+  w: Slice[U16] = utf16("ARM")
+  st = ArmStatus.from_raw(0x10)
+  extra: Isize = -3
+  sum + w[0].to_i64 + w.len.to_i64 + st.to_u32.to_i64 + extra.to_i64
+end
+EOF
+
+  "$HLC" --target aarch64-linux-gnu --no-gc -c "$TMP_DIR/arm64_abi_lib.hln" -o "$TMP_DIR/arm64_abi_lib.o"
+  readelf -h "$TMP_DIR/arm64_abi_lib.o" | grep -Fq 'AArch64'
+
+  cat << 'EOF' > "$TMP_DIR/arm64_host.c"
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { float a, b, c, d; } ArmHfa4;
+typedef struct { uint64_t lo, hi; } ArmPair16;
+typedef struct { int64_t x, y, z; } ArmBig24;
+
+extern ArmHfa4 arm_hfa4(ArmHfa4);
+extern ArmPair16 arm_pair16(ArmPair16);
+extern ArmBig24 arm_big24(ArmBig24, int64_t);
+extern int64_t arm_asm_and_utf16(int64_t, int64_t);
+
+int main(void) {
+    ArmHfa4 h = arm_hfa4((ArmHfa4){1.0f, 2.0f, 3.0f, 4.0f});
+    ArmPair16 p = arm_pair16((ArmPair16){0x1055, 100});
+    ArmBig24 b = arm_big24((ArmBig24){2, 3, 4}, 5);
+    int64_t r = arm_asm_and_utf16(10, 20); /* 30 + 'A'(65) + 3 + 16 - 3 = 111 */
+    printf("%.0f,%.0f,%.0f,%.0f %llx,%llu %lld,%lld,%lld %lld\n",
+        (double)h.a, (double)h.b, (double)h.c, (double)h.d,
+        (unsigned long long)p.lo, (unsigned long long)p.hi,
+        (long long)b.x, (long long)b.y, (long long)b.z,
+        (long long)r);
+    return 0;
+}
+EOF
+
+  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static "$TMP_DIR/arm64_host.c" "$TMP_DIR/arm64_abi_lib.o" -o "$TMP_DIR/arm64_host"
+  arm64_out="$(qemu-aarch64 "$TMP_DIR/arm64_host")"
+  if [ "$arm64_out" != "2,4,6,8 10aa,107 10,15,20 111" ]; then
+    echo "FAIL: AArch64 AAPCS64 C<->H interop got '$arm64_out'" >&2
+    exit 1
+  fi
+
+  # Cross-compile full H GC + runtime to aarch64-linux-gnu and run a GC program under qemu-aarch64
+  "$HLC" --target aarch64-linux-gnu -c runtime/hl_gc.hln -o "$TMP_DIR/a64_gc.o"
+  "$HLC" --target aarch64-linux-gnu -c runtime/hl_runtime.hln -o "$TMP_DIR/a64_rt.o"
+  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$TMP_DIR/a64_os.o"
+  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$TMP_DIR/a64_tls.o"
+  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$TMP_DIR/a64_ffi.o"
+  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$TMP_DIR/a64_fxr.o"
+  aarch64-linux-gnu-gcc -r -nostdlib "$TMP_DIR/a64_gc.o" "$TMP_DIR/a64_rt.o" "$TMP_DIR/a64_os.o" "$TMP_DIR/a64_tls.o" "$TMP_DIR/a64_ffi.o" "$TMP_DIR/a64_fxr.o" -o "$TMP_DIR/libhl_runtime_a64.o"
+
+  cat << 'EOF' > "$TMP_DIR/arm64_gc_app.hln"
+import "std/env" as env
+
+class Node
+  val: I64
+  def initialize(@val: I64)
+  end
+end
+
+def main() -> I32
+  arr = Array[Node].new()
+  i: I64 = 0
+  while i < 200
+    arr.push(Node.new(i))
+    i += 1
+  end
+  sum: I64 = 0
+  j: Usize = 0
+  while j < arr.len
+    sum += arr[j].val
+    j += 1
+  end
+  puts("#{env.arch_name()}:#{Target.arch}:#{sum}")
+  0
+end
+EOF
+
+  "$HLC" --target aarch64-linux-gnu "$TMP_DIR/arm64_gc_app.hln" --runtime "$TMP_DIR/libhl_runtime_a64.o" -static -o "$TMP_DIR/arm64_gc_app"
+  a64_gc_out="$(qemu-aarch64 "$TMP_DIR/arm64_gc_app")"
+  if [ "$a64_gc_out" != "aarch64:aarch64:19900" ]; then
+    echo "FAIL: AArch64 full GC app got '$a64_gc_out'" >&2
+    exit 1
+  fi
+fi
+
+# 11d. ARM32 (armv7a-linux-gnueabihf & arm-none-eabi), i686 (Linux & Windows MSVC), and Windows ARM64 object emission
+cat << 'EOF' > "$TMP_DIR/cross_targets_check.hln"
+@[cfg(any(arch = "arm", arch = "x86"))]
+static_assert(Target.ptr_bits == 32, "32-bit target ptr_bits")
+@[cfg(any(arch = "arm", arch = "x86"))]
+static_assert(sizeof[Usize]() == 4, "32-bit target Usize")
+@[cfg(any(arch = "arm", arch = "x86"))]
+static_assert(sizeof[Isize]() == 4, "32-bit target Isize")
+
+@[cfg(arch = "aarch64")]
+static_assert(Target.ptr_bits == 64, "aarch64 ptr_bits")
+
+@[repr(C)]
+struct CrossRect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+end
+
+@[export("cross_area")]
+@[export("cross_area_v2")]
+@[callconv("winapi")]
+@[nogc]
+def cross_area(r: CrossRect) -> I32
+  r.w * r.h
+end
+
+@[cfg(all(arch = "x86", os = "windows"))]
+@[export("win32_thiscall_fn")]
+@[callconv("thiscall")]
+@[nogc]
+def win32_thiscall_fn(this_p: Ptr[Void], x: I32) -> I32
+  this_p.to_usize.to_i32 + x
+end
+
+@[export("cross_wstr_len")]
+@[nogc]
+def cross_wstr_len() -> Usize
+  w: Slice[U16] = utf16("vodka")
+  w.len
+end
+EOF
+
+"$HLC" --target armv7a-linux-gnueabihf --freestanding -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/cross_armv7.o"
+readelf -h "$TMP_DIR/cross_armv7.o" | grep -Fq 'ARM'
+"$HLC" --target arm-none-eabi --freestanding -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/cross_arm_none.o"
+readelf -h "$TMP_DIR/cross_arm_none.o" | grep -Fq 'ARM'
+"$HLC" --target armv7a-linux-gnueabihf -c runtime/hl_gc.hln -o "$TMP_DIR/armv7_gc.o"
+"$HLC" --target armv7a-linux-gnueabihf -c runtime/hl_runtime.hln -o "$TMP_DIR/armv7_rt.o"
+"$HLC" --target i686-linux-gnu --freestanding -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/cross_i686_linux.o"
+readelf -h "$TMP_DIR/cross_i686_linux.o" | grep -Fq 'Intel 80386'
+"$HLC" --target i686-pc-windows-msvc --freestanding -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/cross_i686_win.obj"
+"$HLC" --target i686-pc-windows-msvc --freestanding --emit-llvm "$TMP_DIR/cross_targets_check.hln" > "$TMP_DIR/cross_i686_win.ll"
+grep -Fq 'x86_thiscallcc' "$TMP_DIR/cross_i686_win.ll"
+grep -Fq 'x86_stdcallcc' "$TMP_DIR/cross_i686_win.ll"
+"$HLC" --target aarch64-pc-windows-msvc --freestanding -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/cross_arm64_win.obj"
+"$HLC" --target aarch64-pc-windows-msvc --freestanding --emit-llvm "$TMP_DIR/cross_targets_check.hln" > "$TMP_DIR/cross_arm64_win.ll"
+grep -Fq 'dllexport' "$TMP_DIR/cross_arm64_win.ll"
+
+echo "  ARM64/ARM32/i686/WinARM64 cross-compile, AAPCS64+SysV64 C<->H ABI interop, AArch64 GC runtime, and --freestanding passed"
+
+echo "=== 12. Zig emitter (--emit-zig, --backend zig, @import interop) & Optional LLVM (NO_LLVM=1) ==="
+
+# 12a. Emit standalone Zig source (always tested) and verify direct Zig @import interop when zig is installed
+cat << 'EOF' > "$TMP_DIR/vodka_h_mod.hln"
+@[packed]
+struct VdkHdr
+  tag: U8
+  magic: U32
+  flags: U16
+end
+
+@[repr(U32)]
+enum VdkStatus
+  ok = 0
+  pending = 0x103
+  denied = 0xC0000022
+end
+
+static_assert(sizeof[VdkHdr]() == 7, "VdkHdr packed size")
+static_assert(alignof[VdkHdr]() == 1, "VdkHdr packed align")
+static_assert(offsetof[VdkHdr, magic]() == 1, "VdkHdr magic offset")
+
+@[export("vdk_mix")]
+@[export("vdk_mix_alias")]
+@[nogc]
+def vdk_mix(a: I64, b: I64) -> I64
+  v: U64 = a.to_u64
+  v ^= 0x55
+  v <<= 1
+  st = VdkStatus.from_raw(0x103)
+  w: Slice[U16] = utf16("VDK")
+  s: Isize = -2
+  v.to_i64 + b + st.to_u32.to_i64 + w[0].to_i64 + w.len.to_i64 + s.to_i64
+end
+EOF
+
+"$HLC" --no-gc --shared --emit-zig "$TMP_DIR/vodka_h_mod.hln" -o "$TMP_DIR/vodka_h_mod.zig"
+grep -Fq '@export(&vdk_mix, .{ .name = "vdk_mix_alias"' "$TMP_DIR/vodka_h_mod.zig"
+if grep -Fq '@import("std")' "$TMP_DIR/vodka_h_mod.zig"; then
+  echo "FAIL: emitted .zig should not require @import(\"std\")" >&2
+  exit 1
+fi
+
+if command -v zig >/dev/null 2>&1; then
+  cat << 'EOF' > "$TMP_DIR/vodka_zig_host.zig"
+const vm = @import("vodka_h_mod.zig");
+const std = @import("std");
+
+pub fn main() !void {
+    const r1 = vm.vdk_mix(0x50, 10);
+    // (0x50 ^ 0x55) << 1 = 0x05 << 1 = 10; 10 + 10 + 0x103(259) + 'V'(86) + 3 - 2 = 366
+    const h = vm.T_VdkHdr{ .tag = 7, .magic = 0x12345678, .flags = 3 };
+    if (r1 != 366 or h.tag != 7 or @sizeOf(vm.T_VdkHdr) != 7) {
+        std.process.exit(1);
+    }
+}
+EOF
+
+  zig build-exe "$TMP_DIR/vodka_zig_host.zig" -OReleaseFast -femit-bin="$TMP_DIR/vodka_zig_host"
+  "$TMP_DIR/vodka_zig_host"
+
+  # 12b. Full pure-H test file via --backend zig
+  "$HLC" --backend zig test tests/vodka_abi_cfg_test.hln --runtime "$RT" >/dev/null
+
+  # 12c. Freestanding & AArch64 cross-compile via --backend zig (zero LLVM used for codegen)
+  "$HLC" --backend zig --freestanding --target armv7a-linux-gnueabihf -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/zig_cross_armv7.o"
+  readelf -h "$TMP_DIR/zig_cross_armv7.o" | grep -Fq 'ARM'
+  if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    "$HLC" --backend zig --target aarch64-linux-gnu --no-gc -c "$TMP_DIR/vodka_h_mod.hln" -o "$TMP_DIR/zig_a64_mod.o"
+    readelf -h "$TMP_DIR/zig_a64_mod.o" | grep -Fq 'AArch64'
+    cat << 'EOF' > "$TMP_DIR/zig_a64_host.c"
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t vdk_mix_alias(int64_t a, int64_t b);
+int main(void) {
+    printf("%lld\n", (long long)vdk_mix_alias(0x50, 10));
+    return 0;
+}
+EOF
+    aarch64-linux-gnu-gcc -std=c11 -O2 -static "$TMP_DIR/zig_a64_host.c" "$TMP_DIR/zig_a64_mod.o" -o "$TMP_DIR/zig_a64_host"
+    za64_out="$(qemu-aarch64 "$TMP_DIR/zig_a64_host")"
+    if [ "$za64_out" != "366" ]; then
+      echo "FAIL: Zig-backend AArch64 cross-compile got '$za64_out'" >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 12d. Full cold-start zero-LLVM bootstrap (NO_LLVM=1) & self-hosting verification
+NO_LLVM=1 OUT_DIR="$TMP_DIR/nollvm" ./scripts/bootstrap.sh >/dev/null
+NOLLVM_HLC="$TMP_DIR/nollvm/bin/hlc"
+NOLLVM_RT="$TMP_DIR/nollvm/lib/libhl_runtime_h.o"
+if ldd "$NOLLVM_HLC" | grep -qiE 'libLLVM|libgc\.so'; then
+  echo "FAIL: NO_LLVM=1 hlc unexpectedly links libLLVM or libgc" >&2
+  ldd "$NOLLVM_HLC" >&2
+  exit 1
+fi
+if "$NOLLVM_HLC" --emit-llvm "$TMP_DIR/vodka_h_mod.hln" >/dev/null 2>"$TMP_DIR/nollvm_ll.err"; then
+  echo "FAIL: zero-LLVM hlc unexpectedly succeeded with --emit-llvm" >&2
+  exit 1
+fi
+grep -Fq "built without LLVM" "$TMP_DIR/nollvm_ll.err"
+cat << 'EOF' > "$TMP_DIR/nollvm_hello.hln"
+def main() -> I32
+  puts("nollvm_ok:#{Target.arch}")
+  0
+end
+EOF
+nollvm_c_out="$("$NOLLVM_HLC" --backend c --run "$TMP_DIR/nollvm_hello.hln" --runtime "$NOLLVM_RT")"
+if [ "$nollvm_c_out" != "nollvm_ok:x86_64" ] && [ "$nollvm_c_out" != "nollvm_ok:aarch64" ]; then
+  echo "FAIL: zero-LLVM hlc --backend c got '$nollvm_c_out'" >&2
+  exit 1
+fi
+if command -v zig >/dev/null 2>&1; then
+  "$NOLLVM_HLC" --backend zig test tests/vodka_abi_cfg_test.hln --runtime "$NOLLVM_RT" >/dev/null
+fi
+echo "  Zig emitter (--emit-zig, --backend zig, @import interop, AArch64 cross-compile) & NO_LLVM=1 cold-start bootstrap passed"
 
 echo "All verification suites passed (zero Zig, zero libgc)."

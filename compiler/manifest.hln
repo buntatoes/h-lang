@@ -129,6 +129,7 @@ class ManifestData
   opt: I32
   debug: Bool
   nogc: Bool
+  freestanding: Bool
   libs: String
   deps: Array[DepSpec]
   err_msg: String?
@@ -143,6 +144,7 @@ class ManifestData
     @opt = -1
     @debug = false
     @nogc = false
+    @freestanding = false
     @libs = ""
     @deps = Array[DepSpec].new()
     @err_msg = nil
@@ -387,6 +389,8 @@ def load_manifest_data(dir_path: String) -> ManifestData
             cfg.debug = (v == "true")
           elsif k == "nogc"
             cfg.nogc = (v == "true")
+          elsif k == "freestanding"
+            cfg.freestanding = (v == "true")
           elsif k == "libs"
             cfg.libs = v
           end
@@ -591,6 +595,9 @@ def format_manifest_toml(cfg: ManifestData) -> String
   end
   if cfg.nogc
     out = out + "nogc = true\n"
+  end
+  if cfg.freestanding
+    out = out + "freestanding = true\n"
   end
   if cfg.libs.len > 0
     out = out + "libs = \"#{cfg.libs}\"\n"

@@ -220,7 +220,7 @@ end
 
 @[nogc]
 def hl_array_new(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
-  arr = hl_gc_alloc(24).as_ptr[HlArray]()
+  arr = hl_gc_alloc(sizeof[HlArray]()).as_ptr[HlArray]()
   arr.len = init_len
   arr.cap = init_len
   if init_len > 0 and elem_size > 0
@@ -371,7 +371,7 @@ end
 
 @[nogc]
 def arena_new_block(prev: Ptr[HlArenaBlock]?, cap: Usize) -> Ptr[HlArenaBlock]
-  raw = c_malloc(24 + cap)
+  raw = c_malloc(sizeof[HlArenaBlock]() + cap)
   if raw != nil
     blk = raw.as_ptr[HlArenaBlock]()
     blk.prev = prev
@@ -380,7 +380,7 @@ def arena_new_block(prev: Ptr[HlArenaBlock]?, cap: Usize) -> Ptr[HlArenaBlock]
     return blk
   end
   hl_panic("out of arena memory")
-  hl_gc_alloc(24).as_ptr[HlArenaBlock]()
+  hl_gc_alloc(sizeof[HlArenaBlock]()).as_ptr[HlArenaBlock]()
 end
 
 @[nogc]
@@ -389,7 +389,7 @@ def hl_arena_create(initial_cap: Usize) -> Ptr[HlArena]
   if initial_cap >= 256
     cap = initial_cap
   end
-  raw = c_malloc(16)
+  raw = c_malloc(sizeof[HlArena]())
   if raw != nil
     arena = raw.as_ptr[HlArena]()
     arena.default_block_size = cap
@@ -397,7 +397,7 @@ def hl_arena_create(initial_cap: Usize) -> Ptr[HlArena]
     return arena
   end
   hl_panic("out of arena header memory")
-  hl_gc_alloc(16).as_ptr[HlArena]()
+  hl_gc_alloc(sizeof[HlArena]()).as_ptr[HlArena]()
 end
 
 @[nogc]
@@ -414,7 +414,8 @@ def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
     blk = arena.current
     if blk != nil
       mask = a - 1
-      base_i = blk.to_usize + 24
+      hdr_sz = sizeof[HlArenaBlock]()
+      base_i = blk.to_usize + hdr_sz
       cur_i = base_i + blk.used
       aligned_i = (cur_i + mask) & (~mask)
       new_used = (aligned_i - base_i) + sz
@@ -425,7 +426,7 @@ def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
         end
         nblk = arena_new_block(blk, next_cap)
         arena.current = nblk
-        nbase_i = nblk.to_usize + 24
+        nbase_i = nblk.to_usize + hdr_sz
         naligned_i = (nbase_i + mask) & (~mask)
         nblk.used = (naligned_i - nbase_i) + sz
         out_p = naligned_i.as_ptr[Void]()

@@ -907,7 +907,7 @@ typedef struct HlGcThread {
     uintptr_t stack_lo;
     uintptr_t stack_hi;
     uintptr_t saved_sp;
-    uintptr_t saved_regs[16];
+    uintptr_t saved_regs[32];
     int signaled;
     struct HlGcThread *next;
 } HlGcThread;
@@ -989,8 +989,9 @@ static void hl_unregister_thread_locked(pthread_t tid) {
     }
 }
 
-static inline void hl_capture_callee_regs(uintptr_t out[6]) {
+static inline void hl_capture_callee_regs(uintptr_t out[12]) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    memset(out, 0, sizeof(uintptr_t) * 12);
     __asm__ volatile (
         "movq %%rbx, 0(%0)\n\t"
         "movq %%rbp, 8(%0)\n\t"
@@ -1002,8 +1003,29 @@ static inline void hl_capture_callee_regs(uintptr_t out[6]) {
         : "r"(out)
         : "memory"
     );
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    memset(out, 0, sizeof(uintptr_t) * 12);
+    __asm__ volatile (
+        "stp x19, x20, [%0, #0]\n\t"
+        "stp x21, x22, [%0, #16]\n\t"
+        "stp x23, x24, [%0, #32]\n\t"
+        "stp x25, x26, [%0, #48]\n\t"
+        "stp x27, x28, [%0, #64]\n\t"
+        "str x29, [%0, #80]\n\t"
+        :
+        : "r"(out)
+        : "memory"
+    );
+#elif defined(__arm__) && (defined(__GNUC__) || defined(__clang__))
+    memset(out, 0, sizeof(uintptr_t) * 12);
+    __asm__ volatile (
+        "stmia %0, {r4-r11}\n\t"
+        :
+        : "r"(out)
+        : "memory"
+    );
 #else
-    memset(out, 0, sizeof(uintptr_t) * 6);
+    memset(out, 0, sizeof(uintptr_t) * 12);
 #endif
 }
 
@@ -1038,6 +1060,42 @@ static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
             me->saved_regs[14] = (uintptr_t)uc->uc_mcontext.gregs[REG_R14];
             me->saved_regs[15] = (uintptr_t)uc->uc_mcontext.gregs[REG_R15];
             uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
+#elif defined(__linux__) && defined(__aarch64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            for (int ri = 0; ri < 31; ri++) {
+                me->saved_regs[ri] = (uintptr_t)uc->uc_mcontext.regs[ri];
+            }
+            me->saved_regs[31] = (uintptr_t)uc->uc_mcontext.sp;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.sp;
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
+#elif defined(__linux__) && defined(__arm__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            me->saved_regs[0] = (uintptr_t)uc->uc_mcontext.arm_r0;
+            me->saved_regs[1] = (uintptr_t)uc->uc_mcontext.arm_r1;
+            me->saved_regs[2] = (uintptr_t)uc->uc_mcontext.arm_r2;
+            me->saved_regs[3] = (uintptr_t)uc->uc_mcontext.arm_r3;
+            me->saved_regs[4] = (uintptr_t)uc->uc_mcontext.arm_r4;
+            me->saved_regs[5] = (uintptr_t)uc->uc_mcontext.arm_r5;
+            me->saved_regs[6] = (uintptr_t)uc->uc_mcontext.arm_r6;
+            me->saved_regs[7] = (uintptr_t)uc->uc_mcontext.arm_r7;
+            me->saved_regs[8] = (uintptr_t)uc->uc_mcontext.arm_r8;
+            me->saved_regs[9] = (uintptr_t)uc->uc_mcontext.arm_r9;
+            me->saved_regs[10] = (uintptr_t)uc->uc_mcontext.arm_r10;
+            me->saved_regs[11] = (uintptr_t)uc->uc_mcontext.arm_fp;
+            me->saved_regs[12] = (uintptr_t)uc->uc_mcontext.arm_ip;
+            me->saved_regs[13] = (uintptr_t)uc->uc_mcontext.arm_sp;
+            me->saved_regs[14] = (uintptr_t)uc->uc_mcontext.arm_lr;
+            me->saved_regs[15] = (uintptr_t)uc->uc_mcontext.arm_pc;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.arm_sp;
             if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
                 sp = uc_sp;
             }
@@ -1114,12 +1172,12 @@ void hl_os_gc_unlock(void) {
 
 __attribute__((noinline))
 static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkFn mark_cb) {
-    uintptr_t callee_regs[6];
+    uintptr_t callee_regs[12];
     jmp_buf jb;
     hl_capture_callee_regs(callee_regs);
     (void)setjmp(jb);
 
-    mark_cb((uintptr_t)&callee_regs[0], (uintptr_t)&callee_regs[6]);
+    mark_cb((uintptr_t)&callee_regs[0], (uintptr_t)&callee_regs[12]);
     mark_cb((uintptr_t)&jb, (uintptr_t)&jb + sizeof(jb));
 
     volatile uintptr_t marker = 0;
@@ -1163,7 +1221,7 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
         if (!t->signaled) continue;
-        mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[16]);
+        mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[32]);
         uintptr_t sp = __atomic_load_n(&t->saved_sp, __ATOMIC_ACQUIRE);
         if (sp > t->stack_lo + 128) {
             sp -= 128;
@@ -1349,6 +1407,18 @@ void hl_cond_destroy(void *cv) {
 
 const char *hl_os_name(void) {
     return "linux";
+}
+
+const char *hl_arch_name(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#else
+    return "x86_64";
+#endif
 }
 
 void hl_process_exit(int32_t code) {

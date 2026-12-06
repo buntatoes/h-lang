@@ -1141,6 +1141,26 @@ static void hl_scan_context_gprs(const CONTEXT *ctx, HlGcMarkFn mark_cb) {
     regs[14] = (uintptr_t)ctx->R14;
     regs[15] = (uintptr_t)ctx->R15;
     mark_cb((uintptr_t)&regs[0], (uintptr_t)&regs[16]);
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    uintptr_t regs[32];
+    for (int i = 0; i < 29; i++) {
+        regs[i] = (uintptr_t)ctx->X[i];
+    }
+    regs[29] = (uintptr_t)ctx->Fp;
+    regs[30] = (uintptr_t)ctx->Lr;
+    regs[31] = (uintptr_t)ctx->Sp;
+    mark_cb((uintptr_t)&regs[0], (uintptr_t)&regs[32]);
+#elif defined(_M_IX86) || defined(__i386__)
+    uintptr_t regs[8];
+    regs[0] = (uintptr_t)ctx->Eax;
+    regs[1] = (uintptr_t)ctx->Ebx;
+    regs[2] = (uintptr_t)ctx->Ecx;
+    regs[3] = (uintptr_t)ctx->Edx;
+    regs[4] = (uintptr_t)ctx->Esi;
+    regs[5] = (uintptr_t)ctx->Edi;
+    regs[6] = (uintptr_t)ctx->Ebp;
+    regs[7] = (uintptr_t)ctx->Esp;
+    mark_cb((uintptr_t)&regs[0], (uintptr_t)&regs[8]);
 #else
     mark_cb((uintptr_t)ctx, (uintptr_t)ctx + sizeof(CONTEXT));
 #endif
@@ -1221,6 +1241,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
             hl_scan_context_gprs(&ctx, mark_cb);
 #if defined(_M_X64) || defined(__x86_64__)
             uintptr_t sp = (uintptr_t)ctx.Rsp;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+            uintptr_t sp = (uintptr_t)ctx.Sp;
+#elif defined(_M_IX86) || defined(__i386__)
+            uintptr_t sp = (uintptr_t)ctx.Esp;
 #else
             uintptr_t sp = t->stack_lo;
 #endif
@@ -1373,6 +1397,18 @@ void hl_cond_destroy(void *cv) {
 
 const char *hl_os_name(void) {
     return "windows";
+}
+
+const char *hl_arch_name(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return "aarch64";
+#elif defined(_M_ARM) || defined(__arm__)
+    return "arm";
+#elif defined(_M_IX86) || defined(__i386__)
+    return "x86";
+#else
+    return "x86_64";
+#endif
 }
 
 void hl_process_exit(int32_t code) {
