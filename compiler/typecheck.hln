@@ -131,6 +131,7 @@ class TcFn
   uses_yield: Bool
   ast_decl: FnDecl?
   owner_agg: TcAgg?
+  fn_id: I32
   subst_names: Array[String]
   subst_vals: Array[TypeRef]
 
@@ -151,6 +152,7 @@ class TcFn
     @is_export = false
     @export_name = ""
     @callconv = ""
+    @fn_id = -1
     @subst_names = Array[String].new()
     @subst_vals = Array[TypeRef].new()
   end
@@ -185,6 +187,7 @@ class TcPendingMono
   fe: TcFn
   fd: FnDecl
   owner_agg: TcAgg?
+  fn_id: I32
   subst_names: Array[String]
   subst_vals: Array[TypeRef]
 
@@ -1505,6 +1508,7 @@ class TypeChecker
       fe = TcFn.new(ga.owner_mod, mangled, mangled, ptys, rret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
       fe.subst_names = tp_names
       fe.subst_vals = rargs
+      fe.fn_id = @fns.len.to_i32
       @fns.push(fe)
       if !uy
         @pending_monos.push(TcPendingMono.new(ga.owner_mod, fe, md, ae, tp_names, rargs))
@@ -1584,6 +1588,7 @@ class TypeChecker
     fe.callconv = fd_c.callconv
     fe.subst_names = tp_names
     fe.subst_vals = rargs
+    fe.fn_id = @fns.len.to_i32
     @fns.push(fe)
     if !uy
       @pending_monos.push(TcPendingMono.new(gf.owner_mod, fe, fd_c, nil, tp_names, rargs))
@@ -1859,6 +1864,7 @@ class TypeChecker
         end
         ext_fn = TcFn.new(m.id, ex.name, ex.link_name, ptys, self.resolve_type(ex.ret, 0), true, ex.is_variadic, false, true, false, nil, nil)
         ext_fn.callconv = ex.callconv
+        ext_fn.fn_id = @fns.len.to_i32
         @fns.push(ext_fn)
         xi += 1
       end
@@ -1895,6 +1901,7 @@ class TypeChecker
             uy = tc_stmts_have_yield(md.body)
             mfe_new = TcFn.new(m.id, mangled, mangled, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
             mfe_new.callconv = md.callconv
+            mfe_new.fn_id = @fns.len.to_i32
             @fns.push(mfe_new)
             j += 1
           end
@@ -1945,6 +1952,7 @@ class TypeChecker
           fn_new.is_export = fd.is_export
           fn_new.export_name = fd.export_name
           fn_new.callconv = fd.callconv
+          fn_new.fn_id = @fns.len.to_i32
           @fns.push(fn_new)
         end
         fi += 1
@@ -3045,6 +3053,7 @@ class TypeChecker
           return @err_ty
         end
         e.resolved_sym = fe.sym_name
+        e.resolved_fn_id = fe.fn_id
         if fe.callconv == "naked"
           return ast.type_fn(fe.param_tys, fe.ret_ty, true)
         end
@@ -3114,6 +3123,7 @@ class TypeChecker
               end
               e.aux = "fn"
               e.resolved_sym = fe.sym_name
+              e.resolved_fn_id = fe.fn_id
               if fe.callconv == "naked"
                 return ast.type_fn(fe.param_tys, fe.ret_ty, true)
               end
@@ -3142,6 +3152,7 @@ class TypeChecker
                     end
                     e.aux = "fn"
                     e.resolved_sym = mfe.sym_name
+                    e.resolved_fn_id = mfe.fn_id
                     if mfe.callconv == "naked"
                       return ast.type_fn(mfe.param_tys, mfe.ret_ty, true)
                     end
@@ -3689,6 +3700,7 @@ class TypeChecker
     end
     if fe != nil
       call_ex.resolved_sym = fe.sym_name
+      call_ex.resolved_fn_id = fe.fn_id
       if !fe.is_nogc
         self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] function '#{gf.decl.name}'")
       end
@@ -3994,6 +4006,7 @@ class TypeChecker
     if fe != nil
       e.aux = "fn"
       e.resolved_sym = fe.sym_name
+      e.resolved_fn_id = fe.fn_id
       return self.check_fn_call_args(fe, e.args, e.block, e.line)
     end
 
@@ -4264,6 +4277,7 @@ class TypeChecker
           if mfe != nil
             e.aux = "mod_call"
             e.resolved_sym = mfe.sym_name
+            e.resolved_fn_id = mfe.fn_id
             return self.check_fn_call_args(mfe, e.args, e.block, e.line)
           end
           mgf2 = self.find_gen_fn_in_mod(tmod, e.text)
@@ -4686,6 +4700,7 @@ class TypeChecker
         if mfe != nil
           e.aux = "method"
           e.resolved_sym = mfe.sym_name
+          e.resolved_fn_id = mfe.fn_id
           if !mfe.is_nogc
             self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] method '#{e.text}'")
           end
@@ -4733,6 +4748,7 @@ class TypeChecker
       if fe.param_tys.len >= 1 and self.check_default_arity(fe.ast_decl, fe.param_tys, 0, e.args.len + 1)
         e.aux = "ufcs"
         e.resolved_sym = fe.sym_name
+        e.resolved_fn_id = fe.fn_id
         self.check_assignable(rty, fe.param_tys[0], e.line)
         i: Usize = 0
         while i < e.args.len

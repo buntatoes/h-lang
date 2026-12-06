@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.3.0)"
+        description: "Release version without leading v (e.g. 0.3.1)"
         required: true
-        default: "0.3.0"
+        default: "0.3.1"
 
 jobs:
   package-linux-x86_64:
@@ -229,7 +229,7 @@ jobs:
             Write-Host "  PASS native Windows hlcheck.exe"
 
             $hp = (& ".\$pkgName\bin\hlpkg.exe" --version) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $hp -ne 'hlpkg 0.3.0') { throw "FAIL hlpkg.exe: $hp" }
+            if ($LASTEXITCODE -ne 0 -or $hp -ne 'hlpkg 0.3.1') { throw "FAIL hlpkg.exe: $hp" }
             Write-Host "  PASS native Windows hlpkg.exe -> $hp"
           } finally {
             Pop-Location
