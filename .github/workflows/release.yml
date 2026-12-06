@@ -1,0 +1,240 @@
+name: Build Release Archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+jobs:
+  package-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and static LLVM dependencies
+        run: |
+          sudo apt-get update
+          if apt-cache show llvm-20-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-20-dev"
+          elif apt-cache show llvm-19-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-19-dev"
+          else
+            LLVM_PKG="llvm-dev"
+          fi
+          echo "Installing $LLVM_PKG"
+          sudo apt-get install -y gcc g++ "$LLVM_PKG" zlib1g-dev libzstd-dev libxml2-dev libffi-dev libtinfo-dev
+
+      - name: Bootstrap and test toolchain
+        run: |
+          make bootstrap
+          make test
+
+      - name: Package portable Linux x86_64 release tarball
+        env:
+          LLVM_STATIC: "1"
+        run: |
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh "${{ inputs.version }}" dist
+
+      - name: Emit Windows x86_64 MSVC COFF objects for Windows release package
+        run: |
+          mkdir -p win-rel-objs
+          HLC=./build/bin/hlc
+          TGT=x86_64-pc-windows-msvc
+          "$HLC" -c -O2 --target "$TGT" runtime/hl_gc.hl -o win-rel-objs/hl_gc.obj
+          "$HLC" -c -O2 --target "$TGT" runtime/hl_runtime.hl -o win-rel-objs/hl_runtime_core.obj
+          "$HLC" -c -O2 --target "$TGT" compiler/ -o win-rel-objs/hlc.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hlfmt.hl -o win-rel-objs/hlfmt.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hl_lsp.hl -o win-rel-objs/hl-lsp.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_cpp.hl -o win-rel-objs/hl-bindgen-cpp.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_dotnet.hl -o win-rel-objs/hl-bindgen-dotnet.obj
+          "$HLC" -c -O2 --target "$TGT" apps/hlcheck/main.hl -o win-rel-objs/hlcheck.obj
+          "$HLC" -c -O2 --target "$TGT" apps/hlrun/main.hl -o win-rel-objs/hlrun.obj
+
+      - name: Scan Linux release archive binaries and files
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("h-*-linux-x86_64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name == "bin":
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          print(f"Linux archive scan hits: {len(hits)}")
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h-${{ inputs.version }}-linux-x86_64
+          path: |
+            dist/h-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-rel-objs
+          path: win-rel-objs/
+
+  package-windows-x86_64:
+    needs: package-linux-x86_64
+    runs-on: windows-latest
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-rel-objs
+          path: win-rel-objs
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure LLVM-C.dll (LLVM 19+) and synthesize LLVM-C.lib import library
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $llvmDll = Join-Path $llvmBin 'LLVM-C.dll'
+          if (-not (Test-Path $llvmDll)) {
+            choco install llvm -y --no-progress
+          }
+          if (-not (Test-Path $llvmDll)) {
+            throw "LLVM-C.dll not found at $llvmDll"
+          }
+          & (Join-Path $llvmBin 'clang.exe') --version
+
+          $llvmLib = 'C:\Program Files\LLVM\lib\LLVM-C.lib'
+          if (Test-Path $llvmLib) {
+            Copy-Item $llvmLib win-rel-objs\LLVM-C.lib
+          } else {
+            $exports = & dumpbin.exe /NOLOGO /EXPORTS $llvmDll | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
+            } | Where-Object { $_ -like 'LLVM*' }
+            if ($exports.Count -lt 100) {
+              throw "Unexpectedly few LLVM exports ($($exports.Count)) from $llvmDll"
+            }
+            @('LIBRARY LLVM-C.dll', 'EXPORTS') + $exports | Set-Content -Encoding ascii win-rel-objs\LLVM-C.def
+            & lib.exe /NOLOGO /DEF:win-rel-objs\LLVM-C.def /MACHINE:X64 /OUT:win-rel-objs\LLVM-C.lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Win32 runtime, link native Windows toolchain, and smoke-test unpacked zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ inputs.version }}'
+          $pkgName = "h-$ver-windows-x86_64"
+          $pkgDir = Join-Path (Join-Path $PWD 'dist') $pkgName
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir 'bin') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir 'share\h') | Out-Null
+
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-rel-objs\hl_os_win32.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_hostfxr.c /Fo:win-rel-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $rtLib = Join-Path $pkgDir 'share\h\libhl_runtime_win.lib'
+          & lib.exe /NOLOGO "/OUT:$rtLib" `
+            win-rel-objs\hl_gc.obj `
+            win-rel-objs\hl_runtime_core.obj `
+            win-rel-objs\hl_os_win32.obj `
+            win-rel-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
+
+          # Link native Windows hlc.exe against LLVM-C.lib
+          & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-rel-objs\hlc.obj $rtLib win-rel-objs\LLVM-C.lib @sysLibs "/OUT:$pkgDir\bin\hlc.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item 'C:\Program Files\LLVM\bin\LLVM-C.dll' (Join-Path $pkgDir 'bin\LLVM-C.dll')
+
+          # Link zero-LLVM pure-H tools and apps
+          foreach ($tool in @('hlfmt', 'hl-lsp', 'hl-bindgen-cpp', 'hl-bindgen-dotnet', 'hlcheck', 'hlrun')) {
+            & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-rel-objs\$tool.obj" $rtLib @sysLibs "/OUT:$pkgDir\bin\$tool.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Copy-Item -Recurse -Force std (Join-Path $pkgDir 'share\h\std')
+          Copy-Item LICENSE (Join-Path $pkgDir 'LICENSE')
+          Copy-Item README.md (Join-Path $pkgDir 'README.md')
+
+          $zipPath = Join-Path $PWD "dist\$pkgName.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+
+          # Smoke-test extracted zip completely outside the repo checkout
+          $smokeRoot = Join-Path $env:TEMP "h-win-smoke-$ver"
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          Expand-Archive -Path $zipPath -DestinationPath $smokeRoot -Force
+
+          $smokeFile = Join-Path $smokeRoot 'smoke.hl'
+          @"
+          import json
+
+          def main() -> I32
+            v = json.j_obj([JsonField.new("ok", json.j_bool(true))])
+            puts(json.stringify(v))
+            0
+          end
+          "@ -replace '(?m)^          ', '' | Set-Content -Encoding utf8NoBOM $smokeFile
+
+          Push-Location $smokeRoot
+          try {
+            $out = (& ".\$pkgName\bin\hlc.exe" run $smokeFile) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $out -ne '{"ok":true}') {
+              throw "FAIL native Windows hlc.exe run: exit=$LASTEXITCODE out='$out'"
+            }
+            Write-Host "  PASS native Windows hlc.exe run -> $out"
+
+            & ".\$pkgName\bin\hlfmt.exe" --check $smokeFile
+            if ($LASTEXITCODE -ne 0) { throw "FAIL hlfmt.exe --check" }
+            Write-Host "  PASS native Windows hlfmt.exe"
+
+            $hc = (& ".\$pkgName\bin\hlcheck.exe" $smokeFile) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $hc -notlike '*0 issue(s)*') { throw "FAIL hlcheck.exe: $hc" }
+            Write-Host "  PASS native Windows hlcheck.exe"
+          } finally {
+            Pop-Location
+          }
+
+          # Run hlc.exe test on tests/core_lang_test.hl inside the repo
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\core_lang_test.hl
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test" }
+          Write-Host "  PASS native Windows hlc.exe test"
+
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  $pkgName.zip" | Set-Content -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS-win.txt')
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h-${{ inputs.version }}-windows-x86_64
+          path: |
+            dist/h-*-windows-x86_64.zip
+            dist/SHA256SUMS-win.txt

@@ -13,6 +13,8 @@ extern "C" def c_exe_path(buf: Ptr[U8], cap: Usize) -> I64 = "hl_exe_path"
 extern "C" def c_file_exists(path: Ptr[U8]) -> I32 = "hl_file_exists"
 extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
 extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
+extern "C" def c_os_name() -> Ptr[U8] = "hl_os_name"
+extern "C" def c_temp_dir(buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_temp_dir"
 
 def argc() -> I32
   c_argc()
@@ -88,6 +90,21 @@ def exe_path() -> String
     end
   end
   ""
+end
+
+def os_name() -> String
+  String.from_cstr(c_os_name())
+end
+
+def temp_dir() -> String
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_temp_dir(buf.ptr, 4096)
+    if n > 0
+      return String.from_bytes(buf.ptr, n.to_usize)
+    end
+  end
+  "/tmp"
 end
 
 def file_exists(path: String) -> Bool
