@@ -13,7 +13,7 @@ MINGW_CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 MINGW_AR="${MINGW_AR:-x86_64-w64-mingw32-ar}"
 MINGW_OBJDUMP="${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}"
 
-trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hl" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hl"' EXIT
+trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hln"' EXIT
 
 if [ -n "${HLC:-}" ]; then
   SEED_HLC="$HLC"
@@ -35,8 +35,8 @@ mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib" "$OUT_DIR/tmp"
 cd "$REPO_ROOT"
 
 echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC ==="
-"$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.obj"
-"$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.obj"
+"$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.obj"
+"$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os_win32.c -o "$OUT_DIR/lib/hl_os_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi_win32.obj"
@@ -65,32 +65,32 @@ echo "Verified x86_64 COFF objects and archived $OUT_DIR/lib/libhl_runtime_win.a
 RT_WIN="$OUT_DIR/lib/libhl_runtime_win.a"
 
 echo "=== Compiling Windows x86_64 .exe binaries (zero Zig, zero libgc) ==="
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/hello.hl -o "$OUT_DIR/bin/hello.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/arena_printf.hl -o "$OUT_DIR/bin/arena_printf.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/collections.hl -o "$OUT_DIR/bin/collections.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/stdlib_demo.hl -o "$OUT_DIR/bin/stdlib_demo.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hl -o "$OUT_DIR/bin/http_json_api.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/hello.hln -o "$OUT_DIR/bin/hello.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/arena_printf.hln -o "$OUT_DIR/bin/arena_printf.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/collections.hln -o "$OUT_DIR/bin/collections.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/stdlib_demo.hln -o "$OUT_DIR/bin/stdlib_demo.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hln -o "$OUT_DIR/bin/http_json_api.exe"
 "$SEED_HLC" build apps/hlcheck --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlcheck.exe"
 "$SEED_HLC" build apps/hlrun --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlrun.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_interop/main.hl -o "$OUT_DIR/bin/dotnet_interop.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_interop/main.hln -o "$OUT_DIR/bin/dotnet_interop.exe"
 
 # Cross-compile C++ interop shim + H caller for Windows (static libstdc++ for standalone Wine run)
 BINDGEN="${BINDGEN:-$REPO_ROOT/build/bin/hl-bindgen-cpp}"
 if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
   "$BINDGEN" examples/cpp_interop/counter.hpp --abi msvc \
     --out-cpp "$OUT_DIR/tmp/counter_win_shim.cpp" \
-    --out-hl examples/cpp_interop/counter_bind.hl
+    --out-hl examples/cpp_interop/counter_bind.hln
   "$MINGW_CXX" -std=c++17 -O2 -I. -c "$OUT_DIR/tmp/counter_win_shim.cpp" -o "$OUT_DIR/tmp/counter_win_shim.obj"
-  "$SEED_HLC" -c --target "$TARGET" examples/cpp_interop/main.hl -o "$OUT_DIR/tmp/cpp_interop.obj"
+  "$SEED_HLC" -c --target "$TARGET" examples/cpp_interop/main.hln -o "$OUT_DIR/tmp/cpp_interop.obj"
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_interop.obj" "$OUT_DIR/tmp/counter_win_shim.obj" "$RT_WIN" \
     -static -lws2_32 -lsecur32 -lcrypt32 -lm \
     -o "$OUT_DIR/bin/cpp_interop.exe"
 
   "$BINDGEN" examples/cpp_real_header/ledger.hpp --abi msvc --dll \
     --out-cpp "$OUT_DIR/tmp/ledger_win_shim.cpp" \
-    --out-hl examples/cpp_real_header/ledger_bind.hl
+    --out-hl examples/cpp_real_header/ledger_bind.hln
   "$MINGW_CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I. -c "$OUT_DIR/tmp/ledger_win_shim.cpp" -o "$OUT_DIR/tmp/ledger_win_shim.obj"
-  "$SEED_HLC" -c --target "$TARGET" examples/cpp_real_header/main.hl -o "$OUT_DIR/tmp/cpp_real_header.obj"
+  "$SEED_HLC" -c --target "$TARGET" examples/cpp_real_header/main.hln -o "$OUT_DIR/tmp/cpp_real_header.obj"
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_real_header.obj" "$OUT_DIR/tmp/ledger_win_shim.obj" "$RT_WIN" \
     -static -lws2_32 -lsecur32 -lcrypt32 -lm \
     -o "$OUT_DIR/bin/cpp_real_header.exe"
@@ -101,8 +101,8 @@ if [ -x "$BINDGEN_DN" ]; then
   "$BINDGEN_DN" examples/dotnet_bindgen/bindings.json \
     --out-cs "$OUT_DIR/tmp/GeneratedExports.cs" \
     --out-fs "$OUT_DIR/tmp/GeneratedBridge.fs" \
-    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
-  "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_bindgen/main.hl -o "$OUT_DIR/bin/dotnet_bindgen.exe"
+    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
+  "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_bindgen/main.hln -o "$OUT_DIR/bin/dotnet_bindgen.exe"
 fi
 
 # Compile C extern "C" interop helper + H caller for Windows
@@ -114,7 +114,7 @@ int64_t hl_win_c_mul_add(int64_t a, int64_t b, int64_t c) {
 EOF
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -c "$OUT_DIR/tmp/win_c_helper.c" -o "$OUT_DIR/tmp/win_c_helper.obj"
 
-cat << 'EOF' > "$OUT_DIR/tmp/win_c_interop.hl"
+cat << 'EOF' > "$OUT_DIR/tmp/win_c_interop.hln"
 extern "C" def hl_win_c_mul_add(a: I64, b: I64, c: I64) -> I64 = "hl_win_c_mul_add"
 
 def main() -> I32
@@ -123,10 +123,10 @@ def main() -> I32
   0
 end
 EOF
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_c_interop.hl" "$OUT_DIR/tmp/win_c_helper.obj" -o "$OUT_DIR/bin/win_c_interop.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_c_interop.hln" "$OUT_DIR/tmp/win_c_helper.obj" -o "$OUT_DIR/bin/win_c_interop.exe"
 
 # Compile Windows GC + STW threads + File/IO/binary/hex/utf16/rand/Embed + env/time/net smoke runner
-cat << 'EOF' > "$OUT_DIR/tmp/win_gc_runner.hl"
+cat << 'EOF' > "$OUT_DIR/tmp/win_gc_runner.hln"
 import "std/test" as t
 import "std/env" as env
 import "std/time" as time
@@ -215,7 +215,7 @@ def main() -> I32
   0
 end
 EOF
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_gc_runner.hl" -o "$OUT_DIR/bin/win_gc_runner.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_gc_runner.hln" -o "$OUT_DIR/bin/win_gc_runner.exe"
 
 # Build a zero-GC Windows PE DLL (--no-gc --shared --def) with ordinal export @101 + --no-gc .exe loader
 cat << 'EOF' > "$OUT_DIR/tmp/hsys_win.def"
@@ -225,7 +225,7 @@ EXPORTS
   hl_win_dll_vtbl DATA
 EOF
 
-cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_dll.hl"
+cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_dll.hln"
 @[repr(C)]
 struct WinDllVtbl
   compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
@@ -242,9 +242,9 @@ const g_win_vtbl: WinDllVtbl = WinDllVtbl.new(&dll_compute)
 EOF
 
 "$SEED_HLC" --no-gc --shared --target "$TARGET" --def "$OUT_DIR/tmp/hsys_win.def" \
-  "$OUT_DIR/tmp/hsys_win_dll.hl" -o "$OUT_DIR/bin/hsys_win.dll"
+  "$OUT_DIR/tmp/hsys_win_dll.hln" -o "$OUT_DIR/bin/hsys_win.dll"
 
-cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_loader.hl"
+cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_loader.hln"
 import "std/ffi" as ffi
 
 @[repr(C)]
@@ -282,7 +282,7 @@ def main() -> I32
 end
 EOF
 
-"$SEED_HLC" --no-gc --target "$TARGET" "$OUT_DIR/tmp/hsys_win_loader.hl" -o "$OUT_DIR/bin/hsys_win_loader.exe"
+"$SEED_HLC" --no-gc --target "$TARGET" "$OUT_DIR/tmp/hsys_win_loader.hln" -o "$OUT_DIR/bin/hsys_win_loader.exe"
 
 if command -v "$MINGW_OBJDUMP" >/dev/null 2>&1; then
   for exe in "$OUT_DIR"/bin/*.exe "$OUT_DIR"/bin/*.dll; do
@@ -321,7 +321,7 @@ echo "=== Executing Windows .exe binaries under Wine ==="
 run_wine_expect "$OUT_DIR/bin/hello.exe" "Hello from H! 6 * 7 = 42"
 run_wine_expect "$OUT_DIR/bin/arena_printf.exe" "packet id=7 score=98.5"
 run_wine_expect "$OUT_DIR/bin/collections.exe" "$(printf 'nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!')"
-run_wine_expect "$OUT_DIR/bin/stdlib_demo.exe" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok"
+run_wine_expect "$OUT_DIR/bin/stdlib_demo.exe" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hln map=24,120,-1 fs=h-std-ok"
 run_wine_expect "$OUT_DIR/bin/http_json_api.exe" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
 run_wine_expect "$OUT_DIR/bin/win_c_interop.exe" "win_c_interop=52"
 run_wine_expect "$OUT_DIR/bin/hsys_win_loader.exe" "win_nogc_dll_ok=50,42"

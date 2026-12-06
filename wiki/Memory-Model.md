@@ -1,6 +1,6 @@
 # Memory Model
 
-**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hl`, for `class`, `Array[T]`, and dynamically constructed `String` values. Normal executables call `hl_gc_init()` from `hl_init_args`. Marking an individual function `@[nogc]` rejects GC allocation inside that function while leaving `runtime/hl_gc.hl` linked in normal builds; passing `--no-gc` on the CLI (or `nogc = true` in `h.toml`) omits `runtime/hl_gc.hl` across the entire executable, `--shared` library, or `--static-lib` archive and rejects `class`, `Array[T]`, and GC `String` allocations across all loaded modules.
+**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hln`, for `class`, `Array[T]`, and dynamically constructed `String` values. Normal executables call `hl_gc_init()` from `hl_init_args`. Marking an individual function `@[nogc]` rejects GC allocation inside that function while leaving `runtime/hl_gc.hln` linked in normal builds; passing `--no-gc` on the CLI (or `nogc = true` in `h.toml`) omits `runtime/hl_gc.hln` across the entire executable, `--shared` library, or `--static-lib` archive and rejects `class`, `Array[T]`, and GC `String` allocations across all loaded modules.
 
 ---
 
@@ -39,7 +39,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 
 ### Garbage-Collected `class`
 
-- Instances are allocated by `hl_gc_alloc(sizeof(C))` in `runtime/hl_gc.hl`.
+- Instances are allocated by `hl_gc_alloc(sizeof(C))` in `runtime/hl_gc.hln`.
 - Values of type `C` are 8-byte reference pointers; passing or assigning a `class` copies the pointer without cloning fields.
 - Methods always receive `self` as a pointer and may mutate `@field` directly without `mut def`.
 - Because allocating a `class` invokes the GC, `MyClass.new(...)` is rejected inside `@[nogc]` functions.
@@ -105,7 +105,7 @@ When passing `s.cstr` to a C function, `s` must remain live for the duration of 
 
 `with_arena(initial_cap) do |scratch| ... end` creates a fast bump-pointer allocator backed by chained `malloc` blocks and destroys every block automatically when the scope exits (including via `return`, `break`, `next`, or `?` propagation).
 
-### Runtime Layout (`runtime/hl_runtime.hl`)
+### Runtime Layout (`runtime/hl_runtime.hln`)
 
 ```ruby
 @[repr(C)]
@@ -175,7 +175,7 @@ end
 
 To bake read-only files directly into the binary's `.rodata` section without runtime file I/O or GC allocation:
 
-- `Embed.bytes("rel/path") -> Slice[U8]` — reads the file relative to the importing `.hl` module at compile time, fails compilation if the file is missing, emits a private constant `.rodata` LLVM global preserving embedded `0x00` bytes, and returns a read-only `Slice[U8]`.
+- `Embed.bytes("rel/path") -> Slice[U8]` — reads the file relative to the importing `.hln` module at compile time, fails compilation if the file is missing, emits a private constant `.rodata` LLVM global preserving embedded `0x00` bytes, and returns a read-only `Slice[U8]`.
 - `Embed.str("rel/path") -> String` — same compile-time `.rodata` embedding returning an immutable `String` (NUL-terminated while preserving exact byte length).
 
 Both `Embed.bytes` and `Embed.str` are `@[nogc]`-safe and take a string literal path. Mutating bytes through the returned `Slice[U8]` is undefined behavior because the backing storage is read-only `.rodata`.
@@ -205,7 +205,7 @@ Both `Embed.bytes` and `Embed.str` are `@[nogc]`-safe and take a string literal 
 
 ## 7. Null-Pointer Optimization (NPO) for Optionals (`T?`)
 
-In `compiler/codegen.hl`, `opt_uses_npo(inner)` determines whether `T?` uses a compact 8-byte null-pointer encoding instead of a tagged `{ i1, T }` struct:
+In `compiler/codegen.hln`, `opt_uses_npo(inner)` determines whether `T?` uses a compact 8-byte null-pointer encoding instead of a tagged `{ i1, T }` struct:
 
 ```ruby
 def opt_uses_npo(inner: TypeRef) -> Bool
@@ -226,7 +226,7 @@ end
 
 ## 8. `@[nogc]` Verification & Whole-Target `--no-gc` Mode
 
-Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hl` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. Inside any `@[nogc]` function or `--no-gc` build, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hln` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. Inside any `@[nogc]` function or `--no-gc` build, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

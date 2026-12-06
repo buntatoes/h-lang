@@ -67,17 +67,17 @@ All `extern "C"` functions are callable inside `@[nogc]` H functions without tri
 Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>`), and shared/static libraries (`-l<lib>`) directly to `hlc` (or via `libs` in `h.toml`):
 
 ```bash
-./build/bin/hlc main.hl my_c_lib.o -L/usr/local/lib -lz -o app
+./build/bin/hlc main.hln my_c_lib.o -L/usr/local/lib -lz -o app
 ```
 
 ---
 
 ## 2. C++ Interop (`hl-bindgen-cpp`)
 
-C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) reads a C++ header and writes the wrapper. It is not a full C++ compiler. The header it is tested against, `examples/cpp_real_header/ledger.hpp`, uses a namespace, a class, an overload, an `enum class`, `std::string`, and an exception. Inheritance and arbitrary standard-library types are outside that test. For a supported header, it generates:
+C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hln` (`hl-bindgen-cpp`) reads a C++ header and writes the wrapper. It is not a full C++ compiler. The header it is tested against, `examples/cpp_real_header/ledger.hpp`, uses a namespace, a class, an overload, an `enum class`, `std::string`, and an exception. Inheritance and arbitrary standard-library types are outside that test. For a supported header, it generates:
 
 1. A C++17 `extern "C"` shim (`.cpp`) wrapping namespaces, `struct`/`class` constructors, destructors, `static` and instance methods, overloaded methods/functions, `enum`/`enum class`, `std::string`/`std::string_view`, and explicitly annotated single-parameter template functions inside `try`/`catch` guards (supporting `--abi itanium|msvc` and `--dll` export macros).
-2. An H binding module (`.hl`) with `extern "C"` declarations, enum definitions + raw mappers, error inspection helpers, and wrapper `class`es.
+2. An H binding module (`.hln`) with `extern "C"` declarations, enum definitions + raw mappers, error inspection helpers, and wrapper `class`es.
 
 ### Header Directives & CLI Usage
 
@@ -110,11 +110,11 @@ Generate the shim and bindings, compile the C++ shim, and link with `-lstdc++` (
 ```bash
 ./build/bin/hl-bindgen-cpp examples/cpp_real_header/ledger.hpp \
   --out-cpp ledger_shim.cpp \
-  --out-hl examples/cpp_real_header/ledger_bind.hl
+  --out-hl examples/cpp_real_header/ledger_bind.hln
 
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. -c ledger_shim.cpp -o ledger_shim.o
 
-./build/bin/hlc run examples/cpp_real_header/main.hl ledger_shim.o -lstdc++
+./build/bin/hlc run examples/cpp_real_header/main.hln ledger_shim.o -lstdc++
 ```
 
 ### Exception Boundary Architecture
@@ -146,7 +146,7 @@ Every generated `extern "C"` C++ wrapper clears a `thread_local std::string g_hl
 
 D code compiled with `-betterC` links directly via `extern "C"`. When linking **GC-enabled D modules**, H and D each have a collector. `std/interop/druntime` starts the D runtime and can pin a pointer so the D collector leaves it alone.
 
-### API (`std/interop/druntime.hl`)
+### API (`std/interop/druntime.hln`)
 
 - `@[nogc] init() -> Bool` — initializes `druntime` (`rt_init() != 0`)
 - `@[nogc] term() -> Bool` — shuts down `druntime` (`rt_term() != 0`)
@@ -186,7 +186,7 @@ Compile and link with LDC (`ldc2`):
 
 ```bash
 ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of=greeter.o
-./build/bin/hlc run examples/d_interop/main.hl greeter.o \
+./build/bin/hlc run examples/d_interop/main.hln greeter.o \
   -lphobos2-ldc-shared -ldruntime-ldc-shared
 ```
 
@@ -196,7 +196,7 @@ ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of=greeter.o
 
 `std/interop/objc` binds to the **GCC / GNUstep Objective-C runtime (`libobjc`)** on Linux using `objc_msg_lookup`. (Note: Apple's macOS `libobjc` dispatches with `objc_msgSend` rather than `objc_msg_lookup`, so this module currently targets Linux GCC/GNUstep `libobjc` only.) It supports sending messages to existing classes and registering new Objective-C classes whose method implementations (`IMP`) are `@[nogc]` H functions.
 
-### API (`std/interop/objc.hl`)
+### API (`std/interop/objc.hln`)
 
 All functions except `class_name` are `@[nogc]`:
 
@@ -224,7 +224,7 @@ Registering a `@[nogc]` H function as an Objective-C `IMP` uses `(&imp_fn).as_pt
 Build and run:
 
 ```bash
-./build/bin/hlc run examples/objc_interop/main.hl -lobjc
+./build/bin/hlc run examples/objc_interop/main.hln -lobjc
 ```
 
 ---
@@ -236,7 +236,7 @@ H supports two C-ABI integration models for .NET assemblies (passing C-ABI primi
 1. **NativeAOT (`[UnmanagedCallersOnly]`):** Compile a C# or F# library with .NET NativeAOT into a native shared/static library and call its exported symbols directly via `extern "C"`.
 2. **Dynamic CoreCLR Hosting (`std/interop/dotnet` + `runtime/hl_hostfxr.c`):** Host the CoreCLR runtime inside an H process by dynamically loading `libhostfxr.so` (`dlopen` on Linux) or `hostfxr.dll` (`LoadLibraryW` with UTF-16LE paths on Windows — zero `-lhostfxr` link dependency), load `.dll` assemblies at runtime, and invoke both `[UnmanagedCallersOnly]` methods and managed delegate methods.
 
-### CoreCLR Hosting API (`std/interop/dotnet.hl`)
+### CoreCLR Hosting API (`std/interop/dotnet.hln`)
 
 - `open(runtime_config_path: String) -> DotNetHost?` — initializes CoreCLR from a `.runtimeconfig.json` file (discovering `hostfxr` under `DOTNET_ROOT` or standard system paths) and acquires the `hdt_load_assembly_and_get_function_pointer` loader.
 - `open_with_root(runtime_config_path: String, dotnet_root: String?) -> DotNetHost?` — explicit `dotnet_root` override.
@@ -257,7 +257,7 @@ end
 
 ### JSON-Driven C# & F# Generator (`hl-bindgen-dotnet`)
 
-Instead of hand-writing boilerplate wrappers and F# discriminated union structs, `tools/hl_bindgen_dotnet.hl` (`hl-bindgen-dotnet`) reads a plain JSON specification (`examples/dotnet_bindgen/bindings.json`) naming the C# methods and F# discriminated unions and emits:
+Instead of hand-writing boilerplate wrappers and F# discriminated union structs, `tools/hl_bindgen_dotnet.hln` (`hl-bindgen-dotnet`) reads a plain JSON specification (`examples/dotnet_bindgen/bindings.json`) naming the C# methods and F# discriminated unions and emits:
 
 - `--out-cs`: C# `[UnmanagedCallersOnly]` export shims (mapping primitives, `Bool` via `byte`, and UTF-8 `String` via pointer+length, zero `-unsafe`)
 - `--out-fs`: F# `[<Struct; StructLayout(LayoutKind.Sequential)>]` flat C-ABI structs, **two-way** `ToC_<Union>` / `FromC_<Union>` discriminated union mappers, delegate types, and bridge methods
@@ -267,13 +267,13 @@ Instead of hand-writing boilerplate wrappers and F# discriminated union structs,
 ./build/bin/hl-bindgen-dotnet examples/dotnet_bindgen/bindings.json \
   --out-cs GeneratedExports.cs \
   --out-fs GeneratedBridge.fs \
-  --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+  --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
 ```
 
 The H program loads `hostfxr` when it runs (Linux `libhostfxr.so` or Windows `hostfxr.dll`). It does not link `-lhostfxr`:
 
 ```bash
-./build/bin/hlc examples/dotnet_bindgen/main.hl -o dotnet_bindgen_demo
+./build/bin/hlc examples/dotnet_bindgen/main.hln -o dotnet_bindgen_demo
 ./dotnet_bindgen_demo examples/dotnet_interop/hl_dotnet.runtimeconfig.json CSharpGen.dll FSharpGen.dll
 ```
 

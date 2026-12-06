@@ -14,7 +14,7 @@ def test_clean_tree_and_skip_hidden() -> Void
   root = "/tmp/hlcheck_clean_#{pid}"
   sub = "#{root}/sub"
   hidden = "#{root}/.git"
-  f1 = "#{root}/hello.hl"
+  f1 = "#{root}/hello.hln"
   f2 = "#{sub}/config.json"
   f_ignored = "#{hidden}/bad.json"
 
@@ -22,7 +22,7 @@ def test_clean_tree_and_skip_hidden() -> Void
   test.assert(fs.mkdir(sub), "mkdir sub")
   test.assert(fs.mkdir(hidden), "mkdir .git")
 
-  test.assert(fs.write_file(f1, "def main() -> I32\n  0\nend\n"), "write hello.hl")
+  test.assert(fs.write_file(f1, "def main() -> I32\n  0\nend\n"), "write hello.hln")
   test.assert(fs.write_file(f2, "{\"ok\": true, \"port\": 8080}\n"), "write config.json")
   test.assert(fs.write_file(f_ignored, "{broken\n"), "write ignored .git/bad.json")
 

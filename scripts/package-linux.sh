@@ -91,7 +91,7 @@ tar -C "$STAGE_ROOT" -czf "$TARBALL" "$PKG_NAME"
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_ROOT" "$TEST_ROOT"' EXIT
 tar -C "$TEST_ROOT" -xzf "$TARBALL"
-cat << 'EOF' > "$TEST_ROOT/smoke.hl"
+cat << 'EOF' > "$TEST_ROOT/smoke.hln"
 import json
 
 def main() -> I32
@@ -101,13 +101,13 @@ def main() -> I32
 end
 EOF
 
-SMOKE_OUT="$(cd "$TEST_ROOT" && "$TEST_ROOT/$PKG_NAME/bin/hlc" run "$TEST_ROOT/smoke.hl")"
+SMOKE_OUT="$(cd "$TEST_ROOT" && "$TEST_ROOT/$PKG_NAME/bin/hlc" run "$TEST_ROOT/smoke.hln")"
 if [ "$SMOKE_OUT" != '{"ok":true}' ]; then
   echo "error: release tarball smoke test got '$SMOKE_OUT'" >&2
   exit 1
 fi
-"$TEST_ROOT/$PKG_NAME/bin/hlfmt" --check "$TEST_ROOT/smoke.hl"
-"$TEST_ROOT/$PKG_NAME/bin/hlcheck" "$TEST_ROOT/smoke.hl" >/dev/null
+"$TEST_ROOT/$PKG_NAME/bin/hlfmt" --check "$TEST_ROOT/smoke.hln"
+"$TEST_ROOT/$PKG_NAME/bin/hlcheck" "$TEST_ROOT/smoke.hln" >/dev/null
 "$TEST_ROOT/$PKG_NAME/bin/hlpkg" --version >/dev/null
 
 (cd "$OUT_DIR" && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)

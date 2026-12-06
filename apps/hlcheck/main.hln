@@ -12,7 +12,7 @@ def print_usage() -> Void
   puts("  --all                Include hidden directories, zig-out, and build-self")
   puts("  --trailing-ws        Report lines with trailing spaces or tabs")
   puts("  --no-final-newline   Do not require a trailing newline on non-empty text files")
-  puts("  --ext <exts>         Comma-separated file extensions to check (e.g. .hl,.json)")
+  puts("  --ext <exts>         Comma-separated file extensions to check (e.g. .hln,.json)")
   puts("  --json               Emit machine-readable JSON summary")
   puts("  -h, --help           Show this help message")
 end

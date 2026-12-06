@@ -1089,7 +1089,7 @@ end
 def main() -> I32
   n = process.argc()
   if n < 2
-    process.eputs("Usage: hl-bindgen-dotnet <spec.json> [--out-cs <Exports.cs>] [--out-fs <Bridge.fs>] [--out-hl <bindings.hl>]")
+    process.eputs("Usage: hl-bindgen-dotnet <spec.json> [--out-cs <Exports.cs>] [--out-fs <Bridge.fs>] [--out-hl <bindings.hln>]")
     return 1
   end
 

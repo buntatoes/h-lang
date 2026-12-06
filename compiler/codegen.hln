@@ -1,5 +1,5 @@
 # LLVM IR emitter for checked H programs.
-# Consumes semantic tables and resolved AST annotations from compiler/typecheck.hl
+# Consumes semantic tables and resolved AST annotations from compiler/typecheck.hln
 # and lowers accepted programs to LLVM IR without duplicating frontend validation.
 
 import ast

@@ -1,7 +1,7 @@
 {
   "name": "h-language",
   "displayName": "H Programming Language",
-  "description": "Syntax highlighting and language configuration for H (.hl)",
+  "description": "Syntax highlighting and language configuration for H (.hln)",
   "version": "0.1.0",
   "engines": {
     "vscode": "^1.80.0"
@@ -14,7 +14,7 @@
       {
         "id": "h",
         "aliases": ["H", "h"],
-        "extensions": [".hl"],
+        "extensions": [".hln"],
         "configuration": "./language-configuration.json"
       }
     ],

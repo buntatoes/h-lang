@@ -1,3 +1,3 @@
 name = "hlrun"
-entry = "main.hl"
+entry = "main.hln"
 opt = 2

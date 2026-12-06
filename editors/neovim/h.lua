@@ -1,9 +1,9 @@
--- Neovim integration for H (.hl): filetype detection, hl-lsp, and hlfmt.
+-- Neovim integration for H (.hln): filetype detection, hl-lsp, and hlfmt.
 -- Drop into ~/.config/nvim/after/plugin/h.lua or require() from init.lua.
 
 vim.filetype.add({
   extension = {
-    hl = "h",
+    hln = "h",
   },
 })
 
