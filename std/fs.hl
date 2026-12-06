@@ -1,4 +1,5 @@
 import result
+import path
 
 extern "C" def c_read_file(path: Ptr[U8], out_len: Ptr[Usize]) -> Ptr[U8]? = "hl_read_file"
 extern "C" def c_write_file(path: Ptr[U8], data: Ptr[U8], len: Usize) -> I32 = "hl_write_file"
@@ -10,6 +11,48 @@ extern "C" def c_lpath_kind(path: Ptr[U8]) -> I32 = "hl_lpath_kind"
 extern "C" def c_file_size(path: Ptr[U8]) -> I64 = "hl_file_size"
 extern "C" def c_mkdir(path: Ptr[U8], mode: I32) -> I32 = "hl_mkdir"
 extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
+
+extern "C" def c_file_open(path: Ptr[U8], flags: I32, mode: I32) -> I64 = "hl_file_open"
+extern "C" def c_file_close(handle: I64) -> I32 = "hl_file_close"
+extern "C" def c_file_read(handle: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_file_read"
+extern "C" def c_file_read_at(handle: I64, buf: Ptr[U8], len: Usize, offset: I64) -> I64 = "hl_file_read_at"
+extern "C" def c_file_write(handle: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_file_write"
+extern "C" def c_file_write_at(handle: I64, buf: Ptr[U8], len: Usize, offset: I64) -> I64 = "hl_file_write_at"
+extern "C" def c_file_seek(handle: I64, offset: I64, whence: I32) -> I64 = "hl_file_seek"
+extern "C" def c_file_sync(handle: I64) -> I32 = "hl_file_sync"
+extern "C" def c_file_handle_size(handle: I64) -> I64 = "hl_file_handle_size"
+extern "C" def c_file_truncate(handle: I64, sz: I64) -> I32 = "hl_file_truncate"
+extern "C" def c_file_std_handle(which: I32) -> I64 = "hl_file_std_handle"
+extern "C" def c_file_is_pipe(handle: I64) -> I32 = "hl_file_is_pipe"
+extern "C" def c_fs_rename(old_path: Ptr[U8], new_path: Ptr[U8]) -> I32 = "hl_fs_rename"
+extern "C" def c_fs_chmod(path: Ptr[U8], mode: I32) -> I32 = "hl_fs_chmod"
+extern "C" def c_fs_symlink(target: Ptr[U8], link_path: Ptr[U8]) -> I32 = "hl_fs_symlink"
+extern "C" def c_fs_readlink(path: Ptr[U8], buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_readlink"
+extern "C" def c_fs_realpath(path: Ptr[U8], buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_realpath"
+extern "C" def c_fs_rmdir(path: Ptr[U8]) -> I32 = "hl_fs_rmdir"
+extern "C" def c_fs_temp_dir(buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_temp_dir"
+
+const open_flag_read: I32 = 1
+const open_flag_write: I32 = 2
+const open_flag_create: I32 = 4
+const open_flag_trunc: I32 = 8
+const open_flag_append: I32 = 16
+const open_flag_excl: I32 = 32
+
+@[nogc]
+def seek_set() -> I32
+  0
+end
+
+@[nogc]
+def seek_cur() -> I32
+  1
+end
+
+@[nogc]
+def seek_end() -> I32
+  2
+end
 
 enum DirEntryKind
   file
@@ -155,4 +198,356 @@ def list_names(path: String) -> Result[Array[String], String]
     i += 1
   end
   Result[Array[String], String].ok(out)
+end
+
+class File
+  handle: I64
+  closed: Bool
+  owns_handle: Bool
+
+  def initialize(@handle: I64, @owns_handle: Bool = true)
+    @closed = (@handle < 0)
+  end
+
+  def raw_handle() -> I64
+    @handle
+  end
+
+  def is_pipe() -> Bool
+    if @closed or @handle < 0
+      return false
+    end
+    c_file_is_pipe(@handle) != 0
+  end
+
+  def read(buf: Slice[U8]) -> Result[Usize, String]
+    if @closed or @handle < 0
+      return Result[Usize, String].err("file is closed")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    n = c_file_read(@handle, buf.ptr, buf.len)
+    if n < 0
+      return Result[Usize, String].err("file read failed (err #{0 - n})")
+    end
+    Result[Usize, String].ok(n.to_usize)
+  end
+
+  def read_full(buf: Slice[U8]) -> Result[Usize, String]
+    total: Usize = 0
+    while total < buf.len
+      chunk = buf.slice(total, buf.len)
+      n = self.read(chunk)?
+      if n == 0
+        break
+      end
+      total += n
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def read_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    if @closed or @handle < 0
+      return Result[Usize, String].err("file is closed")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    n = c_file_read_at(@handle, buf.ptr, buf.len, offset)
+    if n < 0
+      return Result[Usize, String].err("file read_at failed at offset #{offset} (err #{0 - n})")
+    end
+    Result[Usize, String].ok(n.to_usize)
+  end
+
+  def read_exact_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    total: Usize = 0
+    while total < buf.len
+      chunk = buf.slice(total, buf.len)
+      n = self.read_at(chunk, offset + total.to_i64)?
+      if n == 0
+        return Result[Usize, String].err("unexpected EOF at offset #{offset + total.to_i64}")
+      end
+      total += n
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def write(buf: Slice[U8]) -> Result[Usize, String]
+    if @closed or @handle < 0
+      return Result[Usize, String].err("file is closed")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    n = c_file_write(@handle, buf.ptr, buf.len)
+    if n < 0
+      return Result[Usize, String].err("file write failed (err #{0 - n})")
+    end
+    Result[Usize, String].ok(n.to_usize)
+  end
+
+  def write_all(buf: Slice[U8]) -> Result[Usize, String]
+    total: Usize = 0
+    while total < buf.len
+      chunk = buf.slice(total, buf.len)
+      n = self.write(chunk)?
+      if n == 0
+        return Result[Usize, String].err("short write on file")
+      end
+      total += n
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def write_str(s: String) -> Result[Usize, String]
+    self.write_all(s.slice(0, s.len))
+  end
+
+  def write_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    if @closed or @handle < 0
+      return Result[Usize, String].err("file is closed")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    n = c_file_write_at(@handle, buf.ptr, buf.len, offset)
+    if n < 0
+      return Result[Usize, String].err("file write_at failed at offset #{offset} (err #{0 - n})")
+    end
+    Result[Usize, String].ok(n.to_usize)
+  end
+
+  def write_all_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    total: Usize = 0
+    while total < buf.len
+      chunk = buf.slice(total, buf.len)
+      n = self.write_at(chunk, offset + total.to_i64)?
+      if n == 0
+        return Result[Usize, String].err("short write_at on file")
+      end
+      total += n
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def seek(offset: I64, whence: I32 = 0) -> Result[I64, String]
+    if @closed or @handle < 0
+      return Result[I64, String].err("file is closed")
+    end
+    pos = c_file_seek(@handle, offset, whence)
+    if pos < 0
+      return Result[I64, String].err("file seek failed (err #{0 - pos})")
+    end
+    Result[I64, String].ok(pos)
+  end
+
+  def sync() -> Result[Bool, String]
+    if @closed or @handle < 0
+      return Result[Bool, String].err("file is closed")
+    end
+    rc = c_file_sync(@handle)
+    if rc != 0
+      return Result[Bool, String].err("file sync failed (err #{0 - rc})")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def size() -> Result[I64, String]
+    if @closed or @handle < 0
+      return Result[I64, String].err("file is closed")
+    end
+    sz = c_file_handle_size(@handle)
+    if sz < 0
+      return Result[I64, String].err("file size failed (err #{0 - sz})")
+    end
+    Result[I64, String].ok(sz)
+  end
+
+  def truncate(new_size: I64) -> Result[Bool, String]
+    if @closed or @handle < 0
+      return Result[Bool, String].err("file is closed")
+    end
+    rc = c_file_truncate(@handle, new_size)
+    if rc != 0
+      return Result[Bool, String].err("file truncate failed (err #{0 - rc})")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    if !@closed and @handle >= 0
+      if @owns_handle
+        _ = c_file_close(@handle)
+      end
+      @handle = -1
+      @closed = true
+    end
+  end
+end
+
+def open_flags(p: String, flags: I32, mode: I32 = 420) -> Result[File, String]
+  h = c_file_open(p.cstr, flags, mode)
+  if h < 0
+    return Result[File, String].err("cannot open '#{p}' (err #{0 - h})")
+  end
+  Result[File, String].ok(File.new(h, true))
+end
+
+def open_read(p: String) -> Result[File, String]
+  open_flags(p, open_flag_read, 420)
+end
+
+def open_write(p: String) -> Result[File, String]
+  open_flags(p, open_flag_write, 420)
+end
+
+def open_rw(p: String) -> Result[File, String]
+  open_flags(p, open_flag_read | open_flag_write, 420)
+end
+
+def open_create(p: String, mode: I32 = 420) -> Result[File, String]
+  open_flags(p, open_flag_read | open_flag_write | open_flag_create | open_flag_trunc, mode)
+end
+
+def open_append(p: String, mode: I32 = 420) -> Result[File, String]
+  open_flags(p, open_flag_write | open_flag_create | open_flag_append, mode)
+end
+
+def from_raw_handle(h: I64, owns: Bool = true) -> File
+  File.new(h, owns)
+end
+
+def stdin_file() -> File
+  File.new(c_file_std_handle(0), false)
+end
+
+def stdout_file() -> File
+  File.new(c_file_std_handle(1), false)
+end
+
+def stderr_file() -> File
+  File.new(c_file_std_handle(2), false)
+end
+
+def read_bytes(p: String) -> Result[Array[U8], String]
+  f = open_read(p)?
+  defer f.close()
+  out = Array[U8].new()
+  buf = Heap.alloc_slice[U8](16384)
+  defer Heap.free_slice(buf)
+  while true
+    n = f.read(buf)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      out.push(buf[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def write_bytes(p: String, data: Slice[U8]) -> Bool
+  c_write_file(p.cstr, data.ptr, data.len) == 0
+end
+
+def rename(old_path: String, new_path: String) -> Bool
+  c_fs_rename(old_path.cstr, new_path.cstr) == 0
+end
+
+def chmod(p: String, mode: I32) -> Bool
+  c_fs_chmod(p.cstr, mode) == 0
+end
+
+def symlink(target: String, link_path: String) -> Bool
+  c_fs_symlink(target.cstr, link_path.cstr) == 0
+end
+
+def readlink(p: String) -> Result[String, String]
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_fs_readlink(p.cstr, buf.ptr, 4096)
+    if n < 0
+      return Result[String, String].err("readlink failed for '#{p}' (err #{0 - n})")
+    end
+    return Result[String, String].ok(String.from_bytes(buf.ptr, n.to_usize))
+  end
+  Result[String, String].err("readlink failed for '#{p}'")
+end
+
+def realpath(p: String) -> Result[String, String]
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_fs_realpath(p.cstr, buf.ptr, 4096)
+    if n < 0
+      return Result[String, String].err("realpath failed for '#{p}' (err #{0 - n})")
+    end
+    return Result[String, String].ok(String.from_bytes(buf.ptr, n.to_usize))
+  end
+  Result[String, String].err("realpath failed for '#{p}'")
+end
+
+def rmdir(p: String) -> Bool
+  c_fs_rmdir(p.cstr) == 0
+end
+
+def temp_dir() -> String
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_fs_temp_dir(buf.ptr, 4096)
+    if n > 0
+      return String.from_bytes(buf.ptr, n.to_usize)
+    end
+  end
+  "/tmp"
+end
+
+def mkdir_all(dir_path: String) -> Bool
+  if dir_path.len == 0
+    return false
+  end
+  if is_dir(dir_path)
+    return true
+  end
+  parent = path.dirname(dir_path)
+  if parent != dir_path and parent != "." and parent.len > 0 and !is_dir(parent)
+    if !mkdir_all(parent)
+      return false
+    end
+  end
+  if is_dir(dir_path)
+    return true
+  end
+  mkdir(dir_path) or is_dir(dir_path)
+end
+
+def remove_all(target_path: String) -> Bool
+  if is_symlink(target_path)
+    return remove(target_path)
+  end
+  if !exists(target_path)
+    return true
+  end
+  if !is_dir(target_path)
+    return remove(target_path)
+  end
+  entries_res = list_dir(target_path)
+  match entries_res
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      child = path.join(target_path, entries[i].name)
+      if !remove_all(child)
+        return false
+      end
+      i += 1
+    end
+  when .err(_)
+    return false
+  end
+  rmdir(target_path)
 end

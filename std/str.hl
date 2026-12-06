@@ -184,3 +184,126 @@ def parse_i64(s: String) -> I64?
   end
   acc
 end
+
+@[nogc]
+def parse_u64(s: String) -> U64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  if s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+  acc: U64 = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    d = (c - '0').to_u64
+    if acc > (0xFFFFFFFFFFFFFFFF - d) / 10
+      return nil
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def equal_fold(a: String, b: String) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    ca = a[i]
+    cb = b[i]
+    if ca >= 'A' and ca <= 'Z'
+      ca = ca + 32
+    end
+    if cb >= 'A' and cb <= 'Z'
+      cb = cb + 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def replace_all(s: String, old: String, rep: String) -> String
+  if old.len == 0 or s.len < old.len
+    return s
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    if i + old.len <= s.len
+      matched = true
+      j: Usize = 0
+      while j < old.len
+        if s[i + j] != old[j]
+          matched = false
+          break
+        end
+        j += 1
+      end
+      if matched
+        k: Usize = 0
+        while k < rep.len
+          out.push(rep[k])
+          k += 1
+        end
+        i += old.len
+        next
+      end
+    end
+    out.push(s[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def trim_right(s: String, cutset: String) -> String
+  stop = s.len
+  while stop > 0
+    c = s[stop - 1]
+    found = false
+    j: Usize = 0
+    while j < cutset.len
+      if cutset[j] == c
+        found = true
+        break
+      end
+      j += 1
+    end
+    if !found
+      break
+    end
+    stop -= 1
+  end
+  s.slice(0, stop).to_string
+end
+
+def fields(s: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < s.len
+    while i < s.len and is_space(s[i])
+      i += 1
+    end
+    start = i
+    while i < s.len and !is_space(s[i])
+      i += 1
+    end
+    if i > start
+      out.push(s.slice(start, i).to_string)
+    end
+  end
+  out
+end

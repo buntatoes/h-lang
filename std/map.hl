@@ -130,6 +130,18 @@ class StrIntMap
   def len() -> Usize
     @count
   end
+
+  def all_keys() -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @states.len
+      if @states[i] == 1
+        out.push(@keys[i])
+      end
+      i += 1
+    end
+    out
+  end
 end
 
 class StrMap
@@ -252,6 +264,18 @@ class StrMap
 
   def len() -> Usize
     @count
+  end
+
+  def all_keys() -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @states.len
+      if @states[i] == 1
+        out.push(@keys[i])
+      end
+      i += 1
+    end
+    out
   end
 end
 
@@ -447,6 +471,18 @@ class StrKeyMap[V]
 
   def len() -> Usize
     @count
+  end
+
+  def all_keys() -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @states.len
+      if @states[i] == 1
+        out.push(@keys[i])
+      end
+      i += 1
+    end
+    out
   end
 end
 

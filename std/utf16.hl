@@ -1,0 +1,180 @@
+# UTF-16LE and UTF-16BE encoding/decoding (including surrogate pairs).
+
+def push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp <= 0x7F
+    out.push(cp.to_u8)
+  elsif cp <= 0x7FF
+    out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0xFFFF
+    out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  end
+end
+
+def decode_utf8_step(s: String, pos: Usize, out_cp: Ptr[U32]) -> Usize
+  b0 = s[pos].to_u32
+  if b0 < 0x80
+    out_cp.* = b0
+    return 1
+  end
+  if (b0 & 0xE0) == 0xC0 and pos + 1 < s.len
+    b1 = s[pos + 1].to_u32
+    if (b1 & 0xC0) == 0x80
+      out_cp.* = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      return 2
+    end
+  end
+  if (b0 & 0xF0) == 0xE0 and pos + 2 < s.len
+    b1 = s[pos + 1].to_u32
+    b2 = s[pos + 2].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+      out_cp.* = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      return 3
+    end
+  end
+  if (b0 & 0xF8) == 0xF0 and pos + 3 < s.len
+    b1 = s[pos + 1].to_u32
+    b2 = s[pos + 2].to_u32
+    b3 = s[pos + 3].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+      out_cp.* = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      return 4
+    end
+  end
+  out_cp.* = 0xFFFD
+  1
+end
+
+def encode_units(s: String, nul_term: Bool = false) -> Array[U16]
+  out = Array[U16].new()
+  with_arena(32) do |a|
+    cp_slot = a.alloc[U32]()
+    i: Usize = 0
+    while i < s.len
+      step = decode_utf8_step(s, i, cp_slot)
+      cp = cp_slot.*
+      if cp <= 0xFFFF
+        out.push(cp.to_u16)
+      else
+        adj = cp - 0x10000
+        hi = (0xD800 + ((adj >> 10) & 0x3FF)).to_u16
+        lo = (0xDC00 + (adj & 0x3FF)).to_u16
+        out.push(hi)
+        out.push(lo)
+      end
+      i += step
+    end
+  end
+  if nul_term
+    out.push(0)
+  end
+  out
+end
+
+def encode_le(s: String) -> Array[U8]
+  units = encode_units(s, false)
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < units.len
+    u = units[i]
+    out.push((u & 0xFF).to_u8)
+    out.push(((u >> 8) & 0xFF).to_u8)
+    i += 1
+  end
+  out
+end
+
+def encode_be(s: String) -> Array[U8]
+  units = encode_units(s, false)
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < units.len
+    u = units[i]
+    out.push(((u >> 8) & 0xFF).to_u8)
+    out.push((u & 0xFF).to_u8)
+    i += 1
+  end
+  out
+end
+
+def decode_units(units: Slice[U16], stop_at_nul: Bool = false) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < units.len
+    u = units[i].to_u32
+    if stop_at_nul and u == 0
+      break
+    end
+    if u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len
+      lo = units[i + 1].to_u32
+      if lo >= 0xDC00 and lo <= 0xDFFF
+        cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+        push_utf8_cp(out, cp)
+        i += 2
+        next
+      end
+    end
+    if u >= 0xD800 and u <= 0xDFFF
+      push_utf8_cp(out, 0xFFFD)
+    else
+      push_utf8_cp(out, u)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def decode_le(data: Slice[U8]) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i + 1 < data.len
+    u = data[i].to_u32 | (data[i + 1].to_u32 << 8)
+    if u >= 0xD800 and u <= 0xDBFF and i + 3 < data.len
+      lo = data[i + 2].to_u32 | (data[i + 3].to_u32 << 8)
+      if lo >= 0xDC00 and lo <= 0xDFFF
+        cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+        push_utf8_cp(out, cp)
+        i += 4
+        next
+      end
+    end
+    if u >= 0xD800 and u <= 0xDFFF
+      push_utf8_cp(out, 0xFFFD)
+    else
+      push_utf8_cp(out, u)
+    end
+    i += 2
+  end
+  out.as_slice.to_string
+end
+
+def decode_be(data: Slice[U8]) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i + 1 < data.len
+    u = (data[i].to_u32 << 8) | data[i + 1].to_u32
+    if u >= 0xD800 and u <= 0xDBFF and i + 3 < data.len
+      lo = (data[i + 2].to_u32 << 8) | data[i + 3].to_u32
+      if lo >= 0xDC00 and lo <= 0xDFFF
+        cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+        push_utf8_cp(out, cp)
+        i += 4
+        next
+      end
+    end
+    if u >= 0xD800 and u <= 0xDFFF
+      push_utf8_cp(out, 0xFFFD)
+    else
+      push_utf8_cp(out, u)
+    end
+    i += 2
+  end
+  out.as_slice.to_string
+end

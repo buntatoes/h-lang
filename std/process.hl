@@ -1,11 +1,30 @@
 import result
+import env
+import fs
+import str
+import path
 
 extern "C" def c_argc() -> I32 = "hl_argc"
 extern "C" def c_argv(idx: I32) -> Ptr[U8] = "hl_argv"
 extern "C" def c_run_cmd(cmd: Ptr[U8]) -> I32 = "hl_run_cmd"
 extern "C" def c_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
 extern "C" def c_getpid() -> I32 = "hl_getpid"
+extern "C" def c_exe_path(buf: Ptr[U8], cap: Usize) -> I64 = "hl_exe_path"
+extern "C" def c_write_stdout(data: Ptr[U8], len: Usize) -> Void = "hl_os_write_stdout"
+extern "C" def c_flush_stdout() -> Void = "hl_os_flush_stdout"
+extern "C" def c_process_exit(code: I32) -> Void = "hl_process_exit"
+extern "C" def c_signal_watch_interrupt() -> Void = "hl_signal_watch_interrupt"
+extern "C" def c_signal_interrupted() -> I32 = "hl_signal_interrupted"
+extern "C" def c_signal_reset_interrupt() -> Void = "hl_signal_reset_interrupt"
 extern "C" def c_spawn_argv(prog: Ptr[U8], args: Ptr[Ptr[U8]], argc: Usize) -> I32 = "hl_spawn_argv"
+extern "C" def c_spawn_piped(
+  prog: Ptr[U8],
+  args: Ptr[Ptr[U8]],
+  argc: Usize,
+  out_stdin_h: Ptr[I64],
+  out_stdout_h: Ptr[I64],
+  out_stderr_h: Ptr[I64]
+) -> I32 = "hl_spawn_piped"
 extern "C" def c_wait_pid(pid: I32, out_status: Ptr[I32]) -> I32 = "hl_wait_pid"
 extern "C" def c_kill_pid(pid: I32, sig: I32) -> I32 = "hl_kill_pid"
 extern "C" def c_capture_argv(
@@ -161,4 +180,160 @@ def capture(prog: String, argv_list: Array[String]) -> Result[ProcessOutput, Str
     return Result[ProcessOutput, String].ok(ProcessOutput.new(st_slot.*, out_s, err_s))
   end
   Result[ProcessOutput, String].err("failed to execute '#{prog}'")
+end
+
+def exe_path() -> String
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    n = c_exe_path(buf.ptr, 4096)
+    if n > 0
+      return String.from_bytes(buf.ptr, n.to_usize)
+    end
+  end
+  ""
+end
+
+def print(msg: String) -> Void
+  if msg.len > 0
+    c_write_stdout(msg.cstr, msg.len)
+  end
+end
+
+def flush_stdout() -> Void
+  c_flush_stdout()
+end
+
+def exit(code: I32) -> Void
+  c_process_exit(code)
+end
+
+def watch_interrupt() -> Void
+  c_signal_watch_interrupt()
+end
+
+def interrupted() -> Bool
+  c_signal_interrupted() != 0
+end
+
+def reset_interrupt() -> Void
+  c_signal_reset_interrupt()
+end
+
+def look_path(name: String) -> String?
+  if name.len == 0
+    return nil
+  end
+  has_sep = false
+  i: Usize = 0
+  while i < name.len
+    if name[i] == '/' or name[i] == '\\'
+      has_sep = true
+      break
+    end
+    i += 1
+  end
+  if has_sep
+    if fs.is_executable(name)
+      return name
+    end
+    return nil
+  end
+  path_env = env.get("PATH")
+  if path_env == nil or path_env.len == 0
+    return nil
+  end
+  is_win = (env.os_name() == "windows")
+  sep: U8 = ':'
+  if is_win
+    sep = ';'
+  end
+  dirs = str.split(path_env, sep)
+  di: Usize = 0
+  while di < dirs.len
+    d = str.trim(dirs[di])
+    if d.len > 0
+      cand = path.join(d, name)
+      if fs.is_executable(cand)
+        return cand
+      end
+      if is_win and !str.ends_with(str.to_lower(name), ".exe")
+        cand_exe = cand + ".exe"
+        if fs.is_executable(cand_exe)
+          return cand_exe
+        end
+      end
+    end
+    di += 1
+  end
+  nil
+end
+
+class PipedProcess
+  pid: I32
+  stdin: File
+  stdout: File
+  stderr: File
+  waited: Bool
+  exit_code: I32
+
+  def initialize(@pid: I32, @stdin: File, @stdout: File, @stderr: File)
+    @waited = false
+    @exit_code = -1
+  end
+
+  def close_pipes() -> Void
+    @stdin.close()
+    @stdout.close()
+    @stderr.close()
+  end
+
+  def wait() -> Result[I32, String]
+    if @waited
+      return Result[I32, String].ok(@exit_code)
+    end
+    with_arena(64) do |a|
+      st = a.alloc[I32]()
+      st.* = -1
+      if c_wait_pid(@pid, st) != 0
+        return Result[I32, String].err("waitpid failed for pid #{@pid}")
+      end
+      @waited = true
+      @exit_code = st.*
+      return Result[I32, String].ok(@exit_code)
+    end
+    Result[I32, String].err("waitpid failed for pid #{@pid}")
+  end
+
+  def kill(sig: I32 = 15) -> Bool
+    if @waited
+      return false
+    end
+    c_kill_pid(@pid, sig) == 0
+  end
+end
+
+def spawn_piped(prog: String, argv_list: Array[String]) -> Result[PipedProcess, String]
+  with_arena(512) do |a|
+    sl = a.alloc_slice[Ptr[U8]](argv_list.len)
+    i: Usize = 0
+    while i < argv_list.len
+      sl[i] = argv_list[i].cstr
+      i += 1
+    end
+    in_h = a.alloc[I64]()
+    out_h = a.alloc[I64]()
+    err_h = a.alloc[I64]()
+    in_h.* = -1
+    out_h.* = -1
+    err_h.* = -1
+    cpid = c_spawn_piped(prog.cstr, sl.ptr, argv_list.len, in_h, out_h, err_h)
+    if cpid <= 0
+      err_no = 0 - cpid
+      return Result[PipedProcess, String].err("failed to execute '#{prog}' (errno #{err_no})")
+    end
+    return Result[PipedProcess, String].ok(
+      PipedProcess.new(cpid, fs.from_raw_handle(in_h.*, true), fs.from_raw_handle(out_h.*, true), fs.from_raw_handle(err_h.*, true))
+    )
+  end
+  Result[PipedProcess, String].err("failed to execute '#{prog}'")
 end

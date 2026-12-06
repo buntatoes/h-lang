@@ -48,6 +48,9 @@ extern "C" def add_function(m: Ptr[Void], name: Ptr[U8], fn_ty: Ptr[Void]) -> Pt
 extern "C" def get_named_function(m: Ptr[Void], name: Ptr[U8]) -> Ptr[Void]? = "LLVMGetNamedFunction"
 extern "C" def add_global(m: Ptr[Void], ty: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMAddGlobal"
 extern "C" def set_initializer(g: Ptr[Void], val: Ptr[Void]) -> Void = "LLVMSetInitializer"
+extern "C" def set_global_constant(g: Ptr[Void], is_const: I32) -> Void = "LLVMSetGlobalConstant"
+extern "C" def set_linkage(g: Ptr[Void], linkage: I32) -> Void = "LLVMSetLinkage"
+extern "C" def const_string_in_context2(c: Ptr[Void], s: Ptr[U8], length: Usize, dont_null_terminate: I32) -> Ptr[Void] = "LLVMConstStringInContext2"
 extern "C" def get_param(fn_val: Ptr[Void], idx: U32) -> Ptr[Void] = "LLVMGetParam"
 extern "C" def append_bb(c: Ptr[Void], fn_val: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMAppendBasicBlockInContext"
 

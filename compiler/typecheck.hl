@@ -3,6 +3,7 @@
 
 import ast
 import diag
+import os
 
 class TcDiag
   file_path: String
@@ -3454,10 +3455,63 @@ class TypeChecker
           return ast.type_ptr(rtarg)
         end
       end
+      if e.aux == "alloc_slice" and e.args.len == 1
+        tr = e.type_arg
+        if tr != nil
+          rtarg = self.resolve_type(tr, e.line)
+          e.type_arg = rtarg
+          _ = self.check_expr(e.args[0], ast.type_simple(TypeKind.usize_t))
+          return ast.type_slice(rtarg)
+        end
+        self.add_err(e.line, "Heap.alloc_slice requires a type argument, e.g. Heap.alloc_slice[U8](n)")
+        return @err_ty
+      end
       if e.aux == "free" and e.args.len == 1
         _ = self.check_expr(e.args[0], nil)
         return ast.type_simple(TypeKind.void_t)
       end
+      if e.aux == "free_slice" and e.args.len == 1
+        sl_ty = self.check_expr(e.args[0], nil)
+        if sl_ty.kind != TypeKind.slice_t and sl_ty.name != "__hl_err_t"
+          self.add_err(e.line, "Heap.free_slice expects a Slice[T]")
+        end
+        return ast.type_simple(TypeKind.void_t)
+      end
+    end
+
+    if tname == "Embed" and (e.aux == "bytes" or e.aux == "str")
+      if e.args.len != 1 or e.args[0].kind != ExprKind.str_lit
+        self.add_err(e.line, "Embed.#{e.aux} requires a single string literal file path")
+        return @err_ty
+      end
+      rel_path = e.args[0].text
+      resolved_p = rel_path
+      if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+        mpath = @mods[@cur_mod_id.to_usize].file_path
+        slash_idx: I64 = -1
+        si = mpath.len
+        while si > 0
+          si -= 1
+          if mpath[si] == '/' or mpath[si] == '\\'
+            slash_idx = si.to_i64
+            break
+          end
+        end
+        if slash_idx >= 0
+          cand = "#{mpath.slice(0, slash_idx.to_usize).to_string}/#{rel_path}"
+          if os.file_exists(cand)
+            resolved_p = cand
+          end
+        end
+      end
+      if !os.file_exists(resolved_p)
+        self.add_err(e.line, "Embed.#{e.aux}: file not found '#{rel_path}'")
+        return @err_ty
+      end
+      if e.aux == "bytes"
+        return ast.type_slice(ast.type_simple(TypeKind.u8_t))
+      end
+      return ast.type_simple(TypeKind.string_t)
     end
 
     if tname == "String" and e.aux == "from_cstr" and e.args.len == 1
