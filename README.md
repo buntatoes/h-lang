@@ -8,7 +8,7 @@
 
 The language is **H**. `h-lang` is the name of this repository.
 
-A compiled systems and application language for Linux and Windows x86_64. The syntax is Ruby-inspired. It compiles ahead of time through LLVM, checks `nil` before the program runs, and pairs an H-written garbage collector with compile-time `@[nogc]` verification and collector-free `--no-gc` builds. C is a direct call; C++, D, Objective-C, C#, and F# are reached through a C-shaped edge.
+A compiled systems and application language for Linux and Windows `x86_64` as well as ARM `AARCH64` The syntax is Ruby-inspired. It compiles ahead of time through  LLVM, *optionally* and checks `nil` before the program runs, and pairs an H-written garbage collector with compile-time `@[nogc]` verification and collector-free `--no-gc` builds. C is a direct call; C++, D, Objective-C, C#, and F# are reached through a C-shaped edge.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
