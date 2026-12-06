@@ -1,6 +1,6 @@
 # Foreign Interop
 
-**H** calls C directly with `extern "C"`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper. A C++ exception stops at that wrapper. The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, an overload, an `enum class`, and `std::string`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the F# union mapping, and the matching H declarations. The call is still a function pointer from `libhostfxr` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. An earlier GitHub Windows job passed the first C++ shim and the hand-written C#/F# example. The job that builds `ledger.hpp` and the JSON generator is the one to watch for this commit.
+**H** calls C directly with `extern "C"`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper (supporting both Itanium and MSVC ABIs, with C++ exceptions trapped at the wrapper). The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, overloads, an `enum class`, `std::string`, and exceptions, built with `g++`, MinGW `g++`, and MSVC `cl.exe /W3 /WX`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the two-way F# discriminated union mapping, and the matching H declarations. The call is still a native function pointer loaded dynamically from `libhostfxr.so` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. Both `linux-x86_64` and `windows-x86_64` CI jobs build and run `ledger.hpp` and the JSON `.NET` generator end to end.
 
 ---
 
@@ -50,8 +50,8 @@ Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>
 
 C++ classes, templates, and exceptions cannot be called directly across a plain C ABI without handling name mangling, `this` pointers, and stack unwinding. The H tool `tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) reads a C++ header and writes the wrapper. It is not a full C++ compiler. The header it is tested against, `examples/cpp_real_header/ledger.hpp`, uses a namespace, a class, an overload, an `enum class`, `std::string`, and an exception. Inheritance and arbitrary standard-library types are outside that test. For a supported header, it generates:
 
-1. A C++17 `extern "C"` shim (`.cpp`) wrapping constructors, destructors, simple public methods, and explicitly annotated single-parameter template functions inside `try`/`catch` guards.
-2. An H binding module (`.hl`) with `extern "C"` declarations, error inspection helpers, and wrapper `class`es.
+1. A C++17 `extern "C"` shim (`.cpp`) wrapping namespaces, `struct`/`class` constructors, destructors, `static` and instance methods, overloaded methods/functions, `enum`/`enum class`, `std::string`/`std::string_view`, and explicitly annotated single-parameter template functions inside `try`/`catch` guards (supporting `--abi itanium|msvc` and `--dll` export macros).
+2. An H binding module (`.hl`) with `extern "C"` declarations, enum definitions + raw mappers, error inspection helpers, and wrapper `class`es.
 
 ### Header Directives & CLI Usage
 
@@ -79,16 +79,16 @@ private:
 };
 ```
 
-Generate the shim and bindings, compile the C++ shim, and link with `-lstdc++`:
+Generate the shim and bindings, compile the C++ shim, and link with `-lstdc++` (or pass `--abi msvc --dll` for MSVC `cl.exe`):
 
 ```bash
-./build/bin/hl-bindgen-cpp examples/cpp_interop/counter.hpp \
-  --out-cpp counter_shim.cpp \
-  --out-hl examples/cpp_interop/counter_bind.hl
+./build/bin/hl-bindgen-cpp examples/cpp_real_header/ledger.hpp \
+  --out-cpp ledger_shim.cpp \
+  --out-hl examples/cpp_real_header/ledger_bind.hl
 
-g++ -std=c++17 -O2 -I. -c counter_shim.cpp -o counter_shim.o
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. -c ledger_shim.cpp -o ledger_shim.o
 
-./build/bin/hlc run examples/cpp_interop/main.hl counter_shim.o -lstdc++
+./build/bin/hlc run examples/cpp_real_header/main.hl ledger_shim.o -lstdc++
 ```
 
 ### Exception Boundary Architecture
@@ -208,15 +208,15 @@ Build and run:
 H supports two C-ABI integration models for .NET assemblies (passing C-ABI primitive types and sequential structs, not arbitrary managed object graphs):
 
 1. **NativeAOT (`[UnmanagedCallersOnly]`):** Compile a C# or F# library with .NET NativeAOT into a native shared/static library and call its exported symbols directly via `extern "C"`.
-2. **Dynamic CoreCLR Hosting (`std/interop/dotnet` + `-lhostfxr`):** Host the CoreCLR runtime inside an H process using `libhostfxr`, load `.dll` assemblies at runtime, and invoke both `[UnmanagedCallersOnly]` methods and managed delegate methods.
+2. **Dynamic CoreCLR Hosting (`std/interop/dotnet` + `runtime/hl_hostfxr.c`):** Host the CoreCLR runtime inside an H process by dynamically loading `libhostfxr.so` (`dlopen` on Linux) or `hostfxr.dll` (`LoadLibraryW` with UTF-16LE paths on Windows — zero `-lhostfxr` link dependency), load `.dll` assemblies at runtime, and invoke both `[UnmanagedCallersOnly]` methods and managed delegate methods.
 
 ### CoreCLR Hosting API (`std/interop/dotnet.hl`)
 
-- `open(runtime_config_path: String) -> DotNetHost?` — initializes CoreCLR from a `.runtimeconfig.json` file (tries `/usr/share/dotnet` then system default) and acquires the `hdt_load_assembly_and_get_function_pointer` (delegate type `5`) loader.
-- `open_with_root(runtime_config_path: String, dotnet_root: String?) -> DotNetHost?` — explicit `dotnet_root` via `@[repr(C)] struct HostfxrInitParams`.
+- `open(runtime_config_path: String) -> DotNetHost?` — initializes CoreCLR from a `.runtimeconfig.json` file (discovering `hostfxr` under `DOTNET_ROOT` or standard system paths) and acquires the `hdt_load_assembly_and_get_function_pointer` loader.
+- `open_with_root(runtime_config_path: String, dotnet_root: String?) -> DotNetHost?` — explicit `dotnet_root` override.
 - `class DotNetHost`:
-  - `get_unmanaged_fn(assembly_path, type_name, method_name) -> Ptr[Void]?` — resolves a C# `[UnmanagedCallersOnly]` method by passing the `UNMANAGEDCALLERSONLY_METHOD` (`(const char*)-1`) sentinel.
-  - `get_delegate_fn(assembly_path, type_name, method_name, delegate_type_name) -> Ptr[Void]?` — resolves a managed method matching a named .NET delegate type (ideal for F# modules).
+  - `get_unmanaged_fn(assembly_path, type_name, method_name) -> Ptr[Void]?` — resolves a C# `[UnmanagedCallersOnly]` method.
+  - `get_delegate_fn(assembly_path, type_name, method_name, delegate_type_name) -> Ptr[Void]?` — resolves a managed method matching a named .NET delegate type (used for F# modules).
   - `close() -> Void` — shuts down the hostfxr context via `hostfxr_close` (pair with `defer host.close()`).
 
 Cast returned pointers into callable H raw function pointers with `.as_fn[@[nogc] Fn(...) -> R]()`:
@@ -229,29 +229,26 @@ if add_mul_p != nil
 end
 ```
 
-### F# Discriminated Union Projection
+### JSON-Driven C# & F# Generator (`hl-bindgen-dotnet`)
 
-An F# union crosses as a hand-written sequential struct. The example pairs that struct with an `@[repr(C)] struct` and a payload `enum` in H (`examples/dotnet_interop/FSharpBridge.fs`, `examples/dotnet_interop/main.hl`). Nothing generates that mapping yet:
+Instead of hand-writing boilerplate wrappers and F# discriminated union structs, `tools/hl_bindgen_dotnet.hl` (`hl-bindgen-dotnet`) reads a plain JSON specification (`examples/dotnet_bindgen/bindings.json`) naming the C# methods and F# discriminated unions and emits:
 
-```ruby
-@[repr(C)]
-struct FsShape
-  tag: I32
-  a: F64
-  b: F64
-end
-
-enum Shape
-  circle(F64)
-  rect(F64, F64)
-end
-```
-
-The H program loads `hostfxr` when it runs. It does not link `-lhostfxr`:
+- `--out-cs`: C# `[UnmanagedCallersOnly]` export shims (mapping primitives, `Bool` via `byte`, and UTF-8 `String` via pointer+length, zero `-unsafe`)
+- `--out-fs`: F# `[<Struct; StructLayout(LayoutKind.Sequential)>]` flat C-ABI structs, **two-way** `ToC_<Union>` / `FromC_<Union>` discriminated union mappers, delegate types, and bridge methods
+- `--out-hl`: matching `@[repr(C)]` structs, H payload `enum`s, **two-way** `to_c_*` / `from_c_*` mappers, and `DotNetHost` wrapper functions calling the native function pointers
 
 ```bash
-./build/bin/hlc examples/dotnet_interop/main.hl -o dotnet_demo
-./dotnet_demo examples/dotnet_interop/hl_dotnet.runtimeconfig.json CSharpLib.dll FSharpBridge.dll
+./build/bin/hl-bindgen-dotnet examples/dotnet_bindgen/bindings.json \
+  --out-cs GeneratedExports.cs \
+  --out-fs GeneratedBridge.fs \
+  --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+```
+
+The H program loads `hostfxr` when it runs (Linux `libhostfxr.so` or Windows `hostfxr.dll`). It does not link `-lhostfxr`:
+
+```bash
+./build/bin/hlc examples/dotnet_bindgen/main.hl -o dotnet_bindgen_demo
+./dotnet_bindgen_demo examples/dotnet_interop/hl_dotnet.runtimeconfig.json CSharpGen.dll FSharpGen.dll
 ```
 
 ---

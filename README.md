@@ -22,7 +22,7 @@ H is developed on **Linux x86_64**. GitHub also builds and runs it on **Windows 
 - **Readable syntax:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and UFCS dot-chaining (`value.step_one.step_two`) with uppercase-only type names so parsing stays unambiguous.
 - **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler enforces checks, supports flow narrowing, and provides `??`, `&.`, `match`, and `Result[T, E]` with `?`.
 - **Ahead-of-time via LLVM:** Compiles `.hl` modules to native x86_64 object files through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) and links with `gcc` — no VM or interpreter at runtime. Default collections are bounds-checked and GC-managed; `@[nogc]` functions can avoid GC allocations on hot paths.
-- **Hybrid memory control:** Classes, arrays, and strings are collected by `runtime/hl_gc.hl`, a conservative mark-and-sweep collector written in H. Structs, inline `StaticArray[T, N]`, `with_arena`, and `Heap.alloc`/`Heap.free` stay available, and `@[nogc]` rejects allocation inside that function. The collector is still part of the program.
+- **Hybrid memory control:** Classes, arrays, and strings are collected by `runtime/hl_gc.hl`, a conservative mark-and-sweep collector written in H. Structs, inline `StaticArray[T, N]`, `with_arena`, `Heap.alloc`/`Heap.alloc_slice`/`Heap.free`/`Heap.free_slice`, and compile-time `Embed.bytes`/`Embed.str` (read-only `.rodata` assets) stay available, and `@[nogc]` rejects GC allocation inside that function. The collector is still part of the program.
 - **C ABI and foreign bridges:** `extern "C"` is a normal native call. `hl-bindgen-cpp` writes a C wrapper from a C++ header. It is tested on `examples/cpp_real_header/ledger.hpp`, and a C++ exception stops at the wrapper. `hl-bindgen-dotnet` reads a JSON file and writes the C# exports, the F# union mapping, and the H declarations. Those calls go through a function pointer from `hostfxr`. `std/interop/druntime` starts the D runtime and pins pointers. `std/interop/objc` sends messages through GNUstep `libobjc` on Linux.
 - **Self-hosted toolchain:** The compiler, standard library, formatter, and language server are written in H. `make bootstrap` compiles `bootstrap/hlc_seed.c` with GCC or Clang, then that program builds `hlc`. `make bootstrap` also checks that a second compile matches the first byte for byte, and that `hlc --emit-c` regenerates the same C file.
 
@@ -90,22 +90,22 @@ make test
 
 ## Microbenchmarks
 
-`benchmarks/run.sh` compiles three small programs at `-O3` and runs each binary once. The times below are that single `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median. Sieve and n-body check the same result as the C programs (664579 primes, energy `-0.169026286`). JSON has no C or Ruby program.
+`benchmarks/run.sh` compiles three small programs at `-O3` with `runtime/hl_gc.hl` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median. Sieve and n-body check the same result as the C programs (664579 primes, energy `-0.169026286`). JSON allocates classes, arrays, and strings through `runtime/hl_gc.hl` and has no C or Ruby program.
 
 | Benchmark | H (`-O3`) | C (`gcc -O3`) | Ruby (MRI) |
 | :--- | :---: | :---: | :---: |
-| Prime Sieve (10M, `@[nogc]`, raw pointer) | 13.75 ms | 11.21 ms | 585.97 ms |
-| N-Body (2M steps, `@[nogc]`, value structs) | 75.37 ms | 76.00 ms | — |
-| JSON parse + stringify (20k, previous collector) | 40.29 ms | — | — |
+| Prime Sieve (10M, `@[nogc]`, raw `Ptr[U8]`) | 14.74 ms | 11.63 ms | 605.91 ms |
+| N-Body (2M steps, `@[nogc]`, value structs) | 76.53 ms | 74.66 ms | — |
+| JSON parse + stringify (20k, `runtime/hl_gc.hl`) | 194.85 ms | — | — |
 
-See [wiki/Benchmarks.md](wiki/Benchmarks.md). Those three samples were timed before the current collector. They are not a result for the collector in this tree.
+See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program measures and its limits.
 
 ## What's Included
 
-- **Language features:** Monomorphized generics, static `interface` bounds, tagged enums with exhaustive `match`, `Result[T, E]` with `?` error propagation, closures and `do |x| ... end` blocks, `for ... in` ranges and collections, operator overloading, default parameter values, and `defer`.
-- **Standard library (`std/`):** Small library written in H: ASCII strings, math, POSIX paths, whole-file I/O, processes, an FNV-1a string map plus a small linear-scan generic `Map`/`Set`, `Result`, env vars, CLI args, timers, JSON, IPv4 numeric-address TCP/UDP (no DNS, no TLS), a single-threaded HTTP/1.1 subset (`std/http`), pthreads and channels, and `std/test`.
-- **Tools & editors:** Formatter (`hlfmt`), zero-`libLLVM` language server (`hl-lsp` with multi-file type diagnostics and single-file hover/definition/symbols/completions), C++ header wrapper (`hl-bindgen-cpp`), JSON C# and F# generator (`hl-bindgen-dotnet`), basic `-g` DWARF debug info, `h.toml` local path dependencies, plus VS Code and Neovim configs in [editors/](editors/).
-- **Examples:** Working programs in [examples/](examples/), including a loopback HTTP JSON example ([examples/http_json_api.hl](examples/http_json_api.hl)) and C / C++ / D / GNUstep Objective-C / .NET CoreCLR interop demos.
+- **Language features:** Monomorphized generics, static `interface` bounds, tagged enums with exhaustive `match`, `Result[T, E]` with `?` error propagation, closures and `do |x| ... end` blocks, `for ... in` ranges and collections, operator overloading, default parameter values, full unsigned `U64` literals, `Embed.bytes`/`Embed.str` compile-time assets, and `defer`.
+- **Standard library (`std/`):** 20 modules written in H: ASCII strings (`std/str`), math (`std/math`), slash/backslash paths (`std/path`), 64-bit chunked/random-access `File` handles and filesystem operations (`std/fs`), buffered I/O and byte buffers (`std/io`), `@[nogc]` little/big-endian binary decoding (`std/binary`), hex (`std/hex`), UTF-16LE/BE with surrogate pairs (`std/utf16`), OS CSPRNG (`std/rand`), direct `argv` and piped streaming subprocesses plus interrupt signal watching (`std/process`), FNV-1a string maps plus small linear-scan generic `Map`/`Set` (`std/map`), `Result` (`std/result`), env vars and OS/arch detection (`std/env`), CLI args (`std/args`), monotonic/UTC calendar time (`std/time`), JSON (`std/json`), IPv4 literal-address TCP/UDP with binary byte I/O (no DNS, no IPv6, no TLS: `std/net`), HTTP/1.1 subset with custom headers, query decoding, binary responses, and multi-threaded `accept_conn()` / SSE streaming (no chunked transfer encoding, no TLS: `std/http`), OS threads and `Channel[T]` (`std/thread`), and unit testing (`std/test`).
+- **Tools & editors:** Formatter (`hlfmt`), zero-`libLLVM` language server (`hl-lsp` with multi-file type diagnostics and single-file hover/definition/symbols/completions), C++ header wrapper (`hl-bindgen-cpp` with Itanium/MSVC ABI & DLL modes), JSON C# and F# generator (`hl-bindgen-dotnet`), standalone apps (`hlcheck`, `hlrun`), basic `-g` DWARF debug info, `h.toml` local path dependencies, plus VS Code and Neovim configs in [editors/](editors/).
+- **Examples:** Working programs in [examples/](examples/), including a loopback HTTP JSON example ([examples/http_json_api.hl](examples/http_json_api.hl)) and C / C++ (`counter.hpp` & `ledger.hpp`) / D / GNUstep Objective-C / .NET CoreCLR (hand-written & JSON-generated) interop demos.
 
 ## Documentation
 

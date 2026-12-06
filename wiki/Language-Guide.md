@@ -42,7 +42,7 @@ is_valid = score > high_score \
 
 ### Literals
 
-- **Integers:** Decimal (`42`, `1_000_000`) and hexadecimal (`0xFF`, `0x10_20`). Unannotated integer literals default to `I64`, and adapt automatically to the expected integer type in typed bindings, parameters, returns, ranges, and comparisons.
+- **Integers:** Decimal (`42`, `1_000_000`, up to `18446744073709551615` for `U64`/`Usize`) and hexadecimal (`0xFF`, `0x10_20`, up to `0xFFFFFFFFFFFFFFFF`). Unannotated integer literals default to `I64`, and adapt automatically to the expected integer type in typed bindings, parameters, returns, ranges, and comparisons.
 - **Floats:** Decimal with fractional part (`3.14`, `1_000.5`). Default to `F64` and adapt to `F32` when expected.
 - **Characters:** Single-quoted ASCII byte literals (`'a'`, `'\n'`, `'\0'`, `'\\'`, `'\''`) producing `U8`.
 - **Strings:**
@@ -56,7 +56,7 @@ is_valid = score > high_score \
 | Category | Types | Notes |
 | :--- | :--- | :--- |
 | Signed integers | `I8`, `I16`, `I32`, `I64` | Two's complement |
-| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (64-bit on Linux x86_64) |
+| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (64-bit on Linux and Windows x86_64) |
 | Floating point | `F32`, `F64` | IEEE-754 single and double precision |
 | Boolean & Void | `Bool`, `Void` | `true`, `false` |
 | Text | `String` | Immutable 16-byte `{ ptr, len }` NUL-terminated view |

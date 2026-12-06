@@ -16,10 +16,10 @@ Zig is not used. Boehm GC is not used. The collector is `runtime/hl_gc.hl`.
 
 Only required if you build and run the corresponding interop examples or projects:
 
-- **C++ (`g++` with C++17 & `libstdc++`)** — for `hl-bindgen-cpp` shims (`examples/cpp_interop/`)
+- **C++ (`g++` with C++17 & `libstdc++`, or MSVC `cl.exe` on Windows)** — for `hl-bindgen-cpp` shims (`examples/cpp_interop/`, `examples/cpp_real_header/`)
 - **LDC (`ldc2`, `libdruntime-ldc-shared`, `libphobos2-ldc-shared`)** — for GC-enabled D modules (`examples/d_interop/`)
 - **GCC / GNUstep Objective-C runtime (`libobjc` providing `objc_msg_lookup`)** — for `std/interop/objc` on Linux (`examples/objc_interop/`)
-- **.NET SDK + `libhostfxr`** — for CoreCLR C# and F# hosting (`examples/dotnet_interop/`)
+- **.NET SDK + `libhostfxr` / `hostfxr.dll`** — for dynamic CoreCLR C# and F# hosting (`examples/dotnet_interop/`, `examples/dotnet_bindgen/`)
 
 ## Building from Source
 

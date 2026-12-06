@@ -145,24 +145,39 @@ end
 
 ---
 
-## 5. Manual Heap Allocation (`Heap.alloc` / `Heap.free`)
+## 5. Manual Heap Allocation (`Heap.alloc` / `Heap.alloc_slice`) & Compile-Time `Embed`
 
-For long-lived allocations that must outlive a lexical scope without GC overhead (for example, OS synchronization primitives like `pthread_mutex_t` in `std/thread` whose address must not move or confuse GC), H provides `@[nogc]` manual heap intrinsics:
+For long-lived allocations that must outlive a lexical scope without GC overhead (for example, large reusable I/O buffers or OS handles), H provides `@[nogc]` manual heap intrinsics:
 
 - `Heap.alloc[T]() -> Ptr[T]` — calls `hl_manual_alloc(sizeof(T))` (`calloc(1, size)`, panicking on OOM).
 - `Heap.free(ptr) -> Void` — calls `hl_manual_free(ptr)` (`free(ptr)`).
+- `Heap.alloc_slice[T](len: Usize) -> Slice[T]` — allocates `len * sizeof(T)` zero-initialized bytes off the GC heap and returns a `Slice[T]` (panicking on overflow or OOM).
+- `Heap.free_slice(sl: Slice[T]) -> Void` — frees the backing buffer of a slice obtained from `Heap.alloc_slice`.
 
-Pair `Heap.alloc` with `defer Heap.free(p)` or an explicit `destroy()` method:
+Pair manual allocations with `defer`:
 
 ```ruby
 @[nogc]
-def use_manual_slot() -> I64
+def use_manual_buffers() -> I64
   slot = Heap.alloc[I64]()
   defer Heap.free(slot)
   slot.* = 99
-  slot.*
+
+  buf = Heap.alloc_slice[U8](4096)
+  defer Heap.free_slice(buf)
+  buf[0] = 0x5A
+  slot.* + buf[0].to_i64
 end
 ```
+
+### Compile-Time Asset Embedding (`Embed.bytes` / `Embed.str`)
+
+To bake read-only files directly into the binary's `.rodata` section without runtime file I/O or GC allocation:
+
+- `Embed.bytes("rel/path") -> Slice[U8]` — reads the file relative to the importing `.hl` module at compile time, fails compilation if the file is missing, emits a private constant `.rodata` LLVM global preserving embedded `0x00` bytes, and returns a read-only `Slice[U8]`.
+- `Embed.str("rel/path") -> String` — same compile-time `.rodata` embedding returning an immutable `String` (NUL-terminated while preserving exact byte length).
+
+Both `Embed.bytes` and `Embed.str` are `@[nogc]`-safe and take a string literal path. Mutating bytes through the returned `Slice[U8]` is undefined behavior because the backing storage is read-only `.rodata`.
 
 ---
 
@@ -209,8 +224,8 @@ Functions and methods annotated with `@[nogc]` are statically checked so that fu
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).
-3. **GC string operations:** String interpolation (`"#{...}"`), `String` concatenation (`+`), `String.from_cstr(...)`, `String.from_bytes(...)`, and `Slice[U8].to_string`. (Plain string literals in `.rodata`, `s.len`, `s.cstr`, `s.slice(a, b)`, and `s[i]` are all `@[nogc]`.)
-4. **GC collection allocations:** Heap `Array` literals (`[1, 2, 3]` without a `StaticArray[T, N]` type annotation), `Array[T].new()`, and `arr.push(...)`. (Use `StaticArray[T, N]` or `arena.alloc_slice[T](n)` instead; reading `arr.len`, `arr.cap`, `arr[i]`, and `arr.pop()` does not allocate.)
+3. **GC string operations:** String interpolation (`"#{...}"`), `String` concatenation (`+`), `String.from_cstr(...)`, `String.from_bytes(...)`, and `Slice[U8].to_string`. (Plain string literals in `.rodata`, `Embed.bytes`/`Embed.str`, `s.len`, `s.cstr`, `s.slice(a, b)`, and `s[i]` are all `@[nogc]`.)
+4. **GC collection allocations:** Heap `Array` literals (`[1, 2, 3]` without a `StaticArray[T, N]` type annotation), `Array[T].new()`, and `arr.push(...)`. (Use `StaticArray[T, N]`, `arena.alloc_slice[T](n)`, or `Heap.alloc_slice[T](n)` instead; reading `arr.len`, `arr.cap`, `arr[i]`, and `arr.pop()` does not allocate.)
 5. **Capturing closures:** Any `fn(...) do ... end` closure that captures outer local variables (since its environment struct is allocated via `hl_gc_alloc`). Stateless closures with `@[nogc]` bodies, `&nogc_fn` function pointers, and inlined `do |x| ... end` blocks (`each`, `times`, `yield`) are all permitted in `@[nogc]`.
 
 ### Closure ABI & Auto-Boxing

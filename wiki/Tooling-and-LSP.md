@@ -1,6 +1,6 @@
 # Tooling and LSP
 
-The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner and DWARF debug support), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a C++ binding generator (`hl-bindgen-cpp`), a JSON C# and F# generator (`hl-bindgen-dotnet`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
+The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner, DWARF debug support, Windows COFF targeting, and `--emit-c`), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a C++ binding generator (`hl-bindgen-cpp`), a JSON C# and F# generator (`hl-bindgen-dotnet`), two standalone H applications (`hlcheck` and `hlrun`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
 
 ---
 
@@ -8,7 +8,8 @@ The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test
 
 ```text
 Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
-           [-I <dir>] [--emit-llvm] [--run] [-l<lib>] [-L<dir>] [<extra.o>] [--runtime <path>]
+           [--target <triple>] [--linker <gnu|msvc>] [-I <dir>]
+           [--emit-llvm] [--emit-c] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]
 ```
 
 ### Subcommands
@@ -23,14 +24,17 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 
 | Flag | Description |
 | :--- | :--- |
-| `-o <path>` | Output executable or object file path (defaults to stripping `.hl` from entry path, or `name` from `h.toml`) |
-| `-c` | Emit a native object file (`.o`) without invoking the linker (used to compile `runtime/hl_runtime.hl`) |
-| `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to `gcc`; defaults optimization level to `-O0` (skipping `LLVMRunPasses`) unless `-O*` is explicitly supplied |
+| `-o <path>` | Output executable or object file path (defaults to stripping `.hl` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
+| `-c` | Emit a native object file (`.o` / `.obj`) without invoking the linker |
+| `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to the linker; defaults optimization level to `-O0` unless `-O*` is explicitly supplied |
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
+| `--target <triple>` | Target triple (e.g. `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc` for Windows COFF emission) |
+| `--linker <gnu\|msvc>` | Selects linker driver (`gcc` / `x86_64-w64-mingw32-gcc` vs `lld-link` / `link.exe`) |
 | `-I <dir>` / `-I<dir>` | Adds an extra module import search directory (repeatable) |
 | `--emit-llvm` | Verify the LLVM module and print unoptimized textual LLVM IR to stdout without running `LLVMRunPasses` or emitting an object file |
-| `--runtime <path>` | Explicit path to the runtime object. By default, `hlc` looks for `libhl_runtime_h.o` next to `$H_HOME` or the running binary, then `build/lib/libhl_runtime_h.o` |
-| `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.a` | Forwarded to the `gcc` link step (which always links `-lgc -lm -lpthread`) |
+| `--emit-c` | Emit a standalone ISO C11 snapshot of the checked compiler subset (used to regenerate `bootstrap/hlc_seed.c`) |
+| `--runtime <path>` | Explicit path to the runtime object/archive (`libhl_runtime_h.o` on Linux, `libhl_runtime_win.a`/`libhl_runtime_win.lib` on Windows) |
+| `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.obj`, `*.a`, `*.lib` | Forwarded to the linker (Linux links `libhl_runtime_h.o -lm -lpthread -ldl`; zero `-lgc`) |
 | `-h`, `--help` | Print usage text and exit `0` |
 
 ### Portable Path Resolution (`H_HOME` & `/proc/self/exe`)
@@ -130,7 +134,7 @@ Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`).
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
 ```
 
-Installs `hlc`, `hlfmt`, `hl-lsp`, and `hl-bindgen-cpp` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o` plus `std/` (and `std/interop/`) to `$PREFIX/share/h/`.
+Installs `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o` plus `std/` (and `std/interop/`) to `$PREFIX/share/h/`.
 
 ### VS Code (`editors/vscode/`)
 
@@ -151,18 +155,37 @@ Drop `editors/neovim/h.lua` into `~/.config/nvim/after/plugin/h.lua` (or `requir
 
 ---
 
-## 7. C++ Binding Generator (`hl-bindgen-cpp`)
+## 7. Binding Generators & Standalone Apps
 
-`tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) generates `extern "C"` C++ shims and H wrapper bindings:
+### C++ Binding Generator (`hl-bindgen-cpp`)
+
+`tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) generates `extern "C"` C++17 shims and H wrapper bindings:
 
 ```bash
 hl-bindgen-cpp <header.hpp> \
   --out-cpp <shim.cpp> \
   --out-hl <bindings.hl> \
+  [--abi <itanium|msvc>] [--dll] \
   [--inst <fn>:<cpp_type>]
 ```
 
-See [Foreign Interop](Foreign-Interop.md#2-c-interop-hl-bindgen-cpp) for details on exception boundaries, template instantiation directives, and generated class wrappers.
+### JSON C# & F# Binding Generator (`hl-bindgen-dotnet`)
+
+`tools/hl_bindgen_dotnet.hl` (`hl-bindgen-dotnet`) reads a plain JSON spec naming C# methods and F# discriminated unions and emits matching C# exports, F# two-way union mappers, and H `DotNetHost` wrappers:
+
+```bash
+hl-bindgen-dotnet <bindings.json> \
+  --out-cs <Exports.cs> \
+  --out-fs <Bridge.fs> \
+  --out-hl <bindings.hl>
+```
+
+See [Foreign Interop](Foreign-Interop.md) for details on both generators.
+
+### Standalone Pure-H Applications (`hlcheck` & `hlrun`)
+
+- **`apps/hlcheck/` (`hlcheck`):** Recursive directory/file checker validating dangling symlinks, UTF-8 hygiene, LF line endings, trailing newlines, optional `--trailing-ws`, and `.json` syntax (`--json`).
+- **`apps/hlrun/` (`hlrun`):** Directory executable and `tasks.json` runner (`--list`, `--check`, `--capture`, `--json`) using shell-free `std/process`. Both apps link zero `libLLVM` and zero `libgc`.
 
 ---
 

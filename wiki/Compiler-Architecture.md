@@ -52,18 +52,18 @@ flowchart LR
 
 ---
 
-## 4. Runtime (`runtime/hl_runtime.hl`)
+## 4. Runtime (`runtime/hl_runtime.hl`, `runtime/hl_gc.hl` & OS Layer)
 
-`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`. Allocation goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc` can build the first seed before the H runtime exists. Programs built by `hlc` link `libhl_runtime_h.o` and do not link `libgc`.
+`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32) and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`.
 
 Exported symbol groups:
 
-- **Initialization & CLI args:** `hl_init`, `hl_init_args` (stores `g_hl_argc`/`g_hl_argv` and calls `hl_gc_init`), `hl_argc`, `hl_argv`, `hl_getpid`.
-- **GC allocation:** `hl_gc_alloc` and `hl_gc_alloc_atomic` in `runtime/hl_gc.hl`. The atomic allocator is for pointer-free buffers such as strings.
+- **Initialization & CLI args:** `hl_init`, `hl_init_args` (stores `g_hl_argc`/`g_hl_argv` and calls `hl_gc_init`), `hl_argc`, `hl_argv`, `hl_getpid`, `hl_os_name`, `hl_process_exit`.
+- **GC allocation:** `hl_gc_alloc` and `hl_gc_alloc_atomic` in `runtime/hl_gc.hl`, plus stop-the-world stack/register scanning hooks in `hl_os.c` / `hl_os_win32.c`.
 - **Growable `Array[T]`:** `hl_array_new`, `hl_array_push_slot` (2x geometric growth starting at capacity 4), `hl_array_pop_slot`, plus `hl_bounds_check` and `hl_slice_check`.
-- **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`), `hl_manual_free` (`free`).
-- **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_panic`.
-- **File & process primitives:** `hl_read_file`, `hl_write_file`, `hl_remove_file`, `hl_run_cmd`.
+- **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`, backing `Heap.alloc` and `Heap.alloc_slice`), `hl_manual_free` (`free`).
+- **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_os_write_stdout`, `hl_os_flush_stdout`, `hl_panic`.
+- **64-bit File I/O, FS, Networking, Signals, CSPRNG & Processes:** `hl_file_*` (`open`/`close`/`read`/`read_at`/`write`/`write_at`/`seek`/`sync`/`handle_size`/`truncate`/`std_handle`/`is_pipe`), `hl_fs_*` (`rename`/`chmod`/`symlink`/`readlink`/`realpath`/`rmdir`/`temp_dir`), `hl_list_dir`, `hl_net_*` (POSIX sockets with `MSG_NOSIGNAL` / Win32 Winsock2), `hl_os_random_bytes`, `hl_signal_*`, `hl_spawn_argv`, `hl_capture_argv`, `hl_spawn_piped`, and `hl_dotnet_*` (`runtime/hl_hostfxr.c`).
 
 ---
 
@@ -147,14 +147,14 @@ Note that `hlc --emit-llvm` prints the verified, unoptimized LLVM IR before `LLV
 
 In `emit_object_file(obj_path, opt_level)`:
 
-1. Initializes X86 and AArch64 LLVM targets (only Linux x86_64 is currently tested), queries `LLVMGetDefaultTargetTriple()`, constructs a PIC `LLVMTargetMachine` targeting `"generic"` CPU, and sets module target triple and data layout.
+1. Initializes X86 and AArch64 LLVM targets (Linux x86_64 ELF and Windows x86_64 COFF are tested), queries the selected target triple (defaulting to `LLVMGetDefaultTargetTriple()` or `--target`), constructs an `LLVMTargetMachine` (PIC on ELF, default relocation on COFF), and sets module target triple and data layout.
 2. Runs `LLVMVerifyModule`.
 3. When `opt_level > 0`, runs LLVM's new pass manager via `LLVMRunPasses`:
    - `-O1` -> `"default<O1>"`
    - `-O2` -> `"default<O2>"` (default for `hlc build` / `hlc run`)
    - `-O3` -> `"default<O3>"`
    - `-O0` (and `-g` without explicit `-O*`) skips `LLVMRunPasses` to preserve unoptimized debug stepping.
-4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` object file, then invokes `gcc` via `os.run_cmd` to link `<obj>.o`, the runtime (`libhl_runtime_h.o` or `libhl_runtime.a`), `-lgc -lm -lpthread`, and any extra `-l`/`-L`/`-Wl,`/`.o`/`.a` flags. (Compiled binaries currently always link `-lgc`, even if all user code is `@[nogc]`.)
+4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` / `.obj` object file, then invokes the linker directly via shell-free `os.run_argv` (`gcc` on Linux linking `libhl_runtime_h.o -lm -lpthread -ldl`, or MinGW `gcc` / `lld-link` / MSVC `link.exe` on Windows linking `libhl_runtime_win.{a,lib}` and Win32 system libraries, plus any extra flags/objects). Compiled binaries never link `-lgc`, though the standalone H collector in `runtime/hl_gc.hl` remains linked into the runtime.
 
 ---
 
