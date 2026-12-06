@@ -194,15 +194,8 @@ jobs:
           Expand-Archive -Path $zipPath -DestinationPath $smokeRoot -Force
 
           $smokeFile = Join-Path $smokeRoot 'smoke.hl'
-          @"
-          import json
-
-          def main() -> I32
-            v = json.j_obj([JsonField.new("ok", json.j_bool(true))])
-            puts(json.stringify(v))
-            0
-          end
-          "@ -replace '(?m)^          ', '' | Set-Content -Encoding utf8NoBOM $smokeFile
+          $smokeSrc = "import json`n`ndef main() -> I32`n  v = json.j_obj([JsonField.new(`"ok`", json.j_bool(true))])`n  puts(json.stringify(v))`n  0`nend`n"
+          [System.IO.File]::WriteAllText($smokeFile, $smokeSrc, (New-Object System.Text.UTF8Encoding($false)))
 
           Push-Location $smokeRoot
           try {
@@ -223,10 +216,12 @@ jobs:
             Pop-Location
           }
 
-          # Run hlc.exe test on tests/core_lang_test.hl inside the repo
+          # Run native Windows hlc.exe test on core and File/IO/Embed test suites
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\core_lang_test.hl
-          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test" }
-          Write-Host "  PASS native Windows hlc.exe test"
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test core_lang_test" }
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\io_fs_embed_test.hl
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test io_fs_embed_test" }
+          Write-Host "  PASS native Windows hlc.exe test suites"
 
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
           "$hash  $pkgName.zip" | Set-Content -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS-win.txt')
