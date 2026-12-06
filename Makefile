@@ -15,6 +15,7 @@ test:
 
 snapshot:
 	"$(BUILD_DIR)/bin/hlc" --emit-c compiler/ -o bootstrap/hlc_seed.c
+	"$(BUILD_DIR)/bin/hlc" --cfg no_llvm --emit-c compiler/ -o bootstrap/hlc_seed_nollvm.c
 
 windows:
 	HLC="$(BUILD_DIR)/bin/hlc" ./scripts/build-win.sh

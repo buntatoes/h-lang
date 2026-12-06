@@ -2,6 +2,30 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [0.3.2] - 2026-12-06
+
+### Added
+- **ARM & 32-Bit Target Support (`aarch64`, `armv7a`, `arm-none-eabi`, `i686`):**
+  - Added LLVM AArch64 and ARM32 target registration, pointer-width-clean codegen and GC/runtime sizing (`sizeof[...]()`, target `Usize`), cross-toolchain GCC/Clang/MinGW/MSVC linking, and `std/env.arch_name()` architecture reporting (`x86_64`, `aarch64`, `arm`, `x86`).
+  - Verified Linux AArch64 cross-compiled executables and full GC runtime execution under `qemu-aarch64`, plus object emission for `armv7a-linux-gnueabihf`, `arm-none-eabi`, `i686-linux-gnu`, `i686-pc-windows-msvc`, and `aarch64-pc-windows-msvc` (native ARM32/Windows ARM64 execution is not run in CI).
+- **C ABI Struct Lowering & Systems Language Features:**
+  - Added target-aware C ABI struct-by-value parameter and return lowering (`SysV64`, `Win64`, `AAPCS64`, `AAPCS32`, `x86`, and `thiscall`) verified against GCC on x86_64 and AArch64 (`qemu-aarch64`).
+  - Added `@[cfg(...)]` conditional compilation (including conditional `import`s and custom `--cfg <flag>` flags), compile-time `Target.*` target introspection (`os`, `arch`, `abi`, `ptr_bits`, `endian`), `Isize`, bitwise/remainder compound assignments (`%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), `utf16("...")` compile-time UTF-16LE `Slice[U16]` literals, `@[repr(U8..Isize)]` integer-backed enums with explicit discriminants, `from_raw`, and integer casts, `@[section("...")]`, `@[used]`, `@[visibility("hidden" | "default" | "protected")]`, and multiple `@[export("...")]` symbol aliases.
+  - Added `--freestanding` (inline zero-libc string/memory helpers and omitted CRT startup), `--cpu` / `-mcpu=`, `--pic` / `--no-pic` / `--reloc`, `--visibility`, `--cc`, `--sysroot`, and linker pass-through flags (`-static`, `-nostdlib`, `-T`, `-e`, `-pie`, `-no-pie`, `-m32`).
+- **Zig Source Emitter & Backend (`compiler/zig_emit.hln`, `--emit-zig`, `--backend zig`):**
+  - Added a standalone Zig source emitter producing `.zig` files with zero `@import("std")` dependency so H modules can be directly `@import`ed from Zig code or compiled to native/cross-target objects via `zig build-obj` (verified with Zig 0.17.1 on x86_64 and AArch64; closures and full stdlib GC apps are not yet supported on `--backend zig`).
+- **Optional LLVM (`--backend <llvm|c|zig>`, `NO_LLVM=1` / `--no-llvm`):**
+  - Made LLVM optional at both compile time (`--backend c` and `--backend zig`) and compiler build time (`--cfg no_llvm`, `NO_LLVM=1` / `--no-llvm` in `scripts/bootstrap.sh` and `scripts/build-self.sh`, with automatic fallback when `llvm-config` is absent).
+  - Added `bootstrap/hlc_seed_nollvm.c` alongside `bootstrap/hlc_seed.c`; verified cold-start zero-LLVM `hlc` self-hosting reproducibility (`cmp hlc hlc2`) with zero `libLLVM` and zero `libgc` (`--backend c` supports the compiler bootstrap subset and rejects unsupported language features with a diagnostic).
+
+### Fixed
+- Routed class constructor (`Class.new`) and operator overload calls through ABI-aware call lowering in `compiler/codegen.hln`.
+- Masked narrow signed/unsigned integer constants and `@[repr(...)]` enum discriminants before passing them to `LLVMConstInt` so release LLVM builds do not observe dirty upper `APInt` bits.
+- Placed temporary `--backend c` / `--backend zig` compilation units (`hl_unit.c` / `hl_unit.zig`) inside PID-scoped temp directories so emitted ELF `STT_FILE` symbols remain bit-for-bit reproducible across builds.
+- Added the `arm` LLVM target component to `scripts/package-linux.sh` static-LLVM release links (`LLVM_STATIC=1`).
+
+---
+
 ## [0.3.1] - 2026-12-06
 
 ### Fixed & Optimized

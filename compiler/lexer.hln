@@ -368,8 +368,16 @@ class Lexer
     when ';'
       Token.new(TokenKind.semicolon, ";", ln, cl)
     when '%'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.percent_eq, "%=", ln, cl)
+      end
       Token.new(TokenKind.percent, "%", ln, cl)
     when '^'
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.caret_eq, "^=", ln, cl)
+      end
       Token.new(TokenKind.caret, "^", ln, cl)
     when '~'
       Token.new(TokenKind.tilde, "~", ln, cl)
@@ -402,11 +410,19 @@ class Lexer
         _ = self.advance()
         return Token.new(TokenKind.and_and, "&&", ln, cl)
       end
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.amp_eq, "&=", ln, cl)
+      end
       Token.new(TokenKind.amp, "&", ln, cl)
     when '|'
       if self.peek(0) == '|'
         _ = self.advance()
         return Token.new(TokenKind.or_or, "||", ln, cl)
+      end
+      if self.peek(0) == '='
+        _ = self.advance()
+        return Token.new(TokenKind.pipe_eq, "|=", ln, cl)
       end
       Token.new(TokenKind.pipe, "|", ln, cl)
     when '?'
@@ -430,6 +446,10 @@ class Lexer
     when '<'
       if self.peek(0) == '<'
         _ = self.advance()
+        if self.peek(0) == '='
+          _ = self.advance()
+          return Token.new(TokenKind.shl_eq, "<<=", ln, cl)
+        end
         return Token.new(TokenKind.shl, "<<", ln, cl)
       end
       if self.peek(0) == '='
@@ -440,6 +460,10 @@ class Lexer
     when '>'
       if self.peek(0) == '>'
         _ = self.advance()
+        if self.peek(0) == '='
+          _ = self.advance()
+          return Token.new(TokenKind.shr_eq, ">>=", ln, cl)
+        end
         return Token.new(TokenKind.shr, ">>", ln, cl)
       end
       if self.peek(0) == '='

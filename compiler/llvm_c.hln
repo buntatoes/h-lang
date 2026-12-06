@@ -10,6 +10,11 @@ extern "C" def init_aarch64_target() -> Void = "LLVMInitializeAArch64Target"
 extern "C" def init_aarch64_target_mc() -> Void = "LLVMInitializeAArch64TargetMC"
 extern "C" def init_aarch64_asm_printer() -> Void = "LLVMInitializeAArch64AsmPrinter"
 extern "C" def init_aarch64_asm_parser() -> Void = "LLVMInitializeAArch64AsmParser"
+extern "C" def init_arm_target_info() -> Void = "LLVMInitializeARMTargetInfo"
+extern "C" def init_arm_target() -> Void = "LLVMInitializeARMTarget"
+extern "C" def init_arm_target_mc() -> Void = "LLVMInitializeARMTargetMC"
+extern "C" def init_arm_asm_printer() -> Void = "LLVMInitializeARMAsmPrinter"
+extern "C" def init_arm_asm_parser() -> Void = "LLVMInitializeARMAsmParser"
 
 extern "C" def context_create() -> Ptr[Void] = "LLVMContextCreate"
 extern "C" def context_dispose(c: Ptr[Void]) -> Void = "LLVMContextDispose"
@@ -39,6 +44,7 @@ extern "C" def struct_type(c: Ptr[Void], elems: Ptr[Ptr[Void]]?, count: U32, is_
 extern "C" def struct_create_named(c: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMStructCreateNamed"
 extern "C" def struct_set_body(st: Ptr[Void], elems: Ptr[Ptr[Void]]?, count: U32, is_packed: I32) -> Void = "LLVMStructSetBody"
 extern "C" def array_type2(elem: Ptr[Void], count: U64) -> Ptr[Void] = "LLVMArrayType2"
+extern "C" def vector_type(elem: Ptr[Void], count: U32) -> Ptr[Void] = "LLVMVectorType"
 
 extern "C" def const_null(ty: Ptr[Void]) -> Ptr[Void] = "LLVMConstNull"
 extern "C" def get_undef(ty: Ptr[Void]) -> Ptr[Void] = "LLVMGetUndef"
@@ -52,6 +58,9 @@ extern "C" def add_global(m: Ptr[Void], ty: Ptr[Void], name: Ptr[U8]) -> Ptr[Voi
 extern "C" def set_initializer(g: Ptr[Void], val: Ptr[Void]) -> Void = "LLVMSetInitializer"
 extern "C" def set_global_constant(g: Ptr[Void], is_const: I32) -> Void = "LLVMSetGlobalConstant"
 extern "C" def set_linkage(g: Ptr[Void], linkage: I32) -> Void = "LLVMSetLinkage"
+extern "C" def set_visibility(g: Ptr[Void], viz: I32) -> Void = "LLVMSetVisibility"
+extern "C" def set_section(g: Ptr[Void], sec: Ptr[U8]) -> Void = "LLVMSetSection"
+extern "C" def add_alias2(m: Ptr[Void], val_ty: Ptr[Void], addr_space: U32, aliasee: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMAddAlias2"
 extern "C" def set_dll_storage_class(g: Ptr[Void], storage: I32) -> Void = "LLVMSetDLLStorageClass"
 extern "C" def set_thread_local(g: Ptr[Void], is_tl: I32) -> Void = "LLVMSetThreadLocal"
 extern "C" def set_alignment(v: Ptr[Void], bytes: U32) -> Void = "LLVMSetAlignment"
@@ -61,10 +70,13 @@ extern "C" def set_function_call_conv(fn_val: Ptr[Void], cc: U32) -> Void = "LLV
 extern "C" def set_instruction_call_conv(instr: Ptr[Void], cc: U32) -> Void = "LLVMSetInstructionCallConv"
 extern "C" def get_enum_attr_kind(name: Ptr[U8], slen: Usize) -> U32 = "LLVMGetEnumAttributeKindForName"
 extern "C" def create_enum_attr(c: Ptr[Void], kind_id: U32, val: U64) -> Ptr[Void] = "LLVMCreateEnumAttribute"
+extern "C" def create_type_attr(c: Ptr[Void], kind_id: U32, ty: Ptr[Void]) -> Ptr[Void] = "LLVMCreateTypeAttribute"
 extern "C" def add_attr_at_index(f: Ptr[Void], idx: U32, attr: Ptr[Void]) -> Void = "LLVMAddAttributeAtIndex"
+extern "C" def add_call_site_attr(c: Ptr[Void], idx: U32, attr: Ptr[Void]) -> Void = "LLVMAddCallSiteAttribute"
 extern "C" def append_module_inline_asm(m: Ptr[Void], asm_str: Ptr[U8], len: Usize) -> Void = "LLVMAppendModuleInlineAsm"
 extern "C" def get_inline_asm(ty: Ptr[Void], asm_str: Ptr[U8], asm_len: Usize, constraints: Ptr[U8], con_len: Usize, side_effects: I32, align_stack: I32, dialect: I32, can_throw: I32) -> Ptr[Void] = "LLVMGetInlineAsm"
 extern "C" def const_named_struct(st: Ptr[Void], vals: Ptr[Ptr[Void]]?, count: U32) -> Ptr[Void] = "LLVMConstNamedStruct"
+extern "C" def const_struct_in_context(c: Ptr[Void], vals: Ptr[Ptr[Void]]?, count: U32, packed: I32) -> Ptr[Void] = "LLVMConstStructInContext"
 extern "C" def const_array2(elem_ty: Ptr[Void], vals: Ptr[Ptr[Void]]?, length: U64) -> Ptr[Void] = "LLVMConstArray2"
 extern "C" def const_string_in_context2(c: Ptr[Void], s: Ptr[U8], length: Usize, dont_null_terminate: I32) -> Ptr[Void] = "LLVMConstStringInContext2"
 extern "C" def get_param(fn_val: Ptr[Void], idx: U32) -> Ptr[Void] = "LLVMGetParam"
@@ -131,6 +143,7 @@ extern "C" def build_icmp(b: Ptr[Void], pred: I32, lhs: Ptr[Void], rhs: Ptr[Void
 extern "C" def build_fcmp(b: Ptr[Void], pred: I32, lhs: Ptr[Void], rhs: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildFCmp"
 extern "C" def build_select(b: Ptr[Void], cond: Ptr[Void], then_v: Ptr[Void], else_v: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildSelect"
 extern "C" def build_call2(b: Ptr[Void], fn_ty: Ptr[Void], fn_val: Ptr[Void], args: Ptr[Ptr[Void]]?, num: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildCall2"
+extern "C" def build_memcpy(b: Ptr[Void], dst: Ptr[Void], dst_align: U32, src: Ptr[Void], src_align: U32, sz: Ptr[Void]) -> Ptr[Void] = "LLVMBuildMemCpy"
 
 extern "C" def verify_module(m: Ptr[Void], action: I32, out_msg: Ptr[Ptr[U8]?]) -> I32 = "LLVMVerifyModule"
 extern "C" def get_default_triple() -> Ptr[U8] = "LLVMGetDefaultTargetTriple"
@@ -140,6 +153,7 @@ extern "C" def dispose_target_machine(tm: Ptr[Void]) -> Void = "LLVMDisposeTarge
 extern "C" def create_target_data_layout(tm: Ptr[Void]) -> Ptr[Void] = "LLVMCreateTargetDataLayout"
 extern "C" def copy_string_rep_of_target_data(td: Ptr[Void]) -> Ptr[U8] = "LLVMCopyStringRepOfTargetData"
 extern "C" def dispose_target_data(td: Ptr[Void]) -> Void = "LLVMDisposeTargetData"
+extern "C" def pointer_size(td: Ptr[Void]) -> U32 = "LLVMPointerSize"
 extern "C" def abi_size_of_type(td: Ptr[Void], ty: Ptr[Void]) -> U64 = "LLVMABISizeOfType"
 extern "C" def abi_alignment_of_type(td: Ptr[Void], ty: Ptr[Void]) -> U32 = "LLVMABIAlignmentOfType"
 extern "C" def offset_of_element(td: Ptr[Void], st_ty: Ptr[Void], elem: U32) -> U64 = "LLVMOffsetOfElement"
@@ -215,4 +229,9 @@ def initialize_targets() -> Void
   init_aarch64_target_mc()
   init_aarch64_asm_printer()
   init_aarch64_asm_parser()
+  init_arm_target_info()
+  init_arm_target()
+  init_arm_target_mc()
+  init_arm_asm_printer()
+  init_arm_asm_parser()
 end

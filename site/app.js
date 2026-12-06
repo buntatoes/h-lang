@@ -941,11 +941,11 @@ end`
   /* ---------- 3. INTERACTIVE COMPILER PIPELINE ---------- */
   const PIPE_STAGES = [
     {
-      title: "Stage 1 — C11 Cold-Start Seed",
-      desc: "On a machine with no existing hlc binary, GCC or Clang compiles bootstrap/hlc_seed.c together with runtime/hl_runtime.c and runtime/hl_os.c into build/seed/hlc-seed.",
-      files: ["bootstrap/hlc_seed.c", "runtime/hl_runtime.c", "runtime/hl_os.c", "scripts/bootstrap.sh"],
-      cmd: "gcc -std=c11 -O2 bootstrap/hlc_seed.c runtime/hl_runtime.c runtime/hl_os.c -lLLVM-23 -lm -lpthread -ldl -o build/seed/hlc-seed",
-      limit: "Limit: --emit-c supports only the H subset used to write compiler/ itself (it prints an explicit error on unsupported features like closures or payload enums)."
+      title: "Stage 1 — C11 Cold-Start Seed (LLVM or Zero-LLVM)",
+      desc: "On a machine with no existing hlc binary, GCC or Clang compiles bootstrap/hlc_seed.c (with LLVM 19+) or bootstrap/hlc_seed_nollvm.c (NO_LLVM=1, zero libLLVM) together with runtime/hl_runtime.c and runtime/hl_os.c into build/seed/hlc-seed.",
+      files: ["bootstrap/hlc_seed.c", "bootstrap/hlc_seed_nollvm.c", "runtime/hl_runtime.c", "runtime/hl_os.c", "scripts/bootstrap.sh"],
+      cmd: "make bootstrap                # full LLVM build\nNO_LLVM=1 ./scripts/bootstrap.sh  # zero libLLVM, zero libgc",
+      limit: "Limit: --emit-c / --backend c supports only the H subset used to write compiler/ itself (it prints an explicit error on unsupported features like closures or payload enums)."
     },
     {
       title: "Stage 2 — Standalone H Collector & Portable OS Layer",
@@ -962,18 +962,18 @@ end`
       limit: "Limit: hl-lsp diagnostics are full multi-module typechecks, while hover, go-to-definition, document symbols, and completions are currently single-file AST lookups."
     },
     {
-      title: "Stage 4 — LLVM-C Backend (ELF & Windows COFF)",
-      desc: "compiler/codegen.hln lowers the checked AST through LLVM-C (LLVM 19–23), runs LLVMRunPasses (-O1 through -O3) or skips passes at -O0 / -g, emits native .o/.obj objects, and links directly via shell-free execvp / CreateProcessA.",
-      files: ["compiler/codegen.hln", "compiler/llvm_c.hln", "compiler/main.hln", "compiler/os.hln"],
-      cmd: "hlc -O2 app.hln -o app\nhlc -c --target x86_64-pc-windows-msvc app.hln -o app.obj",
-      limit: "Limit: codegen.hln can still reject a program after typechecking. DWARF -g emits scalar and pointer locals, not composite struct/class debug types yet."
+      title: "Stage 4 — LLVM-C, C, & Zig Backends (x86_64, ARM, COFF)",
+      desc: "compiler/codegen.hln lowers the checked AST through LLVM-C (LLVM 19–23) for x86_64, aarch64, armv7a, arm-none-eabi, and i686 with target-aware C ABI struct lowering. Alternatively, --backend c or --backend zig / --emit-zig compile without LLVM.",
+      files: ["compiler/codegen.hln", "compiler/zig_emit.hln", "compiler/c_emit.hln", "compiler/llvm_c.hln", "compiler/main.hln"],
+      cmd: "hlc -O2 --target aarch64-linux-gnu app.hln -o app_a64\nhlc --no-gc --emit-zig mod.hln -o mod.zig\nhlc --backend zig -c --target aarch64-linux-gnu mod.hln -o mod.o",
+      limit: "Limit: codegen.hln can still reject a program after typechecking. --backend zig does not yet support closures or full stdlib GC apps. DWARF -g emits scalar and pointer locals, not composite struct/class debug types yet."
     },
     {
-      title: "Stage 5 — 3-Stage Fixed-Point & Snapshot Reproducibility",
-      desc: "make bootstrap compiles compiler/ twice more to confirm hlc, hlc2, and hlc3 match byte for byte, confirms hlc --emit-c regenerates bootstrap/hlc_seed.c identically, and builds hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, and hlrun.",
+      title: "Stage 5 — Fixed-Point & Snapshot Reproducibility",
+      desc: "make bootstrap compiles compiler/ across 3 stages to confirm hlc, hlc2, and hlc3 match byte for byte, confirms hlc --emit-c regenerates bootstrap/hlc_seed.c identically, and NO_LLVM=1 verifies zero-LLVM fixed-point self-hosting against bootstrap/hlc_seed_nollvm.c.",
       files: ["Makefile", "scripts/bootstrap.sh", "scripts/test-all.sh", "scripts/build-win.sh", ".github/workflows/ci.yml"],
-      cmd: "make bootstrap && make test\ncmp -s build/bin/hlc build/stage2/hlc2 && cmp -s build/stage2/hlc2 build/stage3/hlc3",
-      limit: "Platform scope: developed on Linux x86_64 with LLVM 23 and verified on GitHub Actions for both linux-x86_64 and windows-x86_64 (MSVC + .NET 10)."
+      cmd: "make bootstrap && make test\nNO_LLVM=1 ./scripts/bootstrap.sh",
+      limit: "Platform scope: developed on Linux x86_64 with LLVM 23 (AArch64 verified via qemu-aarch64; ARM32/Windows ARM64 verified via object emission) and tested on GitHub Actions for linux-x86_64 and windows-x86_64 (MSVC + .NET 10)."
     }
   ];
 
@@ -1688,8 +1688,37 @@ def main() -> I32
   v = hl_win_c_mul_add(6, 7, 10)  # 52
   0
 end`,
-      note: 'extern "C" compiles to a direct native call and is allowed inside @[nogc]. Plain string literals coerce to Ptr[U8]; dynamic Strings pass via s.cstr.',
+      note: 'extern "C" compiles to a direct native call with target-aware C ABI struct passing (SysV64, Win64, AAPCS64, AAPCS32, x86) and is allowed inside @[nogc]. Plain string literals coerce to Ptr[U8]; dynamic Strings pass via s.cstr.',
       badge: "Linux + Windows CI"
+    },
+    zig: {
+      leftTitle: "Zig host (@import emitted .zig)",
+      leftCode:
+`const hmod = @import("packet_mod.zig");
+
+pub fn main() void {
+    const hdr = hmod.T_PktHdr{
+        .tag = 7, .magic = 0x12345678, .flags = 3,
+    };
+    const res = hmod.pkt_mix(0x50, 10);
+    _ = .{ hdr, res };
+}`,
+      rightTitle: "H source (hlc --no-gc --emit-zig)",
+      rightCode:
+`@[packed]
+struct PktHdr
+  tag: U8
+  magic: U32
+  flags: U16
+end
+
+@[export("pkt_mix")]
+@[nogc]
+def pkt_mix(a: I64, b: I64) -> I64
+  ((a.to_u64 ^ 0x55) << 1).to_i64 + b
+end`,
+      note: 'hlc --emit-zig emits standalone Zig source with zero @import("std") dependency for direct @import or zig build-obj (--backend zig). Tested with Zig 0.17.1 on x86_64 and AArch64; closures and full stdlib GC apps are not yet supported on --backend zig.',
+      badge: "Zero-std .zig"
     },
     cpp: {
       leftTitle: "examples/cpp_real_header/ledger.hpp",
@@ -1838,6 +1867,17 @@ make test
 ./scripts/install.sh
 hlc run examples/hello.hln`,
       note: "Installs hlc, hlpkg, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, libhl_runtime_h.o, and libhl_runtime_nogc.a to ~/.local."
+    },
+    nollvm: {
+      code:
+`git clone https://github.com/buntatoes/h-lang.git
+cd h-lang
+NO_LLVM=1 ./scripts/bootstrap.sh
+
+# Compile via C or Zig backends without libLLVM:
+./build/bin/hlc --backend zig --no-gc -c --target aarch64-linux-gnu mod.hln -o mod.o
+./build/bin/hlc --no-gc --emit-zig mod.hln -o mod.zig`,
+      note: "Builds a self-hosted hlc from bootstrap/hlc_seed_nollvm.c with zero libLLVM and zero libgc (falls back automatically if llvm-config is not installed)."
     },
     clang: {
       code:

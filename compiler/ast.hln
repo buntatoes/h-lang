@@ -5,6 +5,7 @@ enum TypeKind
   i16_t
   i32_t
   i64_t
+  isize_t
   u8_t
   u16_t
   u32_t
@@ -181,7 +182,7 @@ end
 
 def type_is_signed_int(t: TypeRef) -> Bool
   match t.kind
-  when .i8_t, .i16_t, .i32_t, .i64_t
+  when .i8_t, .i16_t, .i32_t, .i64_t, .isize_t
     true
   else
     false
@@ -217,8 +218,25 @@ def type_bit_width(t: TypeRef) -> I32
     16
   when .i32_t, .u32_t
     32
-  when .i64_t, .u64_t, .usize_t
+  when .i64_t, .u64_t, .usize_t, .isize_t
     64
+  else
+    0
+  end
+end
+
+def type_bit_width_for(t: TypeRef, ptr_bits: I32) -> I32
+  match t.kind
+  when .i8_t, .u8_t
+    8
+  when .i16_t, .u16_t
+    16
+  when .i32_t, .u32_t
+    32
+  when .i64_t, .u64_t
+    64
+  when .usize_t, .isize_t
+    ptr_bits
   else
     0
   end
@@ -238,6 +256,8 @@ def type_mangle(t: TypeRef) -> String
     "I32"
   when .i64_t
     "I64"
+  when .isize_t
+    "Isize"
   when .u8_t
     "U8"
   when .u16_t
@@ -484,21 +504,259 @@ class InterfaceMethodSig
   end
 end
 
+enum CfgKind
+  kv_str
+  kv_int
+  flag
+  not_op
+  all_op
+  any_op
+end
+
+class CfgExpr
+  kind: CfgKind
+  key: String
+  str_val: String
+  int_val: I64
+  args: Array[CfgExpr]
+
+  def initialize(@kind: CfgKind, @key: String, @str_val: String, @int_val: I64, @args: Array[CfgExpr])
+  end
+end
+
+class TargetInfo
+  triple: String
+  arch: String
+  os: String
+  abi: String
+  ptr_bits: I32
+  is_nogc: Bool
+  is_freestanding: Bool
+  flags: Array[String]
+
+  def initialize(@triple: String, @arch: String, @os: String, @abi: String, @ptr_bits: I32)
+    @is_nogc = false
+    @is_freestanding = false
+    @flags = Array[String].new()
+  end
+
+  def add_flag(flag: String) -> Void
+    if flag.len == 0
+      return
+    end
+    i: Usize = 0
+    while i < @flags.len
+      if @flags[i] == flag
+        return
+      end
+      i += 1
+    end
+    @flags.push(flag)
+  end
+
+  def has_flag(flag: String) -> Bool
+    i: Usize = 0
+    while i < @flags.len
+      if @flags[i] == flag
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+def str_contains_ast(s: String, sub: String) -> Bool
+  if sub.len == 0
+    return true
+  end
+  if sub.len > s.len
+    return false
+  end
+  i: Usize = 0
+  lim = s.len - sub.len
+  while i <= lim
+    ok = true
+    j: Usize = 0
+    while j < sub.len
+      if s[i + j] != sub[j]
+        ok = false
+        break
+      end
+      j += 1
+    end
+    if ok
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def str_starts_with_ast(s: String, pre: String) -> Bool
+  if pre.len > s.len
+    return false
+  end
+  i: Usize = 0
+  while i < pre.len
+    if s[i] != pre[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def parse_target_triple(triple: String, host_os: String, host_arch: String) -> TargetInfo
+  arch = host_arch
+  if arch.len == 0
+    arch = "x86_64"
+  end
+  os_s = host_os
+  if os_s.len == 0
+    os_s = "linux"
+  end
+  abi = "gnu"
+  if os_s == "windows"
+    abi = "msvc"
+  end
+
+  if triple.len > 0
+    if str_starts_with_ast(triple, "aarch64") or str_starts_with_ast(triple, "arm64")
+      arch = "aarch64"
+    elsif str_starts_with_ast(triple, "x86_64") or str_starts_with_ast(triple, "amd64")
+      arch = "x86_64"
+    elsif str_starts_with_ast(triple, "i386") or str_starts_with_ast(triple, "i486") or str_starts_with_ast(triple, "i586") or str_starts_with_ast(triple, "i686") or str_starts_with_ast(triple, "x86-")
+      arch = "x86"
+    elsif str_starts_with_ast(triple, "arm") or str_starts_with_ast(triple, "thumb")
+      arch = "arm"
+    end
+
+    if str_contains_ast(triple, "windows") or str_contains_ast(triple, "mingw")
+      os_s = "windows"
+    elsif str_contains_ast(triple, "linux")
+      os_s = "linux"
+    elsif str_contains_ast(triple, "darwin") or str_contains_ast(triple, "macos")
+      os_s = "macos"
+    elsif str_contains_ast(triple, "none") or str_contains_ast(triple, "elf") or str_contains_ast(triple, "freestanding")
+      os_s = "none"
+    end
+
+    if str_contains_ast(triple, "msvc")
+      abi = "msvc"
+    elsif str_contains_ast(triple, "gnueabihf")
+      abi = "gnueabihf"
+    elsif str_contains_ast(triple, "musl")
+      abi = "musl"
+    elsif str_contains_ast(triple, "gnu") or str_contains_ast(triple, "mingw")
+      abi = "gnu"
+    elsif str_contains_ast(triple, "none") or str_contains_ast(triple, "eabi")
+      abi = "none"
+    end
+  end
+
+  pbits: I32 = 64
+  if arch == "x86" or arch == "arm"
+    pbits = 32
+  end
+  TargetInfo.new(triple, arch, os_s, abi, pbits)
+end
+
+def norm_cfg_arch(v: String) -> String
+  if v == "arm64"
+    return "aarch64"
+  end
+  if v == "i386" or v == "i686"
+    return "x86"
+  end
+  if v == "amd64"
+    return "x86_64"
+  end
+  v
+end
+
+def eval_cfg(c: CfgExpr?, ti: TargetInfo) -> Bool
+  if c == nil
+    return true
+  end
+  if c != nil
+    match c.kind
+    when .kv_str
+      if c.key == "arch"
+        return ti.arch == norm_cfg_arch(c.str_val)
+      elsif c.key == "os"
+        return ti.os == c.str_val
+      elsif c.key == "abi"
+        return ti.abi == c.str_val
+      end
+      return false
+    when .kv_int
+      if c.key == "ptr_bits"
+        return ti.ptr_bits.to_i64 == c.int_val
+      end
+      return false
+    when .flag
+      if c.key == "nogc"
+        return ti.is_nogc
+      elsif c.key == "freestanding"
+        return ti.is_freestanding
+      elsif c.key == "windows"
+        return ti.os == "windows"
+      elsif c.key == "linux"
+        return ti.os == "linux"
+      elsif c.key == "macos"
+        return ti.os == "macos"
+      elsif c.key == "x86_64" or c.key == "aarch64" or c.key == "arm64" or c.key == "x86" or c.key == "arm"
+        return ti.arch == norm_cfg_arch(c.key)
+      end
+      return ti.has_flag(c.key)
+    when .not_op
+      if c.args.len > 0
+        return !eval_cfg(c.args[0], ti)
+      end
+      return true
+    when .all_op
+      i: Usize = 0
+      while i < c.args.len
+        if !eval_cfg(c.args[i], ti)
+          return false
+        end
+        i += 1
+      end
+      return true
+    when .any_op
+      i: Usize = 0
+      while i < c.args.len
+        if eval_cfg(c.args[i], ti)
+          return true
+        end
+        i += 1
+      end
+      return false
+    end
+  end
+  true
+end
+
 class InterfaceDecl
   name: String
   methods: Array[InterfaceMethodSig]
+  cfg: CfgExpr?
   line: I64
 
   def initialize(@name: String, @methods: Array[InterfaceMethodSig], @line: I64)
+    @cfg = nil
   end
 end
 
 class ImportDecl
   path: String
   alias: String
+  cfg: CfgExpr?
   line: I64
 
   def initialize(@path: String, @alias: String, @line: I64)
+    @cfg = nil
   end
 end
 
@@ -528,17 +786,23 @@ class ExternDecl
   ret: TypeRef
   is_variadic: Bool
   callconv: String
+  cfg: CfgExpr?
 
   def initialize(@name: String, @link_name: String, @params: Array[Param], @ret: TypeRef, @is_variadic: Bool)
     @callconv = ""
+    @cfg = nil
   end
 end
 
 class EnumVariantDecl
   name: String
   payload: Array[TypeRef]
+  has_val: Bool
+  disc_val: I64
 
   def initialize(@name: String, @payload: Array[TypeRef])
+    @has_val = false
+    @disc_val = 0
   end
 end
 
@@ -546,10 +810,14 @@ class EnumDecl
   name: String
   variants: Array[EnumVariantDecl]
   type_params: Array[TypeParam]
+  repr_type: String
+  cfg: CfgExpr?
   line: I64
 
   def initialize(@name: String, @variants: Array[EnumVariantDecl])
     @type_params = Array[TypeParam].new()
+    @repr_type = ""
+    @cfg = nil
     @line = 0
   end
 end
@@ -563,14 +831,24 @@ class FnDecl
   is_mut: Bool
   is_export: Bool
   export_name: String
+  export_aliases: Array[String]
   callconv: String
+  visibility: String
+  section: String
+  is_used: Bool
+  cfg: CfgExpr?
   type_params: Array[TypeParam]
   line: I64
 
   def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @body: Array[Stmt], @is_nogc: Bool, @is_mut: Bool)
     @is_export = false
     @export_name = ""
+    @export_aliases = Array[String].new()
     @callconv = ""
+    @visibility = ""
+    @section = ""
+    @is_used = false
+    @cfg = nil
     @type_params = Array[TypeParam].new()
     @line = 0
   end
@@ -587,6 +865,7 @@ class AggDecl
   methods: Array[FnDecl]
   type_params: Array[TypeParam]
   interfaces: Array[String]
+  cfg: CfgExpr?
   line: I64
 
   def initialize(@name: String, @is_class: Bool, @repr_c: Bool, @fields: Array[FieldDecl], @methods: Array[FnDecl])
@@ -595,6 +874,7 @@ class AggDecl
     @align_bytes = 0
     @type_params = Array[TypeParam].new()
     @interfaces = Array[String].new()
+    @cfg = nil
     @line = 0
   end
 end
@@ -955,9 +1235,14 @@ class GlobalDecl
   is_const: Bool
   is_export: Bool
   export_name: String
+  export_aliases: Array[String]
   is_extern: Bool
   is_thread_local: Bool
   align_bytes: U32
+  visibility: String
+  section: String
+  is_used: Bool
+  cfg: CfgExpr?
   init_expr: Expr?
   line: I64
 
@@ -965,9 +1250,14 @@ class GlobalDecl
     @has_ty = true
     @is_export = false
     @export_name = ""
+    @export_aliases = Array[String].new()
     @is_extern = false
     @is_thread_local = false
     @align_bytes = 0
+    @visibility = ""
+    @section = ""
+    @is_used = false
+    @cfg = nil
     @init_expr = nil
     @line = 0
   end
@@ -988,7 +1278,9 @@ class ModuleAst
   globals: Array[GlobalDecl]
   fns: Array[FnDecl]
   global_asms: Array[String]
+  global_asm_cfgs: Array[CfgExpr?]
   static_asserts: Array[Expr]
+  static_assert_cfgs: Array[CfgExpr?]
 
   def initialize(
     @id: I32,
@@ -1006,7 +1298,9 @@ class ModuleAst
     @source = ""
     @interfaces = Array[InterfaceDecl].new()
     @global_asms = Array[String].new()
+    @global_asm_cfgs = Array[CfgExpr?].new()
     @static_asserts = Array[Expr].new()
+    @static_assert_cfgs = Array[CfgExpr?].new()
   end
 end
 
@@ -1128,7 +1422,12 @@ def clone_fn_decl(fd: FnDecl) -> FnDecl
   nf = FnDecl.new(fd.name, clone_params(fd.params), fd.ret, clone_stmts(fd.body), fd.is_nogc, fd.is_mut)
   nf.is_export = fd.is_export
   nf.export_name = fd.export_name
+  nf.export_aliases = fd.export_aliases
   nf.callconv = fd.callconv
+  nf.visibility = fd.visibility
+  nf.section = fd.section
+  nf.is_used = fd.is_used
+  nf.cfg = fd.cfg
   nf.type_params = fd.type_params
   nf.line = fd.line
   nf

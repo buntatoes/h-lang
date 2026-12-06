@@ -5,14 +5,26 @@ import lexer
 import ast
 import parser
 import typecheck
+@[cfg(not(no_llvm))]
 import codegen
 import c_emit
+import zig_emit
 import manifest
 import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c|zig>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-zig] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+end
+
+@[cfg(not(no_llvm))]
+def default_backend_name() -> String
+  "llvm"
+end
+
+@[cfg(no_llvm)]
+def default_backend_name() -> String
+  "c"
 end
 
 def str_contains(s: String, sub: String) -> Bool
@@ -205,16 +217,23 @@ def detect_h_home() -> String
 end
 
 def detect_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  is_cross_arch = target_triple.len > 0 and ti.arch != os.arch_name()
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
-      wcands = [
-        "#{h_home}/libhl_runtime_win.lib",
-        "#{h_home}/lib/libhl_runtime_win.lib",
-        "#{h_home}/build-win/lib/libhl_runtime_win.lib",
-        "build-win/lib/libhl_runtime_win.lib",
-        "#{h_home}/libhl_runtime_win.a",
-        "build-win/lib/libhl_runtime_win.a"
-      ]
+      wcands = Array[String].new()
+      if ti.arch != "x86_64"
+        wcands.push("#{h_home}/libhl_runtime_win_#{ti.arch}.lib")
+        wcands.push("#{h_home}/lib/libhl_runtime_win_#{ti.arch}.lib")
+        wcands.push("#{h_home}/build-win/lib/libhl_runtime_win_#{ti.arch}.lib")
+        wcands.push("build-win/lib/libhl_runtime_win_#{ti.arch}.lib")
+      end
+      wcands.push("#{h_home}/libhl_runtime_win.lib")
+      wcands.push("#{h_home}/lib/libhl_runtime_win.lib")
+      wcands.push("#{h_home}/build-win/lib/libhl_runtime_win.lib")
+      wcands.push("build-win/lib/libhl_runtime_win.lib")
+      wcands.push("#{h_home}/libhl_runtime_win.a")
+      wcands.push("build-win/lib/libhl_runtime_win.a")
       wi: Usize = 0
       while wi < wcands.len
         if os.file_exists(wcands[wi])
@@ -224,13 +243,18 @@ def detect_runtime_path(h_home: String, target_triple: String, linker_opt: Strin
       end
       return "build-win/lib/libhl_runtime_win.lib"
     else
-      gcands = [
-        "#{h_home}/libhl_runtime_win.a",
-        "#{h_home}/lib/libhl_runtime_win.a",
-        "#{h_home}/build-win/lib/libhl_runtime_win.a",
-        "build-win/lib/libhl_runtime_win.a",
-        "#{h_home}/libhl_runtime_win.lib"
-      ]
+      gcands = Array[String].new()
+      if ti.arch != "x86_64"
+        gcands.push("#{h_home}/libhl_runtime_win_#{ti.arch}.a")
+        gcands.push("#{h_home}/lib/libhl_runtime_win_#{ti.arch}.a")
+        gcands.push("#{h_home}/build-win/lib/libhl_runtime_win_#{ti.arch}.a")
+        gcands.push("build-win/lib/libhl_runtime_win_#{ti.arch}.a")
+      end
+      gcands.push("#{h_home}/libhl_runtime_win.a")
+      gcands.push("#{h_home}/lib/libhl_runtime_win.a")
+      gcands.push("#{h_home}/build-win/lib/libhl_runtime_win.a")
+      gcands.push("build-win/lib/libhl_runtime_win.a")
+      gcands.push("#{h_home}/libhl_runtime_win.lib")
       gi: Usize = 0
       while gi < gcands.len
         if os.file_exists(gcands[gi])
@@ -241,12 +265,17 @@ def detect_runtime_path(h_home: String, target_triple: String, linker_opt: Strin
       return "build-win/lib/libhl_runtime_win.a"
     end
   end
-  cands = [
-    "#{h_home}/libhl_runtime_h.o",
-    "#{h_home}/lib/libhl_runtime_h.o",
-    "#{h_home}/build/lib/libhl_runtime_h.o",
-    "build/lib/libhl_runtime_h.o"
-  ]
+  cands = Array[String].new()
+  if is_cross_arch
+    cands.push("#{h_home}/libhl_runtime_#{ti.arch}.o")
+    cands.push("#{h_home}/lib/libhl_runtime_#{ti.arch}.o")
+    cands.push("#{h_home}/build/lib/libhl_runtime_#{ti.arch}.o")
+    cands.push("build/lib/libhl_runtime_#{ti.arch}.o")
+  end
+  cands.push("#{h_home}/libhl_runtime_h.o")
+  cands.push("#{h_home}/lib/libhl_runtime_h.o")
+  cands.push("#{h_home}/build/lib/libhl_runtime_h.o")
+  cands.push("build/lib/libhl_runtime_h.o")
   i: Usize = 0
   while i < cands.len
     if os.file_exists(cands[i])
@@ -258,14 +287,21 @@ def detect_runtime_path(h_home: String, target_triple: String, linker_opt: Strin
 end
 
 def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  is_cross_arch = target_triple.len > 0 and ti.arch != os.arch_name()
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
-      wcands = [
-        "#{h_home}/libhl_runtime_nogc_win.lib",
-        "#{h_home}/lib/libhl_runtime_nogc_win.lib",
-        "#{h_home}/build-win/lib/libhl_runtime_nogc_win.lib",
-        "build-win/lib/libhl_runtime_nogc_win.lib"
-      ]
+      wcands = Array[String].new()
+      if ti.arch != "x86_64"
+        wcands.push("#{h_home}/libhl_runtime_nogc_win_#{ti.arch}.lib")
+        wcands.push("#{h_home}/lib/libhl_runtime_nogc_win_#{ti.arch}.lib")
+        wcands.push("#{h_home}/build-win/lib/libhl_runtime_nogc_win_#{ti.arch}.lib")
+        wcands.push("build-win/lib/libhl_runtime_nogc_win_#{ti.arch}.lib")
+      end
+      wcands.push("#{h_home}/libhl_runtime_nogc_win.lib")
+      wcands.push("#{h_home}/lib/libhl_runtime_nogc_win.lib")
+      wcands.push("#{h_home}/build-win/lib/libhl_runtime_nogc_win.lib")
+      wcands.push("build-win/lib/libhl_runtime_nogc_win.lib")
       wi: Usize = 0
       while wi < wcands.len
         if os.file_exists(wcands[wi])
@@ -275,12 +311,17 @@ def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: 
       end
       return ""
     end
-    gcands = [
-      "#{h_home}/libhl_runtime_nogc_win.a",
-      "#{h_home}/lib/libhl_runtime_nogc_win.a",
-      "#{h_home}/build-win/lib/libhl_runtime_nogc_win.a",
-      "build-win/lib/libhl_runtime_nogc_win.a"
-    ]
+    gcands = Array[String].new()
+    if ti.arch != "x86_64"
+      gcands.push("#{h_home}/libhl_runtime_nogc_win_#{ti.arch}.a")
+      gcands.push("#{h_home}/lib/libhl_runtime_nogc_win_#{ti.arch}.a")
+      gcands.push("#{h_home}/build-win/lib/libhl_runtime_nogc_win_#{ti.arch}.a")
+      gcands.push("build-win/lib/libhl_runtime_nogc_win_#{ti.arch}.a")
+    end
+    gcands.push("#{h_home}/libhl_runtime_nogc_win.a")
+    gcands.push("#{h_home}/lib/libhl_runtime_nogc_win.a")
+    gcands.push("#{h_home}/build-win/lib/libhl_runtime_nogc_win.a")
+    gcands.push("build-win/lib/libhl_runtime_nogc_win.a")
     gi: Usize = 0
     while gi < gcands.len
       if os.file_exists(gcands[gi])
@@ -290,12 +331,25 @@ def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: 
     end
     return ""
   end
-  cands = [
-    "#{h_home}/libhl_runtime_nogc.a",
-    "#{h_home}/lib/libhl_runtime_nogc.a",
-    "#{h_home}/build/lib/libhl_runtime_nogc.a",
-    "build/lib/libhl_runtime_nogc.a"
-  ]
+  cands = Array[String].new()
+  if is_cross_arch
+    cands.push("#{h_home}/libhl_runtime_nogc_#{ti.arch}.a")
+    cands.push("#{h_home}/lib/libhl_runtime_nogc_#{ti.arch}.a")
+    cands.push("#{h_home}/build/lib/libhl_runtime_nogc_#{ti.arch}.a")
+    cands.push("build/lib/libhl_runtime_nogc_#{ti.arch}.a")
+    i_c: Usize = 0
+    while i_c < cands.len
+      if os.file_exists(cands[i_c])
+        return cands[i_c]
+      end
+      i_c += 1
+    end
+    return ""
+  end
+  cands.push("#{h_home}/libhl_runtime_nogc.a")
+  cands.push("#{h_home}/lib/libhl_runtime_nogc.a")
+  cands.push("#{h_home}/build/lib/libhl_runtime_nogc.a")
+  cands.push("build/lib/libhl_runtime_nogc.a")
   i: Usize = 0
   while i < cands.len
     if os.file_exists(cands[i])
@@ -315,6 +369,7 @@ class ModuleLoader
   dep_names: Array[String]
   dep_dirs: Array[String]
   h_home: String
+  target_info: TargetInfo
   err_msg: String?
 
   def initialize()
@@ -326,7 +381,12 @@ class ModuleLoader
     @dep_names = Array[String].new()
     @dep_dirs = Array[String].new()
     @h_home = detect_h_home()
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
     @err_msg = nil
+  end
+
+  def set_target_info(ti: TargetInfo) -> Void
+    @target_info = ti
   end
 
   def add_search_dir(dir: String) -> Void
@@ -499,17 +559,23 @@ class ModuleLoader
       end
 
       parent_dir = path_dirname(file_path)
+      active_imports = Array[ImportDecl].new()
       i: Usize = 0
       while i < m.imports.len and !self.has_err()
-        child_path = self.resolve_import_path(parent_dir, m.imports[i].path)
-        child_id = self.load_file(child_path, false)
-        if child_id < 0
-          _ = @visiting.pop
-          return -1
+        imp = m.imports[i]
+        if ast.eval_cfg(imp.cfg, @target_info)
+          child_path = self.resolve_import_path(parent_dir, imp.path)
+          child_id = self.load_file(child_path, false)
+          if child_id < 0
+            _ = @visiting.pop
+            return -1
+          end
+          active_imports.push(imp)
+          m.import_ids.push(child_id)
         end
-        m.import_ids.push(child_id)
         i += 1
       end
+      m.imports = active_imports
 
       _ = @visiting.pop
       mid = @mods.len.to_i32
@@ -563,13 +629,32 @@ def split_lines_nonempty(s: String) -> Array[String]
   out
 end
 
-def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool) -> I32
+def link_with_gcc(
+  obj_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  out_path: String,
+  debug_info: Bool,
+  is_shared: Bool,
+  target_triple: String,
+  freestanding_mode: Bool,
+  cc_opt: String,
+  sysroot_opt: String
+) -> I32
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  host_arch = os.arch_name()
   gcc_args = Array[String].new()
   if is_shared
     gcc_args.push("-shared")
   end
+  if freestanding_mode
+    gcc_args.push("-nostdlib")
+  end
   if debug_info
     gcc_args.push("-g")
+  end
+  if sysroot_opt.len > 0
+    gcc_args.push("--sysroot=#{sysroot_opt}")
   end
   gcc_args.push(obj_path)
   if runtime_path.len > 0
@@ -580,18 +665,88 @@ def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[Stri
     gcc_args.push(extra_link[i])
     i += 1
   end
-  gcc_args.push("-lm")
-  gcc_args.push("-lpthread")
-  gcc_args.push("-ldl")
+  if !freestanding_mode
+    gcc_args.push("-lm")
+    gcc_args.push("-lpthread")
+    gcc_args.push("-ldl")
+  end
   gcc_args.push("-o")
   gcc_args.push(out_path)
+
+  if cc_opt.len > 0
+    return os.run_argv(cc_opt, gcc_args)
+  end
+
+  if target_triple.len > 0 and (ti.arch != host_arch or ti.os == "none")
+    if ti.arch == "aarch64" and ti.os == "linux"
+      rc_a64 = os.run_argv("aarch64-linux-gnu-gcc", gcc_args)
+      if rc_a64 >= 0
+        return rc_a64
+      end
+    elsif ti.arch == "arm" and ti.os == "linux"
+      rc_armhf = os.run_argv("arm-linux-gnueabihf-gcc", gcc_args)
+      if rc_armhf >= 0
+        return rc_armhf
+      end
+      rc_arm = os.run_argv("arm-linux-gnu-gcc", gcc_args)
+      if rc_arm >= 0
+        return rc_arm
+      end
+    elsif ti.arch == "x86" and ti.os == "linux"
+      rc_i686 = os.run_argv("i686-linux-gnu-gcc", gcc_args)
+      if rc_i686 >= 0
+        return rc_i686
+      end
+      m32_args = ["-m32"]
+      mi32: Usize = 0
+      while mi32 < gcc_args.len
+        m32_args.push(gcc_args[mi32])
+        mi32 += 1
+      end
+      return os.run_argv("gcc", m32_args)
+    elsif ti.arch == "x86_64" and ti.os == "linux" and host_arch != "x86_64"
+      rc_x64 = os.run_argv("x86_64-linux-gnu-gcc", gcc_args)
+      if rc_x64 >= 0
+        return rc_x64
+      end
+    end
+    clang_args = ["--target=#{target_triple}"]
+    if ti.os == "none" or freestanding_mode
+      clang_args.push("-fuse-ld=lld")
+    end
+    ci: Usize = 0
+    while ci < gcc_args.len
+      clang_args.push(gcc_args[ci])
+      ci += 1
+    end
+    rc_cl = os.run_argv("clang", clang_args)
+    if rc_cl >= 0
+      return rc_cl
+    end
+  end
+
   os.run_argv("gcc", gcc_args)
 end
 
-def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool, def_file: String) -> I32
+def link_windows_gnu(
+  obj_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  out_path: String,
+  debug_info: Bool,
+  is_shared: Bool,
+  def_file: String,
+  target_triple: String,
+  freestanding_mode: Bool,
+  cc_opt: String
+) -> I32
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
   args = Array[String].new()
   if is_shared
     args.push("-shared")
+  end
+  if freestanding_mode
+    args.push("-nostdlib")
   end
   if debug_info
     args.push("-g")
@@ -608,27 +763,71 @@ def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[S
     args.push(extra_link[i])
     i += 1
   end
-  args.push("-lws2_32")
-  args.push("-lsecur32")
-  args.push("-lcrypt32")
-  args.push("-lm")
+  if !freestanding_mode
+    args.push("-lws2_32")
+    args.push("-lsecur32")
+    args.push("-lcrypt32")
+    args.push("-lm")
+  end
   args.push("-o")
   args.push(out_path)
-  rc = os.run_argv("x86_64-w64-mingw32-gcc", args)
+  if cc_opt.len > 0
+    return os.run_argv(cc_opt, args)
+  end
+  driver = "x86_64-w64-mingw32-gcc"
+  if ti.arch == "aarch64"
+    driver = "aarch64-w64-mingw32-gcc"
+  elsif ti.arch == "x86"
+    driver = "i686-w64-mingw32-gcc"
+  end
+  rc = os.run_argv(driver, args)
+  if rc < 0 and target_triple.len > 0
+    cl_args = ["--target=#{target_triple}", "-fuse-ld=lld"]
+    ci: Usize = 0
+    while ci < args.len
+      cl_args.push(args[ci])
+      ci += 1
+    end
+    rc_cl = os.run_argv("clang", cl_args)
+    if rc_cl >= 0
+      return rc_cl
+    end
+  end
   if rc < 0
     return os.run_argv("gcc", args)
   end
   rc
 end
 
-def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool, def_file: String) -> I32
+def link_windows_msvc(
+  obj_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  out_path: String,
+  debug_info: Bool,
+  is_shared: Bool,
+  def_file: String,
+  target_triple: String,
+  freestanding_mode: Bool
+) -> I32
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
   args = Array[String].new()
   args.push("/NOLOGO")
   if is_shared
     args.push("/DLL")
   end
+  if freestanding_mode
+    args.push("/NODEFAULTLIB")
+  end
   if debug_info
     args.push("/DEBUG")
+  end
+  if ti.arch == "aarch64"
+    args.push("/MACHINE:ARM64")
+  elsif ti.arch == "x86"
+    args.push("/MACHINE:X86")
+  elsif ti.arch == "x86_64"
+    args.push("/MACHINE:X64")
   end
   if os.os_name() == "windows"
     args.push(win_slashes(obj_path))
@@ -652,13 +851,15 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
     args.push(extra_link[i])
     i += 1
   end
-  args.push("ws2_32.lib")
-  args.push("secur32.lib")
-  args.push("crypt32.lib")
-  args.push("advapi32.lib")
-  args.push("kernel32.lib")
-  args.push("legacy_stdio_definitions.lib")
-  args.push("libcmt.lib")
+  if !freestanding_mode
+    args.push("ws2_32.lib")
+    args.push("secur32.lib")
+    args.push("crypt32.lib")
+    args.push("advapi32.lib")
+    args.push("kernel32.lib")
+    args.push("legacy_stdio_definitions.lib")
+    args.push("libcmt.lib")
+  end
   if !is_shared
     args.push("/SUBSYSTEM:CONSOLE")
   end
@@ -678,7 +879,9 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   rc
 end
 
-def build_static_archive(obj_path: String, extra_link: Array[String], out_path: String, target_triple: String, linker_opt: String) -> I32
+def build_static_archive(obj_path: String, extra_link: Array[String], out_path: String, target_triple: String, linker_opt: String, cc_opt: String) -> I32
+  ti_ar = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  host_arch = os.arch_name()
   _ = os.remove_file(out_path)
   temp_objs = Array[String].new()
   objs = Array[String].new()
@@ -691,11 +894,34 @@ def build_static_archive(obj_path: String, extra_link: Array[String], out_path: 
       objs.push(el)
     elsif has_suffix(el, ".s") or has_suffix(el, ".S")
       tobj = join_temp("hl_asm_#{pid}_#{i}.o")
-      cc_bin = "gcc"
-      if is_windows_target(target_triple)
-        cc_bin = "x86_64-w64-mingw32-gcc"
+      arc: I32 = -1
+      if cc_opt.len > 0
+        arc = os.run_argv(cc_opt, ["-c", el, "-o", tobj])
+      elsif is_windows_target(target_triple)
+        wcc = "x86_64-w64-mingw32-gcc"
+        if ti_ar.arch == "aarch64"
+          wcc = "aarch64-w64-mingw32-gcc"
+        elsif ti_ar.arch == "x86"
+          wcc = "i686-w64-mingw32-gcc"
+        end
+        arc = os.run_argv(wcc, ["-c", el, "-o", tobj])
+        if arc < 0 and target_triple.len > 0
+          arc = os.run_argv("clang", ["--target=#{target_triple}", "-c", el, "-o", tobj])
+        end
+      elsif target_triple.len > 0 and ti_ar.arch != host_arch
+        if ti_ar.arch == "aarch64"
+          arc = os.run_argv("aarch64-linux-gnu-gcc", ["-c", el, "-o", tobj])
+        elsif ti_ar.arch == "arm"
+          arc = os.run_argv("arm-linux-gnueabihf-gcc", ["-c", el, "-o", tobj])
+        elsif ti_ar.arch == "x86"
+          arc = os.run_argv("i686-linux-gnu-gcc", ["-c", el, "-o", tobj])
+        end
+        if arc < 0
+          arc = os.run_argv("clang", ["--target=#{target_triple}", "-c", el, "-o", tobj])
+        end
+      else
+        arc = os.run_argv("gcc", ["-c", el, "-o", tobj])
       end
-      arc = os.run_argv(cc_bin, ["-c", el, "-o", tobj])
       if arc != 0
         ti_f: Usize = 0
         while ti_f < temp_objs.len
@@ -738,7 +964,21 @@ def build_static_archive(obj_path: String, extra_link: Array[String], out_path: 
       oi += 1
     end
     if is_windows_target(target_triple)
-      rc = os.run_argv("x86_64-w64-mingw32-ar", aargs)
+      war = "x86_64-w64-mingw32-ar"
+      if ti_ar.arch == "aarch64"
+        war = "aarch64-w64-mingw32-ar"
+      elsif ti_ar.arch == "x86"
+        war = "i686-w64-mingw32-ar"
+      end
+      rc = os.run_argv(war, aargs)
+      if rc < 0
+        rc = os.run_argv("llvm-ar", aargs)
+      end
+      if rc < 0
+        rc = os.run_argv("ar", aargs)
+      end
+    elsif target_triple.len > 0 and ti_ar.arch != host_arch
+      rc = os.run_argv("llvm-ar", aargs)
       if rc < 0
         rc = os.run_argv("ar", aargs)
       end
@@ -762,9 +1002,12 @@ def link_executable(
   out_path: String,
   debug_info: Bool,
   target_triple: String,
-  linker_opt: String
+  linker_opt: String,
+  freestanding_mode: Bool,
+  cc_opt: String,
+  sysroot_opt: String
 ) -> I32
-  link_binary(obj_path, runtime_path, extra_link, out_path, debug_info, target_triple, linker_opt, false, "")
+  link_binary(obj_path, runtime_path, extra_link, out_path, debug_info, target_triple, linker_opt, false, "", freestanding_mode, cc_opt, sysroot_opt)
 end
 
 def link_binary(
@@ -776,15 +1019,18 @@ def link_binary(
   target_triple: String,
   linker_opt: String,
   is_shared: Bool,
-  def_file: String
+  def_file: String,
+  freestanding_mode: Bool,
+  cc_opt: String,
+  sysroot_opt: String
 ) -> I32
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
-      return link_windows_msvc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file)
+      return link_windows_msvc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file, target_triple, freestanding_mode)
     end
-    return link_windows_gnu(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file)
+    return link_windows_gnu(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file, target_triple, freestanding_mode, cc_opt)
   end
-  link_with_gcc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared)
+  link_with_gcc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, target_triple, freestanding_mode, cc_opt, sysroot_opt)
 end
 
 def run_executable(exe_path: String) -> I32
@@ -808,6 +1054,377 @@ def run_executable(exe_path: String) -> I32
   os.run_argv(target, Array[String].new())
 end
 
+def zig_target_from_triple(triple: String) -> String
+  if triple.len == 0
+    return ""
+  end
+  ti = ast.parse_target_triple(triple, os.os_name(), os.arch_name())
+  z_arch = ti.arch
+  z_os = ti.os
+  if z_os == "none"
+    z_os = "freestanding"
+  end
+  z_abi = ti.abi
+  if z_os == "freestanding"
+    if z_arch == "arm"
+      if str_contains(triple, "eabihf")
+        z_abi = "eabihf"
+      else
+        z_abi = "eabi"
+      end
+    else
+      z_abi = "none"
+    end
+  end
+  "#{z_arch}-#{z_os}-#{z_abi}"
+end
+
+def compile_c_to_obj(
+  c_src: String,
+  obj_out: String,
+  opt_level: I32,
+  debug_info: Bool,
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32,
+  default_visibility: String,
+  freestanding_mode: Bool,
+  cc_opt: String,
+  sysroot_opt: String
+) -> Bool
+  pid = os.getpid()
+  c_dir = join_temp("hl_cback_#{pid}")
+  _ = os.mkdir_all(c_dir)
+  c_path = "#{c_dir}/hl_unit.c"
+  if os.os_name() == "windows"
+    c_path = "#{c_dir}\\hl_unit.c"
+  end
+  if os.write_file(c_path, c_src) != 0
+    _ = os.remove_all(c_dir)
+    os.eputs("hlc: failed to write temporary C file '#{c_path}'")
+    return false
+  end
+  ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  host_arch = os.arch_name()
+  args = Array[String].new()
+  args.push("-std=c11")
+  args.push("-O#{opt_level}")
+  if debug_info
+    args.push("-g")
+  end
+  if freestanding_mode
+    args.push("-ffreestanding")
+  end
+  if reloc_mode == 1
+    args.push("-fno-pic")
+  elsif !is_windows_target(target_triple)
+    args.push("-fPIC")
+  end
+  if default_visibility.len > 0
+    args.push("-fvisibility=#{default_visibility}")
+  end
+  if cpu_name.len > 0 and cpu_name != "generic"
+    if ti.arch == "x86_64" or ti.arch == "x86"
+      args.push("-march=#{cpu_name}")
+    else
+      args.push("-mcpu=#{cpu_name}")
+    end
+  end
+  if sysroot_opt.len > 0
+    args.push("--sysroot=#{sysroot_opt}")
+  end
+  args.push("-c")
+  args.push(c_path)
+  args.push("-o")
+  args.push(obj_out)
+
+  rc: I32 = -1
+  if cc_opt.len > 0
+    rc = os.run_argv(cc_opt, args)
+  elsif is_windows_target(target_triple)
+    wcc = "x86_64-w64-mingw32-gcc"
+    if ti.arch == "aarch64"
+      wcc = "aarch64-w64-mingw32-gcc"
+    elsif ti.arch == "x86"
+      wcc = "i686-w64-mingw32-gcc"
+    end
+    rc = os.run_argv(wcc, args)
+    if rc < 0 and target_triple.len > 0
+      cl_args = ["--target=#{target_triple}"]
+      ci: Usize = 0
+      while ci < args.len
+        cl_args.push(args[ci])
+        ci += 1
+      end
+      rc = os.run_argv("clang", cl_args)
+    end
+  elsif target_triple.len > 0 and (ti.arch != host_arch or ti.os == "none")
+    if ti.arch == "aarch64" and ti.os == "linux"
+      rc = os.run_argv("aarch64-linux-gnu-gcc", args)
+    elsif ti.arch == "arm" and ti.os == "linux"
+      rc = os.run_argv("arm-linux-gnueabihf-gcc", args)
+    elsif ti.arch == "x86" and ti.os == "linux"
+      rc = os.run_argv("i686-linux-gnu-gcc", args)
+      if rc < 0
+        m32 = ["-m32"]
+        mi: Usize = 0
+        while mi < args.len
+          m32.push(args[mi])
+          mi += 1
+        end
+        rc = os.run_argv("gcc", m32)
+      end
+    end
+    if rc < 0
+      cl_args = ["--target=#{target_triple}"]
+      ci: Usize = 0
+      while ci < args.len
+        cl_args.push(args[ci])
+        ci += 1
+      end
+      rc = os.run_argv("clang", cl_args)
+    end
+  else
+    rc = os.run_argv("gcc", args)
+    if rc < 0
+      rc = os.run_argv("clang", args)
+    end
+  end
+  _ = os.remove_all(c_dir)
+  if rc != 0
+    os.eputs("hlc: C backend compilation failed for '#{obj_out}'")
+    return false
+  end
+  true
+end
+
+def compile_zig_to_obj(
+  zig_src: String,
+  obj_out: String,
+  opt_level: I32,
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32
+) -> Bool
+  pid = os.getpid()
+  z_dir = join_temp("hl_zback_#{pid}")
+  _ = os.mkdir_all(z_dir)
+  z_path = "#{z_dir}/hl_unit.zig"
+  if os.os_name() == "windows"
+    z_path = "#{z_dir}\\hl_unit.zig"
+  end
+  if os.write_file(z_path, zig_src) != 0
+    _ = os.remove_all(z_dir)
+    os.eputs("hlc: failed to write temporary Zig file '#{z_path}'")
+    return false
+  end
+  args = Array[String].new()
+  args.push("build-obj")
+  args.push(z_path)
+  if opt_level == 0
+    args.push("-ODebug")
+  elsif opt_level == 1
+    args.push("-OReleaseSafe")
+  else
+    args.push("-OReleaseFast")
+  end
+  zt = zig_target_from_triple(target_triple)
+  if zt.len > 0
+    args.push("-target")
+    args.push(zt)
+  end
+  if cpu_name.len > 0 and cpu_name != "generic"
+    args.push("-mcpu")
+    args.push(cpu_name)
+  end
+  if reloc_mode == 1
+    args.push("-fno-PIC")
+  elsif reloc_mode == 2 or !is_windows_target(target_triple)
+    args.push("-fPIC")
+  end
+  args.push("-femit-bin=#{obj_out}")
+  rc = os.run_argv("zig", args)
+  _ = os.remove_all(z_dir)
+  if rc != 0
+    os.eputs("hlc: Zig backend compilation failed for '#{obj_out}'")
+    return false
+  end
+  true
+end
+
+@[cfg(not(no_llvm))]
+def emit_llvm_or_obj(
+  entry_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32,
+  default_visibility: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  lib_mode: Bool,
+  debug_info: Bool,
+  cfg_flags: Array[String],
+  emit_llvm: Bool,
+  obj_out: String,
+  opt_level: I32
+) -> Bool
+  cg = Codegen.new(entry_path)
+  defer cg.dispose()
+  cg.set_target_triple(target_triple)
+  cfi: Usize = 0
+  while cfi < cfg_flags.len
+    cg.add_cfg_flag(cfg_flags[cfi])
+    cfi += 1
+  end
+  if cpu_name.len > 0
+    cg.set_cpu(cpu_name)
+  end
+  if reloc_mode >= 0
+    cg.set_reloc_mode(reloc_mode)
+  end
+  if default_visibility.len > 0
+    cg.set_default_visibility(default_visibility)
+  end
+  if freestanding_mode
+    cg.enable_freestanding()
+  elsif no_gc_mode
+    cg.enable_no_gc()
+  end
+  if lib_mode
+    cg.enable_lib_mode()
+  end
+  if debug_info
+    cg.enable_debug()
+  end
+  cg.compile_checked(tc, mods)
+  cerr = cg.err_msg
+  if cerr != nil
+    os.eputs(cerr)
+    return false
+  end
+  if emit_llvm
+    ir = cg.verify_and_print_ir()
+    if ir != nil
+      _ = os.c_printf("%s", ir.cstr)
+      return true
+    end
+    verr = cg.err_msg
+    if verr != nil
+      os.eputs(verr)
+    end
+    return false
+  end
+  ok = cg.emit_object_file_for_target(obj_out, opt_level, target_triple)
+  if !ok
+    oerr = cg.err_msg
+    if oerr != nil
+      os.eputs(oerr)
+    end
+    return false
+  end
+  true
+end
+
+@[cfg(no_llvm)]
+def emit_llvm_or_obj(
+  entry_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32,
+  default_visibility: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  lib_mode: Bool,
+  debug_info: Bool,
+  cfg_flags: Array[String],
+  emit_llvm: Bool,
+  obj_out: String,
+  opt_level: I32
+) -> Bool
+  os.eputs("hlc: this binary was built without LLVM; use '--backend c' or '--backend zig' (or '--emit-c' / '--emit-zig')")
+  false
+end
+
+def compile_checked_to_obj(
+  backend: String,
+  entry_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32,
+  default_visibility: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  lib_mode: Bool,
+  debug_info: Bool,
+  cfg_flags: Array[String],
+  obj_out: String,
+  opt_level: I32,
+  cc_opt: String,
+  sysroot_opt: String
+) -> Bool
+  if backend == "c"
+    ce = CEmitter.new()
+    ce.set_target_info(tc.target_info)
+    if freestanding_mode
+      ce.enable_freestanding()
+    elsif no_gc_mode
+      ce.enable_no_gc()
+    end
+    if lib_mode
+      ce.enable_lib_mode()
+    end
+    c_src = ce.emit_checked(tc, mods)
+    ce_err = ce.err_msg
+    if c_src == nil or ce_err != nil
+      if ce_err != nil
+        os.eputs(ce_err)
+      else
+        os.eputs("hlc: C emission failed")
+      end
+      return false
+    end
+    if c_src != nil
+      return compile_c_to_obj(c_src, obj_out, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, freestanding_mode, cc_opt, sysroot_opt)
+    end
+    return false
+  end
+
+  if backend == "zig"
+    ze = ZigEmitter.new()
+    ze.set_target_info(tc.target_info)
+    if freestanding_mode
+      ze.enable_freestanding()
+    elsif no_gc_mode
+      ze.enable_no_gc()
+    end
+    if lib_mode
+      ze.enable_lib_mode()
+    end
+    z_src = ze.emit_checked(tc, mods)
+    ze_err = ze.err_msg
+    if z_src == nil or ze_err != nil
+      if ze_err != nil
+        os.eputs(ze_err)
+      else
+        os.eputs("hlc: Zig emission failed")
+      end
+      return false
+    end
+    if z_src != nil
+      return compile_zig_to_obj(z_src, obj_out, opt_level, target_triple, cpu_name, reloc_mode)
+    end
+    return false
+  end
+
+  emit_llvm_or_obj(entry_path, tc, mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, lib_mode, debug_info, cfg_flags, false, obj_out, opt_level)
+end
+
 def run_test_file(
   tfile: String,
   runtime_path: String,
@@ -818,7 +1435,9 @@ def run_test_file(
   opt_level: I32,
   debug_info: Bool,
   target_triple: String,
-  linker_opt: String
+  linker_opt: String,
+  backend: String,
+  cfg_flags: Array[String]
 ) -> Bool
   src = os.read_file(tfile)
   if src == nil
@@ -899,6 +1518,13 @@ def run_test_file(
   end
 
   loader = ModuleLoader.new()
+  ti_t = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  cfi_t: Usize = 0
+  while cfi_t < cfg_flags.len
+    ti_t.add_flag(cfg_flags[cfi_t])
+    cfi_t += 1
+  end
+  loader.set_target_info(ti_t)
   ii: Usize = 0
   while ii < inc_dirs.len
     loader.add_search_dir(inc_dirs[ii])
@@ -920,6 +1546,12 @@ def run_test_file(
   end
 
   tc = TypeChecker.new()
+  tc.set_target_triple(target_triple)
+  cfi_t2: Usize = 0
+  while cfi_t2 < cfg_flags.len
+    tc.add_cfg_flag(cfg_flags[cfi_t2])
+    cfi_t2 += 1
+  end
   tc.check_modules(loader.mods)
   if tc.has_err()
     di: Usize = 0
@@ -931,31 +1563,13 @@ def run_test_file(
     return false
   end
 
-  cg = Codegen.new(tfile)
-  defer cg.dispose()
-  cg.set_target_triple(target_triple)
-  if debug_info
-    cg.enable_debug()
-  end
-  cg.compile_checked(tc, loader.mods)
-  cerr = cg.err_msg
-  if cerr != nil
-    os.eputs(cerr)
-    _ = os.remove_file(harness_path)
-    return false
-  end
-
-  ok = cg.emit_object_file_for_target(obj_path, opt_level, target_triple)
+  ok = compile_checked_to_obj(backend, tfile, tc, loader.mods, target_triple, "", -1, "", false, false, false, debug_info, cfg_flags, obj_path, opt_level, "", "")
   _ = os.remove_file(harness_path)
   if !ok
-    oerr = cg.err_msg
-    if oerr != nil
-      os.eputs(oerr)
-    end
     return false
   end
 
-  link_rc = link_executable(obj_path, runtime_path, extra_link, exe_path, debug_info, target_triple, linker_opt)
+  link_rc = link_executable(obj_path, runtime_path, extra_link, exe_path, debug_info, target_triple, linker_opt, false, "", "")
   _ = os.remove_file(obj_path)
   if link_rc != 0
     os.eputs("hlc test: link failed for '#{tfile}'")
@@ -977,7 +1591,9 @@ def run_test_suite(
   opt_level: I32,
   debug_info: Bool,
   target_triple: String,
-  linker_opt: String
+  linker_opt: String,
+  backend: String,
+  cfg_flags: Array[String]
 ) -> I32
   files = Array[String].new()
   tpath = target_path
@@ -1010,7 +1626,7 @@ def run_test_suite(
   failed_files: I64 = 0
   i: Usize = 0
   while i < files.len
-    if run_test_file(files[i], runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, linker_opt)
+    if run_test_file(files[i], runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, linker_opt, backend, cfg_flags)
       passed_files += 1
     else
       failed_files += 1
@@ -1061,7 +1677,14 @@ def main() -> I32
   runtime_path = "build/lib/libhl_runtime_h.o"
   runtime_explicit = false
   target_triple = ""
+  cpu_name = ""
+  reloc_mode: I32 = -1
+  default_visibility = ""
   linker_opt = ""
+  cc_opt = ""
+  sysroot_opt = ""
+  backend = default_backend_name()
+  cfg_flags = Array[String].new()
   extra_link = Array[String].new()
   inc_dirs = Array[String].new()
   dep_names = Array[String].new()
@@ -1071,10 +1694,12 @@ def main() -> I32
   debug_info = false
   emit_llvm = false
   emit_c = false
+  emit_zig = false
   emit_obj_only = false
   emit_shared = false
   emit_static_lib = false
   no_gc_mode = false
+  freestanding_mode = false
   locked_mode = false
   offline_mode = false
   def_file = ""
@@ -1091,7 +1716,7 @@ def main() -> I32
     elsif arg == "build"
       # default build mode
     elsif arg == "-V" or arg == "--version"
-      puts("hlc 0.3.1")
+      puts("hlc 0.3.2")
       return 0
     elsif arg == "--locked"
       locked_mode = true
@@ -1101,12 +1726,92 @@ def main() -> I32
       emit_llvm = true
     elsif arg == "--emit-c"
       emit_c = true
+    elsif arg == "--emit-zig"
+      emit_zig = true
+    elsif arg == "--backend"
+      if i + 1 >= n
+        os.eputs("hlc: expected backend (llvm|c|zig) after '--backend'")
+        return 1
+      end
+      i += 1
+      backend = os.argv(i)
+      if backend != "llvm" and backend != "c" and backend != "zig"
+        os.eputs("hlc: unsupported backend '#{backend}'; expected llvm, c, or zig")
+        return 1
+      end
+    elsif arg == "--cfg"
+      if i + 1 >= n
+        os.eputs("hlc: expected flag name after '--cfg'")
+        return 1
+      end
+      i += 1
+      cfg_flags.push(os.argv(i))
     elsif arg == "--shared"
       emit_shared = true
     elsif arg == "--static-lib"
       emit_static_lib = true
     elsif arg == "--no-gc"
       no_gc_mode = true
+    elsif arg == "--freestanding"
+      freestanding_mode = true
+      no_gc_mode = true
+    elsif arg == "--pic" or arg == "-fPIC" or arg == "-fpic"
+      reloc_mode = 2
+    elsif arg == "--no-pic" or arg == "-fno-pic" or arg == "-fno-PIC" or arg == "--static-reloc"
+      reloc_mode = 1
+    elsif arg == "--reloc"
+      if i + 1 >= n
+        os.eputs("hlc: expected relocation mode (default|static|pic|dynamic-no-pic) after '--reloc'")
+        return 1
+      end
+      i += 1
+      rm_s = os.argv(i)
+      if rm_s == "default"
+        reloc_mode = 0
+      elsif rm_s == "static"
+        reloc_mode = 1
+      elsif rm_s == "pic"
+        reloc_mode = 2
+      elsif rm_s == "dynamic-no-pic"
+        reloc_mode = 3
+      else
+        os.eputs("hlc: unsupported relocation mode '#{rm_s}'")
+        return 1
+      end
+    elsif arg == "--cpu"
+      if i + 1 >= n
+        os.eputs("hlc: expected CPU name after '--cpu'")
+        return 1
+      end
+      i += 1
+      cpu_name = os.argv(i)
+    elsif has_prefix(arg, "-mcpu=") and arg.len > 6
+      cpu_name = arg.slice(6, arg.len).to_string
+    elsif arg == "--visibility"
+      if i + 1 >= n
+        os.eputs("hlc: expected visibility (default|hidden|protected) after '--visibility'")
+        return 1
+      end
+      i += 1
+      default_visibility = os.argv(i)
+    elsif has_prefix(arg, "-fvisibility=") and arg.len > 13
+      default_visibility = arg.slice(13, arg.len).to_string
+    elsif arg == "--cc"
+      if i + 1 >= n
+        os.eputs("hlc: expected compiler/linker driver path after '--cc'")
+        return 1
+      end
+      i += 1
+      cc_opt = os.argv(i)
+    elsif arg == "--sysroot"
+      if i + 1 >= n
+        os.eputs("hlc: expected sysroot directory after '--sysroot'")
+        return 1
+      end
+      i += 1
+      sysroot_opt = os.argv(i)
+    elsif has_prefix(arg, "--sysroot=") and arg.len > 10
+      sysroot_opt = arg.slice(10, arg.len).to_string
     elsif arg == "--def"
       if i + 1 >= n
         os.eputs("hlc: expected .def file path after '--def'")
@@ -1168,7 +1873,15 @@ def main() -> I32
       inc_dirs.push(os.argv(i))
     elsif has_prefix(arg, "-I") and arg.len > 2
       inc_dirs.push(arg.slice(2, arg.len).to_string)
-    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".obj") or has_suffix(arg, ".s") or has_suffix(arg, ".S") or has_suffix(arg, ".a") or has_suffix(arg, ".lib")
+    elsif arg == "-T" or arg == "-e" or arg == "--entry"
+      if i + 1 >= n
+        os.eputs("hlc: expected argument after '#{arg}'")
+        return 1
+      end
+      extra_link.push(arg)
+      i += 1
+      extra_link.push(os.argv(i))
+    elsif arg == "-static" or arg == "-nostdlib" or arg == "-pie" or arg == "-no-pie" or arg == "-m32" or has_prefix(arg, "-T") or has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".obj") or has_suffix(arg, ".s") or has_suffix(arg, ".S") or has_suffix(arg, ".a") or has_suffix(arg, ".lib")
       extra_link.push(arg)
     elsif has_suffix(arg, ".def")
       def_file = arg
@@ -1185,7 +1898,11 @@ def main() -> I32
   end
 
   if target_triple.len == 0 and os.os_name() == "windows"
-    target_triple = "x86_64-pc-windows-msvc"
+    if os.arch_name() == "aarch64"
+      target_triple = "aarch64-pc-windows-msvc"
+    else
+      target_triple = "x86_64-pc-windows-msvc"
+    end
   end
 
   h_home = detect_h_home()
@@ -1241,7 +1958,7 @@ def main() -> I32
       end
     end
 
-    return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, linker_opt)
+    return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, linker_opt, backend, cfg_flags)
   end
 
   if input_path.len == 0 or (!has_suffix(input_path, ".hln") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
@@ -1272,6 +1989,10 @@ def main() -> I32
       if !no_gc_mode and mcfg.nogc
         no_gc_mode = true
       end
+      if !freestanding_mode and mcfg.freestanding
+        freestanding_mode = true
+        no_gc_mode = true
+      end
       append_manifest_libs(mcfg.libs, extra_link)
       perr = PkgErrBox.new()
       if !pkg.resolve_project_dependencies(mproj, locked_mode, offline_mode, dep_names, dep_dirs, perr)
@@ -1294,7 +2015,17 @@ def main() -> I32
     return 1
   end
 
+  ti_load = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  ti_load.is_nogc = no_gc_mode
+  ti_load.is_freestanding = freestanding_mode
+  cfi_l: Usize = 0
+  while cfi_l < cfg_flags.len
+    ti_load.add_flag(cfg_flags[cfi_l])
+    cfi_l += 1
+  end
+
   loader = ModuleLoader.new()
+  loader.set_target_info(ti_load)
   ii: Usize = 0
   while ii < inc_dirs.len
     loader.add_search_dir(inc_dirs[ii])
@@ -1318,7 +2049,9 @@ def main() -> I32
     opt_level = 0
   end
 
-  if no_gc_mode and !runtime_explicit
+  if freestanding_mode and !runtime_explicit
+    runtime_path = ""
+  elsif no_gc_mode and !runtime_explicit
     runtime_path = detect_nogc_runtime_path(h_home, target_triple, linker_opt)
   end
 
@@ -1333,7 +2066,15 @@ def main() -> I32
   end
 
   tc = TypeChecker.new()
-  if no_gc_mode
+  tc.set_target_triple(target_triple)
+  cfi_tc: Usize = 0
+  while cfi_tc < cfg_flags.len
+    tc.add_cfg_flag(cfg_flags[cfi_tc])
+    cfi_tc += 1
+  end
+  if freestanding_mode
+    tc.enable_freestanding()
+  elsif no_gc_mode
     tc.enable_no_gc()
   end
   tc.check_modules(loader.mods)
@@ -1348,6 +2089,15 @@ def main() -> I32
 
   if emit_c
     ce = CEmitter.new()
+    ce.set_target_info(tc.target_info)
+    if freestanding_mode
+      ce.enable_freestanding()
+    elsif no_gc_mode
+      ce.enable_no_gc()
+    end
+    if emit_shared or emit_static_lib
+      ce.enable_lib_mode()
+    end
     c_src = ce.emit_checked(tc, loader.mods)
     ce_err = ce.err_msg
     if c_src == nil or ce_err != nil
@@ -1371,37 +2121,45 @@ def main() -> I32
     end
   end
 
-  cg = Codegen.new(entry_path)
-  defer cg.dispose()
-  cg.set_target_triple(target_triple)
-  if no_gc_mode
-    cg.enable_no_gc()
-  end
-  if emit_shared or emit_static_lib
-    cg.enable_lib_mode()
-  end
-  if debug_info
-    cg.enable_debug()
-  end
-
-  cg.compile_checked(tc, loader.mods)
-  cerr = cg.err_msg
-  if cerr != nil
-    os.eputs(cerr)
-    return 1
+  if emit_zig
+    ze = ZigEmitter.new()
+    ze.set_target_info(tc.target_info)
+    if freestanding_mode
+      ze.enable_freestanding()
+    elsif no_gc_mode
+      ze.enable_no_gc()
+    end
+    if emit_shared or emit_static_lib
+      ze.enable_lib_mode()
+    end
+    z_src = ze.emit_checked(tc, loader.mods)
+    ze_err = ze.err_msg
+    if z_src == nil or ze_err != nil
+      if ze_err != nil
+        os.eputs(ze_err)
+      else
+        os.eputs("hlc: Zig emission failed")
+      end
+      return 1
+    end
+    if z_src != nil
+      if output_path.len > 0
+        if os.write_file(output_path, z_src) != 0
+          os.eputs("hlc: failed to write '#{output_path}'")
+          return 1
+        end
+        return 0
+      end
+      _ = os.c_printf("%s", z_src.cstr)
+      return 0
+    end
   end
 
   if emit_llvm
-    ir = cg.verify_and_print_ir()
-    if ir != nil
-      _ = os.c_printf("%s", ir.cstr)
-      return 0
+    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, "", opt_level)
+      return 1
     end
-    verr = cg.err_msg
-    if verr != nil
-      os.eputs(verr)
-    end
-    return 1
+    return 0
   end
 
   pid = os.getpid()
@@ -1415,12 +2173,8 @@ def main() -> I32
         obj_out = "#{strip_hl_ext(entry_path)}.o"
       end
     end
-    ok_c = cg.emit_object_file_for_target(obj_out, opt_level, target_triple)
+    ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt)
     if !ok_c
-      oerr = cg.err_msg
-      if oerr != nil
-        os.eputs(oerr)
-      end
       return 1
     end
     return 0
@@ -1430,12 +2184,8 @@ def main() -> I32
   if win_target
     obj_path = join_temp("hl_self_#{pid}.obj")
   end
-  ok = cg.emit_object_file_for_target(obj_path, opt_level, target_triple)
+  ok = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt)
   if !ok
-    oerr = cg.err_msg
-    if oerr != nil
-      os.eputs(oerr)
-    end
     return 1
   end
 
@@ -1472,7 +2222,7 @@ def main() -> I32
   end
 
   if emit_static_lib
-    ar_rc = build_static_archive(obj_path, extra_link, final_out, target_triple, linker_opt)
+    ar_rc = build_static_archive(obj_path, extra_link, final_out, target_triple, linker_opt, cc_opt)
     _ = os.remove_file(obj_path)
     if ar_rc != 0
       os.eputs("hlc: static library archive failed for '#{final_out}'")
@@ -1481,7 +2231,7 @@ def main() -> I32
     return 0
   end
 
-  link_rc = link_binary(obj_path, runtime_path, extra_link, final_out, debug_info, target_triple, linker_opt, emit_shared, def_file)
+  link_rc = link_binary(obj_path, runtime_path, extra_link, final_out, debug_info, target_triple, linker_opt, emit_shared, def_file, freestanding_mode, cc_opt, sysroot_opt)
   _ = os.remove_file(obj_path)
   if link_rc != 0
     os.eputs("hlc: link failed for '#{final_out}'")

@@ -1,0 +1,268 @@
+import "std/test" as t
+import "std/env" as env
+
+@[repr(U32)]
+enum NtStatus
+  success = 0
+  pending = 0x103
+  next_auto
+  access_denied = 0xC0000022
+end
+
+@[repr(I16)]
+enum SignedCode
+  neg_two = -2
+  neg_one
+  zero
+  pos_ten = 10
+end
+
+static_assert(sizeof[NtStatus]() == 4, "NtStatus must be 4 bytes")
+static_assert(alignof[NtStatus]() == 4, "NtStatus must be 4-byte aligned")
+static_assert(sizeof[SignedCode]() == 2, "SignedCode must be 2 bytes")
+static_assert(sizeof[Isize]() == sizeof[Usize](), "Isize and Usize must match")
+
+@[cfg(arch = "x86_64")]
+static_assert(Target.ptr_bits == 64, "x86_64 must be 64-bit")
+
+@[cfg(arch = "aarch64")]
+static_assert(Target.ptr_bits == 64, "aarch64 must be 64-bit")
+
+@[cfg(any(arch = "x86", arch = "arm"))]
+static_assert(Target.ptr_bits == 32, "32-bit arch must have 32-bit pointers")
+
+@[cfg(os = "linux")]
+def cfg_platform_tag() -> I64
+  101
+end
+
+@[cfg(os = "windows")]
+def cfg_platform_tag() -> I64
+  202
+end
+
+@[cfg(all(not(os = "windows"), not(os = "linux")))]
+def cfg_platform_tag() -> I64
+  303
+end
+
+@[cfg(arch = "x86_64")]
+def cfg_arch_code() -> I64
+  6401
+end
+
+@[cfg(arch = "aarch64")]
+def cfg_arch_code() -> I64
+  6402
+end
+
+@[cfg(all(not(arch = "x86_64"), not(arch = "aarch64")))]
+def cfg_arch_code() -> I64
+  3200
+end
+
+struct CfgMethodBox
+  base: I64
+
+  @[cfg(os = "linux")]
+  def bonus() -> I64
+    @base + 11
+  end
+
+  @[cfg(os = "windows")]
+  def bonus() -> I64
+    @base + 22
+  end
+end
+
+@[repr(C)]
+struct AbiSmall4
+  a: U16
+  b: U16
+end
+
+@[repr(C)]
+struct AbiMixed16
+  tag: U32
+  pad: U32
+  weight: F64
+end
+
+@[repr(C)]
+struct AbiFloat4
+  x: F32
+  y: F32
+  z: F32
+  w: F32
+end
+
+@[repr(C)]
+struct AbiLarge24
+  a: I64
+  b: I64
+  c: I64
+end
+
+@[nogc]
+def abi_roundtrip_small4(s: AbiSmall4) -> AbiSmall4
+  AbiSmall4.new(s.a + 3, s.b + 7)
+end
+
+@[nogc]
+def abi_roundtrip_mixed16(s: AbiMixed16) -> AbiMixed16
+  AbiMixed16.new(s.tag + 10, s.pad + 20, s.weight * 2.0)
+end
+
+@[nogc]
+def abi_roundtrip_float4(v: AbiFloat4) -> AbiFloat4
+  AbiFloat4.new(v.x + 1.0, v.y + 2.0, v.z + 3.0, v.w + 4.0)
+end
+
+@[nogc]
+def abi_roundtrip_large24(v: AbiLarge24) -> AbiLarge24
+  AbiLarge24.new(v.a + 1, v.b + 2, v.c + 3)
+end
+
+@[nogc]
+@[callconv("win64")]
+def abi_win64_large24(v: AbiLarge24, k: I64) -> AbiLarge24
+  AbiLarge24.new(v.a * k, v.b * k, v.c * k)
+end
+
+def test_isize_and_compound_bitwise_ops() -> Void
+  a: Isize = -42
+  b: Isize = 100
+  c = a + b
+  t.assert_eq_i64(c.to_i64, 58, "isize add")
+  t.assert_eq_i64((a * -3).to_i64, 126, "isize signed mul")
+  t.assert_eq_i64((a / 6).to_i64, -7, "isize signed div")
+  t.assert(a < b, "isize signed comparison")
+
+  u: Usize = 0x1000
+  s = u.to_isize
+  t.assert_eq_i64(s.to_i64, 4096, "usize to_isize")
+  t.assert_eq_i64(s.to_usize.to_i64, 4096, "isize to_usize")
+
+  x: U64 = 0xF0F0
+  x &= 0x0FF0
+  t.assert_eq_i64(x.to_i64, 0x00F0, "&= compound assign")
+  x |= 0x000A
+  t.assert_eq_i64(x.to_i64, 0x00FA, "|= compound assign")
+  x ^= 0x0055
+  t.assert_eq_i64(x.to_i64, 0x00AF, "^= compound assign")
+  x <<= 4
+  t.assert_eq_i64(x.to_i64, 0x0AF0, "<<= compound assign")
+  x >>= 2
+  t.assert_eq_i64(x.to_i64, 0x02BC, ">>= compound assign")
+
+  m: I64 = 29
+  m %= 7
+  t.assert_eq_i64(m, 1, "%= compound assign")
+
+  arr = StaticArray[U32, 3].zero()
+  arr[1] = 0x12
+  arr[1] |= 0x34
+  arr[1] <<= 1
+  t.assert_eq_i64(arr[1].to_i64, 0x6C, "indexed |= and <<=")
+end
+
+def test_repr_enums_and_from_raw() -> Void
+  st = NtStatus.pending
+  t.assert_eq_i64(st.to_u32.to_i64, 0x103, "explicit hex discriminant")
+  t.assert_eq_i64(NtStatus.next_auto.to_u32.to_i64, 0x104, "auto-increment discriminant")
+  t.assert_eq_i64(NtStatus.access_denied.to_u32.to_i64, 0xC0000022, "u32 high-bit discriminant")
+
+  rt = NtStatus.from_raw(0xC0000022)
+  t.assert(rt == NtStatus.access_denied, "from_raw roundtrip")
+
+  matched: I64 = 0
+  match rt
+  when .success
+    matched = 1
+  when .pending
+    matched = 2
+  when .next_auto
+    matched = 3
+  when .access_denied
+    matched = 4
+  end
+  t.assert_eq_i64(matched, 4, "match on repr(U32) enum")
+
+  sc = SignedCode.neg_two
+  t.assert_eq_i64(sc.to_i16.to_i64, -2, "negative repr(I16) discriminant")
+  t.assert_eq_i64(SignedCode.neg_one.to_i16.to_i64, -1, "auto-increment after negative")
+  t.assert_eq_i64(SignedCode.zero.to_i16.to_i64, 0, "auto-increment to zero")
+  t.assert_eq_i64(SignedCode.pos_ten.to_i16.to_i64, 10, "explicit positive discriminant")
+  sc2 = SignedCode.from_raw(-2)
+  t.assert(sc2 == SignedCode.neg_two, "signed enum from_raw")
+end
+
+def test_utf16_literals() -> Void
+  w: Slice[U16] = utf16("Hi!")
+  t.assert_eq_i64(w.len.to_i64, 3, "utf16 ASCII len")
+  t.assert_eq_i64(w[0].to_i64, 72, "utf16 'H'")
+  t.assert_eq_i64(w[1].to_i64, 105, "utf16 'i'")
+  t.assert_eq_i64(w[2].to_i64, 33, "utf16 '!'")
+
+  wp: Ptr[U16] = utf16("OK")
+  t.assert_eq_i64(wp[0].to_i64, 79, "utf16 ptr 'O'")
+  t.assert_eq_i64(wp[1].to_i64, 75, "utf16 ptr 'K'")
+  t.assert_eq_i64(wp[2].to_i64, 0, "utf16 ptr NUL terminator")
+
+  # U+1F600 (😀) encodes to surrogate pair 0xD83D, 0xDE00
+  we: Slice[U16] = utf16("A😀")
+  t.assert_eq_i64(we.len.to_i64, 3, "utf16 surrogate pair len")
+  t.assert_eq_i64(we[0].to_i64, 65, "utf16 'A'")
+  t.assert_eq_i64(we[1].to_i64, 0xD83D, "utf16 high surrogate")
+  t.assert_eq_i64(we[2].to_i64, 0xDE00, "utf16 low surrogate")
+end
+
+def test_cfg_and_target_introspection() -> Void
+  t.assert_eq_str(env.arch_name(), Target.arch, "env.arch_name matches Target.arch")
+  t.assert_eq_str(env.os_name(), Target.os, "env.os_name matches Target.os")
+  t.assert_eq_i64(Target.ptr_bits.to_i64, (sizeof[Usize]() * 8).to_i64, "Target.ptr_bits matches sizeof(Usize)")
+  t.assert(!Target.is_freestanding, "normal test run is not freestanding")
+  t.assert(!Target.is_nogc, "normal test run is not nogc")
+
+  box = CfgMethodBox.new(30)
+  if Target.is_linux
+    t.assert_eq_i64(cfg_platform_tag(), 101, "cfg(os = linux)")
+    t.assert_eq_i64(box.bonus(), 41, "cfg method linux")
+  elsif Target.is_windows
+    t.assert_eq_i64(cfg_platform_tag(), 202, "cfg(os = windows)")
+    t.assert_eq_i64(box.bonus(), 52, "cfg method windows")
+  end
+
+  if Target.arch == "x86_64"
+    t.assert_eq_i64(cfg_arch_code(), 6401, "cfg(arch = x86_64)")
+  elsif Target.arch == "aarch64"
+    t.assert_eq_i64(cfg_arch_code(), 6402, "cfg(arch = aarch64)")
+  end
+end
+
+def test_abi_struct_value_roundtrips() -> Void
+  s4 = abi_roundtrip_small4(AbiSmall4.new(10, 20))
+  t.assert_eq_i64(s4.a.to_i64, 13, "small4.a")
+  t.assert_eq_i64(s4.b.to_i64, 27, "small4.b")
+
+  m16 = abi_roundtrip_mixed16(AbiMixed16.new(5, 6, 3.5))
+  t.assert_eq_i64(m16.tag.to_i64, 15, "mixed16.tag")
+  t.assert_eq_i64(m16.pad.to_i64, 26, "mixed16.pad")
+  t.assert(m16.weight > 6.99 and m16.weight < 7.01, "mixed16.weight")
+
+  f4 = abi_roundtrip_float4(AbiFloat4.new(1.0, 2.0, 3.0, 4.0))
+  t.assert(f4.x > 1.99 and f4.x < 2.01, "float4.x")
+  t.assert(f4.y > 3.99 and f4.y < 4.01, "float4.y")
+  t.assert(f4.z > 5.99 and f4.z < 6.01, "float4.z")
+  t.assert(f4.w > 7.99 and f4.w < 8.01, "float4.w")
+
+  l24 = abi_roundtrip_large24(AbiLarge24.new(10, 20, 30))
+  t.assert_eq_i64(l24.a, 11, "large24.a")
+  t.assert_eq_i64(l24.b, 22, "large24.b")
+  t.assert_eq_i64(l24.c, 33, "large24.c")
+
+  w24 = abi_win64_large24(AbiLarge24.new(2, 3, 4), 5)
+  t.assert_eq_i64(w24.a, 10, "win64 large24.a")
+  t.assert_eq_i64(w24.b, 15, "win64 large24.b")
+  t.assert_eq_i64(w24.c, 20, "win64 large24.c")
+end

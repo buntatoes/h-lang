@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>H — a compiled language</title>
-  <meta name="description" content="H is an early compiled language for Linux and Windows x86_64. Ruby-inspired syntax, LLVM AOT compilation, compile-time nil safety, and @[nogc] allocation checks.">
+  <meta name="description" content="H is a hybrid high-level and low-level language for x86_64 and ARM. Built to scale up or down as you need it.">
   <meta name="theme-color" content="#d11b48">
   <link rel="canonical" href="https://h-lang.dev/">
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -19,7 +19,7 @@
   <meta property="og:locale" content="en_US">
   <meta property="og:url" content="https://h-lang.dev/">
   <meta property="og:title" content="H — a compiled language">
-  <meta property="og:description" content="Readable syntax. Native binary. Checked nil. Early-stage LLVM AOT language for Linux and Windows x86_64 with @[nogc] checks and C/C++/C#/F# interop.">
+  <meta property="og:description" content="A hybrid high-level and low-level language for x86_64 and ARM. Built to scale up or down as you need it — readable syntax, native binaries, checked nil, @[nogc], and optional LLVM.">
   <meta property="og:image" content="https://h-lang.dev/og-preview.png">
   <meta property="og:image:secure_url" content="https://h-lang.dev/og-preview.png">
   <meta property="og:image:type" content="image/png">
@@ -29,7 +29,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://h-lang.dev/">
   <meta name="twitter:title" content="H — a compiled language">
-  <meta name="twitter:description" content="Readable syntax. Native binary. Checked nil. Early-stage LLVM AOT language for Linux and Windows x86_64 with @[nogc] checks.">
+  <meta name="twitter:description" content="A hybrid high-level and low-level language for x86_64 and ARM. Built to scale up or down as you need it.">
   <meta name="twitter:image" content="https://h-lang.dev/og-preview.png">
   <meta name="twitter:image:alt" content="H programming language (.hln) crimson geometric logo and overview: Readable syntax. Native binary. Checked nil.">
   <script>
@@ -90,9 +90,9 @@
       </div>
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="status-pill"><span class="status-dot" aria-hidden="true"></span>Early-stage · Linux &amp; Windows x86_64 · LLVM AOT</p>
+          <p class="status-pill"><span class="status-dot" aria-hidden="true"></span>Early-stage · x86_64 &amp; ARM · LLVM / C / Zig backends</p>
           <h1>Readable syntax. Native binary. Checked <code>nil</code>.</h1>
-          <p class="lede">H looks closer to Ruby than to C, compiles ahead of time through LLVM, checks <code>nil</code> before the program runs, and collects classes and strings with its own collector. Mark a function <code>@[nogc]</code> to forbid allocation inside it, or pass <code>--no-gc</code> to omit the collector across a binary, <code>.so</code>/<code>.dll</code>, or <code>.a</code>/<code>.lib</code>.</p>
+          <p class="lede">H is a hybrid high-level and low-level language for x86_64 and ARM, built to scale up or down as you need it. Write high-level code with Ruby-inspired syntax, compile-time <code>nil</code> checks, and H's own collector—or drop down to <code>@[nogc]</code>, <code>--no-gc</code>, <code>--freestanding</code>, C ABI structs, and inline assembly through LLVM or optional <code>--backend c</code> / <code>--backend zig</code>.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#install">Build the compiler</a>
             <a class="btn btn-secondary" href="#lab">Open interactive lab</a>
@@ -101,7 +101,7 @@
           <div class="fact-strip">
             <div class="fact-item">
               <strong>Self-hosted in H</strong>
-              <span>Cold-starts from <code>hlc_seed.c</code> with a C11 compiler and LLVM 19+; standalone runtime</span>
+              <span>Cold-starts from <code>hlc_seed.c</code> (LLVM 19+) or <code>NO_LLVM=1</code> via <code>hlc_seed_nollvm.c</code></span>
             </div>
             <div class="fact-item">
               <strong>Built-in <code>std/</code> &amp; <code>hlpkg</code></strong>
@@ -113,7 +113,7 @@
             </div>
             <div class="fact-item">
               <strong>Direct C + bridges</strong>
-              <span><code>extern "C"</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, D &amp; Obj-C</span>
+              <span><code>extern "C"</code>, <code>--emit-zig</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, D &amp; Obj-C</span>
             </div>
           </div>
         </div>
@@ -255,8 +255,8 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">Self-hosted architecture</p>
-            <h2>GCC, LLVM, and a C copy of the compiler. Click any stage.</h2>
-            <p class="lede">A fresh machine builds <code>hlc</code> from <code>bootstrap/hlc_seed.c</code> using only a C11 compiler (GCC or Clang) and LLVM 19+.</p>
+            <h2>GCC, optional LLVM, and a C copy of the compiler. Click any stage.</h2>
+            <p class="lede">A fresh machine builds <code>hlc</code> from <code>bootstrap/hlc_seed.c</code> with a C11 compiler and LLVM 19+, or builds a zero-LLVM <code>hlc</code> with <code>NO_LLVM=1</code> from <code>bootstrap/hlc_seed_nollvm.c</code>.</p>
           </div>
         </div>
 
@@ -278,8 +278,8 @@
           </button>
           <button class="pipe-node" type="button" role="tab" aria-selected="false" data-pipe="3">
             <span class="pipe-num">04 / BACKEND</span>
-            <strong>LLVM-C Codegen</strong>
-            <span>ELF &amp; Windows COFF</span>
+            <strong>LLVM, C &amp; Zig Codegen</strong>
+            <span>x86_64, ARM &amp; Win COFF</span>
           </button>
           <button class="pipe-node" type="button" role="tab" aria-selected="false" data-pipe="4">
             <span class="pipe-num">05 / PROOF</span>
@@ -331,11 +331,12 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">Foreign interop</p>
-            <h2>C directly. Five other languages through a C-shaped edge.</h2>
-            <p class="lede">Every foreign call compiles to a normal native call or function pointer. Exceptions and managed runtimes stop at the boundary.</p>
+            <h2>C directly. Six other languages through clean native edges.</h2>
+            <p class="lede">Every foreign call compiles to a normal native call or function pointer, and <code>--emit-zig</code> produces zero-<code>std</code> Zig modules for direct <code>@import</code>. Exceptions and managed runtimes stop at the boundary.</p>
           </div>
           <div class="seg seg-sm" role="tablist" aria-label="Foreign language bridges" id="interop-tabs">
             <button type="button" role="tab" aria-selected="true" data-interop="c">C</button>
+            <button type="button" role="tab" aria-selected="false" data-interop="zig">Zig</button>
             <button type="button" role="tab" aria-selected="false" data-interop="cpp">C++</button>
             <button type="button" role="tab" aria-selected="false" data-interop="dotnet">C# &amp; F#</button>
             <button type="button" role="tab" aria-selected="false" data-interop="d">D</button>
@@ -430,7 +431,7 @@
         <div>
           <p class="eyebrow">Build from source</p>
           <h2>Clone, bootstrap, and run.</h2>
-          <p class="lede">Requires GCC or Clang and LLVM 19 or newer (developed with LLVM 23). <code>make bootstrap</code> compiles <code>bootstrap/hlc_seed.c</code>, builds <code>hlc</code> and all tools, verifies the 3-stage fixed point, and confirms <code>hlc --emit-c</code> matches the seed.</p>
+          <p class="lede">Requires GCC or Clang and LLVM 19 or newer (developed with LLVM 23), or omit LLVM completely with <code>NO_LLVM=1</code> to build using the C and Zig backends. <code>make bootstrap</code> compiles <code>bootstrap/hlc_seed.c</code>, builds <code>hlc</code> and all tools, verifies the 3-stage fixed point, and confirms <code>hlc --emit-c</code> matches the seed.</p>
           <p class="fine">
             Browse the full <a href="https://github.com/buntatoes/h-lang/blob/main/wiki/Home.md">Wiki</a>,
             the <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a> blueprint,
@@ -443,6 +444,7 @@
           <div class="code-toolbar">
             <div class="file-tabs" role="tablist" aria-label="Build workflows" id="install-tabs">
               <button class="file-tab" type="button" role="tab" aria-selected="true" data-install="gcc">Linux (GCC)</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="nollvm">Zero-LLVM / Zig</button>
               <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="clang">Linux (Clang)</button>
               <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="win">Windows Cross</button>
               <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="toml">hlpkg &amp; h.toml</button>

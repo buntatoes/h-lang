@@ -116,8 +116,8 @@ def hl_gc__ensure_init_locked() -> Void
   if g_hl_gc_inited == 0
     g_hl_gc_inited = 1
     hl_os_gc_init()
-    ch = c_calloc(16, 8)
-    cc = c_calloc(16, 8)
+    ch = c_calloc(16, sizeof[Ptr[HlGcSlab]?]())
+    cc = c_calloc(16, sizeof[Ptr[HlGcSlab]?]())
     if ch == nil or cc == nil
       hl_panic("out of memory initializing GC")
     end
@@ -207,7 +207,7 @@ def hl_gc__insert_slab_sorted(slab: Ptr[HlGcSlab]) -> Bool
     if g_hl_gc_slabs_cap > 0
       ncap = g_hl_gc_slabs_cap * 2
     end
-    ns = c_malloc(ncap * 8)
+    ns = c_malloc(ncap * sizeof[Ptr[HlGcSlab]]())
     if ns == nil
       return false
     end
@@ -215,7 +215,7 @@ def hl_gc__insert_slab_sorted(slab: Ptr[HlGcSlab]) -> Bool
       old = g_hl_gc_slabs
       if old != nil
         if g_hl_gc_slabs_len > 0
-          _ = c_memcpy(ns, old.as_ptr[Void](), g_hl_gc_slabs_len * 8)
+          _ = c_memcpy(ns, old.as_ptr[Void](), g_hl_gc_slabs_len * sizeof[Ptr[HlGcSlab]]())
         end
         c_free(old.as_ptr[Void]())
       end
@@ -248,7 +248,7 @@ def hl_gc__new_slab(cls: Usize, slot_size: Usize, atomic: Bool) -> Ptr[HlGcSlab]
   slot_count = slab_bytes / slot_size
   word_count = (slot_count + 63) >> 6
 
-  raw_slab = c_calloc(1, 112)
+  raw_slab = c_calloc(1, sizeof[HlGcSlab]())
   if raw_slab == nil
     return nil
   end
@@ -469,14 +469,16 @@ def hl_gc__mark_range(lo: Usize, hi: Usize) -> Void
   if lo >= hi or g_hl_gc_max_addr == 0
     return
   end
-  mask7: Usize = 7
-  p = (lo + mask7) & (~mask7)
+  wsize = sizeof[Usize]()
+  wmask = wsize - 1
+  p = (lo + wmask) & (~wmask)
   min_a = g_hl_gc_min_addr
   max_a = g_hl_gc_max_addr
   one: U64 = 1
   flag_marked: Usize = 1
   flag_atomic: Usize = 2
-  while p + 8 <= hi
+  hdr_sz = sizeof[HlGcHdr]()
+  while p + wsize <= hi
     word = p.as_ptr[Usize]().*
     if word >= min_a and word < max_a
       slab = hl_gc__find_slab(word)
@@ -498,14 +500,14 @@ def hl_gc__mark_range(lo: Usize, hi: Usize) -> Void
           if (hdr.flags & flag_marked) == 0
             hdr.flags = hdr.flags | flag_marked
             if (hdr.flags & flag_atomic) == 0
-              payload = hdr.as_ptr[U8]().offset(32).as_ptr[Void]()
+              payload = hdr.as_ptr[U8]().offset(hdr_sz.to_i64).as_ptr[Void]()
               hl_gc__push_mark(hl_gc__ptr_to_usize(payload), hdr.size)
             end
           end
         end
       end
     end
-    p += 8
+    p += wsize
   end
 end
 
@@ -533,7 +535,7 @@ def hl_gc__ensure_scratch(large_count: Usize, mark_needed: Usize) -> Bool
     while new_cap < large_count
       new_cap = new_cap * 2
     end
-    nr = c_malloc(new_cap * 24)
+    nr = c_malloc(new_cap * sizeof[HlGcRange]())
     if nr == nil
       return false
     end
@@ -554,7 +556,7 @@ def hl_gc__ensure_scratch(large_count: Usize, mark_needed: Usize) -> Bool
     while new_cap2 < mark_needed
       new_cap2 = new_cap2 * 2
     end
-    nm = c_malloc(new_cap2 * 16)
+    nm = c_malloc(new_cap2 * sizeof[HlGcMarkItem]())
     if nm == nil
       return false
     end
@@ -604,7 +606,7 @@ def hl_gc__collect_locked() -> Void
       cur = g_hl_gc_head
       while cur != nil
         cur.flags = cur.flags & flag_atomic
-        payload = cur.as_ptr[U8]().offset(32).as_ptr[Void]()
+        payload = cur.as_ptr[U8]().offset(sizeof[HlGcHdr]().to_i64).as_ptr[Void]()
         base = hl_gc__ptr_to_usize(payload)
         r = ranges.offset(l_idx.to_i64)
         r.base = base
@@ -749,7 +751,7 @@ def hl_gc__collect_locked() -> Void
       new_head = cur2
       new_count += 1
       new_bytes += cur2.size
-      p2 = cur2.as_ptr[U8]().offset(32).as_ptr[Void]()
+      p2 = cur2.as_ptr[U8]().offset(sizeof[HlGcHdr]().to_i64).as_ptr[Void]()
       b2 = hl_gc__ptr_to_usize(p2)
       e2 = b2 + cur2.size
       if new_min == 0 or b2 < new_min
@@ -859,7 +861,7 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
   if n == 0
     n = 1
   end
-  if n > 1099511627776
+  if n.to_u64 > 1099511627776
     hl_panic("GC allocation size overflow")
   end
 
@@ -876,10 +878,11 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
     hl_gc__collect_locked()
   end
 
-  raw = c_calloc(1, 32 + n)
+  hdr_sz = sizeof[HlGcHdr]()
+  raw = c_calloc(1, hdr_sz + n)
   if raw == nil
     hl_gc__collect_locked()
-    raw = c_calloc(1, 32 + n)
+    raw = c_calloc(1, hdr_sz + n)
   end
   if raw == nil
     hl_os_gc_unlock()
@@ -903,7 +906,7 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
       g_hl_gc_threshold = g_hl_gc_live_bytes * 2
     end
 
-    payload = raw.as_ptr[U8]().offset(32).as_ptr[Void]()
+    payload = raw.as_ptr[U8]().offset(hdr_sz.to_i64).as_ptr[Void]()
     base = hl_gc__ptr_to_usize(payload)
     end_a = base + n
     if g_hl_gc_min_addr == 0 or base < g_hl_gc_min_addr
@@ -940,7 +943,7 @@ end
 
 @[nogc]
 def hl_gc_add_root(ptr: Ptr[Void]?, size: Usize) -> Void
-  if ptr == nil or size < 8
+  if ptr == nil or size < sizeof[Usize]()
     return
   end
   base = hl_gc__ptr_to_usize(ptr)
@@ -966,7 +969,7 @@ def hl_gc_add_root(ptr: Ptr[Void]?, size: Usize) -> Void
     if g_hl_gc_roots_cap > 0
       new_cap = g_hl_gc_roots_cap * 2
     end
-    nr = c_malloc(new_cap * 16)
+    nr = c_malloc(new_cap * sizeof[HlGcRoot]())
     if nr == nil
       hl_os_gc_unlock()
       hl_panic("out of memory registering GC root")
@@ -975,7 +978,7 @@ def hl_gc_add_root(ptr: Ptr[Void]?, size: Usize) -> Void
       old_r = g_hl_gc_roots
       if old_r != nil
         if g_hl_gc_roots_len > 0
-          _ = c_memcpy(nr, old_r.as_ptr[Void](), g_hl_gc_roots_len * 16)
+          _ = c_memcpy(nr, old_r.as_ptr[Void](), g_hl_gc_roots_len * sizeof[HlGcRoot]())
         end
         c_free(old_r.as_ptr[Void]())
       end

@@ -51,6 +51,18 @@ const char *hl_os_name(void) {
 #endif
 }
 
+const char *hl_arch_name(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#else
+    return "x86_64";
+#endif
+}
+
 int32_t hl_getpid(void) {
 #ifdef _WIN32
     return (int32_t)GetCurrentProcessId();
