@@ -520,6 +520,52 @@
     });
   }
 
+  function initLab() {
+    const input = document.getElementById("name-try");
+    const nameOut = document.getElementById("name-verdict");
+    const nilOut = document.getElementById("nil-verdict");
+    const flagButtons = Array.from(document.querySelectorAll("[data-flag]"));
+
+    function classify(raw) {
+      const name = raw.trim();
+      if (!name) return "Type a name. A capital letter starts a type.";
+      const first = name[0];
+      if (first >= "A" && first <= "Z") return name + " is a type.";
+      if ((first >= "a" && first <= "z") || first === "_") return name + " is a value.";
+      return "That does not start a name in H.";
+    }
+
+    function showName() {
+      if (input && nameOut) nameOut.textContent = classify(input.value);
+    }
+
+    function showFlag(flag) {
+      if (!nilOut) return;
+      if (flag === "nil") nilOut.textContent = "nil ?? true is true. Nil is the only value that falls through.";
+      else if (flag === "false") nilOut.textContent = "false ?? true is false. The false is really there.";
+      else nilOut.textContent = "true ?? true is true.";
+    }
+
+    if (input) {
+      const form = document.getElementById("name-form");
+      if (form) {
+        form.addEventListener("submit", function (e) { e.preventDefault(); });
+      }
+      input.addEventListener("input", showName);
+      showName();
+    }
+
+    flagButtons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        flagButtons.forEach(function (b) {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+        showFlag(btn.getAttribute("data-flag"));
+      });
+    });
+    showFlag("nil");
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     initThemeToggle();
     initMobileNav();
@@ -527,5 +573,6 @@
     initShowcaseTabs();
     initCopyButtons();
     initBenchmarks();
+    initLab();
   });
 })();
