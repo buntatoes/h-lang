@@ -229,7 +229,7 @@ jobs:
             Write-Host "  PASS native Windows hlcheck.exe"
 
             $hp = (& ".\$pkgName\bin\hlpkg.exe" --version) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $hp -ne 'hlpkg 0.3.1') { throw "FAIL hlpkg.exe: $hp" }
+            if ($LASTEXITCODE -ne 0 -or $hp -ne "hlpkg $ver") { throw "FAIL hlpkg.exe: $hp" }
             Write-Host "  PASS native Windows hlpkg.exe -> $hp"
           } finally {
             Pop-Location
