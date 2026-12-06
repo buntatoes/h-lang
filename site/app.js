@@ -1049,40 +1049,75 @@ end`
       name: "std/http",
       cat: "net",
       path: "std/http.hl",
-      summary: "HTTP/1.1 subset with custom headers, query_param, ok_bytes, accept_conn(), and SSE.",
-      apis: ["HttpServer", "accept_conn", "HttpConn", "start_sse", "send_sse_event", "HttpResponse.set_header", "ok_bytes", "query_param", "url_decode", "http_request"],
-      limits: "Content-Length framing and SSE streams over IPv4 literal addresses; no chunked transfer encoding, no HTTP/2, and no TLS.",
+      summary: "HTTP/1.1 + HTTPS client (chunked, redirects, gzip) and concurrent server with SSE.",
+      apis: ["get", "get_bytes", "request_url", "post_json_url", "HttpServer", "accept_conn", "start_sse", "send_sse_event", "ok_bytes", "query_param"],
+      limits: "HTTP/1.1 framing (Content-Length, chunked, gzip, 301-308 redirects, and SSE); no HTTP/2 or server-side TLS listener.",
       code:
 `import http
-import thread
 
-def serve_sse(srv: HttpServer) -> Void
-  match srv.accept_conn()
-  when .ok(conn)
-    _ = thread.spawn(fn() -> Void do
-      defer conn.close()
-      _ = conn.read_request()
-      _ = conn.start_sse()
-      _ = conn.send_sse_event("{\"pct\":100}")
-    end)
-  when .err(_)
-  end
+def fetch_release(url_s: String) -> Result[Array[U8], String]
+  http.get_bytes(url_s)
+end`
+    },
+    {
+      name: "std/tls",
+      cat: "net",
+      path: "std/tls.hl",
+      summary: "OS-verified TLS 1.2/1.3 client streams (OpenSSL dlopen on POSIX, Schannel on Windows).",
+      apis: ["TlsStream", "connect", "wrap_client", "connect_insecure", "read_bytes", "write_bytes", "set_timeout_ms"],
+      limits: "Outgoing verified client TLS only (no server-side TLS listener); requires system libssl.so.3/1.1 on Linux or built-in Schannel on Windows.",
+      code:
+`import tls
+
+def check_tls(host: String) -> Result[String, String]
+  s = tls.connect(host, 443, 10000)?
+  defer s.close()
+  _ = s.write_str("HEAD / HTTP/1.1\\r\\nHost: #{host}\\r\\nConnection: close\\r\\n\\r\\n")?
+  s.read_str(512)
+end`
+    },
+    {
+      name: "std/url",
+      cat: "net",
+      path: "std/url.hl",
+      summary: "HTTP/HTTPS URL parser (including bracketed IPv6) and relative redirect resolution.",
+      apis: ["Url", "parse", "resolve_redirect", "host_header", "request_target", "origin"],
+      limits: "Parses http:// and https:// URLs with authority, port, path, and query.",
+      code:
+`import url
+
+def next_loc(cur: Url, loc: String) -> Result[Url, String]
+  url.resolve_redirect(cur, loc)
 end`
     },
     {
       name: "std/net",
       cat: "net",
       path: "std/net.hl",
-      summary: "IPv4 TCP & UDP sockets (POSIX with MSG_NOSIGNAL / Winsock2) with string & binary I/O.",
-      apis: ["tcp_listen", "tcp_connect", "TcpListener", "TcpStream.read_bytes", "TcpStream.write_bytes", "udp_bind", "UdpSocket"],
-      limits: "IPv4 numeric addresses only (e.g. 127.0.0.1); no DNS resolution, no IPv6, no socket timeouts, and no TLS.",
+      summary: "Dual-stack IPv4/IPv6 TCP & UDP sockets, OS DNS resolution, and socket timeouts.",
+      apis: ["resolve", "tcp_listen", "tcp_connect", "tcp_connect_timeout", "TcpStream.set_timeout_ms", "udp_bind", "UdpSocket"],
+      limits: "Blocking BSD/Winsock2 sockets with per-socket millisecond timeouts (no epoll/IOCP async event loop yet).",
       code:
 `import net
 
-def ping_loopback(port: U16, raw: Slice[U8]) -> Result[Usize, String]
-  conn = net.tcp_connect("127.0.0.1", port)?
-  defer conn.close()
-  conn.write_bytes(raw)
+def connect_host(host: String, port: U16) -> Result[TcpStream, String]
+  conn = net.tcp_connect_timeout(host, port, 5000)?
+  _ = conn.set_timeout_ms(5000)
+  Result[TcpStream, String].ok(conn)
+end`
+    },
+    {
+      name: "std/archive/tar",
+      cat: "binary",
+      path: "std/archive/tar.hl",
+      summary: "Pure-H POSIX USTAR, PAX extended-header, and GNU LongLink .tar / .tar.gz extractor.",
+      apis: ["TarEntry", "read_tar", "extract_tar", "extract_tar_gz"],
+      limits: "Read/extract support; rejects '..', absolute/drive paths, and skips symlinks/hardlinks to prevent link-escape writes.",
+      code:
+`import "std/archive/tar" as tar
+
+def unpack_pkg(gz: Slice[U8], dst: String) -> Result[Usize, String]
+  tar.extract_tar_gz(gz, dst, true)
 end`
     },
     {
@@ -1837,7 +1872,7 @@ make bootstrap
 make test
 ./scripts/install.sh
 hlc run examples/hello.hl`,
-      note: "Installs hlc, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, libhl_runtime_h.o, and libhl_runtime_nogc.a to ~/.local."
+      note: "Installs hlc, hlpkg, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, libhl_runtime_h.o, and libhl_runtime_nogc.a to ~/.local."
     },
     clang: {
       code:
@@ -1859,19 +1894,17 @@ make windows
     },
     toml: {
       code:
-`[package]
-name = "myapp"
-entry = "src/main.hl"
-opt = 2
-debug = false
-libs = "z"
+`# Seed a new project and pin local or SHA-256-locked remote packages
+hlpkg seed myapp
+hlpkg pin ../local_math
+hlpkg pin owner/router@v0.1.0
 
-[dependencies]
-mylib = "../mylib"
+# Sync locked dependencies on another machine or CI:
+hlpkg sync --locked
 
-# Run from the project directory:
-# hlc build   |   hlc run   |   hlc test`,
-      note: "h.toml supports local path dependencies, optimization level, -g DWARF debug info, and extra linker flags."
+# Build, run, or test:
+hlc build   |   hlc run   |   hlc test`,
+      note: "Local path dependencies stay offline and lockfile-free; remote GitHub/URL archives are verified by SHA-256 in h.lock."
     }
   };
 

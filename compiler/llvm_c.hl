@@ -129,6 +129,7 @@ extern "C" def build_atomic_cmpxchg(b: Ptr[Void], ptr: Ptr[Void], cmp: Ptr[Void]
 extern "C" def build_fence(b: Ptr[Void], ord: I32, single_thread: I32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildFence"
 extern "C" def build_icmp(b: Ptr[Void], pred: I32, lhs: Ptr[Void], rhs: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildICmp"
 extern "C" def build_fcmp(b: Ptr[Void], pred: I32, lhs: Ptr[Void], rhs: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildFCmp"
+extern "C" def build_select(b: Ptr[Void], cond: Ptr[Void], then_v: Ptr[Void], else_v: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildSelect"
 extern "C" def build_call2(b: Ptr[Void], fn_ty: Ptr[Void], fn_val: Ptr[Void], args: Ptr[Ptr[Void]]?, num: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildCall2"
 
 extern "C" def verify_module(m: Ptr[Void], action: I32, out_msg: Ptr[Ptr[U8]?]) -> I32 = "LLVMVerifyModule"

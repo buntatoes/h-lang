@@ -1,0 +1,687 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define SECURITY_WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <security.h>
+#include <schannel.h>
+#else
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
+
+#include "hl_runtime.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void hl_tls_set_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0) return;
+    (void)snprintf(buf, cap, "%s", msg ? msg : "TLS error");
+}
+
+#ifdef _WIN32
+
+#ifndef SCH_USE_STRONG_CRYPTO
+#define SCH_USE_STRONG_CRYPTO 0x00400000
+#endif
+
+typedef struct HlTlsConn {
+    int64_t sock;
+    CredHandle cred;
+    CtxtHandle ctx;
+    int has_cred;
+    int has_ctx;
+    SecPkgContext_StreamSizes sizes;
+    uint8_t *enc_buf;
+    size_t enc_len;
+    size_t enc_cap;
+    uint8_t *dec_buf;
+    size_t dec_pos;
+    size_t dec_len;
+    size_t dec_cap;
+    uint8_t *send_buf;
+    size_t send_cap;
+    char server_name[256];
+    ULONG ctx_req_flags;
+} HlTlsConn;
+
+static int hl_tls_send_all_raw(int64_t sock, const uint8_t *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int64_t n = hl_net_tcp_send(sock, data + sent, len - sent);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int hl_tls_ensure_enc_cap(HlTlsConn *c, size_t add) {
+    if (c->enc_len + add <= c->enc_cap) return 0;
+    size_t ncap = c->enc_cap == 0 ? 32768 : c->enc_cap * 2;
+    while (ncap < c->enc_len + add) ncap *= 2;
+    uint8_t *nb = (uint8_t *)realloc(c->enc_buf, ncap);
+    if (!nb) return -1;
+    c->enc_buf = nb;
+    c->enc_cap = ncap;
+    return 0;
+}
+
+static int hl_schannel_handshake_loop(HlTlsConn *c, int initial, char *err_buf, size_t err_cap) {
+    int need_read = initial ? 0 : 0;
+    for (;;) {
+        if (need_read) {
+            if (hl_tls_ensure_enc_cap(c, 16384) != 0) {
+                hl_tls_set_err(err_buf, err_cap, "out of memory in TLS handshake");
+                return -1;
+            }
+            int64_t n = hl_net_tcp_recv(c->sock, c->enc_buf + c->enc_len, c->enc_cap - c->enc_len);
+            if (n <= 0) {
+                hl_tls_set_err(err_buf, err_cap, "connection closed during TLS handshake");
+                return -1;
+            }
+            c->enc_len += (size_t)n;
+            need_read = 0;
+        }
+
+        SecBuffer in_bufs[2];
+        in_bufs[0].pvBuffer = c->enc_len > 0 ? c->enc_buf : NULL;
+        in_bufs[0].cbBuffer = (unsigned long)c->enc_len;
+        in_bufs[0].BufferType = SECBUFFER_TOKEN;
+        in_bufs[1].pvBuffer = NULL;
+        in_bufs[1].cbBuffer = 0;
+        in_bufs[1].BufferType = SECBUFFER_EMPTY;
+
+        SecBufferDesc in_desc;
+        in_desc.ulVersion = SECBUFFER_VERSION;
+        in_desc.cBuffers = 2;
+        in_desc.pBuffers = in_bufs;
+
+        SecBuffer out_buf;
+        out_buf.pvBuffer = NULL;
+        out_buf.cbBuffer = 0;
+        out_buf.BufferType = SECBUFFER_TOKEN;
+
+        SecBufferDesc out_desc;
+        out_desc.ulVersion = SECBUFFER_VERSION;
+        out_desc.cBuffers = 1;
+        out_desc.pBuffers = &out_buf;
+
+        ULONG out_attrs = 0;
+        TimeStamp expiry;
+        SECURITY_STATUS sc = InitializeSecurityContextA(
+            &c->cred,
+            c->has_ctx ? &c->ctx : NULL,
+            (SEC_CHAR *)(c->server_name[0] ? c->server_name : NULL),
+            c->ctx_req_flags,
+            0,
+            0,
+            (c->has_ctx || c->enc_len > 0) ? &in_desc : NULL,
+            0,
+            c->has_ctx ? NULL : &c->ctx,
+            &out_desc,
+            &out_attrs,
+            &expiry
+        );
+        if (!c->has_ctx && (sc == SEC_E_OK || sc == SEC_I_CONTINUE_NEEDED)) {
+            c->has_ctx = 1;
+        }
+
+        if (sc == SEC_E_INCOMPLETE_MESSAGE) {
+            if (out_buf.pvBuffer) FreeContextBuffer(out_buf.pvBuffer);
+            need_read = 1;
+            continue;
+        }
+
+        if (out_buf.pvBuffer && out_buf.cbBuffer > 0) {
+            int s_rc = hl_tls_send_all_raw(c->sock, (const uint8_t *)out_buf.pvBuffer, (size_t)out_buf.cbBuffer);
+            FreeContextBuffer(out_buf.pvBuffer);
+            if (s_rc != 0) {
+                hl_tls_set_err(err_buf, err_cap, "failed sending TLS handshake token");
+                return -1;
+            }
+        } else if (out_buf.pvBuffer) {
+            FreeContextBuffer(out_buf.pvBuffer);
+        }
+
+        if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0 && in_bufs[1].cbBuffer <= c->enc_len) {
+            size_t extra = (size_t)in_bufs[1].cbBuffer;
+            memmove(c->enc_buf, c->enc_buf + (c->enc_len - extra), extra);
+            c->enc_len = extra;
+        } else if (c->has_ctx || c->enc_len > 0) {
+            c->enc_len = 0;
+        }
+
+        if (sc == SEC_E_OK) {
+            return 0;
+        }
+        if (sc == SEC_I_CONTINUE_NEEDED) {
+            if (c->enc_len == 0) need_read = 1;
+            continue;
+        }
+
+        if (err_buf && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "TLS handshake failed (Schannel 0x%08lX)", (unsigned long)sc);
+        }
+        return -1;
+    }
+}
+
+void *hl_tls_connect(
+    int64_t tcp_handle,
+    const char *server_name,
+    int32_t insecure_skip_verify,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (tcp_handle < 0) {
+        hl_tls_set_err(err_buf, err_cap, "invalid TCP handle for TLS");
+        return NULL;
+    }
+
+    HlTlsConn *c = (HlTlsConn *)calloc(1, sizeof(HlTlsConn));
+    if (!c) {
+        hl_tls_set_err(err_buf, err_cap, "out of memory allocating TLS context");
+        return NULL;
+    }
+    c->sock = tcp_handle;
+    if (server_name && server_name[0] != '\0') {
+        (void)snprintf(c->server_name, sizeof(c->server_name), "%s", server_name);
+    }
+
+    SCHANNEL_CRED scred;
+    memset(&scred, 0, sizeof(scred));
+    scred.dwVersion = SCHANNEL_CRED_VERSION;
+    scred.grbitEnabledProtocols = 0;
+    scred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+    if (insecure_skip_verify) {
+        scred.dwFlags |= SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_IGNORE_NO_REVOCATION_CHECK;
+    } else {
+        scred.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION;
+    }
+
+    TimeStamp expiry;
+    SECURITY_STATUS sc = AcquireCredentialsHandleA(
+        NULL,
+        (SEC_CHAR *)UNISP_NAME_A,
+        SECPKG_CRED_OUTBOUND,
+        NULL,
+        &scred,
+        NULL,
+        NULL,
+        &c->cred,
+        &expiry
+    );
+    if (sc != SEC_E_OK) {
+        if (err_buf && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "AcquireCredentialsHandle failed (0x%08lX)", (unsigned long)sc);
+        }
+        free(c);
+        return NULL;
+    }
+    c->has_cred = 1;
+
+    c->ctx_req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                       ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
+    if (insecure_skip_verify) {
+        c->ctx_req_flags |= ISC_REQ_MANUAL_CRED_VALIDATION;
+    }
+
+    if (hl_schannel_handshake_loop(c, 1, err_buf, err_cap) != 0) {
+        hl_tls_close(c);
+        return NULL;
+    }
+
+    sc = QueryContextAttributesA(&c->ctx, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
+    if (sc != SEC_E_OK) {
+        hl_tls_set_err(err_buf, err_cap, "QueryContextAttributes(STREAM_SIZES) failed");
+        hl_tls_close(c);
+        return NULL;
+    }
+
+    c->dec_cap = (size_t)c->sizes.cbMaximumMessage + 4096;
+    c->dec_buf = (uint8_t *)malloc(c->dec_cap);
+    c->send_cap = (size_t)c->sizes.cbHeader + (size_t)c->sizes.cbMaximumMessage + (size_t)c->sizes.cbTrailer;
+    c->send_buf = (uint8_t *)malloc(c->send_cap);
+    if (!c->dec_buf || !c->send_buf) {
+        hl_tls_set_err(err_buf, err_cap, "out of memory allocating TLS stream buffers");
+        hl_tls_close(c);
+        return NULL;
+    }
+    return c;
+}
+
+int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c || c->sock < 0 || (!buf && len > 0)) return -1;
+    size_t total = 0;
+    while (total < len) {
+        size_t chunk = len - total;
+        if (chunk > (size_t)c->sizes.cbMaximumMessage) {
+            chunk = (size_t)c->sizes.cbMaximumMessage;
+        }
+        uint8_t *hdr_p = c->send_buf;
+        uint8_t *msg_p = hdr_p + c->sizes.cbHeader;
+        uint8_t *trl_p = msg_p + chunk;
+        memcpy(msg_p, buf + total, chunk);
+
+        SecBuffer bufs[4];
+        bufs[0].pvBuffer = hdr_p;
+        bufs[0].cbBuffer = c->sizes.cbHeader;
+        bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
+        bufs[1].pvBuffer = msg_p;
+        bufs[1].cbBuffer = (unsigned long)chunk;
+        bufs[1].BufferType = SECBUFFER_DATA;
+        bufs[2].pvBuffer = trl_p;
+        bufs[2].cbBuffer = c->sizes.cbTrailer;
+        bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
+        bufs[3].pvBuffer = NULL;
+        bufs[3].cbBuffer = 0;
+        bufs[3].BufferType = SECBUFFER_EMPTY;
+
+        SecBufferDesc desc;
+        desc.ulVersion = SECBUFFER_VERSION;
+        desc.cBuffers = 4;
+        desc.pBuffers = bufs;
+
+        SECURITY_STATUS sc = EncryptMessage(&c->ctx, 0, &desc, 0);
+        if (sc != SEC_E_OK) return -1;
+
+        size_t pkt_len = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer + (size_t)bufs[2].cbBuffer;
+        if (hl_tls_send_all_raw(c->sock, c->send_buf, pkt_len) != 0) return -1;
+        total += chunk;
+    }
+    return (int64_t)total;
+}
+
+int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c || c->sock < 0 || (!buf && len > 0)) return -1;
+    if (len == 0) return 0;
+
+    if (c->dec_pos < c->dec_len) {
+        size_t avail = c->dec_len - c->dec_pos;
+        size_t take = avail < len ? avail : len;
+        memcpy(buf, c->dec_buf + c->dec_pos, take);
+        c->dec_pos += take;
+        if (c->dec_pos == c->dec_len) {
+            c->dec_pos = 0;
+            c->dec_len = 0;
+        }
+        return (int64_t)take;
+    }
+
+    int need_more = (c->enc_len == 0) ? 1 : 0;
+    for (;;) {
+        if (!need_more && c->enc_len > 0) {
+            SecBuffer bufs[4];
+            bufs[0].pvBuffer = c->enc_buf;
+            bufs[0].cbBuffer = (unsigned long)c->enc_len;
+            bufs[0].BufferType = SECBUFFER_DATA;
+            for (int i = 1; i < 4; i++) {
+                bufs[i].pvBuffer = NULL;
+                bufs[i].cbBuffer = 0;
+                bufs[i].BufferType = SECBUFFER_EMPTY;
+            }
+            SecBufferDesc desc;
+            desc.ulVersion = SECBUFFER_VERSION;
+            desc.cBuffers = 4;
+            desc.pBuffers = bufs;
+
+            SECURITY_STATUS sc = DecryptMessage(&c->ctx, &desc, 0, NULL);
+            if (sc == SEC_E_INCOMPLETE_MESSAGE) {
+                need_more = 1;
+            } else if (sc == SEC_I_CONTEXT_EXPIRED) {
+                c->enc_len = 0;
+                return 0;
+            } else if (sc == SEC_E_OK || sc == SEC_I_RENEGOTIATE) {
+                SecBuffer *data_b = NULL;
+                SecBuffer *extra_b = NULL;
+                for (int i = 0; i < 4; i++) {
+                    if (!data_b && bufs[i].BufferType == SECBUFFER_DATA) data_b = &bufs[i];
+                    if (!extra_b && bufs[i].BufferType == SECBUFFER_EXTRA) extra_b = &bufs[i];
+                }
+                if (data_b && data_b->cbBuffer > 0) {
+                    size_t plain_n = (size_t)data_b->cbBuffer;
+                    if (plain_n > c->dec_cap) {
+                        uint8_t *nd = (uint8_t *)realloc(c->dec_buf, plain_n);
+                        if (!nd) return -1;
+                        c->dec_buf = nd;
+                        c->dec_cap = plain_n;
+                    }
+                    memcpy(c->dec_buf, data_b->pvBuffer, plain_n);
+                    c->dec_pos = 0;
+                    c->dec_len = plain_n;
+                }
+                if (extra_b && extra_b->cbBuffer > 0 && extra_b->cbBuffer <= c->enc_len) {
+                    size_t extra_n = (size_t)extra_b->cbBuffer;
+                    memmove(c->enc_buf, c->enc_buf + (c->enc_len - extra_n), extra_n);
+                    c->enc_len = extra_n;
+                } else {
+                    c->enc_len = 0;
+                }
+
+                if (sc == SEC_I_RENEGOTIATE) {
+                    char dummy_err[128];
+                    if (hl_schannel_handshake_loop(c, 0, dummy_err, sizeof(dummy_err)) != 0) {
+                        return -1;
+                    }
+                }
+
+                if (c->dec_pos < c->dec_len) {
+                    size_t avail = c->dec_len - c->dec_pos;
+                    size_t take = avail < len ? avail : len;
+                    memcpy(buf, c->dec_buf + c->dec_pos, take);
+                    c->dec_pos += take;
+                    if (c->dec_pos == c->dec_len) {
+                        c->dec_pos = 0;
+                        c->dec_len = 0;
+                    }
+                    return (int64_t)take;
+                }
+                need_more = (c->enc_len == 0) ? 1 : 0;
+                continue;
+            } else {
+                return -1;
+            }
+        }
+
+        if (hl_tls_ensure_enc_cap(c, 16384) != 0) return -1;
+        int64_t n = hl_net_tcp_recv(c->sock, c->enc_buf + c->enc_len, c->enc_cap - c->enc_len);
+        if (n == 0) {
+            return c->enc_len == 0 ? 0 : -1;
+        }
+        if (n < 0) return -1;
+        c->enc_len += (size_t)n;
+        need_more = 0;
+    }
+}
+
+void hl_tls_close(void *tls_conn) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c) return;
+    if (c->has_ctx) {
+        DeleteSecurityContext(&c->ctx);
+        c->has_ctx = 0;
+    }
+    if (c->has_cred) {
+        FreeCredentialsHandle(&c->cred);
+        c->has_cred = 0;
+    }
+    if (c->sock >= 0) {
+        hl_net_close(c->sock);
+        c->sock = -1;
+    }
+    free(c->enc_buf);
+    free(c->dec_buf);
+    free(c->send_buf);
+    free(c);
+}
+
+#else /* POSIX: dynamic dlopen of OpenSSL libssl.so.3 / libssl.so.1.1 */
+
+#define HL_SSL_VERIFY_NONE 0x00
+#define HL_SSL_VERIFY_PEER 0x01
+#define HL_TLS1_2_VERSION  0x0303
+#define HL_SSL_CTRL_SET_TLSEXT_HOSTNAME   55
+#define HL_SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define HL_TLSEXT_NAMETYPE_host_name      0
+
+typedef const void *(*fn_TLS_client_method_t)(void);
+typedef void *(*fn_SSL_CTX_new_t)(const void *);
+typedef void (*fn_SSL_CTX_free_t)(void *);
+typedef int (*fn_SSL_CTX_set_default_verify_paths_t)(void *);
+typedef void (*fn_SSL_CTX_set_verify_t)(void *, int, void *);
+typedef long (*fn_SSL_CTX_ctrl_t)(void *, int, long, void *);
+typedef void *(*fn_SSL_new_t)(void *);
+typedef void (*fn_SSL_free_t)(void *);
+typedef int (*fn_SSL_set_fd_t)(void *, int);
+typedef long (*fn_SSL_ctrl_t)(void *, int, long, void *);
+typedef int (*fn_SSL_set1_host_t)(void *, const char *);
+typedef int (*fn_SSL_connect_t)(void *);
+typedef int (*fn_SSL_read_t)(void *, void *, int);
+typedef int (*fn_SSL_write_t)(void *, const void *, int);
+typedef int (*fn_SSL_shutdown_t)(void *);
+typedef long (*fn_SSL_get_verify_result_t)(const void *);
+typedef unsigned long (*fn_ERR_get_error_t)(void);
+typedef void (*fn_ERR_error_string_n_t)(unsigned long, char *, size_t);
+
+typedef struct HlOpenSslApi {
+    int loaded;
+    fn_TLS_client_method_t p_TLS_client_method;
+    fn_SSL_CTX_new_t p_SSL_CTX_new;
+    fn_SSL_CTX_free_t p_SSL_CTX_free;
+    fn_SSL_CTX_set_default_verify_paths_t p_SSL_CTX_set_default_verify_paths;
+    fn_SSL_CTX_set_verify_t p_SSL_CTX_set_verify;
+    fn_SSL_CTX_ctrl_t p_SSL_CTX_ctrl;
+    fn_SSL_new_t p_SSL_new;
+    fn_SSL_free_t p_SSL_free;
+    fn_SSL_set_fd_t p_SSL_set_fd;
+    fn_SSL_ctrl_t p_SSL_ctrl;
+    fn_SSL_set1_host_t p_SSL_set1_host;
+    fn_SSL_connect_t p_SSL_connect;
+    fn_SSL_read_t p_SSL_read;
+    fn_SSL_write_t p_SSL_write;
+    fn_SSL_shutdown_t p_SSL_shutdown;
+    fn_SSL_get_verify_result_t p_SSL_get_verify_result;
+    fn_ERR_get_error_t p_ERR_get_error;
+    fn_ERR_error_string_n_t p_ERR_error_string_n;
+} HlOpenSslApi;
+
+static pthread_once_t g_ssl_once = PTHREAD_ONCE_INIT;
+static HlOpenSslApi g_ssl;
+
+static int hl_load_sym(void *h, const char *name, void *out_fn) {
+    void *p = dlsym(h, name);
+    if (!p) return -1;
+    memcpy(out_fn, &p, sizeof(p));
+    return 0;
+}
+
+static void hl_init_openssl_once(void) {
+    memset(&g_ssl, 0, sizeof(g_ssl));
+    const char *ssl_names[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so", NULL};
+    const char *crypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", NULL};
+    void *h_crypto = NULL;
+    for (int i = 0; crypto_names[i]; i++) {
+        h_crypto = dlopen(crypto_names[i], RTLD_NOW | RTLD_LOCAL);
+        if (h_crypto) break;
+    }
+    void *h_ssl = NULL;
+    for (int i = 0; ssl_names[i]; i++) {
+        h_ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_LOCAL);
+        if (h_ssl) break;
+    }
+    if (!h_ssl || !h_crypto) return;
+
+    if (hl_load_sym(h_ssl, "TLS_client_method", &g_ssl.p_TLS_client_method) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_CTX_new", &g_ssl.p_SSL_CTX_new) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_CTX_free", &g_ssl.p_SSL_CTX_free) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_CTX_set_default_verify_paths", &g_ssl.p_SSL_CTX_set_default_verify_paths) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_CTX_set_verify", &g_ssl.p_SSL_CTX_set_verify) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_CTX_ctrl", &g_ssl.p_SSL_CTX_ctrl) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_new", &g_ssl.p_SSL_new) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_free", &g_ssl.p_SSL_free) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_set_fd", &g_ssl.p_SSL_set_fd) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_ctrl", &g_ssl.p_SSL_ctrl) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_set1_host", &g_ssl.p_SSL_set1_host) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_connect", &g_ssl.p_SSL_connect) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_read", &g_ssl.p_SSL_read) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_write", &g_ssl.p_SSL_write) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_shutdown", &g_ssl.p_SSL_shutdown) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_get_verify_result", &g_ssl.p_SSL_get_verify_result) != 0) return;
+    if (hl_load_sym(h_crypto, "ERR_get_error", &g_ssl.p_ERR_get_error) != 0) return;
+    if (hl_load_sym(h_crypto, "ERR_error_string_n", &g_ssl.p_ERR_error_string_n) != 0) return;
+
+    g_ssl.loaded = 1;
+}
+
+typedef struct HlTlsConn {
+    int64_t sock;
+    void *ctx;
+    void *ssl;
+} HlTlsConn;
+
+void *hl_tls_connect(
+    int64_t tcp_handle,
+    const char *server_name,
+    int32_t insecure_skip_verify,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (tcp_handle < 0) {
+        hl_tls_set_err(err_buf, err_cap, "invalid TCP handle for TLS");
+        return NULL;
+    }
+    pthread_once(&g_ssl_once, hl_init_openssl_once);
+    if (!g_ssl.loaded) {
+        hl_tls_set_err(err_buf, err_cap, "OpenSSL runtime library (libssl.so.3) not found");
+        return NULL;
+    }
+
+    const void *meth = g_ssl.p_TLS_client_method();
+    if (!meth) {
+        hl_tls_set_err(err_buf, err_cap, "TLS_client_method() failed");
+        return NULL;
+    }
+    void *ctx = g_ssl.p_SSL_CTX_new(meth);
+    if (!ctx) {
+        hl_tls_set_err(err_buf, err_cap, "SSL_CTX_new() failed");
+        return NULL;
+    }
+
+    (void)g_ssl.p_SSL_CTX_ctrl(ctx, HL_SSL_CTRL_SET_MIN_PROTO_VERSION, HL_TLS1_2_VERSION, NULL);
+
+    if (insecure_skip_verify) {
+        g_ssl.p_SSL_CTX_set_verify(ctx, HL_SSL_VERIFY_NONE, NULL);
+    } else {
+        if (g_ssl.p_SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            g_ssl.p_SSL_CTX_free(ctx);
+            hl_tls_set_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths() failed");
+            return NULL;
+        }
+        g_ssl.p_SSL_CTX_set_verify(ctx, HL_SSL_VERIFY_PEER, NULL);
+    }
+
+    void *ssl = g_ssl.p_SSL_new(ctx);
+    if (!ssl) {
+        g_ssl.p_SSL_CTX_free(ctx);
+        hl_tls_set_err(err_buf, err_cap, "SSL_new() failed");
+        return NULL;
+    }
+
+    if (g_ssl.p_SSL_set_fd(ssl, (int)tcp_handle) != 1) {
+        g_ssl.p_SSL_free(ssl);
+        g_ssl.p_SSL_CTX_free(ctx);
+        hl_tls_set_err(err_buf, err_cap, "SSL_set_fd() failed");
+        return NULL;
+    }
+
+    if (server_name && server_name[0] != '\0') {
+        (void)g_ssl.p_SSL_ctrl(
+            ssl,
+            HL_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+            HL_TLSEXT_NAMETYPE_host_name,
+            (void *)(uintptr_t)server_name
+        );
+        if (!insecure_skip_verify) {
+            if (g_ssl.p_SSL_set1_host(ssl, server_name) != 1) {
+                g_ssl.p_SSL_free(ssl);
+                g_ssl.p_SSL_CTX_free(ctx);
+                hl_tls_set_err(err_buf, err_cap, "SSL_set1_host() failed");
+                return NULL;
+            }
+        }
+    }
+
+    if (g_ssl.p_SSL_connect(ssl) != 1) {
+        unsigned long ecode = g_ssl.p_ERR_get_error();
+        long vres = g_ssl.p_SSL_get_verify_result(ssl);
+        if (!insecure_skip_verify && vres != 0) {
+            if (err_buf && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "TLS certificate verification failed (code %ld)", vres);
+            }
+        } else if (ecode != 0 && err_buf && err_cap > 0) {
+            char estr[256];
+            g_ssl.p_ERR_error_string_n(ecode, estr, sizeof(estr));
+            (void)snprintf(err_buf, err_cap, "TLS handshake failed: %s", estr);
+        } else {
+            hl_tls_set_err(err_buf, err_cap, "TLS handshake failed");
+        }
+        g_ssl.p_SSL_free(ssl);
+        g_ssl.p_SSL_CTX_free(ctx);
+        return NULL;
+    }
+
+    HlTlsConn *c = (HlTlsConn *)calloc(1, sizeof(HlTlsConn));
+    if (!c) {
+        g_ssl.p_SSL_shutdown(ssl);
+        g_ssl.p_SSL_free(ssl);
+        g_ssl.p_SSL_CTX_free(ctx);
+        hl_tls_set_err(err_buf, err_cap, "out of memory allocating TLS handle");
+        return NULL;
+    }
+    c->sock = tcp_handle;
+    c->ctx = ctx;
+    c->ssl = ssl;
+    return c;
+}
+
+int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c || !c->ssl || (!buf && len > 0)) return -1;
+    size_t sent = 0;
+    while (sent < len) {
+        size_t rem = len - sent;
+        int chunk = rem > 1073741824U ? 1073741824 : (int)rem;
+        int n = g_ssl.p_SSL_write(c->ssl, buf + sent, chunk);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return (int64_t)sent;
+}
+
+int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c || !c->ssl || (!buf && len > 0)) return -1;
+    if (len == 0) return 0;
+    int chunk = len > 1073741824U ? 1073741824 : (int)len;
+    int n = g_ssl.p_SSL_read(c->ssl, buf, chunk);
+    if (n == 0) return 0;
+    return n > 0 ? (int64_t)n : -1;
+}
+
+void hl_tls_close(void *tls_conn) {
+    HlTlsConn *c = (HlTlsConn *)tls_conn;
+    if (!c) return;
+    if (c->ssl) {
+        (void)g_ssl.p_SSL_shutdown(c->ssl);
+        g_ssl.p_SSL_free(c->ssl);
+        c->ssl = NULL;
+    }
+    if (c->ctx) {
+        g_ssl.p_SSL_CTX_free(c->ctx);
+        c->ctx = NULL;
+    }
+    if (c->sock >= 0) {
+        hl_net_close(c->sock);
+        c->sock = -1;
+    }
+    free(c);
+}
+
+#endif

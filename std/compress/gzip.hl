@@ -217,3 +217,39 @@ def decompress_slice(data: Slice[U8]) -> Result[Array[U8], String]
   end
   Result[Array[U8], String].ok(out)
 end
+
+def decompress(data: Slice[U8]) -> Result[Array[U8], String]
+  decompress_slice(data)
+end
+
+def compress(data: Slice[U8]) -> Array[U8]
+  deflated = flate.compress_fixed(data)
+  crc = crc32.checksum(data)
+  isz: U32 = (data.len & 0xFFFFFFFF).to_u32
+  out = Array[U8].new()
+  # RFC 1952 10-byte header: ID1=0x1F, ID2=0x8B, CM=8 (DEFLATE), FLG=0, MTIME=0, XFL=0, OS=255
+  out.push(0x1F)
+  out.push(0x8B)
+  out.push(8)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(255)
+  i: Usize = 0
+  while i < deflated.len
+    out.push(deflated[i])
+    i += 1
+  end
+  out.push((crc & 0xFF).to_u8)
+  out.push(((crc >> 8) & 0xFF).to_u8)
+  out.push(((crc >> 16) & 0xFF).to_u8)
+  out.push(((crc >> 24) & 0xFF).to_u8)
+  out.push((isz & 0xFF).to_u8)
+  out.push(((isz >> 8) & 0xFF).to_u8)
+  out.push(((isz >> 16) & 0xFF).to_u8)
+  out.push(((isz >> 24) & 0xFF).to_u8)
+  out
+end

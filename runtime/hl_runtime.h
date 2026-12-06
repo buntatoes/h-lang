@@ -112,8 +112,11 @@ int32_t hl_env_cwd(char *buf, size_t cap);
 int64_t hl_time_now_ns(void);
 int64_t hl_time_monotonic_ns(void);
 void hl_time_sleep_ms(int64_t ms);
+int64_t hl_net_resolve(const char *host, char *out_buf, size_t out_cap);
 int64_t hl_net_tcp_listen(const char *host, uint16_t port);
 int64_t hl_net_tcp_connect(const char *host, uint16_t port);
+int64_t hl_net_tcp_connect_ex(const char *host, uint16_t port, int64_t timeout_ms);
+int32_t hl_net_set_timeout(int64_t handle, int64_t timeout_ms);
 int64_t hl_net_tcp_accept(int64_t listen_handle);
 int64_t hl_net_tcp_send(int64_t handle, const uint8_t *buf, size_t len);
 int64_t hl_net_tcp_recv(int64_t handle, uint8_t *buf, size_t len);
@@ -128,6 +131,18 @@ int64_t hl_net_udp_send_to(
 int64_t hl_net_udp_recv(int64_t handle, uint8_t *buf, size_t len);
 uint16_t hl_net_local_port(int64_t handle);
 void hl_net_close(int64_t handle);
+
+/* OS-verified TLS 1.2/1.3 client stream (dlopen OpenSSL on POSIX, Schannel on Win32) */
+void *hl_tls_connect(
+    int64_t tcp_handle,
+    const char *server_name,
+    int32_t insecure_skip_verify,
+    char *err_buf,
+    size_t err_cap
+);
+int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
+int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
+void hl_tls_close(void *tls_conn);
 
 /* Standalone H garbage collector API */
 void hl_gc_init(void);

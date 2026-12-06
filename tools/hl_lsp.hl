@@ -11,6 +11,7 @@ import "../compiler/lexer" as lexer
 import "../compiler/ast" as ast
 import "../compiler/parser" as parser
 import "../compiler/typecheck" as typecheck
+import "../compiler/manifest" as manifest
 
 extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "read"
 extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
@@ -182,7 +183,11 @@ end
 
 def uri_to_path(uri: String) -> String
   if str.starts_with(uri, "file://")
-    return uri.slice(7, uri.len).to_string
+    p = uri.slice(7, uri.len).to_string
+    if p.len >= 3 and p[0] == '/' and p[2] == ':'
+      return p.slice(1, p.len).to_string
+    end
+    return p
   end
   uri
 end
@@ -191,9 +196,12 @@ def path_dir_lsp(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if path[i] == '/' or path[i] == '\\'
       if i == 0
         return "/"
+      end
+      if i == 2 and path[1] == ':'
+        return path.slice(0, 3).to_string
       end
       return path.slice(0, i).to_string
     end
@@ -206,7 +214,7 @@ def path_stem_lsp(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if path[i] == '/' or path[i] == '\\'
       start = i + 1
       break
     end
@@ -218,21 +226,69 @@ def path_stem_lsp(path: String) -> String
   base
 end
 
+def find_project_root_lsp(file_path: String) -> String
+  cur = path_dir_lsp(file_path)
+  depth: I32 = 0
+  while depth < 12
+    cand = "h.toml"
+    if cur != "."
+      cand = "#{cur}/h.toml"
+    end
+    if fs.exists(cand)
+      return cur
+    end
+    parent = path_dir_lsp(cur)
+    if parent == cur or parent == "."
+      if parent == "." and cur != "." and fs.exists("h.toml")
+        return "."
+      end
+      break
+    end
+    cur = parent
+    depth += 1
+  end
+  ""
+end
+
 class LspLoader
   mods: Array[ModuleAst]
   loaded_paths: Array[String]
   loaded_ids: Array[I32]
   visiting: Array[String]
+  dep_names: Array[String]
+  dep_dirs: Array[String]
+  search_dirs: Array[String]
   h_home: String
   ok: Bool
+  err_msg: String?
+  err_line: I64
 
   def initialize()
     @mods = Array[ModuleAst].new()
     @loaded_paths = Array[String].new()
     @loaded_ids = Array[I32].new()
     @visiting = Array[String].new()
+    @dep_names = Array[String].new()
+    @dep_dirs = Array[String].new()
+    @search_dirs = Array[String].new()
     @h_home = env.get_or("H_HOME", ".")
     @ok = true
+    @err_msg = nil
+    @err_line = 1
+  end
+
+  def discover_project(file_path: String) -> Void
+    proj = find_project_root_lsp(file_path)
+    if proj.len > 0
+      manifest.collect_cached_dep_dirs(proj, @dep_names, @dep_dirs)
+      src_d = "src"
+      if proj != "."
+        src_d = "#{proj}/src"
+      end
+      if fs.is_dir(src_d)
+        @search_dirs.push(src_d)
+      end
+    end
   end
 
   def find_loaded(path: String) -> I32
@@ -251,6 +307,48 @@ class LspLoader
     if !str.ends_with(imp_path, ".hl")
       w = "#{imp_path}.hl"
     end
+    di: Usize = 0
+    while di < @dep_names.len
+      dn = @dep_names[di]
+      dd = @dep_dirs[di]
+      if imp_path == dn
+        c_lib = "#{dd}/lib.hl"
+        if fs.exists(c_lib)
+          return c_lib
+        end
+        c_slib = "#{dd}/src/lib.hl"
+        if fs.exists(c_slib)
+          return c_slib
+        end
+        c_mod = "#{dd}/#{dn}.hl"
+        if fs.exists(c_mod)
+          return c_mod
+        end
+        c_smod = "#{dd}/src/#{dn}.hl"
+        if fs.exists(c_smod)
+          return c_smod
+        end
+        c_main = "#{dd}/main.hl"
+        if fs.exists(c_main)
+          return c_main
+        end
+        c_smain = "#{dd}/src/main.hl"
+        if fs.exists(c_smain)
+          return c_smain
+        end
+      elsif str.starts_with(imp_path, "#{dn}/")
+        sub = w.slice(dn.len + 1, w.len).to_string
+        c_sub = "#{dd}/#{sub}"
+        if fs.exists(c_sub)
+          return c_sub
+        end
+        c_ssub = "#{dd}/src/#{sub}"
+        if fs.exists(c_ssub)
+          return c_ssub
+        end
+      end
+      di += 1
+    end
     if parent_dir != "."
       c1 = "#{parent_dir}/#{w}"
       if fs.exists(c1)
@@ -260,6 +358,14 @@ class LspLoader
     if fs.exists(w)
       return w
     end
+    si: Usize = 0
+    while si < @search_dirs.len
+      cs = "#{@search_dirs[si]}/#{w}"
+      if fs.exists(cs)
+        return cs
+      end
+      si += 1
+    end
     c_std = "std/#{w}"
     if fs.exists(c_std)
       return c_std
@@ -268,6 +374,10 @@ class LspLoader
       c_hs = "#{@h_home}/std/#{w}"
       if fs.exists(c_hs)
         return c_hs
+      end
+      c_hr = "#{@h_home}/#{w}"
+      if fs.exists(c_hr)
+        return c_hr
       end
     end
     w
@@ -312,6 +422,10 @@ class LspLoader
       cp = self.resolve_imp(pdir, m.imports[ii].path)
       csrc = fs.read_file(cp)
       if csrc == nil
+        if is_entry and @err_msg == nil
+          @err_msg = "cannot resolve import '#{m.imports[ii].path}'"
+          @err_line = m.imports[ii].line
+        end
         @ok = false
         _ = @visiting.pop
         return -1
@@ -328,6 +442,16 @@ class LspLoader
     _ = @visiting.pop
     mid = @mods.len.to_i32
     m.id = mid
+    if !is_entry
+      mi_chk: Usize = 0
+      while mi_chk < @mods.len
+        if @mods[mi_chk].name == m.name
+          m.name = "#{m.name}_m#{mid}"
+          break
+        end
+        mi_chk += 1
+      end
+    end
     @mods.push(m)
     @loaded_paths.push(file_path)
     @loaded_ids.push(mid)
@@ -363,6 +487,7 @@ def publish_diagnostics(uri: String, text: String) -> Void
     else
       fpath = uri_to_path(uri)
       ldr = LspLoader.new()
+      ldr.discover_project(fpath)
       eid = ldr.load_text(fpath, text, true)
       if eid >= 0 and ldr.ok
         tc = TypeChecker.new()
@@ -384,6 +509,21 @@ def publish_diagnostics(uri: String, text: String) -> Void
             diags.push(d)
           end
           ti += 1
+        end
+      else
+        ierr = ldr.err_msg
+        if ierr != nil
+          iln0 = ldr.err_line - 1
+          if iln0 < 0
+            iln0 = 0
+          end
+          d = json.j_obj([
+            JsonField.new("range", make_range(iln0, 0, 80)),
+            JsonField.new("severity", json.j_int(1)),
+            JsonField.new("source", json.j_str("hlc")),
+            JsonField.new("message", json.j_str(ierr))
+          ])
+          diags.push(d)
         end
       end
     end

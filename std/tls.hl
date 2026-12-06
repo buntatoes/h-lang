@@ -1,0 +1,157 @@
+import net
+import result
+
+extern "C" def c_tls_connect(
+  tcp_handle: I64,
+  server_name: Ptr[U8],
+  insecure_skip_verify: I32,
+  err_buf: Ptr[U8],
+  err_cap: Usize
+) -> Ptr[Void]? = "hl_tls_connect"
+extern "C" def c_tls_read(conn: Ptr[Void], buf: Ptr[U8], len: Usize) -> I64 = "hl_tls_read"
+extern "C" def c_tls_write(conn: Ptr[Void], buf: Ptr[U8], len: Usize) -> I64 = "hl_tls_write"
+extern "C" def c_tls_close(conn: Ptr[Void]) -> Void = "hl_tls_close"
+
+class TlsStream
+  raw: Ptr[Void]?
+  sock_handle: I64
+
+  def initialize(@raw: Ptr[Void]?, @sock_handle: I64)
+  end
+
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    if @raw == nil or @sock_handle < 0
+      return false
+    end
+    s = TcpStream.new(@sock_handle)
+    ok = s.set_timeout_ms(timeout_ms)
+    _ = s.detach()
+    ok
+  end
+
+  def write_bytes(data: Slice[U8]) -> Result[Usize, String]
+    r = @raw
+    if r == nil
+      return Result[Usize, String].err("TLS stream closed")
+    end
+    if r != nil
+      if data.len == 0
+        return Result[Usize, String].ok(0)
+      end
+      n = c_tls_write(r, data.ptr, data.len)
+      if n < 0
+        return Result[Usize, String].err("TLS write failed")
+      end
+      return Result[Usize, String].ok(n.to_usize)
+    end
+    Result[Usize, String].err("TLS stream closed")
+  end
+
+  def write_str(data: String) -> Result[Usize, String]
+    r = @raw
+    if r == nil
+      return Result[Usize, String].err("TLS stream closed")
+    end
+    if r != nil
+      if data.len == 0
+        return Result[Usize, String].ok(0)
+      end
+      n = c_tls_write(r, data.cstr, data.len)
+      if n < 0
+        return Result[Usize, String].err("TLS write failed")
+      end
+      return Result[Usize, String].ok(n.to_usize)
+    end
+    Result[Usize, String].err("TLS stream closed")
+  end
+
+  def read_bytes(buf: Slice[U8]) -> Result[Usize, String]
+    r = @raw
+    if r == nil
+      return Result[Usize, String].err("TLS stream closed")
+    end
+    if r != nil
+      if buf.len == 0
+        return Result[Usize, String].ok(0)
+      end
+      n = c_tls_read(r, buf.ptr, buf.len)
+      if n < 0
+        return Result[Usize, String].err("TLS read failed")
+      end
+      return Result[Usize, String].ok(n.to_usize)
+    end
+    Result[Usize, String].err("TLS stream closed")
+  end
+
+  def read_str(max_bytes: Usize) -> Result[String, String]
+    r = @raw
+    if r == nil
+      return Result[String, String].err("TLS stream closed")
+    end
+    if r != nil
+      if max_bytes == 0
+        return Result[String, String].ok("")
+      end
+      with_arena(max_bytes + 64) do |a|
+        sl = a.alloc_slice[U8](max_bytes)
+        n = c_tls_read(r, sl.ptr, max_bytes)
+        if n < 0
+          return Result[String, String].err("TLS read failed")
+        end
+        return Result[String, String].ok(String.from_bytes(sl.ptr, n.to_usize))
+      end
+    end
+    Result[String, String].ok("")
+  end
+
+  def close() -> Void
+    r = @raw
+    if r != nil
+      c_tls_close(r)
+      @raw = nil
+      @sock_handle = -1
+    end
+  end
+end
+
+def wrap_client(tcp: TcpStream, server_name: String, insecure_skip_verify: Bool = false) -> Result[TlsStream, String]
+  fd = tcp.detach()
+  if fd < 0
+    return Result[TlsStream, String].err("invalid TCP stream for TLS")
+  end
+  skip: I32 = 0
+  if insecure_skip_verify
+    skip = 1
+  end
+  with_arena(1024) do |a|
+    ebuf = a.alloc_slice[U8](512)
+    conn = c_tls_connect(fd, server_name.cstr, skip, ebuf.ptr, ebuf.len)
+    if conn != nil
+      return Result[TlsStream, String].ok(TlsStream.new(conn, fd))
+    end
+    s_close = TcpStream.new(fd)
+    s_close.close()
+    msg = String.from_cstr(ebuf.ptr)
+    if msg.len == 0
+      msg = "TLS handshake failed"
+    end
+    return Result[TlsStream, String].err(msg)
+  end
+  Result[TlsStream, String].err("TLS handshake failed")
+end
+
+def connect(host: String, port: U16 = 443, timeout_ms: I64 = 15000) -> Result[TlsStream, String]
+  tcp = net.tcp_connect_timeout(host, port, timeout_ms)?
+  if timeout_ms > 0
+    _ = tcp.set_timeout_ms(timeout_ms)
+  end
+  wrap_client(tcp, host, false)
+end
+
+def connect_insecure(host: String, port: U16, timeout_ms: I64 = 15000) -> Result[TlsStream, String]
+  tcp = net.tcp_connect_timeout(host, port, timeout_ms)?
+  if timeout_ms > 0
+    _ = tcp.set_timeout_ms(timeout_ms)
+  end
+  wrap_client(tcp, host, true)
+end

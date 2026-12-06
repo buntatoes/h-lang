@@ -1,0 +1,352 @@
+# Pure-H POSIX USTAR / PAX / GNU LongLink .tar reader and .tar.gz extractor.
+
+import fs
+import path
+import result
+import str
+import "std/compress/gzip" as gzip
+
+struct TarEntry
+  name: String
+  size: U64
+  type_flag: U8
+  mode: U32
+  data_offset: Usize
+end
+
+@[nogc]
+def is_zero_block(blk: Slice[U8]) -> Bool
+  i: Usize = 0
+  while i < 512 and i < blk.len
+    if blk[i] != 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def trim_tar_str(sl: Slice[U8]) -> String
+  stop: Usize = 0
+  while stop < sl.len and sl[stop] != 0
+    stop += 1
+  end
+  sl.slice(0, stop).to_string
+end
+
+@[nogc]
+def parse_octal_u64(sl: Slice[U8]) -> U64
+  # GNU base-256 binary size extension if high bit set on first byte
+  if sl.len >= 8 and (sl[0] & 0x80) != 0
+    v: U64 = (sl[0] & 0x7F).to_u64
+    i: Usize = 1
+    while i < sl.len
+      v = (v << 8) | sl[i].to_u64
+      i += 1
+    end
+    return v
+  end
+  i: Usize = 0
+  while i < sl.len and (sl[i] == ' ' or sl[i] == 0)
+    i += 1
+  end
+  val: U64 = 0
+  while i < sl.len
+    b = sl[i]
+    if b < '0' or b > '7'
+      break
+    end
+    val = (val << 3) + (b - '0').to_u64
+    i += 1
+  end
+  val
+end
+
+struct PaxOverrides
+  has_path: Bool
+  path: String
+  has_size: Bool
+  size: U64
+end
+
+def parse_pax_records(data: Slice[U8]) -> PaxOverrides
+  out = PaxOverrides.new(false, "", false, 0)
+  pos: Usize = 0
+  while pos < data.len
+    # Record format: "<decimal_len> <key>=<value>\n"
+    sp = pos
+    rec_len: Usize = 0
+    has_digits = false
+    while sp < data.len and data[sp] >= '0' and data[sp] <= '9'
+      rec_len = rec_len * 10 + (data[sp] - '0').to_usize
+      has_digits = true
+      sp += 1
+    end
+    if !has_digits or sp >= data.len or data[sp] != ' ' or rec_len <= (sp - pos + 1)
+      break
+    end
+    rec_end = pos + rec_len
+    if rec_end > data.len
+      rec_end = data.len
+    end
+    val_end = rec_end
+    if val_end > sp + 1 and data[val_end - 1] == '\n'
+      val_end -= 1
+    end
+    kv = data.slice(sp + 1, val_end).to_string
+    eq_idx = str.index_of(kv, "=")
+    if eq_idx != nil
+      k = kv.slice(0, eq_idx).to_string
+      v = kv.slice(eq_idx + 1, kv.len).to_string
+      if k == "path"
+        out.has_path = true
+        out.path = v
+      elsif k == "size"
+        sz_opt = str.parse_u64(v)
+        if sz_opt != nil
+          out.has_size = true
+          out.size = sz_opt
+        end
+      end
+    end
+    pos = rec_end
+  end
+  out
+end
+
+def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
+  entries = Array[TarEntry].new()
+  off: Usize = 0
+  pax_global_path = ""
+  has_global_path = false
+  next_path_override = ""
+  has_next_path = false
+  next_size_override: U64 = 0
+  has_next_size = false
+
+  while off + 512 <= raw.len
+    hdr = raw.slice(off, off + 512)
+    if is_zero_block(hdr)
+      break
+    end
+
+    name = trim_tar_str(hdr.slice(0, 100))
+    mode = parse_octal_u64(hdr.slice(100, 108)).to_u32
+    sz = parse_octal_u64(hdr.slice(124, 136))
+    tflag = hdr[156]
+    if tflag == 0
+      tflag = '0'
+    end
+
+    # USTAR prefix (offset 345..500) when magic starts with "ustar"
+    magic = trim_tar_str(hdr.slice(257, 263))
+    if str.starts_with(magic, "ustar")
+      prefix = trim_tar_str(hdr.slice(345, 500))
+      if prefix.len > 0
+        name = "#{prefix}/#{name}"
+      end
+    end
+
+    data_off = off + 512
+    padded = ((sz + 511) & (~(511.to_u64))).to_usize
+    if data_off > raw.len or sz.to_usize > raw.len - data_off or padded > raw.len - data_off
+      return Result[Array[TarEntry], String].err("truncated tar entry '#{name}'")
+    end
+
+    payload = raw.slice(data_off, data_off + sz.to_usize)
+
+    if tflag == 'L'
+      # GNU LongLink filename override for next header
+      next_path_override = trim_tar_str(payload)
+      has_next_path = true
+    elsif tflag == 'x'
+      pax = parse_pax_records(payload)
+      if pax.has_path
+        next_path_override = pax.path
+        has_next_path = true
+      end
+      if pax.has_size
+        next_size_override = pax.size
+        has_next_size = true
+      end
+    elsif tflag == 'g'
+      gpax = parse_pax_records(payload)
+      if gpax.has_path
+        pax_global_path = gpax.path
+        has_global_path = true
+      end
+    else
+      eff_name = name
+      if has_next_path
+        eff_name = next_path_override
+      elsif has_global_path
+        eff_name = pax_global_path
+      end
+      eff_sz = sz
+      if has_next_size
+        eff_sz = next_size_override
+        if eff_sz.to_usize > raw.len - data_off
+          return Result[Array[TarEntry], String].err("truncated PAX size on tar entry '#{eff_name}'")
+        end
+      end
+      has_next_path = false
+      next_path_override = ""
+      has_next_size = false
+      next_size_override = 0
+
+      if tflag != 'K'
+        entries.push(TarEntry.new(eff_name, eff_sz, tflag, mode, data_off))
+      end
+    end
+
+    off = data_off + padded
+  end
+
+  Result[Array[TarEntry], String].ok(entries)
+end
+
+def sanitize_rel_archive_path(raw_name: String) -> Result[String, String]
+  if raw_name.len == 0
+    return Result[String, String].ok("")
+  end
+  # Reject NUL bytes, leading '/' or '\', and Windows drive prefixes ("C:")
+  i: Usize = 0
+  while i < raw_name.len
+    if raw_name[i] == 0
+      return Result[String, String].err("invalid NUL byte in archive entry path")
+    end
+    i += 1
+  end
+  if raw_name[0] == '/' or raw_name[0] == '\\'
+    return Result[String, String].err("unsafe absolute path '#{raw_name}' in archive")
+  end
+  if raw_name.len >= 2 and raw_name[1] == ':'
+    return Result[String, String].err("unsafe drive-prefixed path '#{raw_name}' in archive")
+  end
+
+  norm = str.replace_all(raw_name, "\\", "/")
+  parts = str.split(norm, '/')
+  clean = Array[String].new()
+  pi: Usize = 0
+  while pi < parts.len
+    seg = parts[pi]
+    if seg.len == 0 or seg == "."
+      pi += 1
+      next
+    end
+    if seg == ".."
+      return Result[String, String].err("unsafe '..' path traversal in archive entry '#{raw_name}'")
+    end
+    clean.push(seg)
+    pi += 1
+  end
+  Result[String, String].ok(str.join(clean, "/"))
+end
+
+def detect_single_top_prefix(entries: Array[TarEntry]) -> String
+  top = ""
+  i: Usize = 0
+  while i < entries.len
+    tf = entries[i].type_flag
+    if tf == '0' or tf == '5'
+      res = sanitize_rel_archive_path(entries[i].name)
+      match res
+      when .ok(clean)
+        if clean.len > 0
+          if clean == "pax_global_header"
+            i += 1
+            next
+          end
+          slash = str.index_of(clean, "/")
+          if slash == nil
+            if tf == '5' and (top.len == 0 or top == clean)
+              top = clean
+            else
+              return ""
+            end
+          elsif slash != nil
+            first = clean.slice(0, slash).to_string
+            if top.len == 0
+              top = first
+            elsif top != first
+              return ""
+            end
+          end
+        end
+      when .err(_)
+        return ""
+      end
+    end
+    i += 1
+  end
+  top
+end
+
+def extract_tar(raw: Slice[U8], dest_dir: String, strip_top_dir: Bool = true) -> Result[Usize, String]
+  entries = read_tar(raw)?
+  if !fs.mkdir_all(dest_dir)
+    return Result[Usize, String].err("cannot create destination directory '#{dest_dir}'")
+  end
+
+  top_prefix = ""
+  if strip_top_dir
+    top_prefix = detect_single_top_prefix(entries)
+  end
+
+  written_files: Usize = 0
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    clean = sanitize_rel_archive_path(e.name)?
+    if clean.len == 0 or clean == "pax_global_header"
+      i += 1
+      next
+    end
+
+    rel = clean
+    if top_prefix.len > 0
+      if clean == top_prefix
+        i += 1
+        next
+      end
+      pref = "#{top_prefix}/"
+      if str.starts_with(clean, pref)
+        rel = clean.slice(pref.len, clean.len).to_string
+      end
+    end
+
+    if rel.len == 0
+      i += 1
+      next
+    end
+
+    out_path = path.join(dest_dir, rel)
+    if e.type_flag == '5'
+      if !fs.mkdir_all(out_path)
+        return Result[Usize, String].err("failed creating directory '#{out_path}'")
+      end
+    elsif e.type_flag == '0' or e.type_flag == '7'
+      parent = path.dirname(out_path)
+      if parent.len > 0 and parent != "." and !fs.mkdir_all(parent)
+        return Result[Usize, String].err("failed creating parent directory '#{parent}'")
+      end
+      data = raw.slice(e.data_offset, e.data_offset + e.size.to_usize)
+      if !fs.write_bytes(out_path, data)
+        return Result[Usize, String].err("failed writing extracted file '#{out_path}'")
+      end
+      if (e.mode & 0x49) != 0
+        _ = fs.chmod(out_path, 493)
+      end
+      written_files += 1
+    end
+    # Symlinks ('2') and hardlinks ('1') are skipped during archive extraction to prevent link-escape attacks.
+    i += 1
+  end
+
+  Result[Usize, String].ok(written_files)
+end
+
+def extract_tar_gz(gz_bytes: Slice[U8], dest_dir: String, strip_top_dir: Bool = true) -> Result[Usize, String]
+  tar_bytes = gzip.decompress(gz_bytes)?
+  extract_tar(tar_bytes.as_slice, dest_dir, strip_top_dir)
+end

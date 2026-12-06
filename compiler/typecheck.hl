@@ -1349,7 +1349,7 @@ class TypeChecker
     mname = ge.decl.name
     i: Usize = 0
     while i < rargs.len
-      mname = "#{mname}__#{ast.type_mangle(rargs[i])}"
+      mname = "#{mname}__#{ast.type_mangle_unique(rargs[i])}"
       i += 1
     end
     existing = self.find_enum_in_mod(ge.owner_mod, mname)
@@ -1427,7 +1427,7 @@ class TypeChecker
     mname = ga.decl.name
     i: Usize = 0
     while i < rargs.len
-      mname = "#{mname}__#{ast.type_mangle(rargs[i])}"
+      mname = "#{mname}__#{ast.type_mangle_unique(rargs[i])}"
       i += 1
     end
     existing = self.find_agg_in_mod(ga.owner_mod, mname)
@@ -1536,7 +1536,7 @@ class TypeChecker
     end
     i: Usize = 0
     while i < rargs.len
-      sym = "#{sym}__#{ast.type_mangle(rargs[i])}"
+      sym = "#{sym}__#{ast.type_mangle_unique(rargs[i])}"
       i += 1
     end
     existing = self.find_fn_by_sym(sym)
