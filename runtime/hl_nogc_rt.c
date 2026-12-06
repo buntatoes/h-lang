@@ -1,0 +1,94 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "hl_runtime.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#include <unistd.h>
+#endif
+
+static int32_t g_nogc_argc = 0;
+static char **g_nogc_argv = NULL;
+
+void hl_nogc_set_args(int32_t argc, char **argv) {
+    g_nogc_argc = argc;
+    g_nogc_argv = argv;
+}
+
+int32_t hl_argc(void) {
+    return g_nogc_argc;
+}
+
+const char *hl_argv(int32_t idx) {
+    if (idx < 0 || idx >= g_nogc_argc || !g_nogc_argv) {
+        return "";
+    }
+    return g_nogc_argv[idx] ? g_nogc_argv[idx] : "";
+}
+
+void hl_eputs(const char *msg) {
+    if (msg) {
+        (void)fputs(msg, stderr);
+    }
+    (void)fputc('\n', stderr);
+}
+
+const char *hl_os_name(void) {
+#ifdef _WIN32
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+int32_t hl_getpid(void) {
+#ifdef _WIN32
+    return (int32_t)GetCurrentProcessId();
+#else
+    return (int32_t)getpid();
+#endif
+}
+
+void hl_process_exit(int32_t code) {
+    exit((int)code);
+}
+
+int64_t hl_time_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, counter;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&counter) || freq.QuadPart <= 0) {
+        return 0;
+    }
+    int64_t sec = counter.QuadPart / freq.QuadPart;
+    int64_t rem = counter.QuadPart % freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
+}
+
+void hl_time_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000L);
+    while (nanosleep(&req, &req) != 0) {
+        break;
+    }
+#endif
+}

@@ -1,0 +1,401 @@
+import "std/test" as t
+import "std/env" as env
+import "std/thread" as thread
+import "std/time" as time
+import "std/sync" as sync
+import "std/ffi" as ffi
+
+@[packed]
+struct PackedHeader
+  tag: U8
+  magic: U32
+  flags: U16
+end
+
+@[packed]
+struct PackedToken32
+  opcode: U16
+  reg: U8
+  mask: U8
+end
+
+@[align(32)]
+struct Aligned32Block
+  lo: U64
+  hi: U64
+end
+
+@[repr(C)]
+struct Split32
+  lo: U32
+  hi: U32
+end
+
+union Word64Union
+  u: U64
+  i: I64
+  f: F64
+  parts: Split32
+  bytes: StaticArray[U8, 8]
+end
+
+static_assert(sizeof[PackedHeader]() == 7, "PackedHeader must be 7 bytes")
+static_assert(alignof[PackedHeader]() == 1, "PackedHeader must have alignment 1")
+static_assert(offsetof[PackedHeader, tag]() == 0, "PackedHeader.tag offset")
+static_assert(offsetof[PackedHeader, magic]() == 1, "PackedHeader.magic offset")
+static_assert(offsetof[PackedHeader, flags]() == 5, "PackedHeader.flags offset")
+static_assert(sizeof[PackedToken32]() == 4, "PackedToken32 must be 4 bytes")
+static_assert(sizeof[Aligned32Block]() == 32, "Aligned32Block size padded to 32")
+static_assert(alignof[Aligned32Block]() == 32, "Aligned32Block align 32")
+static_assert(sizeof[Word64Union]() == 8, "Word64Union size 8")
+static_assert(alignof[Word64Union]() == 8, "Word64Union align 8")
+static_assert(offsetof[Word64Union, parts]() == 0, "Union field offset 0")
+
+@[align(64)]
+g_aligned64_val: U64 = 0x1122334455667788
+
+# Cross-ABI calling convention functions (6 parameters exercise register + stack passing on Win64 vs SysV)
+@[nogc]
+@[callconv("win64")]
+def win64_six_arg_mix(a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64
+  a * 1 + b * 10 + c * 100 + d * 1000 + e * 10000 + f * 100000
+end
+
+@[nogc]
+@[callconv("sysv64")]
+def sysv64_six_arg_mix(a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64
+  a * 2 + b * 20 + c * 200 + d * 2000 + e * 20000 + f * 200000
+end
+
+@[nogc]
+@[callconv("winapi")]
+def winapi_add_u32(x: U32, y: U32, z: U32) -> U32
+  x + y * 3 + z * 7
+end
+
+# Constant .rodata COM-style dual-interface vtable and field_parent_ptr recovery
+@[repr(C)]
+struct IPrimaryVtbl
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32
+  eval_op: @[nogc] @[callconv("win64")] Fn(Ptr[Void], I32, I32) -> I32
+end
+
+@[repr(C)]
+struct ISecondaryVtbl
+  get_magic: @[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U64
+  scale_bias: @[nogc] @[callconv("win64")] Fn(Ptr[Void], I64) -> I64
+end
+
+@[repr(C)]
+struct DualComObject
+  primary_vtbl: Ptr[IPrimaryVtbl]
+  ref_count: AtomicU32
+  bias: I64
+  secondary_vtbl: Ptr[ISecondaryVtbl]
+  magic: U64
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_primary_add_ref(self_p: Ptr[Void]) -> U32
+  obj = self_p.as_ptr[DualComObject]()
+  (&obj.ref_count).fetch_add(1) + 1
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_primary_eval(self_p: Ptr[Void], a: I32, b: I32) -> I32
+  obj = self_p.as_ptr[DualComObject]()
+  a * b + obj.bias.to_i32
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_secondary_get_magic(sec_iface_ptr: Ptr[Void]) -> U64
+  sec_field_p = sec_iface_ptr.as_ptr[Ptr[ISecondaryVtbl]]()
+  obj = field_parent_ptr[DualComObject](sec_field_p, secondary_vtbl)
+  obj.magic
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_secondary_scale_bias(sec_iface_ptr: Ptr[Void], factor: I64) -> I64
+  sec_field_p = sec_iface_ptr.as_ptr[Ptr[ISecondaryVtbl]]()
+  obj = field_parent_ptr[DualComObject](sec_field_p, "secondary_vtbl")
+  obj.bias * factor
+end
+
+const g_primary_vtbl: IPrimaryVtbl = IPrimaryVtbl.new(&com_primary_add_ref, &com_primary_eval)
+const g_secondary_vtbl: ISecondaryVtbl = ISecondaryVtbl.new(&com_secondary_get_magic, &com_secondary_scale_bias)
+
+# Multi-output inline assembly struct for x86_64 CPUID
+@[repr(C)]
+struct CpuidRegs
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+# Shared & thread-local state for concurrency tests
+g_mt_atomic_sum: AtomicI64 = AtomicI64.zero()
+g_mt_cas_sum: AtomicI64 = AtomicI64.zero()
+g_mt_spin: SpinLock = SpinLock.zero()
+g_mt_plain_counter: I64 = 0
+
+@[thread_local]
+g_tls_slot: I64 = 777
+
+def test_packed_align_and_union_layout() -> Void
+  t.assert_eq_i64(sizeof[PackedHeader]().to_i64, 7, "sizeof PackedHeader")
+  t.assert_eq_i64(alignof[PackedHeader]().to_i64, 1, "alignof PackedHeader")
+  t.assert_eq_i64(offsetof[PackedHeader, tag]().to_i64, 0, "offsetof tag")
+  t.assert_eq_i64(offsetof[PackedHeader, magic]().to_i64, 1, "offsetof magic")
+  t.assert_eq_i64(offsetof[PackedHeader]("flags").to_i64, 5, "offsetof flags string form")
+
+  hdr = PackedHeader.new(0xAB, 0x12345678, 0xCDEF)
+  raw = (&hdr).as_ptr[U8]()
+  t.assert_eq_i64(raw[0].to_i64, 0xAB, "packed byte 0")
+  t.assert_eq_i64(raw[1].to_i64, 0x78, "packed magic LE byte 0")
+  t.assert_eq_i64(raw[4].to_i64, 0x12, "packed magic LE byte 3")
+  t.assert_eq_i64(raw[5].to_i64, 0xEF, "packed flags LE byte 0")
+  t.assert_eq_i64(raw[6].to_i64, 0xCD, "packed flags LE byte 1")
+
+  blk = Aligned32Block.new(11, 22)
+  t.assert_eq_i64(((&blk).to_usize % 32).to_i64, 0, "stack @[align(32)] alignment")
+  t.assert_eq_i64(((&g_aligned64_val).to_usize % 64).to_i64, 0, "global @[align(64)] alignment")
+
+  u = Word64Union.zero()
+  u.f = 1.5
+  t.assert_eq_u64(u.u, 0x3FF8000000000000, "union F64 -> U64 overlay")
+  t.assert_eq_u64(u.parts.hi.to_u64, 0x3FF80000, "union high 32 bits")
+  t.assert_eq_u64(u.parts.lo.to_u64, 0, "union low 32 bits")
+
+  up = &u
+  up.parts = Split32.new(0x89ABCDEF, 0x01234567)
+  t.assert_eq_u64(u.u, 0x0123456789ABCDEF, "union Ptr field write -> U64 read")
+  t.assert_eq_i64(u.bytes[0].to_i64, 0xEF, "union byte[0] LE")
+  t.assert_eq_i64(u.bytes[7].to_i64, 0x01, "union byte[7] LE")
+end
+
+def test_bitcast_addr_of_and_com_vtable() -> Void
+  bits32 = bitcast[U32](1.5.to_f32)
+  t.assert_eq_u64(bits32.to_u64, 0x3FC00000, "bitcast F32 -> U32")
+  f_back = bitcast[F32](0x40400000.to_u32)
+  t.assert(f_back > 2.999 and f_back < 3.001, "bitcast U32 -> F32")
+
+  tok = PackedToken32.new(0x1234, 0x56, 0x78)
+  tok_u32 = bitcast[U32](tok)
+  t.assert_eq_u64(tok_u32.to_u64, 0x78561234, "bitcast packed 4B struct -> U32")
+  tok_rt = bitcast[PackedToken32](tok_u32)
+  t.assert_eq_i64(tok_rt.opcode.to_i64, 0x1234, "bitcast U32 -> packed struct opcode")
+  t.assert_eq_i64(tok_rt.reg.to_i64, 0x56, "bitcast U32 -> packed struct reg")
+  t.assert_eq_i64(tok_rt.mask.to_i64, 0x78, "bitcast U32 -> packed struct mask")
+
+  # General address-of (&local, &arr[i], &struct.field)
+  local_x: I64 = 10
+  px = &local_x
+  px.* = 42
+  t.assert_eq_i64(local_x, 42, "&local write-through")
+  t.assert(px.to_usize != 0 and px.to_u64 != 0, "Ptr.to_usize / to_u64 non-zero")
+
+  sarr = [100, 200, 300, 400]
+  # StaticArray test
+  fixed: StaticArray[I64, 4] = [10, 20, 30, 40]
+  pe2 = &fixed[2]
+  pe2.* = 999
+  t.assert_eq_i64(fixed[2], 999, "&fixed[2] write-through")
+  t.assert_eq_i64(sarr.len.to_i64, 4, "array sanity")
+
+  # .rodata COM vtables + cross-ABI indirect calls + field_parent_ptr
+  dev = DualComObject.new(
+    &g_primary_vtbl,
+    AtomicU32.new(1),
+    50,
+    &g_secondary_vtbl,
+    0xCAFEBABE12345678
+  )
+  dev_ptr = (&dev).as_ptr[Void]()
+  rc1 = dev.primary_vtbl.add_ref(dev_ptr)
+  rc2 = dev.primary_vtbl.add_ref(dev_ptr)
+  t.assert_eq_i64(rc1.to_i64, 2, "COM vtable add_ref 1")
+  t.assert_eq_i64(rc2.to_i64, 3, "COM vtable add_ref 2")
+  ev = dev.primary_vtbl.eval_op(dev_ptr, 6, 7)
+  t.assert_eq_i64(ev.to_i64, 92, "COM vtable win64 eval_op")
+
+  sec_iface = (&dev.secondary_vtbl).as_ptr[Void]()
+  t.assert(offsetof[DualComObject, secondary_vtbl]() >= 24, "secondary vtbl non-zero offset")
+  got_magic = dev.secondary_vtbl.get_magic(sec_iface)
+  t.assert_eq_u64(got_magic, 0xCAFEBABE12345678, "field_parent_ptr magic via secondary COM vtable")
+  got_scaled = dev.secondary_vtbl.scale_bias(sec_iface, 4)
+  t.assert_eq_i64(got_scaled, 200, "field_parent_ptr scale_bias via secondary COM vtable")
+end
+
+def test_cross_abi_callconv_direct_and_indirect() -> Void
+  w = win64_six_arg_mix(1, 2, 3, 4, 5, 6)
+  t.assert_eq_i64(w, 654321, "direct win64 6-arg call")
+
+  s = sysv64_six_arg_mix(1, 2, 3, 4, 5, 6)
+  t.assert_eq_i64(s, 1308642, "direct sysv64 6-arg call")
+
+  wa = winapi_add_u32(5, 10, 20)
+  t.assert_eq_i64(wa.to_i64, 175, "direct winapi call")
+
+  fp_w: @[nogc] @[callconv("win64")] Fn(I64, I64, I64, I64, I64, I64) -> I64 = &win64_six_arg_mix
+  fp_s: @[nogc] @[callconv("sysv64")] Fn(I64, I64, I64, I64, I64, I64) -> I64 = &sysv64_six_arg_mix
+  t.assert(fp_w.to_usize != 0, "Fn.to_usize non-zero")
+  t.assert_eq_i64(fp_w(9, 8, 7, 6, 5, 4), 456789, "indirect win64 6-arg call")
+  t.assert_eq_i64(fp_s(9, 8, 7, 6, 5, 4), 913578, "indirect sysv64 6-arg call")
+end
+
+def test_inline_asm_att_intel_cpuid_and_rdtsc() -> Void
+  asm("nop")
+
+  sum_att = asm[I64]("leaq ($1, $2, 4), $0", "=r,r,r", 10, 8)
+  t.assert_eq_i64(sum_att, 42, "AT&T inline asm leaq")
+
+  sum_intel = asm_intel[I64]("lea $0, [$1 + $2*8 + 7]", "=r,r,r", 100, 5)
+  t.assert_eq_i64(sum_intel, 147, "Intel inline asm lea")
+
+  swapped = asm_pure[U32]("bswapl $0", "=r,0", 0x12345678.to_u32)
+  t.assert_eq_u64(swapped.to_u64, 0x78563412, "asm_pure bswapl")
+
+  regs = asm[CpuidRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", 0.to_u32, 0.to_u32)
+  t.assert(regs.eax > 0, "cpuid leaf 0 max leaf > 0")
+  t.assert(regs.ebx != 0 and regs.edx != 0, "cpuid vendor registers populated")
+
+  c1 = asm[U64]("rdtsc\nshlq $$32, %rdx\norq %rdx, %rax", "={rax},~{rdx},~{dirflag},~{fpsr},~{flags}")
+  c2 = asm[U64]("rdtsc\nshlq $$32, %rdx\norq %rdx, %rax", "={rax},~{rdx},~{dirflag},~{fpsr},~{flags}")
+  t.assert(c2 >= c1 and c1 > 0, "rdtsc monotonic cycle counter")
+end
+
+def test_volatile_atomics_and_multithreaded_tls() -> Void
+  mmio_reg: U32 = 0
+  mp = &mmio_reg
+  mp.volatile_store(0xDEADBEEF)
+  t.assert_eq_u64(mp.volatile_load().to_u64, 0xDEADBEEF, "volatile_store / volatile_load")
+
+  v: I64 = 10
+  vp = &v
+  t.assert_eq_i64(vp.atomic_add(5), 10, "atomic_add returns old")
+  t.assert_eq_i64(vp.atomic_load(), 15, "atomic_load after add")
+  t.assert_eq_i64(vp.atomic_sub(3), 15, "atomic_sub returns old")
+  t.assert_eq_i64(vp.atomic_or(64), 12, "atomic_or")
+  t.assert_eq_i64(vp.atomic_and(0xFF), 76, "atomic_and")
+  t.assert_eq_i64(vp.atomic_xor(4), 76, "atomic_xor")
+  t.assert_eq_i64(vp.atomic_xchg(100), 72, "atomic_xchg")
+  t.assert(vp.atomic_cas(100, 250), "atomic_cas hit")
+  t.assert(!vp.atomic_cas(100, 999), "atomic_cas miss")
+  t.assert_eq_i64(vp.atomic_cmpxchg(250, 500), 250, "atomic_cmpxchg old")
+  t.assert_eq_i64(vp.atomic_load(sync.ord_acquire), 500, "atomic_load acquire")
+  vp.atomic_store(900, sync.ord_release)
+  sync.fence_seq_cst()
+  sync.cpu_pause()
+  t.assert_eq_i64(vp.atomic_load(), 900, "atomic_store release")
+
+  ab = AtomicBool.new(0)
+  t.assert(!ab.load(), "AtomicBool initial false")
+  ab.store(true)
+  t.assert(ab.load_acquire(), "AtomicBool true")
+  t.assert(ab.cas(true, false), "AtomicBool cas true->false")
+  t.assert(!ab.load(), "AtomicBool false after cas")
+
+  # Multi-threaded stress test: 4 threads * 20,000 iterations + @[thread_local] isolation
+  g_mt_atomic_sum.store(0)
+  g_mt_cas_sum.store(0)
+  g_mt_plain_counter = 0
+  g_tls_slot = 777
+  tls_ok = AtomicI32.new(1)
+  tls_ok_p = &tls_ok
+
+  threads = Array[Thread].new()
+  tid: I64 = 0
+  while tid < 4
+    my_id = tid + 1
+    threads.push(thread.spawn(fn() -> Void do
+      g_tls_slot = my_id * 1000000
+      iter: I64 = 0
+      while iter < 20000
+        g_mt_atomic_sum.fetch_add(1)
+
+        # Lock-free CAS increment
+        while true
+          cur = g_mt_cas_sum.load_monotonic()
+          if g_mt_cas_sum.cas(cur, cur + 1)
+            break
+          end
+          sync.cpu_pause()
+        end
+
+        # SpinLock-guarded plain variable increment
+        g_mt_spin.lock()
+        g_mt_plain_counter += 1
+        g_mt_spin.unlock()
+
+        g_tls_slot += 1
+        if iter == 10000
+          time.sleep_ms(1)
+        end
+        iter += 1
+      end
+      if g_tls_slot != my_id * 1000000 + 20000
+        tls_ok_p.store(0)
+      end
+    end))
+    tid += 1
+  end
+
+  ti: Usize = 0
+  while ti < threads.len
+    t.assert(threads[ti].join(), "join worker thread")
+    ti += 1
+  end
+
+  t.assert_eq_i64(g_mt_atomic_sum.load(), 80000, "multithreaded AtomicI64.fetch_add exact")
+  t.assert_eq_i64(g_mt_cas_sum.load(), 80000, "multithreaded CAS loop exact")
+  t.assert_eq_i64(g_mt_plain_counter, 80000, "multithreaded SpinLock exact")
+  t.assert_eq_i64(tls_ok.load().to_i64, 1, "worker @[thread_local] isolated across 4 threads")
+  t.assert_eq_i64(g_tls_slot, 777, "main thread @[thread_local] untouched by workers")
+end
+
+def test_std_ffi_dynlib() -> Void
+  bad = ffi.open("definitely_nonexistent_hl_test_lib_99999.so")
+  t.assert(bad == nil, "ffi.open missing lib returns nil")
+  t.assert(ffi.last_error().len > 0, "ffi.last_error populated on failure")
+
+  if env.os_name() == "windows"
+    k32_opt = ffi.open("kernel32.dll")
+    t.assert(k32_opt != nil, "ffi.open kernel32.dll")
+    if k32_opt != nil
+      k32 = k32_opt
+      sym = k32.sym("GetCurrentProcessId")
+      t.assert(sym != nil, "GetCurrentProcessId found")
+      if sym != nil
+        get_pid = sym.as_fn[@[nogc] @[callconv("winapi")] Fn() -> U32]()
+        pid_val = get_pid()
+        t.assert(pid_val > 0, "GetCurrentProcessId > 0 via std/ffi")
+      end
+      t.assert(k32.sym("NoSuchWin32Symbol_XYZ") == nil, "missing symbol returns nil")
+      t.assert(k32.close(), "close kernel32.dll")
+    end
+  else
+    libm_opt = ffi.open("libm.so.6")
+    t.assert(libm_opt != nil, "ffi.open libm.so.6")
+    if libm_opt != nil
+      libm = libm_opt
+      cos_sym = libm.sym("cos")
+      floor_sym = libm.sym("floor")
+      t.assert(cos_sym != nil and floor_sym != nil, "cos & floor symbols found in libm.so.6")
+      if cos_sym != nil and floor_sym != nil
+        cos_fn = cos_sym.as_fn[@[nogc] Fn(F64) -> F64]()
+        floor_fn = floor_sym.as_fn[@[nogc] Fn(F64) -> F64]()
+        c0 = cos_fn(0.0)
+        fl = floor_fn(3.75)
+        t.assert(c0 > 0.999999 and c0 < 1.000001, "dlopen cos(0.0) == 1.0")
+        t.assert(fl > 2.999999 and fl < 3.000001, "dlopen floor(3.75) == 3.0")
+      end
+      t.assert(libm.sym("no_such_libm_symbol_xyz") == nil, "missing symbol returns nil")
+      t.assert(libm.close(), "dlclose libm.so.6")
+    end
+  end
+end

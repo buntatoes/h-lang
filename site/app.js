@@ -5,7 +5,7 @@
   const REPO_URL = "https://github.com/buntatoes/h-lang";
 
   const KEYWORDS = new Set([
-    "def", "mut", "end", "struct", "class", "enum", "interface", "const",
+    "def", "mut", "end", "struct", "union", "class", "enum", "interface", "const",
     "if", "elsif", "else", "unless", "while", "for", "in", "match", "when",
     "break", "next", "return", "extern", "import", "as", "and", "or", "not",
     "do", "with_arena", "defer", "fn", "yield"
@@ -942,7 +942,7 @@ end`
   const PIPE_STAGES = [
     {
       title: "Stage 1 — C11 Cold-Start Seed",
-      desc: "On a machine with no existing hlc binary, GCC or Clang compiles bootstrap/hlc_seed.c together with runtime/hl_runtime.c and runtime/hl_os.c into build/seed/hlc-seed. Zig is not required.",
+      desc: "On a machine with no existing hlc binary, GCC or Clang compiles bootstrap/hlc_seed.c together with runtime/hl_runtime.c and runtime/hl_os.c into build/seed/hlc-seed.",
       files: ["bootstrap/hlc_seed.c", "runtime/hl_runtime.c", "runtime/hl_os.c", "scripts/bootstrap.sh"],
       cmd: "gcc -std=c11 -O2 bootstrap/hlc_seed.c runtime/hl_runtime.c runtime/hl_os.c -lLLVM-23 -lm -lpthread -ldl -o build/seed/hlc-seed",
       limit: "Limit: --emit-c supports only the H subset used to write compiler/ itself (it prints an explicit error on unsupported features like closures or payload enums)."
@@ -952,7 +952,7 @@ end`
       desc: "The seed compiles runtime/hl_gc.hl (conservative stop-the-world mark-and-sweep GC in H) and runtime/hl_runtime.hl, then links them with runtime/hl_os.c (or runtime/hl_os_win32.c on Windows) and runtime/hl_hostfxr.c.",
       files: ["runtime/hl_gc.hl", "runtime/hl_runtime.hl", "runtime/hl_runtime.h", "runtime/hl_os.c", "runtime/hl_os_win32.c", "runtime/hl_hostfxr.c"],
       cmd: "hlc-seed -c runtime/hl_gc.hl && hlc-seed -c runtime/hl_runtime.hl\ngcc -r -nostdlib hl_gc.o hl_runtime.o hl_os.o hl_hostfxr.o -o build/lib/libhl_runtime_h.o",
-      limit: "Limit: runtime/hl_runtime.hl still calls libc malloc/calloc and links libm/pthread; the collector remains linked even when user functions use @[nogc]."
+      limit: "Limit: runtime/hl_runtime.hl still calls libc malloc/calloc and links libm/pthread; normal builds link the collector unless --no-gc is passed."
     },
     {
       title: "Stage 3 — Zero-LLVM Frontend & Shared Typechecker",
@@ -1333,6 +1333,155 @@ def test_addition() -> Void
 end`
     },
     {
+      name: "std/sync",
+      cat: "os",
+      path: "std/sync.hl",
+      summary: "@[nogc] AtomicI32/U32/I64/U64/Usize/Bool, memory fences, cpu_pause, and SpinLock.",
+      apis: ["AtomicI32", "AtomicU32", "AtomicI64", "AtomicU64", "AtomicUsize", "AtomicBool", "SpinLock", "fence_seq_cst", "cpu_pause"],
+      limits: "Built on LLVM atomicrmw/cmpxchg/fence intrinsics with compile-time orderings 0..4; SpinLock spins in user space rather than parking OS threads.",
+      code:
+`import sync
+
+@[nogc]
+def bump(c: Ptr[AtomicU64]) -> U64
+  c.fetch_add(1) + 1
+end`
+    },
+    {
+      name: "std/ffi",
+      cat: "interop",
+      path: "std/ffi.hl",
+      summary: "Runtime shared-library loading (dlopen/dlsym on POSIX, LoadLibraryA/GetProcAddress on Win32).",
+      apis: ["DynLib", "@[nogc] open_cstr", "open", "@[nogc] open_self", "@[nogc] sym_cstr", "sym", "@[nogc] close", "last_error"],
+      limits: "Uses ANSI LoadLibraryA paths on Windows (not wide UTF-16 LoadLibraryW); open_cstr/sym_cstr work under --no-gc.",
+      code:
+`import ffi
+
+@[nogc]
+def load_fn(lib_p: Ptr[U8], sym_p: Ptr[U8]) -> Ptr[Void]?
+  lib = ffi.open_cstr(lib_p, ffi.rtld_now) ?? return nil
+  lib.sym_cstr(sym_p)
+end`
+    },
+    {
+      name: "std/hash/sha256",
+      cat: "binary",
+      path: "std/hash/sha256.hl",
+      summary: "Pure-H FIPS 180-4 SHA-256 streaming hasher, hex helper, and @[nogc] fixed digest.",
+      apis: ["Sha256", "update", "finish", "hex_digest", "sum_hex", "@[nogc] digest"],
+      limits: "Pure H software implementation (no hardware SHA-NI intrinsics yet); digest() runs in @[nogc] and --no-gc modes.",
+      code:
+`import "std/hash/sha256" as sha256
+
+@[nogc]
+def block_hash(buf: Slice[U8]) -> StaticArray[U8, 32]
+  sha256.digest(buf)
+end`
+    },
+    {
+      name: "std/hash/sha1",
+      cat: "binary",
+      path: "std/hash/sha1.hl",
+      summary: "Pure-H FIPS 180-4 SHA-1 streaming hasher, hex helper, and @[nogc] 20-byte digest.",
+      apis: ["Sha1", "update", "finish", "hex_digest", "sum_hex", "@[nogc] digest"],
+      limits: "Provided for legacy checksum/protocol compatibility (e.g. WIM/Git); use SHA-256 for collision resistance.",
+      code:
+`import "std/hash/sha1" as sha1
+
+def hex_of(buf: Slice[U8]) -> String
+  sha1.sum_hex(buf)
+end`
+    },
+    {
+      name: "std/hash/crc32",
+      cat: "binary",
+      path: "std/hash/crc32.hl",
+      summary: "@[nogc] IEEE 802.3 CRC-32 checksum (0xEDB88320) for gzip, ZIP, PNG, and GPT.",
+      apis: ["@[nogc] init", "@[nogc] update", "@[nogc] final", "@[nogc] sum"],
+      limits: "Byte-at-a-time polynomial loop in @[nogc] H (no PCLMULQDQ SIMD table yet).",
+      code:
+`import "std/hash/crc32" as crc32
+
+@[nogc]
+def check_sector(buf: Slice[U8]) -> U32
+  crc32.sum(buf)
+end`
+    },
+    {
+      name: "std/hash/adler32",
+      cat: "binary",
+      path: "std/hash/adler32.hl",
+      summary: "@[nogc] RFC 1950 Adler-32 rolling checksum (modulo 65521) for zlib streams.",
+      apis: ["@[nogc] init", "@[nogc] update", "@[nogc] sum"],
+      limits: "Computes RFC 1950 Adler-32 over byte slices with zero heap allocation.",
+      code:
+`import "std/hash/adler32" as adler32
+
+@[nogc]
+def checksum(buf: Slice[U8]) -> U32
+  adler32.sum(buf)
+end`
+    },
+    {
+      name: "std/compress/flate",
+      cat: "binary",
+      path: "std/compress/flate.hl",
+      summary: "Pure-H RFC 1951 raw DEFLATE decompressor (stored/fixed/dynamic) and LZ77 encoder.",
+      apis: ["inflate", "deflate"],
+      limits: "inflate decodes all RFC 1951 block types; deflate emits stored or fixed-Huffman blocks (not dynamic Huffman trees) and uses GC Array[U8].",
+      code:
+`import "std/compress/flate" as flate
+
+def roundtrip(src: Slice[U8]) -> Result[Array[U8], String]
+  packed = flate.deflate(src)
+  flate.inflate(packed.as_slice)
+end`
+    },
+    {
+      name: "std/compress/gzip",
+      cat: "binary",
+      path: "std/compress/gzip.hl",
+      summary: "Pure-H RFC 1952 multi-member gzip decompressor (CRC-32 + ISIZE) and compressor.",
+      apis: ["decompress", "compress"],
+      limits: "In-memory Slice[U8] -> Array[U8] API (requires GC mode; not streaming).",
+      code:
+`import "std/compress/gzip" as gzip
+
+def unpack(gz: Slice[U8]) -> Result[Array[U8], String]
+  gzip.decompress(gz)
+end`
+    },
+    {
+      name: "std/compress/bzip2",
+      cat: "binary",
+      path: "std/compress/bzip2.hl",
+      summary: "Pure-H BZh1..BZh9 multi-stream bzip2 decompressor with block & stream CRC checks.",
+      apis: ["decompress"],
+      limits: "Decompression only (no bzip2 compressor); allocates block tables via GC Array.",
+      code:
+`import "std/compress/bzip2" as bzip2
+
+def unpack_bz2(raw: Slice[U8]) -> Result[Array[U8], String]
+  bzip2.decompress(raw)
+end`
+    },
+    {
+      name: "std/compress/zip",
+      cat: "binary",
+      path: "std/compress/zip.hl",
+      summary: "Pure-H ZIP archive reader and writer (Store method 0 & Deflate method 8).",
+      apis: ["open_bytes", "ZipArchive.find_entry", "ZipArchive.read_entry_bytes", "ZipWriter", "add_stored", "add_deflated"],
+      limits: "Standard 32-bit ZIP central directory; ZIP64 and encrypted entries are rejected.",
+      code:
+`import "std/compress/zip" as zip
+
+def extract_readme(raw: Slice[U8]) -> Result[Array[U8], String]
+  za = zip.open_bytes(raw)?
+  e = za.find_entry("README.txt") ?? return Result[Array[U8], String].err("missing")
+  za.read_entry_bytes(e)
+end`
+    },
+    {
       name: "std/interop/dotnet",
       cat: "interop",
       path: "std/interop/dotnet.hl",
@@ -1688,7 +1837,7 @@ make bootstrap
 make test
 ./scripts/install.sh
 hlc run examples/hello.hl`,
-      note: "Installs hlc, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, and libhl_runtime_h.o to ~/.local."
+      note: "Installs hlc, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, libhl_runtime_h.o, and libhl_runtime_nogc.a to ~/.local."
     },
     clang: {
       code:
@@ -1701,11 +1850,11 @@ make test
     },
     win: {
       code:
-`# Cross-build Windows x86_64 .exe binaries via MinGW (+ optional Wine smoke test)
+`# Cross-build Windows x86_64 .exe/.dll binaries via MinGW (+ local Wine smoke check)
 make windows
 
-# Or emit an MSVC COFF object for cl.exe / link.exe
-./build/bin/hlc -c --target x86_64-pc-windows-msvc app.hl -o app.obj`,
+# Or emit an MSVC COFF object / --no-gc DLL object for cl.exe & link.exe
+./build/bin/hlc --no-gc -c --target x86_64-pc-windows-msvc plugin.hl -o plugin.obj`,
       note: "Native Windows MSVC cl.exe/link.exe and .NET 10 hostfxr.dll are exercised on every push in GitHub Actions."
     },
     toml: {
@@ -1773,6 +1922,7 @@ mylib = "../mylib"
       { label: "Self-Hosted Compiler Pipeline", hint: "#pipeline", run: function () { location.hash = "#pipeline"; } },
       { label: "Foreign Interop (C / C++ / C# & F# / D / Obj-C)", hint: "#interop", run: function () { location.hash = "#interop"; } },
       { label: "Status & Single-Sample Benchmarks", hint: "#today", run: function () { location.hash = "#today"; } },
+      { label: "Built with H — Cinderboot & Toolchain", hint: "#built", run: function () { location.hash = "#built"; } },
       { label: "Build & Install from Source", hint: "#install", run: function () { location.hash = "#install"; } }
     ].concat(STDLIB_MODS.map(function (m) {
       return {

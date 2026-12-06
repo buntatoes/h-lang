@@ -35,19 +35,23 @@ cd "$REPO_ROOT"
 echo "=== 1. Compiling C cold-start seed ($CC) ==="
 # shellcheck disable=SC2086
 "$CC" -std=c11 -O1 -Iruntime \
-  bootstrap/hlc_seed.c runtime/hl_runtime.c runtime/hl_os.c \
-  $LLVM_FLAGS -lm -lpthread \
+  bootstrap/hlc_seed.c runtime/hl_runtime.c runtime/hl_os.c runtime/hl_ffi.c \
+  $LLVM_FLAGS -lm -lpthread -ldl \
   -o "$OUT_DIR/seed/hlc-seed"
 
-echo "=== 2. Building standalone H GC + H runtime + POSIX OS + hostfxr bridge ==="
+echo "=== 2. Building standalone H GC + H runtime + POSIX OS + FFI + hostfxr bridge ==="
 "$OUT_DIR/seed/hlc-seed" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
 "$OUT_DIR/seed/hlc-seed" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt.o"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
 "$CC" -r -nostdlib \
-  "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o" \
+  "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" \
   -o "$OUT_DIR/lib/libhl_runtime_h.o"
-rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o"
+rm -f "$OUT_DIR/lib/libhl_runtime_nogc.a"
+ar rcs "$OUT_DIR/lib/libhl_runtime_nogc.a" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
 
 echo "=== 3. Building self-hosted compiler ($LLVM_FLAGS) ==="
 # shellcheck disable=SC2086

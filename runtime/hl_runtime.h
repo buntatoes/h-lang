@@ -60,6 +60,7 @@ void hl_os_write_stdout(const char *data, size_t len);
 void hl_os_flush_stdout(void);
 void hl_os_write_stdout_line(const char *data, size_t len);
 int64_t hl_os_file_seek_end_tell(void *file_handle);
+int32_t hl_os_file_has_error(void *file_handle);
 int32_t hl_os_format_f64(double val, char *buf, size_t cap);
 int64_t hl_exe_path(char *buf, size_t cap);
 void hl_eputs(const char *msg);
@@ -194,6 +195,13 @@ bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_
 int32_t hl_puts(const char *cstr);
 int32_t hl_puts_len(const char *ptr, size_t len);
 void hl_panic(const char *msg);
+
+/* Cross-platform dynamic library loader (POSIX dlopen / Win32 LoadLibraryA) */
+void *hl_dlopen(const char *path, int32_t flags);
+void *hl_dlsym(void *handle, const char *symbol);
+int32_t hl_dlclose(void *handle);
+const char *hl_dlerror(void);
+void hl_nogc_set_args(int32_t argc, char **argv);
 
 /* Cross-platform .NET CoreCLR hostfxr bridge (UTF-8 POSIX, UTF-16LE Win32) */
 void *hl_dotnet_open(const char *runtime_config_path, const char *dotnet_root);

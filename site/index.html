@@ -58,6 +58,7 @@
         <a href="#stdlib">Stdlib</a>
         <a href="#interop">Interop</a>
         <a href="#today">Benchmarks</a>
+        <a href="#built">Built</a>
         <a href="#install">Install</a>
       </nav>
       <div class="header-actions">
@@ -85,7 +86,7 @@
         <div class="hero-copy">
           <p class="status-pill"><span class="status-dot" aria-hidden="true"></span>Early-stage · Linux &amp; Windows x86_64 · LLVM AOT</p>
           <h1>Readable syntax. Native binary. Checked <code>nil</code>.</h1>
-          <p class="lede">H looks closer to Ruby than to C, compiles ahead of time through LLVM, checks <code>nil</code> before the program runs, and collects classes and strings with its own collector. Mark a function <code>@[nogc]</code> and the compiler rejects H allocation inside it.</p>
+          <p class="lede">H looks closer to Ruby than to C, compiles ahead of time through LLVM, checks <code>nil</code> before the program runs, and collects classes and strings with its own collector. Mark a function <code>@[nogc]</code> to forbid allocation inside it, or pass <code>--no-gc</code> to omit the collector across a binary, <code>.so</code>/<code>.dll</code>, or <code>.a</code>/<code>.lib</code>.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#install">Build the compiler</a>
             <a class="btn btn-secondary" href="#lab">Open interactive lab</a>
@@ -94,11 +95,11 @@
           <div class="fact-strip">
             <div class="fact-item">
               <strong>Self-hosted in H</strong>
-              <span>Cold-starts from <code>hlc_seed.c</code> with GCC or Clang; zero Zig, zero Boehm</span>
+              <span>Cold-starts from <code>hlc_seed.c</code> with a C11 compiler and LLVM 19+; standalone runtime</span>
             </div>
             <div class="fact-item">
-              <strong>20 <code>std/</code> modules</strong>
-              <span>64-bit <code>File</code>, <code>io</code>, <code>binary</code>, <code>utf16</code>, <code>rand</code>, JSON, HTTP/SSE</span>
+              <strong>30 <code>std/</code> modules</strong>
+              <span>64-bit <code>File</code>, SHA-256, DEFLATE/ZIP/bzip2, atomics, <code>ffi</code>, JSON, HTTP/SSE</span>
             </div>
             <div class="fact-item">
               <strong>Zero-LLVM <code>hl-lsp</code></strong>
@@ -220,7 +221,7 @@
                 <h3>Toggle lines inside a <code>@[nogc]</code> function.</h3>
                 <p class="lede" style="font-size:14.5px;margin-bottom:16px;">A <code>@[nogc]</code> error is a hard compile error, not a warning. Enable or disable statements below to test which operations H allows without GC allocation.</p>
                 <div class="nogc-checks" id="nogc-checks"></div>
-                <p class="fine" style="margin-top:12px;">Note: calling <code>extern "C"</code> is allowed inside <code>@[nogc]</code> (H does not verify C internals), and <code>runtime/hl_gc.hl</code> still links into the binary.</p>
+                <p class="fine" style="margin-top:12px;">Note: calling <code>extern "C"</code> is allowed inside <code>@[nogc]</code> (H does not verify C internals). Normal builds still link <code>runtime/hl_gc.hl</code>; pass <code>--no-gc</code> to omit the collector across the whole target.</p>
               </div>
               <div>
                 <div class="live-code-box">
@@ -249,7 +250,7 @@
           <div>
             <p class="eyebrow">Self-hosted architecture</p>
             <h2>GCC, LLVM, and a C copy of the compiler. Click any stage.</h2>
-            <p class="lede">A fresh machine builds <code>hlc</code> from <code>bootstrap/hlc_seed.c</code> using only GCC or Clang and LLVM 19+. No Zig, no Boehm GC.</p>
+            <p class="lede">A fresh machine builds <code>hlc</code> from <code>bootstrap/hlc_seed.c</code> using only a C11 compiler (GCC or Clang) and LLVM 19+.</p>
           </div>
         </div>
 
@@ -291,7 +292,7 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">Standard library</p>
-            <h2>20 modules written in H, plus 3 runtime bridges.</h2>
+            <h2>30 modules written in H, plus 3 runtime bridges.</h2>
             <p class="lede">Search by module or symbol, filter by category, and click any card to inspect its API and honest limits.</p>
           </div>
         </div>
@@ -357,6 +358,7 @@
               <li><span class="check-mark">+</span><span><strong>Linux &amp; Windows x86_64 binaries:</strong> Native ELF and Windows COFF builds verified on GitHub Actions (GCC, Clang, MinGW, and MSVC <code>cl.exe</code>/<code>link.exe</code>).</span></li>
               <li><span class="check-mark">+</span><span><strong>64-bit streaming I/O &amp; assets:</strong> Chunked/random-access <code>File</code>, <code>BufReader</code>, <code>std/binary</code>, <code>std/utf16</code>, OS CSPRNG, and compile-time <code>Embed.bytes</code>/<code>Embed.str</code>.</span></li>
               <li><span class="check-mark">+</span><span><strong>Concurrent HTTP/1.1 &amp; SSE:</strong> Multi-threaded <code>HttpServer.accept_conn()</code>, custom headers, URL query decoding, binary responses, and Server-Sent Events.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Systems &amp; native libraries:</strong> <code>--no-gc</code>, <code>--shared</code> (<code>.so</code>/<code>.dll</code> + <code>--def</code>), <code>--static-lib</code>, <code>@[packed]</code>/<code>@[align]</code>/<code>union</code>, cross-ABI <code>@[callconv]</code>, constant COM vtables, LLVM inline/module <code>asm</code>, atomics, and <code>@[thread_local]</code>.</span></li>
               <li><span class="check-mark">+</span><span><strong>Full H toolchain:</strong> <code>hlc</code> (build/run/test/<code>-g</code>), <code>hlfmt</code>, zero-LLVM <code>hl-lsp</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, <code>hlcheck</code>, and <code>hlrun</code>.</span></li>
             </ul>
           </div>
@@ -367,7 +369,7 @@
               <li><span class="limit-mark">-</span><span><strong>Networking limits:</strong> <code>std/net</code> supports IPv4 numeric addresses only — no DNS resolution, no IPv6, no socket timeouts, and no TLS/HTTPS.</span></li>
               <li><span class="limit-mark">-</span><span><strong>HTTP limits:</strong> <code>std/http</code> implements <code>Content-Length</code> framing and SSE streams — no chunked transfer encoding and no HTTP/2.</span></li>
               <li><span class="limit-mark">-</span><span><strong>Ecosystem &amp; platform:</strong> No package manager or registry yet. Tested on x86_64 Linux and Windows (no macOS or ARM64 CI yet).</span></li>
-              <li><span class="limit-mark">-</span><span><strong>Collector stays linked:</strong> <code>@[nogc]</code> checks individual functions, not whole programs — <code>runtime/hl_gc.hl</code> still initializes at startup.</span></li>
+              <li><span class="limit-mark">-</span><span><strong>Systems &amp; C++ scope:</strong> <code>--no-gc</code> rejects <code>class</code>, <code>Array[T]</code>, and GC <code>String</code> construction; <code>struct</code>/<code>union</code> layout has no sub-byte C bitfields; C++ COM works via constant vtables while C++ classes/templates require <code>hl-bindgen-cpp</code>.</span></li>
             </ul>
           </div>
         </div>
@@ -425,6 +427,82 @@
               </div>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BUILT WITH H -->
+    <section class="section section-tight" id="built">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Built with H</p>
+            <h2>Native software compiled by <code>hlc</code>.</h2>
+            <p class="lede">Desktop utilities and developer tools written in H and compiled ahead of time to Linux and Windows <code>x86_64</code> binaries.</p>
+          </div>
+        </div>
+
+        <div class="status-grid built-grid">
+          <article class="status-card built-card is-spotlight">
+            <div class="built-card-head">
+              <div>
+                <p class="eyebrow built-eyebrow">Spotlight</p>
+                <h3>Cinderboot</h3>
+              </div>
+              <div class="built-badges">
+                <span class="badge badge-crimson">v0.0.7</span>
+                <span class="badge badge-pass">x86_64</span>
+                <span class="badge badge-neutral">GPL-3.0</span>
+              </div>
+            </div>
+            <p class="card-copy built-copy">Cross-platform bootable USB creator for Linux and Windows (<code>x86_64</code>, GPL-3.0), rewritten from scratch in H with 1:1 parity against its previous Go build.</p>
+            <ul class="check-list">
+              <li><span class="check-mark">+</span><span><strong>Compact native builds:</strong> ~577 KB Linux binary (~270 KB <code>.tar.gz</code>, dynamically linking only <code>libc</code> and <code>libm</code>) and ~695 KB Windows portable <code>.exe</code> (standard Win32/UCRT DLLs only).</span></li>
+              <li><span class="check-mark">+</span><span><strong>Pure-H core + thin OS shims:</strong> GPT, FAT32, ISO9660/Rock Ridge/Joliet, UDF 1.02, WIM <code>.swm</code> splitting, DEFLATE/gzip/bzip2/ZIP, PNG/GRUB2 themes, CLI, and loopback HTTP/SSE desktop UI, paired with two small C OS syscall shims (258 lines total) for Linux ioctls and Win32 APIs.</span></li>
+            </ul>
+            <div class="api-chips">
+              <span class="api-chip">GPT &amp; FAT32</span>
+              <span class="api-chip">ISO9660 / UDF 1.02</span>
+              <span class="api-chip">WIM .swm</span>
+              <span class="api-chip">DEFLATE / bzip2 / ZIP</span>
+              <span class="api-chip">HTTP/SSE UI</span>
+            </div>
+            <div class="built-actions">
+              <a class="btn btn-secondary btn-sm" href="https://github.com/buntatoes/cinderboot">Source</a>
+              <a class="btn btn-ghost btn-sm" href="https://github.com/buntatoes/cinderboot/releases/latest">v0.0.7 Release &rarr;</a>
+            </div>
+          </article>
+
+          <article class="status-card built-card">
+            <div class="built-card-head">
+              <div>
+                <p class="eyebrow built-eyebrow">Compiler &amp; tools</p>
+                <h3>Self-Hosted H Toolchain</h3>
+              </div>
+              <div class="built-badges">
+                <span class="badge badge-crimson">Self-hosted</span>
+                <span class="badge badge-neutral">Apache-2.0</span>
+              </div>
+            </div>
+            <p class="card-copy built-copy"><code>hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlcheck</code>, <code>hlrun</code>, <code>hl-bindgen-cpp</code>, and <code>hl-bindgen-dotnet</code> — all written in H and built by <code>hlc</code> itself.</p>
+            <ul class="check-list">
+              <li><span class="check-mark">+</span><span><strong>Verified self-hosting:</strong> <code>hlc</code> bootstraps from <code>bootstrap/hlc_seed.c</code>, passes a 3-stage byte-identical fixed-point check, and shares <code>compiler/typecheck.hl</code> directly with <code>hl-lsp</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Runtime boundary:</strong> All seven binaries link H's runtime object (<code>runtime/hl_gc.hl</code>, <code>runtime/hl_runtime.hl</code>, and small C OS shims); only <code>hlc</code> links <code>libLLVM</code>.</span></li>
+            </ul>
+            <div class="api-chips">
+              <span class="api-chip">hlc</span>
+              <span class="api-chip">hlfmt</span>
+              <span class="api-chip">hl-lsp</span>
+              <span class="api-chip">hlcheck</span>
+              <span class="api-chip">hlrun</span>
+              <span class="api-chip">hl-bindgen-cpp</span>
+              <span class="api-chip">hl-bindgen-dotnet</span>
+            </div>
+            <div class="built-actions">
+              <a class="btn btn-secondary btn-sm" href="https://github.com/buntatoes/h-lang/tree/main/compiler">compiler/</a>
+              <a class="btn btn-ghost btn-sm" href="https://github.com/buntatoes/h-lang/tree/main/apps">apps/ &rarr;</a>
+            </div>
+          </article>
         </div>
       </div>
     </section>

@@ -72,9 +72,19 @@ class TcGlobal
   name: String
   ty: TypeRef
   is_const: Bool
+  is_export: Bool
+  export_name: String
+  is_extern: Bool
+  is_thread_local: Bool
+  align_bytes: U32
   init_expr: Expr?
 
   def initialize(@owner_mod: I32, @name: String, @ty: TypeRef, @is_const: Bool, @init_expr: Expr?)
+    @is_export = false
+    @export_name = ""
+    @is_extern = false
+    @is_thread_local = false
+    @align_bytes = 0
   end
 end
 
@@ -115,6 +125,9 @@ class TcFn
   is_variadic: Bool
   is_mut: Bool
   is_nogc: Bool
+  is_export: Bool
+  export_name: String
+  callconv: String
   uses_yield: Bool
   ast_decl: FnDecl?
   owner_agg: TcAgg?
@@ -135,6 +148,9 @@ class TcFn
     @ast_decl: FnDecl?,
     @owner_agg: TcAgg?
   )
+    @is_export = false
+    @export_name = ""
+    @callconv = ""
     @subst_names = Array[String].new()
     @subst_vals = Array[TypeRef].new()
   end
@@ -479,6 +495,7 @@ class TypeChecker
   loop_depth: I32
   in_yield: Bool
   active_yield: TcActiveYield?
+  no_gc_mode: Bool
   diags: Array[TcDiag]
   err_ty: TypeRef
 
@@ -506,8 +523,29 @@ class TypeChecker
     @loop_depth = 0
     @in_yield = false
     @active_yield = nil
+    @no_gc_mode = false
     @diags = Array[TcDiag].new()
     @err_ty = ast.type_named("__hl_err_t")
+  end
+
+  def enable_no_gc() -> Void
+    @no_gc_mode = true
+  end
+
+  def mod_is_std(m: ModuleAst) -> Bool
+    fp = m.file_path
+    if fp.len >= 4 and (fp.slice(0, 4).to_string == "std/" or fp.slice(0, 4).to_string == "std\\")
+      return true
+    end
+    i: Usize = 0
+    while i + 5 <= fp.len
+      seg = fp.slice(i, i + 5).to_string
+      if seg == "/std/" or seg == "\\std\\"
+        return true
+      end
+      i += 1
+    end
+    false
   end
 
   def is_err_ty(t: TypeRef) -> Bool
@@ -581,14 +619,177 @@ class TypeChecker
   end
 
   def find_global(name: String) -> TcGlobal?
+    self.find_global_in_mod(@cur_mod_id, name)
+  end
+
+  def find_global_in_mod(mid: I32, name: String) -> TcGlobal?
     i: Usize = 0
     while i < @globals.len
-      if @globals[i].owner_mod == @cur_mod_id and @globals[i].name == name
+      if @globals[i].owner_mod == mid and @globals[i].name == name
         return @globals[i]
       end
       i += 1
     end
     nil
+  end
+
+  def is_atomic_elem_ty(ty: TypeRef, allow_ptr: Bool) -> Bool
+    if allow_ptr and ty.kind == TypeKind.ptr_t
+      return true
+    end
+    ast.type_is_int(ty)
+  end
+
+  def try_eval_const_int(e: Expr) -> I64?
+    match e.kind
+    when .int_lit, .char_lit
+      return e.int_val
+    when .bool_lit
+      if e.bool_val
+        return 1
+      end
+      return 0
+    when .ident
+      lv = self.find_local(e.text)
+      if lv != nil
+        return nil
+      end
+      gv = self.find_global(e.text)
+      if gv != nil
+        if gv.is_const and !gv.is_extern
+          ie = gv.init_expr
+          if ie != nil
+            return self.try_eval_const_int(ie)
+          end
+        end
+      end
+      return nil
+    when .chain
+      if !e.safe_nav and !e.has_parens and e.args.len == 0
+        rex = e.lhs
+        if rex != nil
+          if rex.kind == ExprKind.ident and self.find_local(rex.text) == nil
+            tmod = self.find_import_alias(rex.text)
+            if tmod >= 0
+              mgv = self.find_global_in_mod(tmod, e.text)
+              if mgv != nil
+                if mgv.is_const and !mgv.is_extern
+                  ie = mgv.init_expr
+                  if ie != nil
+                    saved_m = @cur_mod_id
+                    @cur_mod_id = tmod
+                    rv = self.try_eval_const_int(ie)
+                    @cur_mod_id = saved_m
+                    return rv
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      return nil
+    when .unary
+      opd = e.lhs
+      if opd != nil
+        ov = self.try_eval_const_int(opd)
+        if ov != nil
+          if e.uop == UnaryOp.neg
+            return 0 - ov
+          elsif e.uop == UnaryOp.bit_not
+            return ~ov
+          end
+        end
+      end
+      return nil
+    when .binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil
+        if r != nil
+          lv = self.try_eval_const_int(l)
+          rv = self.try_eval_const_int(r)
+          if lv != nil
+            if rv != nil
+              match e.bop
+              when .add
+                return lv + rv
+              when .sub
+                return lv - rv
+              when .mul
+                return lv * rv
+              when .div
+                if rv != 0
+                  return lv / rv
+                end
+              when .mod
+                if rv != 0
+                  return lv % rv
+                end
+              when .shl
+                return lv << rv
+              when .shr
+                return lv >> rv
+              when .bit_and
+                return lv & rv
+              when .bit_or
+                return lv | rv
+              when .bit_xor
+                return lv ^ rv
+              else
+                return nil
+              end
+            end
+          end
+        end
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  def user_ord_to_llvm(ord: I64) -> I64
+    if ord == 0
+      return 2
+    elsif ord == 1
+      return 4
+    elsif ord == 2
+      return 5
+    elsif ord == 3
+      return 6
+    elsif ord == 4
+      return 7
+    end
+    -1
+  end
+
+  def resolve_atomic_ord(ord_ex: Expr?, default_user_ord: I64, allow_mono: Bool, allow_acq: Bool, allow_rel: Bool, allow_acq_rel: Bool, line: I64) -> I64
+    uord = default_user_ord
+    if ord_ex != nil
+      ot = self.check_expr(ord_ex, ast.type_simple(TypeKind.i32_t))
+      if !self.is_err_ty(ot) and !ast.type_is_int(ot)
+        self.add_err(line, "atomic memory ordering must be a compile-time integer constant (0..4)")
+        return 7
+      end
+      cv = self.try_eval_const_int(ord_ex)
+      if cv == nil
+        self.add_err(line, "atomic memory ordering must be a compile-time constant (0=monotonic, 1=acquire, 2=release, 3=acq_rel, 4=seq_cst)")
+        return 7
+      end
+      if cv != nil
+        uord = cv
+      end
+    end
+    if uord < 0 or uord > 4
+      self.add_err(line, "invalid atomic memory ordering #{uord} (expected 0..4)")
+      return 7
+    end
+    if (uord == 0 and !allow_mono) or (uord == 1 and !allow_acq) or (uord == 2 and !allow_rel) or (uord == 3 and !allow_acq_rel)
+      self.add_err(line, "unsupported memory ordering #{uord} for this atomic operation")
+      return 7
+    end
+    self.user_ord_to_llvm(uord)
   end
 
   def find_iface_in_mod(mid: I32, name: String) -> TcInterface?
@@ -1080,7 +1281,7 @@ class TypeChecker
       if rr != nil
         nr = self.resolve_type(rr, line)
       end
-      ast.type_fn(nps, nr, t.fn_nogc)
+      ast.type_fn_cc(nps, nr, t.fn_nogc, t.fn_callconv)
     when .named_t
       if t.resolved_mod >= 0
         return t
@@ -1260,6 +1461,9 @@ class TypeChecker
     cfields = Array[FieldDecl].new()
     cmethods = Array[FnDecl].new()
     cdecl = AggDecl.new(mname, ga.decl.is_class, ga.decl.repr_c, cfields, cmethods)
+    cdecl.is_packed = ga.decl.is_packed
+    cdecl.is_union = ga.decl.is_union
+    cdecl.align_bytes = ga.decl.align_bytes
     cdecl.interfaces = ga.decl.interfaces
     cdecl.line = ga.decl.line
     ae = TcAgg.new(ga.owner_mod, sym_n, cdecl)
@@ -1277,6 +1481,9 @@ class TypeChecker
     j: Usize = 0
     while j < ga.decl.methods.len
       md = ast.clone_fn_decl(ga.decl.methods[j])
+      if @no_gc_mode and !self.mod_is_std(om)
+        md.is_nogc = true
+      end
       cmethods.push(md)
       mangled = "#{ae.sym_name}__#{md.name}"
       ptys = Array[TypeRef].new()
@@ -1356,6 +1563,9 @@ class TypeChecker
     @subst_vals = rargs
 
     fd_c = ast.clone_fn_decl(gf.decl)
+    if @no_gc_mode and !self.mod_is_std(om)
+      fd_c.is_nogc = true
+    end
     ptys = Array[TypeRef].new()
     pi: Usize = 0
     while pi < fd_c.params.len
@@ -1371,6 +1581,7 @@ class TypeChecker
     fd_c.ret = rret
     uy = tc_stmts_have_yield(fd_c.body)
     fe = TcFn.new(gf.owner_mod, sym, sym, ptys, rret, false, false, false, fd_c.is_nogc, uy, fd_c, nil)
+    fe.callconv = fd_c.callconv
     fe.subst_names = tp_names
     fe.subst_vals = rargs
     @fns.push(fe)
@@ -1461,7 +1672,7 @@ class TypeChecker
     if ast.type_eql(src, dst)
       return true
     end
-    if src.kind == TypeKind.fn_t and dst.kind == TypeKind.fn_t and src.fn_nogc and !dst.fn_nogc
+    if src.kind == TypeKind.fn_t and dst.kind == TypeKind.fn_t and src.fn_nogc and !dst.fn_nogc and src.fn_callconv.len == 0
       raw_dst = ast.type_fn(dst.fn_params, dst.fn_ret ?? ast.type_simple(TypeKind.void_t), true)
       if ast.type_eql(src, raw_dst)
         return true
@@ -1544,6 +1755,9 @@ class TypeChecker
             fi_c += 1
           end
           ad_copy = AggDecl.new(ad.name, ad.is_class, ad.repr_c, fs_copy, ad.methods)
+          ad_copy.is_packed = ad.is_packed
+          ad_copy.is_union = ad.is_union
+          ad_copy.align_bytes = ad.align_bytes
           ad_copy.interfaces = ad.interfaces
           ad_copy.line = ad.line
           @aggs.push(TcAgg.new(m.id, sn, ad_copy))
@@ -1598,16 +1812,29 @@ class TypeChecker
     while mi < @mods.len
       m = @mods[mi]
       @cur_mod_id = m.id
+      is_std_m = self.mod_is_std(m)
       gi: Usize = 0
       while gi < m.globals.len
         gd = m.globals[gi]
+        if gd.is_extern and gd.init_expr != nil
+          self.add_err(gd.line, "extern global '#{gd.name}' cannot have an initializer")
+        end
+        tg: TcGlobal? = nil
         if gd.has_ty
           rty = self.resolve_type(gd.ty, gd.line)
           gd.ty = rty
-          @globals.push(TcGlobal.new(m.id, gd.name, rty, gd.is_const, gd.init_expr))
+          tg = TcGlobal.new(m.id, gd.name, rty, gd.is_const, gd.init_expr)
         else
           # Placeholder until Pass 2a infers initializer expression type
-          @globals.push(TcGlobal.new(m.id, gd.name, @err_ty, gd.is_const, gd.init_expr))
+          tg = TcGlobal.new(m.id, gd.name, @err_ty, gd.is_const, gd.init_expr)
+        end
+        if tg != nil
+          tg.is_export = gd.is_export
+          tg.export_name = gd.export_name
+          tg.is_extern = gd.is_extern
+          tg.is_thread_local = gd.is_thread_local
+          tg.align_bytes = gd.align_bytes
+          @globals.push(tg)
         end
         gi += 1
       end
@@ -1623,14 +1850,16 @@ class TypeChecker
             if pt.kind == TypeKind.fn_t and !pt.fn_nogc
               rt = pt.fn_ret
               if rt != nil
-                pt = ast.type_fn(pt.fn_params, rt, true)
+                pt = ast.type_fn_cc(pt.fn_params, rt, true, pt.fn_callconv)
               end
             end
             ptys.push(pt)
           end
           pi += 1
         end
-        @fns.push(TcFn.new(m.id, ex.name, ex.link_name, ptys, self.resolve_type(ex.ret, 0), true, ex.is_variadic, false, true, false, nil, nil))
+        ext_fn = TcFn.new(m.id, ex.name, ex.link_name, ptys, self.resolve_type(ex.ret, 0), true, ex.is_variadic, false, true, false, nil, nil)
+        ext_fn.callconv = ex.callconv
+        @fns.push(ext_fn)
         xi += 1
       end
 
@@ -1638,9 +1867,15 @@ class TypeChecker
       while ai < concrete_agg_n
         ae = @aggs[ai]
         if ae.owner_mod == m.id
+          if @no_gc_mode and !is_std_m and ae.decl.is_class
+            self.add_err(ae.decl.line, "GC-managed 'class' declarations are forbidden in --no-gc mode (use 'struct')")
+          end
           j: Usize = 0
           while j < ae.decl.methods.len
             md = ae.decl.methods[j]
+            if @no_gc_mode and !is_std_m
+              md.is_nogc = true
+            end
             mangled = "#{ae.sym_name}__#{md.name}"
             ptys = Array[TypeRef].new()
             self_ty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
@@ -1658,7 +1893,9 @@ class TypeChecker
             mret = self.resolve_type(md.ret, md.line)
             md.ret = mret
             uy = tc_stmts_have_yield(md.body)
-            @fns.push(TcFn.new(m.id, mangled, mangled, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae))
+            mfe_new = TcFn.new(m.id, mangled, mangled, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
+            mfe_new.callconv = md.callconv
+            @fns.push(mfe_new)
             j += 1
           end
         end
@@ -1669,6 +1906,9 @@ class TypeChecker
       while fi < m.fns.len
         fd = m.fns[fi]
         if fd.type_params.len == 0
+          if @no_gc_mode and !is_std_m
+            fd.is_nogc = true
+          end
           ptys = Array[TypeRef].new()
           pi: Usize = 0
           while pi < fd.params.len
@@ -1681,7 +1921,13 @@ class TypeChecker
             pi += 1
           end
           sym = fd.name
-          if m.is_entry and fd.name == "main"
+          if fd.is_export
+            if fd.export_name.len > 0
+              sym = fd.export_name
+            else
+              sym = fd.name
+            end
+          elsif m.is_entry and fd.name == "main"
             sym = "__hl_user_main"
           elsif !m.is_entry
             sym = "#{m.name}__#{fd.name}"
@@ -1690,9 +1936,16 @@ class TypeChecker
           if m.is_entry and fd.name == "main" and uy
             self.add_err(fd.line, "'main' cannot use 'yield'")
           end
+          if fd.callconv == "naked" and uy
+            self.add_err(fd.line, "@[callconv(\"naked\")] function cannot use 'yield'")
+          end
           fret = self.resolve_type(fd.ret, fd.line)
           fd.ret = fret
-          @fns.push(TcFn.new(m.id, fd.name, sym, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil))
+          fn_new = TcFn.new(m.id, fd.name, sym, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil)
+          fn_new.is_export = fd.is_export
+          fn_new.export_name = fd.export_name
+          fn_new.callconv = fd.callconv
+          @fns.push(fn_new)
         end
         fi += 1
       end
@@ -1712,7 +1965,7 @@ class TypeChecker
       ai += 1
     end
 
-    # Pass 2a: Typecheck module-level global initializers in dependency order
+    # Pass 2a: Typecheck module-level global initializers and static_asserts in dependency order
     @locals = Array[TcLocal].new()
     @cur_agg = nil
     @cur_is_mut = false
@@ -1722,6 +1975,7 @@ class TypeChecker
     while mi < @mods.len
       m = @mods[mi]
       @cur_mod_id = m.id
+      @cur_nogc = @no_gc_mode and !self.mod_is_std(m)
       gi: Usize = 0
       while gi < m.globals.len
         gd = m.globals[gi]
@@ -1751,8 +2005,14 @@ class TypeChecker
         end
         gi += 1
       end
+      sai: Usize = 0
+      while sai < m.static_asserts.len
+        _ = self.check_expr(m.static_asserts[sai], nil)
+        sai += 1
+      end
       mi += 1
     end
+    @cur_nogc = false
 
     # Pass 2: Check all concrete method & function bodies
     ai = 0
@@ -1845,6 +2105,31 @@ class TypeChecker
         end
       end
       i += 1
+    end
+
+    if fd.callconv == "naked"
+      if owner_agg != nil
+        self.add_err(fd.line, "@[callconv(\"naked\")] is only supported on top-level functions")
+      end
+      ni: Usize = 0
+      while ni < fd.body.len
+        nst = fd.body[ni]
+        ok_naked = false
+        if nst.kind == StmtKind.expr_s
+          nex = nst.expr
+          if nex != nil
+            if nex.kind == ExprKind.call and (nex.text == "asm" or nex.text == "asm_intel") and nex.type_args.len == 0
+              ok_naked = true
+            end
+          end
+        end
+        if !ok_naked
+          self.add_err(nst.line, "@[callconv(\"naked\")] function body may only contain Void asm(...) / asm_intel(...) statements")
+        end
+        ni += 1
+      end
+      _ = self.check_stmt_list(fd.body, false)
+      return
     end
 
     need_ret = fe.ret_ty.kind != TypeKind.void_t
@@ -2076,6 +2361,19 @@ class TypeChecker
     if ex.kind == ExprKind.chain and !ex.safe_nav and !ex.has_parens and ex.args.len == 0
       lex = ex.lhs
       if lex != nil
+        if lex.kind == ExprKind.ident and self.find_local(lex.text) == nil
+          tmod = self.find_import_alias(lex.text)
+          if tmod >= 0
+            mgv = self.find_global_in_mod(tmod, ex.text)
+            if mgv != nil
+              if mgv.is_const
+                return -1
+              end
+              return 1
+            end
+            return 0
+          end
+        end
         lty = self.peek_expr_ty_quiet(lex)
         if lty.kind == TypeKind.ptr_t
           pi = lty.inner
@@ -2202,6 +2500,25 @@ class TypeChecker
       ex = st.expr
       if tgt != nil
         if ex != nil
+          if tgt.kind == ExprKind.ident and self.find_local(tgt.text) == nil
+            tmod_fa = self.find_import_alias(tgt.text)
+            if tmod_fa >= 0
+              mgv_fa = self.find_global_in_mod(tmod_fa, st.name)
+              if mgv_fa == nil
+                self.add_err(st.line, "undefined global '#{st.name}' in module '#{tgt.text}'")
+                return false
+              end
+              if mgv_fa != nil
+                if mgv_fa.is_const
+                  self.add_err(st.line, "cannot reassign immutable global '#{tgt.text}.#{st.name}'")
+                  return false
+                end
+                vt_fa = self.check_expr(ex, mgv_fa.ty)
+                self.check_assignable(vt_fa, mgv_fa.ty, st.line)
+                return false
+              end
+            end
+          end
           tt = self.check_expr(tgt, nil)
           if self.is_err_ty(tt)
             return false
@@ -2728,7 +3045,10 @@ class TypeChecker
           return @err_ty
         end
         e.resolved_sym = fe.sym_name
-        return ast.type_fn(fe.param_tys, fe.ret_ty, fe.is_nogc)
+        if fe.callconv == "naked"
+          return ast.type_fn(fe.param_tys, fe.ret_ty, true)
+        end
+        return ast.type_fn_cc(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv)
       end
       @err_ty
 
@@ -2772,6 +3092,77 @@ class TypeChecker
           return ast.type_simple(TypeKind.bool_t)
         when .bit_not
           return self.check_expr(opd, inner_exp)
+        when .addr_of
+          if opd.kind == ExprKind.ident
+            lv = self.find_local(opd.text)
+            if lv != nil
+              e.aux = "place"
+              vt_l = self.check_expr(opd, nil)
+              return ast.type_ptr(vt_l)
+            end
+            gv = self.find_global(opd.text)
+            if gv != nil
+              e.aux = "place"
+              vt_g = self.check_expr(opd, nil)
+              return ast.type_ptr(vt_g)
+            end
+            fe = self.find_visible_fn(opd.text, e.line)
+            if fe != nil
+              if fe.uses_yield
+                self.add_err(e.line, "cannot take '&' reference to a 'yield' function")
+                return @err_ty
+              end
+              e.aux = "fn"
+              e.resolved_sym = fe.sym_name
+              if fe.callconv == "naked"
+                return ast.type_fn(fe.param_tys, fe.ret_ty, true)
+              end
+              return ast.type_fn_cc(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv)
+            end
+            self.add_err(e.line, "undefined variable or function '#{opd.text}' in '&' expression")
+            return @err_ty
+          end
+          if opd.kind == ExprKind.chain and !opd.safe_nav and !opd.has_parens and opd.args.len == 0
+            lex = opd.lhs
+            if lex != nil
+              if lex.kind == ExprKind.ident and self.find_local(lex.text) == nil and self.find_global(lex.text) == nil
+                tmod = self.find_import_alias(lex.text)
+                if tmod >= 0
+                  mgv = self.find_global_in_mod(tmod, opd.text)
+                  if mgv != nil
+                    e.aux = "place"
+                    vt_mg = self.check_expr(opd, nil)
+                    return ast.type_ptr(vt_mg)
+                  end
+                  mfe = self.find_fn_in_mod(tmod, opd.text)
+                  if mfe != nil
+                    if mfe.uses_yield
+                      self.add_err(e.line, "cannot take '&' reference to a 'yield' function")
+                      return @err_ty
+                    end
+                    e.aux = "fn"
+                    e.resolved_sym = mfe.sym_name
+                    if mfe.callconv == "naked"
+                      return ast.type_fn(mfe.param_tys, mfe.ret_ty, true)
+                    end
+                    return ast.type_fn_cc(mfe.param_tys, mfe.ret_ty, mfe.is_nogc, mfe.callconv)
+                  end
+                  self.add_err(e.line, "undefined variable or function '#{opd.text}' in module '#{lex.text}'")
+                  return @err_ty
+                end
+              end
+            end
+          end
+          vt_p = self.check_expr(opd, nil)
+          if self.is_err_ty(vt_p)
+            return @err_ty
+          end
+          if self.place_mutability(opd) == 0
+            self.add_err(e.line, "cannot take '&' address of temporary expression")
+            return @err_ty
+          end
+          e.aux = "place"
+          return ast.type_ptr(vt_p)
         end
       end
       @err_ty
@@ -3072,6 +3463,11 @@ class TypeChecker
               end
             end
           end
+        end
+
+        if lt.kind == TypeKind.opt_t or rt.kind == TypeKind.opt_t
+          self.add_err(e.line, "cannot apply binary operator to nullable 'T?'; unwrap first or compare with 'nil'")
+          return @err_ty
         end
 
         match e.bop
@@ -3388,6 +3784,199 @@ class TypeChecker
       return ast.type_simple(TypeKind.i32_t)
     end
 
+    if e.text == "sizeof"
+      e.aux = "sizeof"
+      if e.type_args.len != 1 or e.args.len != 0
+        self.add_err(e.line, "sizeof expects 1 type argument and 0 value arguments: sizeof[T]()")
+        return ast.type_simple(TypeKind.usize_t)
+      end
+      rt_sz = self.resolve_type(e.type_args[0], e.line)
+      if rt_sz.kind == TypeKind.void_t
+        self.add_err(e.line, "sizeof[Void]() is not allowed")
+      end
+      e.type_arg = rt_sz
+      return ast.type_simple(TypeKind.usize_t)
+    end
+
+    if e.text == "alignof"
+      e.aux = "alignof"
+      if e.type_args.len != 1 or e.args.len != 0
+        self.add_err(e.line, "alignof expects 1 type argument and 0 value arguments: alignof[T]()")
+        return ast.type_simple(TypeKind.usize_t)
+      end
+      rt_al = self.resolve_type(e.type_args[0], e.line)
+      if rt_al.kind == TypeKind.void_t
+        self.add_err(e.line, "alignof[Void]() is not allowed")
+      end
+      e.type_arg = rt_al
+      return ast.type_simple(TypeKind.usize_t)
+    end
+
+    if e.text == "offsetof"
+      e.aux = "offsetof"
+      if e.type_args.len != 1 or e.args.len != 1
+        self.add_err(e.line, "offsetof expects offsetof[Struct, field]() or offsetof[Struct](\"field\")")
+        return ast.type_simple(TypeKind.usize_t)
+      end
+      rt_off = self.resolve_type(e.type_args[0], e.line)
+      e.type_arg = rt_off
+      ae_off = self.find_agg_by_type(rt_off)
+      if ae_off == nil
+        self.add_err(e.line, "offsetof requires a struct or union type")
+        return ast.type_simple(TypeKind.usize_t)
+      end
+      if ae_off != nil
+        if ae_off.decl.is_class
+          self.add_err(e.line, "offsetof requires a struct or union type, not a class")
+          return ast.type_simple(TypeKind.usize_t)
+        end
+        fname_off = ""
+        if e.args[0].kind == ExprKind.str_lit or e.args[0].kind == ExprKind.ident
+          fname_off = e.args[0].text
+          e.args[0] = ast.expr_str(fname_off, e.args[0].line)
+        else
+          self.add_err(e.line, "offsetof field must be an identifier or string literal")
+          return ast.type_simple(TypeKind.usize_t)
+        end
+        fidx_off = self.find_field_idx(ae_off.decl, fname_off)
+        if fidx_off < 0
+          self.add_err(e.line, "unknown field '#{fname_off}' on #{ae_off.decl.name}")
+          return ast.type_simple(TypeKind.usize_t)
+        end
+        e.int_val = fidx_off.to_i64
+      end
+      return ast.type_simple(TypeKind.usize_t)
+    end
+
+    if e.text == "static_assert"
+      e.aux = "static_assert"
+      if e.args.len < 1 or e.args.len > 2
+        self.add_err(e.line, "static_assert expects (cond) or (cond, \"message\")")
+        return ast.type_simple(TypeKind.void_t)
+      end
+      ct_sa = self.check_expr(e.args[0], ast.type_simple(TypeKind.bool_t))
+      self.require_bool(ct_sa, e.line, "static_assert condition must be Bool")
+      msg_sa = "assertion failed"
+      if e.args.len == 2
+        if e.args[1].kind != ExprKind.str_lit
+          self.add_err(e.line, "static_assert message must be a string literal")
+        else
+          msg_sa = e.args[1].text
+        end
+      end
+      if e.args[0].kind == ExprKind.bool_lit and !e.args[0].bool_val
+        self.add_err(e.line, "static_assert failed: #{msg_sa}")
+      end
+      return ast.type_simple(TypeKind.void_t)
+    end
+
+    if e.text == "bitcast"
+      e.aux = "bitcast"
+      if e.type_args.len != 1 or e.args.len != 1
+        self.add_err(e.line, "bitcast expects 1 type argument and 1 value argument: bitcast[U](val)")
+        return @err_ty
+      end
+      dst_bc = self.resolve_type(e.type_args[0], e.line)
+      src_bc = self.check_expr(e.args[0], nil)
+      if dst_bc.kind == TypeKind.void_t or src_bc.kind == TypeKind.void_t
+        self.add_err(e.line, "bitcast does not accept Void")
+      end
+      e.type_arg = dst_bc
+      return dst_bc
+    end
+
+    if e.text == "field_parent_ptr"
+      e.aux = "field_parent_ptr"
+      if e.type_args.len != 1 or e.args.len != 2
+        self.add_err(e.line, "field_parent_ptr expects field_parent_ptr[Parent](field_ptr, field)")
+        return @err_ty
+      end
+      parent_ty = self.resolve_type(e.type_args[0], e.line)
+      e.type_arg = parent_ty
+      ae_fp = self.find_agg_by_type(parent_ty)
+      if ae_fp == nil
+        self.add_err(e.line, "field_parent_ptr requires a struct or union Parent type")
+        return @err_ty
+      end
+      if ae_fp != nil
+        if ae_fp.decl.is_class
+          self.add_err(e.line, "field_parent_ptr requires a struct or union Parent type, not a class")
+          return @err_ty
+        end
+        fname_fp = ""
+        if e.args[1].kind == ExprKind.ident or e.args[1].kind == ExprKind.str_lit
+          fname_fp = e.args[1].text
+          e.args[1] = ast.expr_str(fname_fp, e.args[1].line)
+        else
+          self.add_err(e.line, "field_parent_ptr field name must be an identifier or string literal")
+          return ast.type_ptr(parent_ty)
+        end
+        fidx_fp = self.find_field_idx(ae_fp.decl, fname_fp)
+        if fidx_fp < 0
+          self.add_err(e.line, "unknown field '#{fname_fp}' on #{ae_fp.decl.name}")
+          return ast.type_ptr(parent_ty)
+        end
+        fty_fp = ae_fp.decl.fields[fidx_fp.to_usize].ty
+        pt_fp = self.check_expr(e.args[0], ast.type_ptr(fty_fp))
+        if !self.is_err_ty(pt_fp)
+          ok_fp = false
+          if pt_fp.kind == TypeKind.ptr_t
+            pinn = pt_fp.inner
+            if pinn != nil
+              if pinn.kind == TypeKind.void_t or ast.type_eql(pinn, fty_fp)
+                ok_fp = true
+              end
+            end
+          end
+          if !ok_fp
+            self.add_err(e.line, "field_parent_ptr pointer type does not match field '#{fname_fp}'")
+          end
+        end
+        e.int_val = fidx_fp.to_i64
+      end
+      return ast.type_ptr(parent_ty)
+    end
+
+    if e.text == "asm" or e.text == "asm_intel" or e.text == "asm_pure"
+      e.aux = e.text
+      if e.type_args.len > 1
+        self.add_err(e.line, "#{e.text} accepts at most 1 return type argument")
+        return @err_ty
+      end
+      asm_ret = ast.type_simple(TypeKind.void_t)
+      if e.type_args.len == 1
+        asm_ret = self.resolve_type(e.type_args[0], e.line)
+      end
+      e.type_arg = asm_ret
+      if e.args.len == 0
+        self.add_err(e.line, "#{e.text} expects an assembly template string literal")
+        return asm_ret
+      end
+      if e.args[0].kind != ExprKind.str_lit
+        self.add_err(e.line, "#{e.text} template argument must be a string literal")
+      end
+      if e.args.len == 1 and asm_ret.kind != TypeKind.void_t
+        self.add_err(e.line, "#{e.text} with non-Void return requires a constraint string argument")
+      end
+      if e.args.len >= 2
+        if e.args[1].kind != ExprKind.str_lit
+          self.add_err(e.line, "#{e.text} constraint argument must be a string literal")
+        end
+        ai_asm: Usize = 2
+        while ai_asm < e.args.len
+          at_asm = self.check_expr(e.args[ai_asm], nil)
+          if !self.is_err_ty(at_asm)
+            ok_in = ast.type_is_numeric(at_asm) or at_asm.kind == TypeKind.bool_t or at_asm.kind == TypeKind.ptr_t or (at_asm.kind == TypeKind.fn_t and at_asm.fn_nogc)
+            if !ok_in
+              self.add_err(e.line, "#{e.text} input operand must be a scalar, Ptr[T], or @[nogc] Fn")
+            end
+          end
+          ai_asm += 1
+        end
+      end
+      return asm_ret
+    end
+
     d0 = @diags.len
     if e.type_args.len > 0
       gf = self.find_visible_gen_fn(e.text, e.line)
@@ -3443,6 +4032,24 @@ class TypeChecker
       else
         self.add_err(e.line, "unsupported generic static call '#{e.text}.#{e.aux}'")
         return @err_ty
+      end
+    end
+
+    if tname == "Atomic"
+      if e.aux == "fence"
+        if e.args.len > 1
+          self.add_err(e.line, "Atomic.fence accepts 0 or 1 ordering argument")
+          return ast.type_simple(TypeKind.void_t)
+        end
+        ord_f_ex: Expr? = nil
+        if e.args.len == 1
+          ord_f_ex = e.args[0]
+        end
+        e.int_val = self.resolve_atomic_ord(ord_f_ex, 4, false, true, true, true, e.line)
+        return ast.type_simple(TypeKind.void_t)
+      end
+      if e.aux == "pause" and e.args.len == 0
+        return ast.type_simple(TypeKind.void_t)
       end
     end
 
@@ -3566,7 +4173,19 @@ class TypeChecker
       ae = self.find_visible_agg(tname, e.line)
     end
     if ae != nil
+      if e.aux == "zero" and !ae.decl.is_class
+        if e.args.len != 0
+          self.add_err(e.line, "#{tname}.zero expects 0 arguments")
+        end
+        return ast.type_named_mod(ae.decl.name, ae.owner_mod)
+      end
       if e.aux == "new"
+        if ae.decl.is_union
+          if e.args.len != 0
+            self.add_err(e.line, "union #{tname}.new expects 0 arguments (use #{tname}.zero() and assign the active field)")
+          end
+          return ast.type_named_mod(ae.decl.name, ae.owner_mod)
+        end
         if ae.decl.is_class
           self.mark_gc(e.line, "class instantiation allocates on the GC heap and is forbidden in @[nogc]")
           init_fe = self.find_fn_by_sym("#{ae.sym_name}__initialize")
@@ -3621,10 +4240,19 @@ class TypeChecker
       return @err_ty
     end
     if rex != nil
-      # Module-qualified call
+      # Module-qualified call or global read
       if !e.safe_nav and rex.kind == ExprKind.ident and self.find_local(rex.text) == nil
         tmod = self.find_import_alias(rex.text)
         if tmod >= 0
+          if !e.has_parens and e.args.len == 0 and e.type_args.len == 0 and e.block == nil
+            mgv = self.find_global_in_mod(tmod, e.text)
+            if mgv != nil
+              e.aux = "mod_global"
+              e.resolved_sym = mgv.name
+              e.int_val = tmod.to_i64
+              return mgv.ty
+            end
+          end
           if e.type_args.len > 0
             mgf = self.find_gen_fn_in_mod(tmod, e.text)
             if mgf != nil
@@ -3796,9 +4424,112 @@ class TypeChecker
           return targ
         end
       end
+      if e.args.len == 0
+        if e.text == "to_usize"
+          return ast.type_simple(TypeKind.usize_t)
+        end
+        if e.text == "to_u64"
+          return ast.type_simple(TypeKind.u64_t)
+        end
+      end
       if e.text == "offset" and e.args.len == 1
         _ = self.check_expr(e.args[0], ast.type_simple(TypeKind.i64_t))
         return rty
+      end
+      p_inn = rty.inner
+      if p_inn != nil
+        if e.text == "volatile_load" and e.args.len == 0
+          if p_inn.kind == TypeKind.void_t
+            self.add_err(e.line, "cannot volatile_load Ptr[Void]")
+            return @err_ty
+          end
+          return p_inn
+        end
+        if e.text == "volatile_store" and e.args.len == 1
+          if p_inn.kind == TypeKind.void_t
+            self.add_err(e.line, "cannot volatile_store Ptr[Void]")
+            return ast.type_simple(TypeKind.void_t)
+          end
+          vst = self.check_expr(e.args[0], p_inn)
+          self.check_assignable(vst, p_inn, e.line)
+          return ast.type_simple(TypeKind.void_t)
+        end
+        if e.text == "atomic_load" and (e.args.len == 0 or e.args.len == 1)
+          if !self.is_atomic_elem_ty(p_inn, true)
+            self.add_err(e.line, "atomic_load requires Ptr to integer or Ptr type")
+            return @err_ty
+          end
+          ord_al: Expr? = nil
+          if e.args.len == 1
+            ord_al = e.args[0]
+          end
+          e.int_val = self.resolve_atomic_ord(ord_al, 4, true, true, false, false, e.line)
+          return p_inn
+        end
+        if e.text == "atomic_store" and (e.args.len == 1 or e.args.len == 2)
+          if !self.is_atomic_elem_ty(p_inn, true)
+            self.add_err(e.line, "atomic_store requires Ptr to integer or Ptr type")
+            return ast.type_simple(TypeKind.void_t)
+          end
+          ast_vt = self.check_expr(e.args[0], p_inn)
+          self.check_assignable(ast_vt, p_inn, e.line)
+          ord_as: Expr? = nil
+          if e.args.len == 2
+            ord_as = e.args[1]
+          end
+          e.int_val = self.resolve_atomic_ord(ord_as, 4, true, false, true, false, e.line)
+          return ast.type_simple(TypeKind.void_t)
+        end
+        if (e.text == "atomic_add" or e.text == "atomic_sub" or e.text == "atomic_and" or e.text == "atomic_or" or e.text == "atomic_xor" or e.text == "atomic_xchg") and (e.args.len == 1 or e.args.len == 2)
+          allow_p = (e.text == "atomic_xchg")
+          if !self.is_atomic_elem_ty(p_inn, allow_p)
+            self.add_err(e.line, "#{e.text} requires Ptr to integer type")
+            return @err_ty
+          end
+          rmw_vt = self.check_expr(e.args[0], p_inn)
+          self.check_assignable(rmw_vt, p_inn, e.line)
+          ord_rmw: Expr? = nil
+          if e.args.len == 2
+            ord_rmw = e.args[1]
+          end
+          e.int_val = self.resolve_atomic_ord(ord_rmw, 4, true, true, true, true, e.line)
+          return p_inn
+        end
+        if (e.text == "atomic_cmpxchg" or e.text == "atomic_cas") and e.args.len >= 2 and e.args.len <= 4
+          if !self.is_atomic_elem_ty(p_inn, true)
+            self.add_err(e.line, "#{e.text} requires Ptr to integer or Ptr type")
+            return @err_ty
+          end
+          exp_vt = self.check_expr(e.args[0], p_inn)
+          self.check_assignable(exp_vt, p_inn, e.line)
+          des_vt = self.check_expr(e.args[1], p_inn)
+          self.check_assignable(des_vt, p_inn, e.line)
+          succ_ex: Expr? = nil
+          if e.args.len >= 3
+            succ_ex = e.args[2]
+          end
+          succ_ll = self.resolve_atomic_ord(succ_ex, 4, true, true, true, true, e.line)
+          fail_ll: I64 = 7
+          if e.args.len == 4
+            fail_ll = self.resolve_atomic_ord(e.args[3], 4, true, true, false, false, e.line)
+          else
+            if succ_ll == 5
+              fail_ll = 2
+            elsif succ_ll == 6
+              fail_ll = 4
+            else
+              fail_ll = succ_ll
+            end
+          end
+          if fail_ll > succ_ll
+            self.add_err(e.line, "#{e.text} failure ordering cannot be stronger than success ordering")
+          end
+          e.int_val = (succ_ll << 8) | fail_ll
+          if e.text == "atomic_cas"
+            return ast.type_simple(TypeKind.bool_t)
+          end
+          return p_inn
+        end
       end
     end
 
@@ -3809,6 +4540,14 @@ class TypeChecker
           targ_f = self.resolve_type(tr, e.line)
           e.type_arg = targ_f
           return ast.type_ptr(targ_f)
+        end
+      end
+      if e.args.len == 0
+        if e.text == "to_usize"
+          return ast.type_simple(TypeKind.usize_t)
+        end
+        if e.text == "to_u64"
+          return ast.type_simple(TypeKind.u64_t)
         end
       end
     end

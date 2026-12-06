@@ -1,6 +1,6 @@
 # Memory Model
 
-**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hl`, for `class`, `Array[T]`, and strings. Program entry calls `hl_gc_init()` from `hl_init_args`. A function can be marked `@[nogc]`, and the compiler then rejects H allocation inside that function. Structs, `StaticArray`, arenas, and `Heap.alloc` are available in that function. The collector stays in the process. There is no whole-program mode that omits it.
+**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hl`, for `class`, `Array[T]`, and dynamically constructed `String` values. Normal executables call `hl_gc_init()` from `hl_init_args`. Marking an individual function `@[nogc]` rejects GC allocation inside that function while leaving `runtime/hl_gc.hl` linked in normal builds; passing `--no-gc` on the CLI (or `nogc = true` in `h.toml`) omits `runtime/hl_gc.hl` across the entire executable, `--shared` library, or `--static-lib` archive and rejects `class`, `Array[T]`, and GC `String` allocations across all loaded modules.
 
 ---
 
@@ -23,8 +23,9 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 | `StaticArray[T, N]` | `[N x T]` | `N * sizeof(T)` | Inline unboxed fixed-size array |
 | `Ptr[T]` | `ptr` | 8 bytes | Non-nullable raw pointer |
 | `Arena` | `ptr` | 8 bytes | Pointer to `HlArena` bump allocator header |
-| `struct S` | `%S = type { ... }` | Sum of aligned fields | Unboxed inline value (`@[repr(C)]` preserves C field order) |
-| `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc` |
+| `struct S` | `%S = type { ... }` | Sum of aligned fields | Unboxed inline value (`@[repr(C)]` preserves C field order; `@[packed]` sets 1-byte alignment; `@[align(N)]` pads size to a multiple of `N`) |
+| `union U` | `%U = type { [M x iN] }` | Largest field aligned to max field align | Unboxed C-ABI untagged overlay (all fields at byte offset `0`; no C bitfields) |
+| `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc` (rejected under `--no-gc`) |
 | Simple `enum` | `i32` | 4 bytes | 0-based variant tag |
 | Payload `enum` | `{ i32, [W x i64] }` | `8 + W * 8` bytes | `i32` tag plus 8-byte-aligned payload storage sized to largest variant |
 | `@[nogc] Fn(...) -> R` | `ptr` | 8 bytes | Direct C-ABI function pointer |
@@ -189,11 +190,16 @@ Both `Embed.bytes` and `Embed.str` are `@[nogc]`-safe and take a string literal 
 - **Explicit dereference (`p.*`):** Reads or writes the pointee (`slot.* = 42`, `v = slot.*`). Dereferencing `Ptr[Void]` is a compile-time error.
 - **Pointer indexing (`p[i]`):** Indexes `i` elements from `p` (unchecked C-style pointer arithmetic).
 - **Pointer arithmetic (`p.offset(delta: I64) -> Ptr[T]`):** Emits LLVM `getelementptr` by `delta` elements of type `T`.
-- **Reinterpretation casts:**
+- **Reinterpretation, address, & container casts:**
+  - `&place` — takes `Ptr[T]` to an addressable local, global, indexed element, or struct/union field.
+  - `p.to_usize() -> Usize`, `p.to_u64() -> U64`, `fn_ptr.to_usize() -> Usize`, `fn_ptr.to_u64() -> U64` — `ptrtoint` conversions.
   - `p.as_ptr[U]() -> Ptr[U]` — reinterprets a pointer to another element type (zero runtime cost under opaque LLVM pointers).
-  - `p.as_fn[@[nogc] Fn(Args...) -> R]()` — casts a raw code pointer (e.g., from `objc_msg_lookup` or CoreCLR `hostfxr`) into a callable raw function pointer.
+  - `p.as_fn[@[nogc] Fn(Args...) -> R]()` — casts a raw code pointer (including `@[callconv("...")]` function pointers) into a callable raw function pointer.
   - `(&raw_fn).as_ptr[Void]()` — casts a `@[nogc]` function pointer to `Ptr[Void]`.
-  - `int_val.as_ptr[T]()` — converts an integer to `Ptr[T]` via `inttoptr` (used for sentinel constants such as `-1` in `hostfxr`).
+  - `int_val.as_ptr[T]()` — converts an integer to `Ptr[T]` via `inttoptr`.
+  - `bitcast[Dst](val)` — reinterprets equal-sized values (`sizeof[Dst]() == sizeof[Src]()`, verified at compile time).
+  - `field_parent_ptr[Parent](field_ptr, field) -> Ptr[Parent]` — recovers an enclosing `struct`/`union` pointer from a pointer to one of its fields (`container_of`, used for multi-interface COM objects and intrusive lists).
+- **Volatile & hardware atomic intrinsics:** `p.volatile_load()`, `p.volatile_store(val)`, and `p.atomic_load` / `atomic_store` / `atomic_xchg` / `atomic_add` / `atomic_sub` / `atomic_and` / `atomic_or` / `atomic_xor` / `atomic_cas` / `atomic_cmpxchg` (see `std/sync` in [Standard Library](Standard-Library.md)).
 
 ---
 
@@ -218,9 +224,9 @@ end
 
 ---
 
-## 8. `@[nogc]` Compile-Time Verification Rules
+## 8. `@[nogc]` Verification & Whole-Target `--no-gc` Mode
 
-Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. The program still contains `runtime/hl_gc.hl` and still calls `hl_gc_init()` at startup. Inside any `@[nogc]` function or method, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hl` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. Inside any `@[nogc]` function or `--no-gc` build, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

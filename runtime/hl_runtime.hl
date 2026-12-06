@@ -7,6 +7,7 @@ extern "C" def hl_gc_alloc_atomic(sz: Usize) -> Ptr[Void] = "hl_gc_alloc_atomic"
 extern "C" def hl_os_write_stderr(buf: Ptr[U8], n: Usize) -> Void = "hl_os_write_stderr"
 extern "C" def hl_os_write_stdout_line(buf: Ptr[U8]?, n: Usize) -> Void = "hl_os_write_stdout_line"
 extern "C" def hl_os_file_seek_end_tell(f: Ptr[Void]) -> I64 = "hl_os_file_seek_end_tell"
+extern "C" def hl_os_file_has_error(f: Ptr[Void]) -> I32 = "hl_os_file_has_error"
 extern "C" def hl_os_format_f64(val: F64, buf: Ptr[U8], cap: Usize) -> I32 = "hl_os_format_f64"
 
 extern "C" def c_malloc(sz: Usize) -> Ptr[Void]? = "malloc"
@@ -118,25 +119,58 @@ def hl_read_file(path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
       return nil
     end
     if f != nil
-      sz = hl_os_file_seek_end_tell(f)
-      if sz < 0
+      hint = hl_os_file_seek_end_tell(f)
+      if hint == -2
         _ = c_fclose(f)
         return nil
       end
-      n = sz.to_usize
-      raw = hl_gc_alloc_atomic(n + 1)
-      if n > 0
-        got = c_fread(raw, 1, n, f)
-        if got != n
-          _ = c_fclose(f)
-          return nil
+
+      # Pre-allocate hint + 1 bytes when seekable so regular files finish in a
+      # single read while virtual files (/proc, /sys) and pipes stream until EOF.
+      cap: Usize = 4096
+      if hint > 0
+        if hint < 67108864
+          cap = hint.to_usize + 1
+        else
+          cap = 67108864
         end
       end
-      buf = raw.as_ptr[U8]()
-      buf[n] = 0
+
+      buf = hl_gc_alloc_atomic(cap + 1).as_ptr[U8]()
+      len: Usize = 0
+      while true
+        rem = cap - len
+        if rem == 0
+          new_cap = cap * 2
+          if new_cap <= cap
+            _ = c_fclose(f)
+            return nil
+          end
+          new_buf = hl_gc_alloc_atomic(new_cap + 1).as_ptr[U8]()
+          if len > 0
+            _ = c_memcpy(new_buf.as_ptr[Void](), buf.as_ptr[Void](), len)
+          end
+          buf = new_buf
+          cap = new_cap
+          rem = cap - len
+        end
+
+        dst = buf.offset(len.to_i64).as_ptr[Void]()
+        got = c_fread(dst, 1, rem, f)
+        len += got
+        if got < rem
+          if hl_os_file_has_error(f) != 0
+            _ = c_fclose(f)
+            return nil
+          end
+          break
+        end
+      end
+
+      buf[len] = 0
       _ = c_fclose(f)
       if out_len != nil
-        out_len.* = n
+        out_len.* = len
       end
       return buf
     end

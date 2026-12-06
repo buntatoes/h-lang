@@ -26,7 +26,7 @@ if [ "$NO_BUILD" -eq 0 ]; then
   fi
 fi
 
-mkdir -p "$PREFIX/bin" "$PREFIX/share/h/std/interop"
+mkdir -p "$PREFIX/bin" "$PREFIX/share/h/std/interop" "$PREFIX/share/h/std/hash" "$PREFIX/share/h/std/compress"
 
 cp "$REPO_ROOT/build/bin/hlc" "$PREFIX/bin/hlc"
 cp "$REPO_ROOT/build/bin/hlfmt" "$PREFIX/bin/hlfmt"
@@ -38,8 +38,17 @@ cp "$REPO_ROOT/build/bin/hlrun" "$PREFIX/bin/hlrun"
 chmod +x "$PREFIX/bin/hlc" "$PREFIX/bin/hlfmt" "$PREFIX/bin/hl-lsp" "$PREFIX/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-dotnet" "$PREFIX/bin/hlcheck" "$PREFIX/bin/hlrun"
 
 cp "$REPO_ROOT/build/lib/libhl_runtime_h.o" "$PREFIX/share/h/libhl_runtime_h.o"
+if [ -f "$REPO_ROOT/build/lib/libhl_runtime_nogc.a" ]; then
+  cp "$REPO_ROOT/build/lib/libhl_runtime_nogc.a" "$PREFIX/share/h/libhl_runtime_nogc.a"
+fi
 cp "$REPO_ROOT"/std/*.hl "$PREFIX/share/h/std/"
 cp "$REPO_ROOT"/std/interop/*.hl "$PREFIX/share/h/std/interop/"
+if [ -d "$REPO_ROOT/std/hash" ]; then
+  cp "$REPO_ROOT"/std/hash/*.hl "$PREFIX/share/h/std/hash/"
+fi
+if [ -d "$REPO_ROOT/std/compress" ]; then
+  cp "$REPO_ROOT"/std/compress/*.hl "$PREFIX/share/h/std/compress/"
+fi
 
 echo "Installed H toolchain to $PREFIX:"
 echo "  Binaries : $PREFIX/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"

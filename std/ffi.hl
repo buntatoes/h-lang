@@ -1,0 +1,81 @@
+# Cross-platform dynamic library loader backed by dlopen/dlsym on POSIX
+# and LoadLibraryA/GetProcAddress on Windows.
+# Core DynLib operations are @[nogc] so they work in both managed and --no-gc builds.
+
+extern "C" def hl_dlopen(path: Ptr[U8]?, flags: I32) -> Ptr[Void]? = "hl_dlopen"
+extern "C" def hl_dlsym(handle: Ptr[Void], symbol: Ptr[U8]) -> Ptr[Void]? = "hl_dlsym"
+extern "C" def hl_dlclose(handle: Ptr[Void]) -> I32 = "hl_dlclose"
+extern "C" def hl_dlerror() -> Ptr[U8] = "hl_dlerror"
+
+const rtld_now: I32 = 0
+const rtld_lazy: I32 = 1
+const rtld_global: I32 = 2
+
+@[repr(C)]
+struct DynLib
+  handle: Ptr[Void]?
+
+  @[nogc]
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  @[nogc]
+  def sym_cstr(symbol: Ptr[U8]) -> Ptr[Void]?
+    h = @handle
+    if h != nil
+      return hl_dlsym(h, symbol)
+    end
+    nil
+  end
+
+  @[nogc]
+  def sym(symbol: String) -> Ptr[Void]?
+    h = @handle
+    if h != nil
+      return hl_dlsym(h, symbol.cstr)
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def close() -> Bool
+    h = self.handle
+    if h != nil
+      self.handle = nil
+      return hl_dlclose(h) == 0
+    end
+    true
+  end
+end
+
+@[nogc]
+def open_cstr(path: Ptr[U8]?, flags: I32 = 0) -> DynLib?
+  h = hl_dlopen(path, flags)
+  if h != nil
+    return DynLib.new(h)
+  end
+  nil
+end
+
+@[nogc]
+def open(path: String, flags: I32 = 0) -> DynLib?
+  if path.len == 0
+    return open_cstr(nil, flags)
+  end
+  open_cstr(path.cstr, flags)
+end
+
+@[nogc]
+def open_self() -> DynLib?
+  open_cstr(nil, 0)
+end
+
+@[nogc]
+def last_error_cstr() -> Ptr[U8]
+  hl_dlerror()
+end
+
+def last_error() -> String
+  String.from_cstr(hl_dlerror())
+end

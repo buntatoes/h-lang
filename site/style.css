@@ -688,6 +688,7 @@ h4 { font-size: 15px; letter-spacing: -0.02em; }
 .badge-err { color: var(--err); background: var(--err-bg); border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); }
 .badge-crimson { color: var(--crimson); background: var(--crimson-soft); border: 1px solid color-mix(in srgb, var(--crimson) 35%, transparent); }
 .badge-warn { color: var(--warn); background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
+.badge-neutral { color: var(--muted); background: var(--bg-2); border: 1px solid var(--line); }
 
 /* Lab 3: @[nogc] Verifier */
 .nogc-checks {
@@ -1140,6 +1141,49 @@ h4 { font-size: 15px; letter-spacing: -0.02em; }
   transition: width 550ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .bar-fill.is-h { background: linear-gradient(90deg, var(--crimson-deep), var(--crimson-bright)); }
+
+/* Built with H */
+.built-grid { margin-bottom: 0; }
+.built-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.built-card.is-spotlight {
+  border-color: color-mix(in srgb, var(--crimson) 42%, var(--line));
+  background: linear-gradient(170deg, color-mix(in srgb, var(--crimson) 9%, var(--card)), var(--card));
+}
+.built-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.built-card-head h3 { margin: 0; }
+.built-eyebrow { margin-bottom: 4px; }
+.built-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.built-copy {
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.built-card .check-list { margin: 0; }
+.built-card .api-chips { margin: 0; }
+.built-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.btn-sm { padding: 8px 14px; font-size: 13px; }
+.btn-ghost.btn-sm { padding: 8px 10px; }
 
 /* Install */
 .install-grid {

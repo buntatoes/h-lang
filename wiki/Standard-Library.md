@@ -486,4 +486,59 @@ Threads, mutexes, and condition variables go through `hl_thread_spawn`, `hl_mute
 
 ---
 
+## `std/sync`
+
+Zero-GC (`@[nogc]`) hardware atomic value wrappers, memory ordering constants, fences, CPU pause hint, and TTAS `SpinLock` built directly on `Ptr[T].atomic_*` and `Atomic.*` intrinsics.
+
+### Ordering Constants & Fences
+
+- `const ord_monotonic = 0`, `ord_acquire = 1`, `ord_release = 2`, `ord_acq_rel = 3`, `ord_seq_cst = 4`
+- `@[nogc] fence_acquire()`, `fence_release()`, `fence_acq_rel()`, `fence_seq_cst()`, `cpu_pause()`
+
+### Atomic Structs & `SpinLock`
+
+- `@[repr(C)] struct AtomicI32`, `AtomicU32`, `AtomicI64`, `AtomicU64`, `AtomicUsize`:
+  - `new(v)` / `zero()`, `mut def load()`, `load_acquire()`, `load_monotonic()`, `mut def store(v)`, `store_release(v)`, `mut def swap(v)`, `mut def fetch_add(delta)`, `mut def fetch_sub(delta)`, `mut def fetch_and(mask)` / `fetch_or(mask)` / `fetch_xor(mask)`, `mut def cas(expected, desired) -> Bool`, `mut def cmpxchg(expected, desired)`
+- `@[repr(C)] struct AtomicBool` (backed by 1-byte `U8` storage so LLVM atomic loads/stores stay byte-sized): `new(v: U8)`, `mut def load() -> Bool`, `load_acquire() -> Bool`, `mut def store(v: Bool)`, `mut def swap(v: Bool) -> Bool`, `mut def cas(expected: Bool, desired: Bool) -> Bool`
+- `@[repr(C)] struct SpinLock`: `SpinLock.zero()`, `@[nogc] mut def try_lock() -> Bool`, `@[nogc] mut def lock()`, `@[nogc] mut def unlock()`
+
+---
+
+## `std/ffi`
+
+Runtime shared-library loading (`DynLib`) backed by `runtime/hl_ffi.c` (`dlopen`/`dlsym`/`dlclose`/`dlerror` on POSIX; `LoadLibraryA`/`GetModuleHandleA`/`GetProcAddress`/`FreeLibrary`/`FormatMessageA` on Windows, using ANSI paths on Windows rather than wide UTF-16 paths).
+
+### Functions & `DynLib`
+
+- `const rtld_now = 0`, `rtld_lazy = 1`, `rtld_global = 2`
+- `@[nogc] open_cstr(path: Ptr[U8], flags: I32 = 0) -> DynLib?`, `@[nogc] open_self() -> DynLib?`, `@[nogc] last_error_cstr() -> Ptr[U8]` (usable under `--no-gc`)
+- `open(path: String, flags: I32 = 0) -> DynLib?`, `last_error() -> String`
+- `struct DynLib`:
+  - `@[nogc] sym_cstr(name: Ptr[U8]) -> Ptr[Void]?`, `sym(name: String) -> Ptr[Void]?` (combine with `.as_fn[@[nogc] @[callconv("...")] Fn(...) -> R]()` or `.as_ptr[T]()`)
+  - `@[nogc] close() -> Bool`
+
+---
+
+## `std/hash/crc32`, `std/hash/adler32`, `std/hash/sha1`, & `std/hash/sha256`
+
+Pure-H checksum and cryptographic digest modules (no OpenSSL or zlib dependency):
+
+- **`std/hash/crc32`:** IEEE 802.3 CRC-32 (`0xEDB88320`) — `@[nogc] init() -> U32`, `@[nogc] update(crc: U32, buf: Slice[U8]) -> U32`, `@[nogc] final(crc: U32) -> U32`, `@[nogc] sum(buf: Slice[U8]) -> U32`.
+- **`std/hash/adler32`:** RFC 1950 Adler-32 (`65521` modulus) — `@[nogc] init() -> U32`, `@[nogc] update(adler: U32, buf: Slice[U8]) -> U32`, `@[nogc] sum(buf: Slice[U8]) -> U32`.
+- **`std/hash/sha1`:** FIPS 180-4 SHA-1 — streaming `class Sha1` (`Sha1.new()`, `update(data: Slice[U8])`, `finish() -> StaticArray[U8, 20]`, `hex_digest() -> String`), one-shot `sum_hex(data: Slice[U8]) -> String`, and zero-allocation `@[nogc] digest(data: Slice[U8]) -> StaticArray[U8, 20]`.
+- **`std/hash/sha256`:** FIPS 180-4 SHA-256 — streaming `class Sha256` (`Sha256.new()`, `update(data: Slice[U8])`, `finish() -> StaticArray[U8, 32]`, `hex_digest() -> String`), one-shot `sum_hex(data: Slice[U8]) -> String`, and zero-allocation `@[nogc] digest(data: Slice[U8]) -> StaticArray[U8, 32]`.
+
+---
+
+## `std/compress/flate`, `std/compress/gzip`, `std/compress/bzip2`, & `std/compress/zip`
+
+Pure-H archive and compression codecs (zero `libz` or `libbz2` link dependency):
+
+- **`std/compress/flate`:** RFC 1951 raw DEFLATE decompressor (stored, fixed Huffman, and dynamic Huffman blocks: `inflate(src: Slice[U8]) -> Result[Array[U8], String]`) and LZ77 + fixed-Huffman compressor (`deflate(src: Slice[U8]) -> Array[U8]`; emits stored blocks or fixed Huffman codes, not dynamic-tree encoding).
+- **`std/compress/gzip`:** RFC 1952 multi-member gzip decompressor verifying CRC-32 and `ISIZE` (`decompress(src: Slice[U8]) -> Result[Array[U8], String]`) and single-member gzip compressor (`compress(src: Slice[U8]) -> Array[U8]`).
+- **`std/compress/bzip2`:** Pure-H `BZh1`–`BZh9` multi-stream decompressor (Huffman + MTF + inverse Burrows-Wheeler Transform + RLE1 + block/combined CRC verification: `decompress(src: Slice[U8]) -> Result[Array[U8], String]`; decompression only, no bzip2 encoder).
+- **`std/compress/zip`:** Pure-H ZIP reader and writer (`open_bytes(data: Slice[U8]) -> Result[ZipArchive, String]`, `ZipArchive.find_entry(name)`, `ZipArchive.read_entry_bytes(entry)` supporting methods `0` Store and `8` Deflate — ZIP64 and encrypted entries are rejected — plus `class ZipWriter` with `add_stored`, `add_deflated`, and `finish() -> Array[U8]`).
+
+---
+
 Next: [Foreign Interop](Foreign-Interop.md)

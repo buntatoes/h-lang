@@ -54,7 +54,7 @@ flowchart LR
 
 ## 4. Runtime (`runtime/hl_runtime.hl`, `runtime/hl_gc.hl` & OS Layer)
 
-`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32) and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`.
+`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32), dynamic shared-library bridge (`runtime/hl_ffi.c`), and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation in normal builds goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Normal programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`; `--no-gc` targets omit `libhl_runtime_h.o` and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_ffi` + `hl_nogc_rt`, zero `hl_gc_*` symbols).
 
 Exported symbol groups:
 
@@ -119,13 +119,12 @@ Key responsibilities:
 
 ### Multi-Pass IR Emission
 
-1. **Pass 1a:** Pre-register interfaces, generic templates (`gen_enums`, `gen_aggs`, `gen_fns`), concrete enums, and concrete named LLVM structs (`LLVMStructCreateNamed`).
-2. **Pass 1b:** Resolve concrete payload enum fields and compute `{ i32, [W x i64] }` layouts.
-3. **Pass 1c / 1c2:** Resolve concrete struct/class field layouts (`LLVMStructSetBody`) and declare module globals.
-4. **Pass 1d:** Declare `extern "C"` functions, concrete methods (mangled `Type__method` or `mod__Type__method`), and concrete functions (entry `main` -> `__hl_user_main`, non-entry -> `mod__fn`).
-5. **Pass 2:** Emit non-`yield` concrete method and function bodies.
-6. **Pass 2b:** Drain the `pending_mono_fns` monomorphization queue iteratively until fixpoint (since emitting a specialized generic body may instantiate additional generic types or functions).
-7. **Entry trampoline & DWARF finalization:** `emit_c_main()` generates C ABI `main(argc, argv)` calling `hl_init_args(argc, argv)` before `__hl_user_main()`, followed by `LLVMDIBuilderFinalize`.
+1. **Target setup & Pass 1a:** Initializes `LLVMTargetMachine` and `LLVMTargetData` upfront (so `sizeof`/`alignof`/`offsetof`/`static_assert` and `@[align(N)]` tail padding match target ABI layout), emits module-level `global_asm` strings, and pre-registers interfaces, generic templates (`gen_enums`, `gen_aggs`, `gen_fns`), concrete enums, and concrete named LLVM structs (`LLVMStructCreateNamed`).
+2. **Pass 1b / 1c:** Resolves concrete payload enum layouts (`{ i32, [W x i64] }`) and concrete `struct` / C-ABI `union` / `@[packed]` / `@[align(N)]` bodies (`LLVMStructSetBody`).
+3. **Pass 1d:** Declares `extern` functions (applying explicit calling conventions) and concrete methods/functions (applying `@[export]` unmangled names, Windows `dllexport`, and `@[callconv]`).
+4. **Pass 1e:** Declares module globals (`extern`, `@[export]`, `@[thread_local]`, `@[align(N)]`), folding constant scalar/array/struct/`&fn` initializers directly into LLVM `constant` globals without runtime constructor code.
+5. **Pass 2 & 2b:** Emits non-`yield` concrete method/function bodies (including `naked` assembly functions, inline `asm`/`asm_intel`/`asm_pure`, and volatile/atomic instructions) and drains `pending_mono_fns` until fixpoint.
+6. **Entry / library init & DWARF finalization:** Emits `main(argc, argv)` for executables (`hl_init_args` in normal mode, `hl_nogc_set_args` + global inits in `--no-gc`), emits `llvm.global_ctors` for `--shared` libraries only when non-constant runtime global initializers exist, omits entry trampolines for `-c`/`--static-lib`, and calls `LLVMDIBuilderFinalize`.
 
 ### Dual-Builder Stack Slot Allocation
 
@@ -154,7 +153,7 @@ In `emit_object_file(obj_path, opt_level)`:
    - `-O2` -> `"default<O2>"` (default for `hlc build` / `hlc run`)
    - `-O3` -> `"default<O3>"`
    - `-O0` (and `-g` without explicit `-O*`) skips `LLVMRunPasses` to preserve unoptimized debug stepping.
-4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` / `.obj` object file, then invokes the linker directly via shell-free `os.run_argv` (`gcc` on Linux linking `libhl_runtime_h.o -lm -lpthread -ldl`, or MinGW `gcc` / `lld-link` / MSVC `link.exe` on Windows linking `libhl_runtime_win.{a,lib}` and Win32 system libraries, plus any extra flags/objects). Compiled binaries never link `-lgc`, though the standalone H collector in `runtime/hl_gc.hl` remains linked into the runtime.
+4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` / `.obj` object file, then archives `--static-lib` outputs (`ar` / `llvm-lib` / `lib.exe`) or invokes the linker directly via shell-free `os.run_argv` (`gcc` on Linux, or MinGW `gcc` / `lld-link` / MSVC `link.exe` on Windows, forwarding `--shared` and `--def` when building shared libraries). Compiled binaries never link `-lgc`; normal builds link `runtime/hl_gc.hl`, while `--no-gc` builds omit it completely.
 
 ---
 

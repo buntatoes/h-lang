@@ -1,0 +1,457 @@
+# Hardware atomic types, memory orderings, fences, and spinlocks.
+# All operations are @[nogc] and lower directly to LLVM atomic instructions.
+
+const ord_monotonic: I32 = 0
+const ord_acquire: I32 = 1
+const ord_release: I32 = 2
+const ord_acq_rel: I32 = 3
+const ord_seq_cst: I32 = 4
+
+@[nogc]
+def fence_seq_cst() -> Void
+  Atomic.fence(ord_seq_cst)
+end
+
+@[nogc]
+def fence_acquire() -> Void
+  Atomic.fence(ord_acquire)
+end
+
+@[nogc]
+def fence_release() -> Void
+  Atomic.fence(ord_release)
+end
+
+@[nogc]
+def fence_acq_rel() -> Void
+  Atomic.fence(ord_acq_rel)
+end
+
+@[nogc]
+def cpu_pause() -> Void
+  Atomic.pause()
+end
+
+@[repr(C)]
+struct AtomicI32
+  val: I32
+
+  @[nogc]
+  mut def load() -> I32
+    (&self.val).atomic_load(ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def load_acquire() -> I32
+    (&self.val).atomic_load(ord_acquire)
+  end
+
+  @[nogc]
+  mut def load_monotonic() -> I32
+    (&self.val).atomic_load(ord_monotonic)
+  end
+
+  @[nogc]
+  mut def store(v: I32) -> Void
+    (&self.val).atomic_store(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: I32) -> Void
+    (&self.val).atomic_store(v, ord_release)
+  end
+
+  @[nogc]
+  mut def store_monotonic(v: I32) -> Void
+    (&self.val).atomic_store(v, ord_monotonic)
+  end
+
+  @[nogc]
+  mut def swap(v: I32) -> I32
+    (&self.val).atomic_xchg(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_add(delta: I32) -> I32
+    (&self.val).atomic_add(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_sub(delta: I32) -> I32
+    (&self.val).atomic_sub(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_and(mask: I32) -> I32
+    (&self.val).atomic_and(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_or(mask: I32) -> I32
+    (&self.val).atomic_or(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_xor(mask: I32) -> I32
+    (&self.val).atomic_xor(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cas(expected: I32, desired: I32) -> Bool
+    (&self.val).atomic_cas(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cmpxchg(expected: I32, desired: I32) -> I32
+    (&self.val).atomic_cmpxchg(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct AtomicU32
+  val: U32
+
+  @[nogc]
+  mut def load() -> U32
+    (&self.val).atomic_load(ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def load_acquire() -> U32
+    (&self.val).atomic_load(ord_acquire)
+  end
+
+  @[nogc]
+  mut def load_monotonic() -> U32
+    (&self.val).atomic_load(ord_monotonic)
+  end
+
+  @[nogc]
+  mut def store(v: U32) -> Void
+    (&self.val).atomic_store(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: U32) -> Void
+    (&self.val).atomic_store(v, ord_release)
+  end
+
+  @[nogc]
+  mut def store_monotonic(v: U32) -> Void
+    (&self.val).atomic_store(v, ord_monotonic)
+  end
+
+  @[nogc]
+  mut def swap(v: U32) -> U32
+    (&self.val).atomic_xchg(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_add(delta: U32) -> U32
+    (&self.val).atomic_add(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_sub(delta: U32) -> U32
+    (&self.val).atomic_sub(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_and(mask: U32) -> U32
+    (&self.val).atomic_and(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_or(mask: U32) -> U32
+    (&self.val).atomic_or(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_xor(mask: U32) -> U32
+    (&self.val).atomic_xor(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cas(expected: U32, desired: U32) -> Bool
+    (&self.val).atomic_cas(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cmpxchg(expected: U32, desired: U32) -> U32
+    (&self.val).atomic_cmpxchg(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct AtomicI64
+  val: I64
+
+  @[nogc]
+  mut def load() -> I64
+    (&self.val).atomic_load(ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def load_acquire() -> I64
+    (&self.val).atomic_load(ord_acquire)
+  end
+
+  @[nogc]
+  mut def load_monotonic() -> I64
+    (&self.val).atomic_load(ord_monotonic)
+  end
+
+  @[nogc]
+  mut def store(v: I64) -> Void
+    (&self.val).atomic_store(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: I64) -> Void
+    (&self.val).atomic_store(v, ord_release)
+  end
+
+  @[nogc]
+  mut def store_monotonic(v: I64) -> Void
+    (&self.val).atomic_store(v, ord_monotonic)
+  end
+
+  @[nogc]
+  mut def swap(v: I64) -> I64
+    (&self.val).atomic_xchg(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_add(delta: I64) -> I64
+    (&self.val).atomic_add(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_sub(delta: I64) -> I64
+    (&self.val).atomic_sub(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_and(mask: I64) -> I64
+    (&self.val).atomic_and(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_or(mask: I64) -> I64
+    (&self.val).atomic_or(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_xor(mask: I64) -> I64
+    (&self.val).atomic_xor(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cas(expected: I64, desired: I64) -> Bool
+    (&self.val).atomic_cas(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cmpxchg(expected: I64, desired: I64) -> I64
+    (&self.val).atomic_cmpxchg(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct AtomicU64
+  val: U64
+
+  @[nogc]
+  mut def load() -> U64
+    (&self.val).atomic_load(ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def load_acquire() -> U64
+    (&self.val).atomic_load(ord_acquire)
+  end
+
+  @[nogc]
+  mut def load_monotonic() -> U64
+    (&self.val).atomic_load(ord_monotonic)
+  end
+
+  @[nogc]
+  mut def store(v: U64) -> Void
+    (&self.val).atomic_store(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: U64) -> Void
+    (&self.val).atomic_store(v, ord_release)
+  end
+
+  @[nogc]
+  mut def store_monotonic(v: U64) -> Void
+    (&self.val).atomic_store(v, ord_monotonic)
+  end
+
+  @[nogc]
+  mut def swap(v: U64) -> U64
+    (&self.val).atomic_xchg(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_add(delta: U64) -> U64
+    (&self.val).atomic_add(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_sub(delta: U64) -> U64
+    (&self.val).atomic_sub(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_and(mask: U64) -> U64
+    (&self.val).atomic_and(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_or(mask: U64) -> U64
+    (&self.val).atomic_or(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_xor(mask: U64) -> U64
+    (&self.val).atomic_xor(mask, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cas(expected: U64, desired: U64) -> Bool
+    (&self.val).atomic_cas(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cmpxchg(expected: U64, desired: U64) -> U64
+    (&self.val).atomic_cmpxchg(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct AtomicUsize
+  val: Usize
+
+  @[nogc]
+  mut def load() -> Usize
+    (&self.val).atomic_load(ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def load_acquire() -> Usize
+    (&self.val).atomic_load(ord_acquire)
+  end
+
+  @[nogc]
+  mut def store(v: Usize) -> Void
+    (&self.val).atomic_store(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: Usize) -> Void
+    (&self.val).atomic_store(v, ord_release)
+  end
+
+  @[nogc]
+  mut def swap(v: Usize) -> Usize
+    (&self.val).atomic_xchg(v, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_add(delta: Usize) -> Usize
+    (&self.val).atomic_add(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def fetch_sub(delta: Usize) -> Usize
+    (&self.val).atomic_sub(delta, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def cas(expected: Usize, desired: Usize) -> Bool
+    (&self.val).atomic_cas(expected, desired, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct AtomicBool
+  raw: U8
+
+  @[nogc]
+  mut def load() -> Bool
+    (&self.raw).atomic_load(ord_seq_cst) != 0
+  end
+
+  @[nogc]
+  mut def load_acquire() -> Bool
+    (&self.raw).atomic_load(ord_acquire) != 0
+  end
+
+  @[nogc]
+  mut def store(v: Bool) -> Void
+    b: U8 = 0
+    if v
+      b = 1
+    end
+    (&self.raw).atomic_store(b, ord_seq_cst)
+  end
+
+  @[nogc]
+  mut def store_release(v: Bool) -> Void
+    b: U8 = 0
+    if v
+      b = 1
+    end
+    (&self.raw).atomic_store(b, ord_release)
+  end
+
+  @[nogc]
+  mut def swap(v: Bool) -> Bool
+    b: U8 = 0
+    if v
+      b = 1
+    end
+    (&self.raw).atomic_xchg(b, ord_seq_cst) != 0
+  end
+
+  @[nogc]
+  mut def cas(expected: Bool, desired: Bool) -> Bool
+    eb: U8 = 0
+    if expected
+      eb = 1
+    end
+    db: U8 = 0
+    if desired
+      db = 1
+    end
+    (&self.raw).atomic_cas(eb, db, ord_seq_cst, ord_seq_cst)
+  end
+end
+
+@[repr(C)]
+struct SpinLock
+  state: U32
+
+  @[nogc]
+  mut def try_lock() -> Bool
+    (&self.state).atomic_cas(0, 1, ord_acquire, ord_monotonic)
+  end
+
+  @[nogc]
+  mut def lock() -> Void
+    while !(&self.state).atomic_cas(0, 1, ord_acquire, ord_monotonic)
+      while (&self.state).atomic_load(ord_monotonic) != 0
+        Atomic.pause()
+      end
+    end
+  end
+
+  @[nogc]
+  mut def unlock() -> Void
+    (&self.state).atomic_store(0, ord_release)
+  end
+end

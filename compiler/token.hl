@@ -16,6 +16,7 @@ enum TokenKind
   kw_mut
   kw_end
   kw_struct
+  kw_union
   kw_class
   kw_enum
   kw_interface
@@ -110,6 +111,8 @@ def lookup_keyword(word: String) -> TokenKind
     TokenKind.kw_end
   when "struct"
     TokenKind.kw_struct
+  when "union"
+    TokenKind.kw_union
   when "class"
     TokenKind.kw_class
   when "enum"

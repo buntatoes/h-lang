@@ -59,6 +59,15 @@ def assert_eq_i64(actual: I64, expected: I64, msg: String) -> Void
   end
 end
 
+def assert_eq_u64(actual: U64, expected: U64, msg: String) -> Void
+  hl_test_checks += 1
+  if actual != expected
+    hl_test_fails += 1
+    err = "    FAIL: #{msg} (got #{actual}, expected #{expected})"
+    hl_eputs(err.cstr)
+  end
+end
+
 def assert_eq_str(actual: String, expected: String, msg: String) -> Void
   hl_test_checks += 1
   if actual != expected

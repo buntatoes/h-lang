@@ -446,6 +446,8 @@ res = apply_twice(10, &double)
 
 Taking `&` of a `@[nogc]` function produces type `@[nogc] Fn(...) -> R` (a raw C-ABI function pointer), which coerces automatically to a general `Fn(...) -> R` when passed to a higher-order function.
 
+Prefix `&` also takes the typed `Ptr[T]` address of addressable lvalues (`&local_var`, `&global_var`, `&arr[i]`, `&rec.field`). Taking `&` of an rvalue temporary is rejected at compile time.
+
 ### Zero-Overhead `do` Blocks & `yield`
 
 Non-escaping `do |...| ... end` blocks are inlined at compile time with zero heap allocation and work inside `@[nogc]` functions:
@@ -585,9 +587,29 @@ Cyclic imports are detected during module loading and rejected at compile time.
 
 ### Visibility & Symbol Mangling
 
-- Types (`struct`, `class`, `enum`, `interface`) and functions from directly imported modules are visible unqualified unless ambiguous.
-- Qualified calls use `alias.fn_name(...)` and qualified function references use `&alias.fn_name`.
-- Non-entry module symbols are mangled as `<module_name>__<symbol>` in LLVM IR so identically named functions or types in different modules never collide at link time.
+- Types (`struct`, `class`, `enum`, `interface`, `union`) and functions from directly imported modules are visible unqualified unless ambiguous.
+- Qualified calls use `alias.fn_name(...)`, qualified globals/constants use `alias.global_name`, and qualified function references use `&alias.fn_name`.
+- Non-entry module symbols are mangled as `<module_name>__<symbol>` in LLVM IR unless marked `@[export]` or `@[export("exact_name")]`, so identically named functions or types in different modules never collide at link time.
+
+---
+
+## 11. Low-Level Layout, Inline Assembly, & Concurrency Intrinsics
+
+### C-ABI `union`, `@[packed]`, `@[align(N)]`, & Layout Queries
+
+- **`union Name ... end`:** Unboxed C-ABI untagged union where every field starts at byte offset `0`, sized to the largest field rounded up to maximum field alignment (`TypeName.zero()` zero-initializes any `struct` or `union`). Sub-byte C bitfields are not implemented.
+- **`@[packed]` & `@[align(N)]`:** `@[packed]` on a `struct` emits packed 1-byte-aligned layout with zero inter-field padding; `@[align(N)]` (power-of-two `N`) sets minimum alignment on structs or globals and pads struct size to a multiple of `N`.
+- **Compile-time layout & assertions:** `sizeof[T]() -> Usize`, `alignof[T]() -> Usize`, `offsetof[T, field]() -> Usize` (or `offsetof[T]("field")`), `static_assert(cond, "msg")`, `bitcast[Dst](val)` (compile-time equal-size check), and `field_parent_ptr[Parent](field_ptr, field) -> Ptr[Parent]`.
+
+### LLVM Inline & Module Assembly (`asm`, `asm_intel`, `asm_pure`, `global_asm`, `naked`)
+
+- **Inline assembly:** `asm[R](template, constraints, args...)` (AT&T syntax), `asm_intel[R](...)` (Intel syntax), and `asm_pure[R](...)` (side-effect-free for optimizer CSE/DCE; omit `[R]` when returning `Void`). Multi-output constraints (e.g. `cpuid` `"={eax},={ebx},={ecx},={edx},..."`) unpack into `@[repr(C)]` structs.
+- **Module-level & naked assembly:** Top-level `global_asm("...")` appends raw target assembly to the LLVM module, and `@[callconv("naked")]` emits zero compiler prologue/epilogue (allowing only `asm` / `asm_intel` statements inside the body). Inline/module assembly and `naked` functions target LLVM only (x86_64 is what the test suite exercises) and are not lowered by `--emit-c`.
+
+### Volatile, Atomics, & `@[thread_local]`
+
+- **MMIO / volatile access:** `ptr.volatile_load() -> T` and `ptr.volatile_store(val) -> Void` emit `load volatile` / `store volatile`.
+- **Hardware atomics & `@[thread_local]`:** `Ptr[T]` over integer and pointer types (`I8`/`U8` through `I64`/`U64`/`Usize` and `Ptr`) provides `atomic_load`, `atomic_store`, `atomic_xchg`, `atomic_add`, `atomic_sub`, `atomic_and`, `atomic_or`, `atomic_xor`, `atomic_cas`, and `atomic_cmpxchg` with compile-time ordering constants `0..4` (`std/sync`), paired with `Atomic.fence(ord)`, `Atomic.pause()`, and `@[thread_local]` globals.
 
 ---
 

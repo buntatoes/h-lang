@@ -38,15 +38,21 @@ echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC =
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.obj"
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os_win32.c -o "$OUT_DIR/lib/hl_os_win32.obj"
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi_win32.obj"
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr_win32.obj"
-rm -f "$OUT_DIR/lib/libhl_runtime_win.a"
+rm -f "$OUT_DIR/lib/libhl_runtime_win.a" "$OUT_DIR/lib/libhl_runtime_nogc_win.a"
 "$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_win.a" \
   "$OUT_DIR/lib/hl_gc.obj" \
   "$OUT_DIR/lib/hl_runtime_core.obj" \
   "$OUT_DIR/lib/hl_os_win32.obj" \
+  "$OUT_DIR/lib/hl_ffi_win32.obj" \
   "$OUT_DIR/lib/hl_hostfxr_win32.obj"
+"$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_nogc_win.a" \
+  "$OUT_DIR/lib/hl_ffi_win32.obj" \
+  "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
 
-for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
+for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_ffi_win32.obj" "$OUT_DIR/lib/hl_nogc_rt_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
   if ! file "$obj" | grep -qi "COFF"; then
     echo "error: expected COFF object for $obj, got: $(file "$obj")" >&2
     exit 1
@@ -127,6 +133,8 @@ import "std/result" as result
 import "tests/gc_test" as gc
 import "tests/io_fs_embed_test" as io_t
 import "tests/http_and_ergonomics_test" as http_t
+import "tests/systems_abi_test" as sys_t
+import "tests/hash_compress_test" as hc_t
 
 def main() -> I32
   gc.test_gc_reclaims_dead_garbage()
@@ -139,11 +147,24 @@ def main() -> I32
   io_t.test_heap_slice_and_u64_literals()
   io_t.test_embed_str_and_bytes()
   io_t.test_chunked_file_and_fs_extras()
+  io_t.test_read_file_regular_empty_dir_and_virtual()
   io_t.test_binary_hex_utf16_and_rand()
   io_t.test_str_time_env_and_piped_process()
 
   http_t.test_tcp_binary_bytes()
   http_t.test_http_query_headers_binary_and_sse()
+
+  sys_t.test_packed_align_and_union_layout()
+  sys_t.test_bitcast_addr_of_and_com_vtable()
+  sys_t.test_cross_abi_callconv_direct_and_indirect()
+  sys_t.test_inline_asm_att_intel_cpuid_and_rdtsc()
+  sys_t.test_volatile_atomics_and_multithreaded_tls()
+  sys_t.test_std_ffi_dynlib()
+
+  hc_t.test_crc32_and_adler32_vectors()
+  hc_t.test_sha1_and_sha256_streaming_and_nogc_digest()
+  hc_t.test_flate_dynamic_and_lz77_roundtrip()
+  hc_t.test_gzip_bzip2_and_zip_archives()
 
   t.assert_eq_str(env.os_name(), "windows", "win env.os_name")
 
@@ -187,14 +208,81 @@ end
 EOF
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_gc_runner.hl" -o "$OUT_DIR/bin/win_gc_runner.exe"
 
+# Build a zero-GC Windows PE DLL (--no-gc --shared --def) with ordinal export @101 + --no-gc .exe loader
+cat << 'EOF' > "$OUT_DIR/tmp/hsys_win.def"
+LIBRARY hsys_win
+EXPORTS
+  hl_win_dll_compute @101
+  hl_win_dll_vtbl DATA
+EOF
+
+cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_dll.hl"
+@[repr(C)]
+struct WinDllVtbl
+  compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
+end
+
+@[export("hl_win_dll_compute")]
+@[callconv("winapi")]
+def dll_compute(a: I32, b: I32, c: I32) -> I32
+  a * b + c
+end
+
+@[export("hl_win_dll_vtbl")]
+const g_win_vtbl: WinDllVtbl = WinDllVtbl.new(&dll_compute)
+EOF
+
+"$SEED_HLC" --no-gc --shared --target "$TARGET" --def "$OUT_DIR/tmp/hsys_win.def" \
+  "$OUT_DIR/tmp/hsys_win_dll.hl" -o "$OUT_DIR/bin/hsys_win.dll"
+
+cat << 'EOF' > "$OUT_DIR/tmp/hsys_win_loader.hl"
+import "std/ffi" as ffi
+
+@[repr(C)]
+struct WinDllVtbl
+  compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
+end
+
+def main() -> I32
+  lib_opt = ffi.open_cstr("hsys_win.dll", 0)
+  if lib_opt == nil
+    puts("dll_open_failed")
+    return 1
+  end
+  if lib_opt != nil
+    lib = lib_opt
+    fp = lib.sym_cstr("hl_win_dll_compute")
+    vp = lib.sym_cstr("hl_win_dll_vtbl")
+    if fp == nil or vp == nil
+      puts("dll_sym_failed")
+      return 2
+    end
+    if fp != nil and vp != nil
+      fn_c = fp.as_fn[@[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32]()
+      vtbl = vp.as_ptr[WinDllVtbl]()
+      r1 = fn_c(6, 7, 8)
+      r2 = vtbl.compute(10, 4, 2)
+      _ = lib.close()
+      if r1 == 50 and r2 == 42
+        puts("win_nogc_dll_ok=50,42")
+        return 0
+      end
+    end
+  end
+  3
+end
+EOF
+
+"$SEED_HLC" --no-gc --target "$TARGET" "$OUT_DIR/tmp/hsys_win_loader.hl" -o "$OUT_DIR/bin/hsys_win_loader.exe"
+
 if command -v "$MINGW_OBJDUMP" >/dev/null 2>&1; then
-  for exe in "$OUT_DIR"/bin/*.exe; do
+  for exe in "$OUT_DIR"/bin/*.exe "$OUT_DIR"/bin/*.dll; do
     if "$MINGW_OBJDUMP" -p "$exe" | grep -qi "libgc"; then
       echo "error: $exe unexpectedly imports libgc" >&2
       exit 1
     fi
   done
-  echo "Verified zero libgc DLL imports across all built .exe binaries"
+  echo "Verified zero libgc DLL imports across all built .exe and .dll binaries"
 fi
 
 if ! command -v wine >/dev/null 2>&1; then
@@ -227,6 +315,7 @@ run_wine_expect "$OUT_DIR/bin/collections.exe" "$(printf 'nogc sum=120 slice=wor
 run_wine_expect "$OUT_DIR/bin/stdlib_demo.exe" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok"
 run_wine_expect "$OUT_DIR/bin/http_json_api.exe" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
 run_wine_expect "$OUT_DIR/bin/win_c_interop.exe" "win_c_interop=52"
+run_wine_expect "$OUT_DIR/bin/hsys_win_loader.exe" "win_nogc_dll_ok=50,42"
 if [ -f "$OUT_DIR/bin/cpp_interop.exe" ]; then
   run_wine_expect "$OUT_DIR/bin/cpp_interop.exe" "cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0"
 fi

@@ -620,4 +620,244 @@ if command -v dotnet >/dev/null 2>&1 \
   echo "  .NET C#/F# JSON bindgen passed (generated C# exports + two-way F# union)"
 fi
 
+echo "=== 9. Systems ABI, --no-gc libraries, inline/external asm, and negative typecheck gates ==="
+ver_out="$("$HLC" --version)"
+if [ "$ver_out" != "hlc 0.2.0" ]; then
+  echo "FAIL: expected 'hlc 0.2.0' from --version, got '$ver_out'" >&2
+  exit 1
+fi
+
+# Negative compile-time rejection gates (including String? == String bug fix, static_assert, bitcast, --no-gc, atomics)
+check_reject "cannot apply binary operator to nullable 'T?'" "def main() -> I32
+  s: String? = \"abc\"
+  if s == \"abc\"
+    return 1
+  end
+  0
+end"
+
+check_reject "static_assert failed: bad packed size" "@[packed]
+struct P5
+  a: U8
+  b: U32
+end
+static_assert(sizeof[P5]() == 8, \"bad packed size\")
+def main() -> I32
+  0
+end"
+
+check_reject "bitcast size mismatch" "def main() -> I32
+  _ = bitcast[U64](1.to_u32)
+  0
+end"
+
+check_reject "unsupported memory ordering" "def main() -> I32
+  x: I64 = 1
+  p = &x
+  _ = p.atomic_load(2)
+  0
+end"
+
+cat << 'EOF' > "$TMP_DIR/bad_nogc.hl"
+def main() -> I32
+  xs = [1, 2, 3]
+  xs.len.to_i32
+end
+EOF
+if "$HLC" --no-gc "$TMP_DIR/bad_nogc.hl" -o "$TMP_DIR/bad_nogc" >/dev/null 2>&1; then
+  echo "FAIL: --no-gc accepted GC array literal" >&2
+  exit 1
+fi
+echo "  negative systems/typecheck checks passed"
+
+# External assembly file (.s) + --no-gc --static-lib (.a) + --no-gc --shared (.so) + global_asm + naked + .rodata COM vtable + C ms_abi harness
+cat << 'EOF' > "$TMP_DIR/ext_helper.s"
+.text
+.globl hl_ext_asm_mul_add
+hl_ext_asm_mul_add:
+  imulq %rsi, %rdi
+  addq %rdx, %rdi
+  movq %rdi, %rax
+  retq
+EOF
+
+cat << 'EOF' > "$TMP_DIR/hsys_lib.hl"
+import "std/sync" as sync
+import "std/hash/sha256" as sha256
+
+global_asm(".text\n.globl hl_gasm_sub\nhl_gasm_sub:\n  movq %rdi, %rax\n  subq %rsi, %rax\n  retq\n")
+
+extern "C" def hl_ext_asm_mul_add(a: I64, b: I64, c: I64) -> I64 = "hl_ext_asm_mul_add"
+extern "C" def hl_gasm_sub(a: I64, b: I64) -> I64 = "hl_gasm_sub"
+extern "C" g_c_scale: I64 = "g_c_scale"
+
+@[repr(C)]
+struct HsysComVtbl
+  eval_win64: @[nogc] @[callconv("win64")] Fn(I64, I64, I64, I64, I64, I64) -> I64
+  hash_first_byte: @[nogc] Fn(Ptr[U8], Usize) -> U8
+end
+
+@[export("hl_win64_calc")]
+@[callconv("win64")]
+def win64_calc(a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64
+  base = hl_ext_asm_mul_add(a, b, c) + hl_gasm_sub(d, e)
+  base + f * g_c_scale
+end
+
+@[export("hl_naked_triple")]
+@[callconv("naked")]
+def naked_triple(x: I64) -> I64
+  asm("leaq (%rdi, %rdi, 2), %rax\nretq")
+end
+
+def sha256_head(ptr: Ptr[U8], len: Usize) -> U8
+  # Construct Slice[U8] over caller buffer via arena copy for pure nogc test
+  if len == 0
+    return 0xe3
+  end
+  tmp = StaticArray[U8, 3].zero()
+  tmp[0] = ptr[0]
+  tmp[1] = ptr[1]
+  tmp[2] = ptr[2]
+  d = sha256.digest(tmp.as_slice)
+  d[0]
+end
+
+@[export("hl_hsys_vtbl")]
+const g_vtbl: HsysComVtbl = HsysComVtbl.new(&win64_calc, &sha256_head)
+
+@[export("hl_hsys_lut")]
+const g_lut: StaticArray[U32, 4] = [0x11111111, 0x22222222, 0x33333333, 0x44444444]
+
+@[export("hl_hsys_counter")]
+g_counter: AtomicI64 = AtomicI64.zero()
+
+@[export("hl_hsys_bump")]
+def bump_counter(delta: I64) -> I64
+  g_counter.fetch_add(delta) + delta
+end
+EOF
+
+"$HLC" --no-gc --static-lib "$TMP_DIR/hsys_lib.hl" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.a"
+"$HLC" --no-gc --shared "$TMP_DIR/hsys_lib.hl" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.so"
+
+if nm "$TMP_DIR/libhsys.a" | grep -Eq 'hl_gc_|libgc'; then
+  echo "FAIL: --no-gc static archive unexpectedly references GC symbols" >&2
+  nm "$TMP_DIR/libhsys.a" >&2
+  exit 1
+fi
+if nm -D "$TMP_DIR/libhsys.so" | grep -Eq 'hl_gc_|libgc'; then
+  echo "FAIL: --no-gc shared library unexpectedly references GC symbols" >&2
+  nm -D "$TMP_DIR/libhsys.so" >&2
+  exit 1
+fi
+"$HLC" --no-gc --emit-llvm "$TMP_DIR/hsys_lib.hl" > "$TMP_DIR/hsys_lib.ll"
+grep -Fq '@hl_hsys_vtbl = constant' "$TMP_DIR/hsys_lib.ll"
+if grep -Fq 'llvm.global_ctors' "$TMP_DIR/hsys_lib.ll"; then
+  echo "FAIL: constant vtable unexpectedly emitted runtime global_ctors" >&2
+  exit 1
+fi
+if ! nm "$TMP_DIR/libhsys.so" | grep -Eq ' R hl_hsys_lut$'; then
+  echo "FAIL: expected hl_hsys_lut in .rodata ('R')" >&2
+  nm "$TMP_DIR/libhsys.so" | grep hl_hsys_lut >&2 || true
+  exit 1
+fi
+if ! objdump -t "$TMP_DIR/libhsys.so" | grep 'hl_hsys_vtbl' | grep -Eq '\.data\.rel\.ro|\.rodata'; then
+  echo "FAIL: expected hl_hsys_vtbl in .data.rel.ro or .rodata" >&2
+  objdump -t "$TMP_DIR/libhsys.so" | grep hl_hsys_vtbl >&2 || true
+  exit 1
+fi
+
+cat << 'EOF' > "$TMP_DIR/c_host.c"
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t g_c_scale = 100;
+
+typedef int64_t (__attribute__((ms_abi)) *Win64CalcFn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef uint8_t (*HashFirstFn)(const uint8_t *, size_t);
+
+typedef struct HsysComVtbl {
+    Win64CalcFn eval_win64;
+    HashFirstFn hash_first_byte;
+} HsysComVtbl;
+
+extern int64_t __attribute__((ms_abi)) hl_win64_calc(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t hl_naked_triple(int64_t);
+extern int64_t hl_hsys_bump(int64_t);
+extern const HsysComVtbl hl_hsys_vtbl;
+
+int main(void) {
+    int64_t v1 = hl_win64_calc(3, 4, 5, 20, 6, 7); /* (3*4+5) + (20-6) + 7*100 = 17 + 14 + 700 = 731 */
+    int64_t v2 = hl_hsys_vtbl.eval_win64(2, 5, 1, 10, 3, 4); /* 11 + 7 + 400 = 418 */
+    uint8_t h0 = hl_hsys_vtbl.hash_first_byte((const uint8_t *)"abc", 3); /* 0xba */
+    int64_t tr = hl_naked_triple(14); /* 42 */
+    int64_t c1 = hl_hsys_bump(10);
+    int64_t c2 = hl_hsys_bump(32);
+    printf("c_host v1=%lld v2=%lld h0=%02x tr=%lld c=%lld,%lld\n",
+        (long long)v1, (long long)v2, (unsigned)h0, (long long)tr, (long long)c1, (long long)c2);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -O2 -Wall -Wextra -Werror "$TMP_DIR/c_host.c" "$TMP_DIR/libhsys.a" -o "$TMP_DIR/c_host_static"
+st_out="$("$TMP_DIR/c_host_static")"
+if [ "$st_out" != "c_host v1=731 v2=418 h0=ba tr=42 c=10,42" ]; then
+  echo "FAIL: C static-lib host got '$st_out'" >&2
+  exit 1
+fi
+
+# Pure --no-gc loader using raw argc/argv directly without GC String!
+cat << 'EOF' > "$TMP_DIR/nogc_ffi_loader.hl"
+import "std/ffi" as ffi
+
+extern "C" def hl_argc() -> I32 = "hl_argc"
+extern "C" def hl_argv(idx: I32) -> Ptr[U8] = "hl_argv"
+
+@[export("g_c_scale")]
+g_c_scale: I64 = 10
+
+def main() -> I32
+  if hl_argc() < 2
+    return 2
+  end
+  lib_opt = ffi.open_cstr(hl_argv(1), ffi.rtld_now)
+  if lib_opt == nil
+    return 3
+  end
+  if lib_opt != nil
+    lib = lib_opt
+    fn_p = lib.sym_cstr("hl_win64_calc")
+    nk_p = lib.sym_cstr("hl_naked_triple")
+    if fn_p == nil or nk_p == nil
+      return 4
+    end
+    if fn_p != nil and nk_p != nil
+      calc = fn_p.as_fn[@[nogc] @[callconv("win64")] Fn(I64, I64, I64, I64, I64, I64) -> I64]()
+      trip = nk_p.as_fn[@[nogc] Fn(I64) -> I64]()
+      r1 = calc(3, 4, 5, 20, 6, 7)
+      r2 = trip(14)
+      _ = lib.close()
+      if r1 == 101 and r2 == 42
+        puts("nogc_ffi_ok")
+        return 0
+      end
+    end
+  end
+  1
+end
+EOF
+# Re-link libhsys.so with -Wl,--export-dynamic on loader so g_c_scale resolves from host executable
+"$HLC" --no-gc "$TMP_DIR/nogc_ffi_loader.hl" -Wl,--export-dynamic -o "$TMP_DIR/nogc_ffi_loader"
+if nm "$TMP_DIR/nogc_ffi_loader" | grep -Eq 'hl_gc_|libgc'; then
+  echo "FAIL: --no-gc executable unexpectedly references GC symbols" >&2
+  exit 1
+fi
+ldr_out="$("$TMP_DIR/nogc_ffi_loader" "$TMP_DIR/libhsys.so")"
+if [ "$ldr_out" != "nogc_ffi_ok" ]; then
+  echo "FAIL: --no-gc std/ffi loader got '$ldr_out'" >&2
+  exit 1
+fi
+echo "  --no-gc static-lib (.a), shared (.so), .rodata COM vtable, win64 ABI, naked/global/external asm, and std/ffi passed"
+
 echo "All verification suites passed (zero Zig, zero libgc)."

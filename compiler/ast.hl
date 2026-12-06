@@ -31,6 +31,7 @@ class TypeRef
   fn_params: Array[TypeRef]
   fn_ret: TypeRef?
   fn_nogc: Bool
+  fn_callconv: String
   type_args: Array[TypeRef]
   resolved_mod: I32
 
@@ -43,6 +44,7 @@ class TypeRef
     @fn_ret: TypeRef?,
     @fn_nogc: Bool
   )
+    @fn_callconv = ""
     @type_args = Array[TypeRef].new()
     @resolved_mod = -1
   end
@@ -84,8 +86,21 @@ def type_static_array(inner: TypeRef, n: U64) -> TypeRef
   TypeRef.new(TypeKind.static_array_t, "", inner, n, Array[TypeRef].new(), nil, false)
 end
 
+def norm_callconv(cc: String) -> String
+  if cc == "c" or cc == "C"
+    return ""
+  end
+  cc
+end
+
 def type_fn(params: Array[TypeRef], ret: TypeRef, is_nogc: Bool) -> TypeRef
   TypeRef.new(TypeKind.fn_t, "", nil, 0, params, ret, is_nogc)
+end
+
+def type_fn_cc(params: Array[TypeRef], ret: TypeRef, is_nogc: Bool, callconv: String) -> TypeRef
+  t = TypeRef.new(TypeKind.fn_t, "", nil, 0, params, ret, is_nogc)
+  t.fn_callconv = norm_callconv(callconv)
+  t
 end
 
 def type_opt(inner: TypeRef) -> TypeRef
@@ -126,7 +141,7 @@ def type_eql(a: TypeRef, b: TypeRef) -> Bool
     return false
   end
   if a.kind == TypeKind.fn_t
-    if a.fn_nogc != b.fn_nogc or a.fn_params.len != b.fn_params.len
+    if a.fn_nogc != b.fn_nogc or norm_callconv(a.fn_callconv) != norm_callconv(b.fn_callconv) or a.fn_params.len != b.fn_params.len
       return false
     end
     ar = a.fn_ret
@@ -275,6 +290,9 @@ def type_mangle(t: TypeRef) -> String
     s = "Fn"
     if t.fn_nogc
       s = "RawFn"
+      if t.fn_callconv.len > 0
+        s = "RawFn_cc_#{t.fn_callconv}"
+      end
     end
     i: Usize = 0
     while i < t.fn_params.len
@@ -372,7 +390,7 @@ def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRe
     if rr != nil
       nr = type_subst(rr, names, vals)
     end
-    return type_fn(np, nr, t.fn_nogc)
+    return type_fn_cc(np, nr, t.fn_nogc, t.fn_callconv)
   end
   t
 end
@@ -439,8 +457,10 @@ class ExternDecl
   params: Array[Param]
   ret: TypeRef
   is_variadic: Bool
+  callconv: String
 
   def initialize(@name: String, @link_name: String, @params: Array[Param], @ret: TypeRef, @is_variadic: Bool)
+    @callconv = ""
   end
 end
 
@@ -471,10 +491,16 @@ class FnDecl
   body: Array[Stmt]
   is_nogc: Bool
   is_mut: Bool
+  is_export: Bool
+  export_name: String
+  callconv: String
   type_params: Array[TypeParam]
   line: I64
 
   def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @body: Array[Stmt], @is_nogc: Bool, @is_mut: Bool)
+    @is_export = false
+    @export_name = ""
+    @callconv = ""
     @type_params = Array[TypeParam].new()
     @line = 0
   end
@@ -484,6 +510,9 @@ class AggDecl
   name: String
   is_class: Bool
   repr_c: Bool
+  is_packed: Bool
+  is_union: Bool
+  align_bytes: U32
   fields: Array[FieldDecl]
   methods: Array[FnDecl]
   type_params: Array[TypeParam]
@@ -491,6 +520,9 @@ class AggDecl
   line: I64
 
   def initialize(@name: String, @is_class: Bool, @repr_c: Bool, @fields: Array[FieldDecl], @methods: Array[FnDecl])
+    @is_packed = false
+    @is_union = false
+    @align_bytes = 0
     @type_params = Array[TypeParam].new()
     @interfaces = Array[String].new()
     @line = 0
@@ -583,6 +615,7 @@ enum UnaryOp
   neg
   not_op
   bit_not
+  addr_of
 end
 
 enum BinOp
@@ -848,11 +881,21 @@ class GlobalDecl
   ty: TypeRef
   has_ty: Bool
   is_const: Bool
+  is_export: Bool
+  export_name: String
+  is_extern: Bool
+  is_thread_local: Bool
+  align_bytes: U32
   init_expr: Expr?
   line: I64
 
   def initialize(@name: String, @ty: TypeRef, @is_const: Bool)
     @has_ty = true
+    @is_export = false
+    @export_name = ""
+    @is_extern = false
+    @is_thread_local = false
+    @align_bytes = 0
     @init_expr = nil
     @line = 0
   end
@@ -872,6 +915,8 @@ class ModuleAst
   aggs: Array[AggDecl]
   globals: Array[GlobalDecl]
   fns: Array[FnDecl]
+  global_asms: Array[String]
+  static_asserts: Array[Expr]
 
   def initialize(
     @id: I32,
@@ -888,6 +933,8 @@ class ModuleAst
   )
     @source = ""
     @interfaces = Array[InterfaceDecl].new()
+    @global_asms = Array[String].new()
+    @static_asserts = Array[Expr].new()
   end
 end
 
@@ -1007,6 +1054,9 @@ end
 
 def clone_fn_decl(fd: FnDecl) -> FnDecl
   nf = FnDecl.new(fd.name, clone_params(fd.params), fd.ret, clone_stmts(fd.body), fd.is_nogc, fd.is_mut)
+  nf.is_export = fd.is_export
+  nf.export_name = fd.export_name
+  nf.callconv = fd.callconv
   nf.type_params = fd.type_params
   nf.line = fd.line
   nf
