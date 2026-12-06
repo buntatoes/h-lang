@@ -20,22 +20,23 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 if [ "$NO_BUILD" -eq 0 ]; then
-  if [ ! -x "$REPO_ROOT/build/bin/hlc" ] || [ ! -x "$REPO_ROOT/build/bin/hlfmt" ] || [ ! -x "$REPO_ROOT/build/bin/hl-lsp" ] || [ ! -x "$REPO_ROOT/build/bin/hl-bindgen-cpp" ] || [ ! -x "$REPO_ROOT/build/bin/hl-bindgen-dotnet" ] || [ ! -x "$REPO_ROOT/build/bin/hlcheck" ] || [ ! -x "$REPO_ROOT/build/bin/hlrun" ]; then
+  if [ ! -x "$REPO_ROOT/build/bin/hlc" ] || [ ! -x "$REPO_ROOT/build/bin/hlfmt" ] || [ ! -x "$REPO_ROOT/build/bin/hl-lsp" ] || [ ! -x "$REPO_ROOT/build/bin/hlpkg" ] || [ ! -x "$REPO_ROOT/build/bin/hl-bindgen-cpp" ] || [ ! -x "$REPO_ROOT/build/bin/hl-bindgen-dotnet" ] || [ ! -x "$REPO_ROOT/build/bin/hlcheck" ] || [ ! -x "$REPO_ROOT/build/bin/hlrun" ]; then
     echo "Building self-hosted H compiler, runtime, and tools from C bootstrap..."
     (cd "$REPO_ROOT" && ./scripts/bootstrap.sh)
   fi
 fi
 
-mkdir -p "$PREFIX/bin" "$PREFIX/share/h/std/interop" "$PREFIX/share/h/std/hash" "$PREFIX/share/h/std/compress"
+mkdir -p "$PREFIX/bin" "$PREFIX/share/h/std/interop" "$PREFIX/share/h/std/hash" "$PREFIX/share/h/std/compress" "$PREFIX/share/h/std/archive"
 
 cp "$REPO_ROOT/build/bin/hlc" "$PREFIX/bin/hlc"
 cp "$REPO_ROOT/build/bin/hlfmt" "$PREFIX/bin/hlfmt"
 cp "$REPO_ROOT/build/bin/hl-lsp" "$PREFIX/bin/hl-lsp"
+cp "$REPO_ROOT/build/bin/hlpkg" "$PREFIX/bin/hlpkg"
 cp "$REPO_ROOT/build/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-cpp"
 cp "$REPO_ROOT/build/bin/hl-bindgen-dotnet" "$PREFIX/bin/hl-bindgen-dotnet"
 cp "$REPO_ROOT/build/bin/hlcheck" "$PREFIX/bin/hlcheck"
 cp "$REPO_ROOT/build/bin/hlrun" "$PREFIX/bin/hlrun"
-chmod +x "$PREFIX/bin/hlc" "$PREFIX/bin/hlfmt" "$PREFIX/bin/hl-lsp" "$PREFIX/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-dotnet" "$PREFIX/bin/hlcheck" "$PREFIX/bin/hlrun"
+chmod +x "$PREFIX/bin/hlc" "$PREFIX/bin/hlfmt" "$PREFIX/bin/hl-lsp" "$PREFIX/bin/hlpkg" "$PREFIX/bin/hl-bindgen-cpp" "$PREFIX/bin/hl-bindgen-dotnet" "$PREFIX/bin/hlcheck" "$PREFIX/bin/hlrun"
 
 cp "$REPO_ROOT/build/lib/libhl_runtime_h.o" "$PREFIX/share/h/libhl_runtime_h.o"
 if [ -f "$REPO_ROOT/build/lib/libhl_runtime_nogc.a" ]; then
@@ -49,9 +50,12 @@ fi
 if [ -d "$REPO_ROOT/std/compress" ]; then
   cp "$REPO_ROOT"/std/compress/*.hl "$PREFIX/share/h/std/compress/"
 fi
+if [ -d "$REPO_ROOT/std/archive" ]; then
+  cp "$REPO_ROOT"/std/archive/*.hl "$PREFIX/share/h/std/archive/"
+fi
 
 echo "Installed H toolchain to $PREFIX:"
-echo "  Binaries : $PREFIX/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"
+echo "  Binaries : $PREFIX/bin/{hlc,hlfmt,hl-lsp,hlpkg,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"
 echo "  Stdlib   : $PREFIX/share/h/std/"
 echo "  Runtime  : $PREFIX/share/h/libhl_runtime_h.o"
 echo ""

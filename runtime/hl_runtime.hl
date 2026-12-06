@@ -414,21 +414,26 @@ def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
     blk = arena.current
     if blk != nil
       mask = a - 1
-      aligned = (blk.used + mask) & (~mask)
-      if aligned + sz > blk.cap
+      base_i = blk.to_usize + 24
+      cur_i = base_i + blk.used
+      aligned_i = (cur_i + mask) & (~mask)
+      new_used = (aligned_i - base_i) + sz
+      if new_used > blk.cap
         next_cap = arena.default_block_size
         if sz + a > next_cap
           next_cap = sz + a
         end
         nblk = arena_new_block(blk, next_cap)
         arena.current = nblk
-        out_p = nblk.as_ptr[U8]().offset(24).as_ptr[Void]()
-        nblk.used = sz
+        nbase_i = nblk.to_usize + 24
+        naligned_i = (nbase_i + mask) & (~mask)
+        nblk.used = (naligned_i - nbase_i) + sz
+        out_p = naligned_i.as_ptr[Void]()
         _ = c_memset(out_p, 0, sz)
         return out_p
       end
-      out_p = blk.as_ptr[U8]().offset((24 + aligned).to_i64).as_ptr[Void]()
-      blk.used = aligned + sz
+      blk.used = new_used
+      out_p = aligned_i.as_ptr[Void]()
       _ = c_memset(out_p, 0, sz)
       return out_p
     end

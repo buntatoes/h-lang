@@ -1,0 +1,60 @@
+# hlpkg — Decentralized SHA-256 package manager for H (h.toml + h.lock).
+
+import "../compiler/os" as os
+import "../compiler/manifest" as manifest
+import "../compiler/pkg_archive" as pkg_archive
+import "../compiler/pkg" as pkg
+
+def print_usage() -> Void
+  os.eputs("Usage: hlpkg <command> [options]")
+  os.eputs("")
+  os.eputs("Commands:")
+  os.eputs("  seed [name]                                      Create h.toml, src/main.hl, and tests/")
+  os.eputs("  pin <owner/repo@tag | https://... | ../path>     Add dependency and pin SHA-256 in h.lock")
+  os.eputs("      [--name <alias>]")
+  os.eputs("  sync [--locked] [--offline] [dir]                Download and verify dependencies in h.toml / h.lock")
+  os.eputs("  drop <name>                                      Remove dependency from h.toml and prune h.lock")
+  os.eputs("")
+  os.eputs("Flags:")
+  os.eputs("  -V, --version                                    Print hlpkg version")
+  os.eputs("  -h, --help                                       Show this help message")
+end
+
+def main() -> I32
+  n = os.argc()
+  if n < 2
+    print_usage()
+    return 1
+  end
+
+  cmd = os.argv(1)
+  if cmd == "-V" or cmd == "--version"
+    puts("hlpkg 0.3.0")
+    return 0
+  end
+  if cmd == "-h" or cmd == "--help" or cmd == "help"
+    print_usage()
+    return 0
+  end
+
+  sub_args = Array[String].new()
+  i: I32 = 2
+  while i < n
+    sub_args.push(os.argv(i))
+    i += 1
+  end
+
+  if cmd == "seed"
+    return pkg.cmd_seed(sub_args)
+  elsif cmd == "pin"
+    return pkg.cmd_pin(sub_args)
+  elsif cmd == "sync"
+    return pkg.cmd_sync(sub_args)
+  elsif cmd == "drop"
+    return pkg.cmd_drop(sub_args)
+  end
+
+  os.eputs("hlpkg: unknown command '#{cmd}' (expected seed, pin, sync, or drop)")
+  print_usage()
+  1
+end

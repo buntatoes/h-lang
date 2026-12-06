@@ -41,17 +41,18 @@ esac
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
-echo "Building H GC + runtime + POSIX OS + FFI + hostfxr bridge with $SEED_HLC..."
+echo "Building H GC + runtime + POSIX OS + TLS + FFI + hostfxr bridge with $SEED_HLC..."
 "$SEED_HLC" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
 "$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
-gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
+gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
 rm -f "$OUT_DIR/lib/libhl_runtime_nogc.a"
 ar rcs "$OUT_DIR/lib/libhl_runtime_nogc.a" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
-rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
 
 echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 # shellcheck disable=SC2086
@@ -71,6 +72,7 @@ fi
 echo "Building pure-H developer tools and apps..."
 "$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
 "$OUT_DIR/bin/hlc" tools/hl_lsp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
+"$OUT_DIR/bin/hlc" tools/hlpkg.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlpkg"
 "$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
 "$OUT_DIR/bin/hlc" tools/hl_bindgen_dotnet.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-dotnet"
 "$OUT_DIR/bin/hlc" build apps/hlcheck --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlcheck"
@@ -82,4 +84,4 @@ echo "Running pure-H test suites..."
 "$OUT_DIR/bin/hlc" test apps/hlrun/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o"
 "$OUT_DIR/bin/hlrun" "$OUT_DIR/bin" hlcheck -- compiler/ std/ tools/ apps/hlcheck/ apps/hlrun/ examples/ tests/
 
-echo "Self-hosted build complete (no Zig used): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"
+echo "Self-hosted build complete (no Zig used): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hlpkg,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"

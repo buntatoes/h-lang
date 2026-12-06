@@ -484,7 +484,7 @@ class CEmitter
   end
 
   def ensure_opt_type(inner: TypeRef) -> String
-    m = ast.type_mangle(inner)
+    m = ast.type_mangle_unique(inner)
     i: Usize = 0
     while i < @opt_types.len
       if @opt_types[i].mangled == m
@@ -2073,7 +2073,7 @@ class CEmitter
       end
     end
 
-    # Slice[T] builtins (`len`, `ptr`, `to_string`)
+    # Slice[T] builtins (`len`, `ptr`, `to_string`, `slice`)
     if recv.ty.kind == TypeKind.slice_t
       inn = recv.ty.inner
       if e.text == "len" and e.args.len == 0
@@ -2083,6 +2083,20 @@ class CEmitter
         if inn != nil
           pt = ast.type_ptr(inn)
           return CVal.new("((#{self.c_type(pt)})((#{recv.expr}).ptr))", pt, false)
+        end
+      end
+      if e.text == "slice" and e.args.len == 2
+        if inn != nil
+          s0 = self.coerce_cval(self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t)), ast.type_simple(TypeKind.usize_t), e.line)
+          s1 = self.coerce_cval(self.emit_expr_expected(e.args[1], ast.type_simple(TypeKind.usize_t)), ast.type_simple(TypeKind.usize_t), e.line)
+          a0 = self.fresh("_s0")
+          a1 = self.fresh("_s1")
+          sl = self.fresh("_sl")
+          ct = self.c_type(inn)
+          self.emit_line("size_t #{a0} = #{s0.expr}; size_t #{a1} = #{s1.expr};")
+          self.emit_line("hl_slice_check(#{a0}, #{a1}, (#{recv.expr}).len);")
+          self.emit_line("HlSlice #{sl} = { (void *)(((#{ct} *)((#{recv.expr}).ptr)) + #{a0}), #{a1} - #{a0} };")
+          return CVal.new(sl, ast.type_slice(inn), false)
         end
       end
       if e.text == "to_string" and e.args.len == 0

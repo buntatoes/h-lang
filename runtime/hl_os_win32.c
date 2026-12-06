@@ -670,80 +670,218 @@ static void hl_ensure_wsa(void) {
     InitOnceExecuteOnce(&g_wsa_once, hl_wsa_init_cb, NULL, NULL);
 }
 
-static int hl_parse_ipv4_numeric(const char *host, uint32_t *out_net_order) {
-    if (!host || !out_net_order) return 0;
-    uint8_t octets[4];
-    const char *p = host;
-    for (int part = 0; part < 4; part++) {
-        if (*p < '0' || *p > '9') return 0;
-        if (*p == '0' && p[1] >= '0' && p[1] <= '9') return 0;
-        unsigned int val = 0;
-        int digits = 0;
-        while (*p >= '0' && *p <= '9') {
-            val = val * 10 + (unsigned int)(*p - '0');
-            if (val > 255) return 0;
-            p++;
-            digits++;
-            if (digits > 3) return 0;
-        }
-        octets[part] = (uint8_t)val;
-        if (part < 3) {
-            if (*p != '.') return 0;
-            p++;
-        }
+static int hl_win_strip_brackets(const char *host, char *out, size_t cap) {
+    if (!host || host[0] == '\0' || !out || cap < 2) return 0;
+    size_t len = strlen(host);
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        host += 1;
+        len -= 2;
     }
-    if (*p != '\0') return 0;
-    memcpy(out_net_order, octets, 4);
+    if (len == 0 || len >= cap) return 0;
+    memcpy(out, host, len);
+    out[len] = '\0';
     return 1;
 }
 
-static int hl_win_make_ipv4(const char *host, uint16_t port, struct sockaddr_in *out) {
-    if (!host || !out) return 0;
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    out->sin_port = htons(port);
-    uint32_t addr_be = 0;
-    if (!hl_parse_ipv4_numeric(host, &addr_be)) return 0;
-    out->sin_addr.s_addr = addr_be;
-    return 1;
+static int hl_win_format_sockaddr_ip(const struct sockaddr *sa, char *dst, size_t cap) {
+    if (!sa || !dst || cap == 0) return 0;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+        return inet_ntop(AF_INET, (const void *)&s4->sin_addr, dst, cap) != NULL ? 1 : 0;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        return inet_ntop(AF_INET6, (const void *)&s6->sin6_addr, dst, cap) != NULL ? 1 : 0;
+    }
+    return 0;
+}
+
+int64_t hl_net_resolve(const char *host, char *out_buf, size_t out_cap) {
+    hl_ensure_wsa();
+    if (!out_buf || out_cap == 0) return -1;
+    out_buf[0] = '\0';
+    char clean[512];
+    if (!hl_win_strip_brackets(host, clean, sizeof(clean))) return -2;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(clean, NULL, &hints, &res) != 0 || !res) {
+        return -2;
+    }
+
+    size_t pos = 0;
+    char seen[16][64];
+    size_t seen_cnt = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        char ip[64];
+        if (!hl_win_format_sockaddr_ip(ai->ai_addr, ip, sizeof(ip))) continue;
+        int dup = 0;
+        for (size_t s = 0; s < seen_cnt; s++) {
+            if (strcmp(seen[s], ip) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (seen_cnt < 16) {
+            snprintf(seen[seen_cnt++], sizeof(seen[0]), "%s", ip);
+        }
+        size_t ilen = strlen(ip);
+        size_t need = (pos > 0 ? 1 : 0) + ilen + 1;
+        if (pos + need > out_cap) break;
+        if (pos > 0) out_buf[pos++] = '\n';
+        memcpy(out_buf + pos, ip, ilen);
+        pos += ilen;
+        out_buf[pos] = '\0';
+    }
+    freeaddrinfo(res);
+    return pos > 0 ? (int64_t)pos : -2;
 }
 
 int64_t hl_net_tcp_listen(const char *host, uint16_t port) {
     hl_ensure_wsa();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return -1;
-    int one = 1;
-    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof(one));
-    struct sockaddr_in sa;
-    if (!hl_win_make_ipv4(host, port, &sa)) {
-        closesocket(s);
+    char clean[512];
+    if (!hl_win_strip_brackets(host, clean, sizeof(clean))) return -2;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(clean, port_s, &hints, &res) != 0 || !res) {
         return -2;
     }
-    if (bind(s, (struct sockaddr *)&sa, (int)sizeof(sa)) != 0) {
-        closesocket(s);
-        return -3;
+
+    int last_err = -3;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = -1;
+            continue;
+        }
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof(one));
+        if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
+            closesocket(s);
+            last_err = -3;
+            continue;
+        }
+        if (listen(s, 128) != 0) {
+            closesocket(s);
+            last_err = -4;
+            continue;
+        }
+        freeaddrinfo(res);
+        return (int64_t)s;
     }
-    if (listen(s, 128) != 0) {
-        closesocket(s);
-        return -4;
+    freeaddrinfo(res);
+    return last_err;
+}
+
+int64_t hl_net_tcp_connect_ex(const char *host, uint16_t port, int64_t timeout_ms) {
+    hl_ensure_wsa();
+    char clean[512];
+    if (!hl_win_strip_brackets(host, clean, sizeof(clean))) return -2;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(clean, port_s, &hints, &res) != 0 || !res) {
+        return -2;
     }
-    return (int64_t)s;
+
+    int saw_timeout = 0;
+    int saw_sock = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        saw_sock = 1;
+
+        if (timeout_ms <= 0) {
+            if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+                freeaddrinfo(res);
+                return (int64_t)s;
+            }
+            closesocket(s);
+            continue;
+        }
+
+        u_long nonblock = 1;
+        if (ioctlsocket(s, FIONBIO, &nonblock) != 0) {
+            closesocket(s);
+            continue;
+        }
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
+            int werr = WSAGetLastError();
+            if (werr != WSAEWOULDBLOCK) {
+                closesocket(s);
+                continue;
+            }
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+            struct timeval tv;
+            tv.tv_sec = (long)(timeout_ms / 1000);
+            tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+            int src = select(0, NULL, &wfds, &efds, &tv);
+            if (src == 0) {
+                saw_timeout = 1;
+                closesocket(s);
+                continue;
+            }
+            if (src < 0 || FD_ISSET(s, &efds) || !FD_ISSET(s, &wfds)) {
+                closesocket(s);
+                continue;
+            }
+            int so_err = 0;
+            int slen = (int)sizeof(so_err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
+                if (so_err == WSAETIMEDOUT) saw_timeout = 1;
+                closesocket(s);
+                continue;
+            }
+        }
+        nonblock = 0;
+        (void)ioctlsocket(s, FIONBIO, &nonblock);
+        freeaddrinfo(res);
+        return (int64_t)s;
+    }
+
+    freeaddrinfo(res);
+    if (!saw_sock) return -1;
+    if (saw_timeout) return -4;
+    return -3;
 }
 
 int64_t hl_net_tcp_connect(const char *host, uint16_t port) {
-    hl_ensure_wsa();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return -1;
-    struct sockaddr_in sa;
-    if (!hl_win_make_ipv4(host, port, &sa)) {
-        closesocket(s);
-        return -2;
+    return hl_net_tcp_connect_ex(host, port, 0);
+}
+
+int32_t hl_net_set_timeout(int64_t handle, int64_t timeout_ms) {
+    if (handle < 0) return -1;
+    DWORD tv = 0;
+    if (timeout_ms > 0) {
+        tv = (timeout_ms > (int64_t)0x7FFFFFFF) ? 0x7FFFFFFFU : (DWORD)timeout_ms;
     }
-    if (connect(s, (struct sockaddr *)&sa, (int)sizeof(sa)) != 0) {
-        closesocket(s);
-        return -3;
-    }
-    return (int64_t)s;
+    int r1 = setsockopt((SOCKET)handle, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
+    int r2 = setsockopt((SOCKET)handle, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
+    return (r1 == 0 && r2 == 0) ? 0 : -1;
 }
 
 int64_t hl_net_tcp_accept(int64_t listen_handle) {
@@ -768,18 +906,35 @@ int64_t hl_net_tcp_recv(int64_t handle, uint8_t *buf, size_t len) {
 
 int64_t hl_net_udp_bind(const char *host, uint16_t port) {
     hl_ensure_wsa();
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) return -1;
-    struct sockaddr_in sa;
-    if (!hl_win_make_ipv4(host, port, &sa)) {
+    char clean[512];
+    if (!hl_win_strip_brackets(host, clean, sizeof(clean))) return -2;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(clean, port_s, &hints, &res) != 0 || !res) return -2;
+
+    int last_err = -3;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = -1;
+            continue;
+        }
+        if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+            freeaddrinfo(res);
+            return (int64_t)s;
+        }
         closesocket(s);
-        return -2;
     }
-    if (bind(s, (struct sockaddr *)&sa, (int)sizeof(sa)) != 0) {
-        closesocket(s);
-        return -3;
-    }
-    return (int64_t)s;
+    freeaddrinfo(res);
+    return last_err;
 }
 
 int64_t hl_net_udp_send_to(
@@ -790,10 +945,34 @@ int64_t hl_net_udp_send_to(
     size_t len
 ) {
     if (handle < 0 || (!buf && len > 0)) return -1;
-    struct sockaddr_in sa;
-    if (!hl_win_make_ipv4(host, port, &sa)) return -2;
+    char clean[512];
+    if (!hl_win_strip_brackets(host, clean, sizeof(clean))) return -2;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+
+    struct sockaddr_storage self_ss;
+    int self_len = (int)sizeof(self_ss);
+    int fam = AF_UNSPEC;
+    if (getsockname((SOCKET)handle, (struct sockaddr *)&self_ss, &self_len) == 0) {
+        fam = self_ss.ss_family;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = fam;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(clean, port_s, &hints, &res) != 0 || !res) return -2;
+
     int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
-    int n = sendto((SOCKET)handle, (const char *)buf, chunk, 0, (struct sockaddr *)&sa, (int)sizeof(sa));
+    int n = SOCKET_ERROR;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        n = sendto((SOCKET)handle, (const char *)buf, chunk, 0, ai->ai_addr, (int)ai->ai_addrlen);
+        if (n != SOCKET_ERROR) break;
+    }
+    freeaddrinfo(res);
     return (n != SOCKET_ERROR) ? (int64_t)n : -1;
 }
 
@@ -806,10 +985,16 @@ int64_t hl_net_udp_recv(int64_t handle, uint8_t *buf, size_t len) {
 
 uint16_t hl_net_local_port(int64_t handle) {
     if (handle < 0) return 0;
-    struct sockaddr_in sa;
-    int slen = (int)sizeof(sa);
-    if (getsockname((SOCKET)handle, (struct sockaddr *)&sa, &slen) != 0) return 0;
-    return ntohs(sa.sin_port);
+    struct sockaddr_storage ss;
+    int slen = (int)sizeof(ss);
+    if (getsockname((SOCKET)handle, (struct sockaddr *)&ss, &slen) != 0) return 0;
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    }
+    if (ss.ss_family == AF_INET) {
+        return ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    }
+    return 0;
 }
 
 void hl_net_close(int64_t handle) {

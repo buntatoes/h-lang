@@ -1,0 +1,205 @@
+import result
+import str
+
+struct Url
+  scheme: String
+  host: String
+  port: U16
+  path: String
+  query: String
+
+  def default_port() -> U16
+    if @scheme == "https"
+      return 443
+    end
+    80
+  end
+
+  def request_target() -> String
+    if @query.len > 0
+      return "#{@path}?#{@query}"
+    end
+    @path
+  end
+
+  def bracketed_host() -> String
+    if str.contains(@host, ":") and !str.starts_with(@host, "[")
+      return "[#{@host}]"
+    end
+    @host
+  end
+
+  def host_header() -> String
+    bh = self.bracketed_host()
+    if @port == self.default_port()
+      return bh
+    end
+    "#{bh}:#{@port}"
+  end
+
+  def origin() -> String
+    "#{@scheme}://#{self.host_header()}"
+  end
+
+  def to_string() -> String
+    "#{self.origin()}#{self.request_target()}"
+  end
+end
+
+def parse_port_str(s: String) -> U16?
+  if s.len == 0 or s.len > 5
+    return nil
+  end
+  v = str.parse_i64(s)
+  if v == nil
+    return nil
+  end
+  if v != nil
+    if v <= 0 or v > 65535
+      return nil
+    end
+    return v.to_u16
+  end
+  nil
+end
+
+def parse(raw: String) -> Result[Url, String]
+  s = str.trim(raw)
+  # Strip fragment (#...)
+  frag_idx = str.index_of(s, "#")
+  if frag_idx != nil
+    s = s.slice(0, frag_idx).to_string
+  end
+
+  scheme = ""
+  rest = ""
+  if str.starts_with(s, "http://")
+    scheme = "http"
+    rest = s.slice(7, s.len).to_string
+  elsif str.starts_with(s, "https://")
+    scheme = "https"
+    rest = s.slice(8, s.len).to_string
+  else
+    return Result[Url, String].err("unsupported or missing URL scheme in '#{raw}' (expected http:// or https://)")
+  end
+
+  # Split authority vs path/query
+  auth = rest
+  tail = ""
+  slash_idx = str.index_of(rest, "/")
+  q_idx = str.index_of(rest, "?")
+  split_at: I64 = -1
+  if slash_idx != nil and q_idx != nil
+    if slash_idx < q_idx
+      split_at = slash_idx.to_i64
+    else
+      split_at = q_idx.to_i64
+    end
+  elsif slash_idx != nil
+    split_at = slash_idx.to_i64
+  elsif q_idx != nil
+    split_at = q_idx.to_i64
+  end
+  if split_at >= 0
+    auth = rest.slice(0, split_at.to_usize).to_string
+    tail = rest.slice(split_at.to_usize, rest.len).to_string
+  end
+
+  if auth.len == 0
+    return Result[Url, String].err("empty host in URL '#{raw}'")
+  end
+
+  def_port: U16 = 80
+  if scheme == "https"
+    def_port = 443
+  end
+
+  host = ""
+  port = def_port
+  if auth[0] == '['
+    close_b = str.index_of(auth, "]")
+    if close_b == nil
+      return Result[Url, String].err("unclosed IPv6 bracket in URL '#{raw}'")
+    end
+    if close_b != nil
+      host = auth.slice(1, close_b).to_string
+      after = auth.slice(close_b + 1, auth.len).to_string
+      if after.len > 0
+        if after[0] != ':'
+          return Result[Url, String].err("invalid authority '#{auth}' in URL '#{raw}'")
+        end
+        p_opt = parse_port_str(after.slice(1, after.len).to_string)
+        if p_opt == nil
+          return Result[Url, String].err("invalid port in URL '#{raw}'")
+        end
+        if p_opt != nil
+          port = p_opt
+        end
+      end
+    end
+  else
+    colon_idx = str.index_of(auth, ":")
+    if colon_idx != nil
+      host = auth.slice(0, colon_idx).to_string
+      p_opt = parse_port_str(auth.slice(colon_idx + 1, auth.len).to_string)
+      if p_opt == nil
+        return Result[Url, String].err("invalid port in URL '#{raw}'")
+      end
+      if p_opt != nil
+        port = p_opt
+      end
+    else
+      host = auth
+    end
+  end
+
+  if host.len == 0
+    return Result[Url, String].err("empty host in URL '#{raw}'")
+  end
+
+  path = "/"
+  query = ""
+  if tail.len > 0
+    qpos = str.index_of(tail, "?")
+    if qpos != nil
+      p_part = tail.slice(0, qpos).to_string
+      if p_part.len > 0
+        path = p_part
+      end
+      query = tail.slice(qpos + 1, tail.len).to_string
+    else
+      path = tail
+    end
+  end
+
+  Result[Url, String].ok(Url.new(scheme, host, port, path, query))
+end
+
+def base_dir_path(p: String) -> String
+  i = p.len
+  while i > 0
+    i -= 1
+    if p[i] == '/'
+      return p.slice(0, i + 1).to_string
+    end
+  end
+  "/"
+end
+
+def resolve_redirect(base: Url, location: String) -> Result[Url, String]
+  loc = str.trim(location)
+  if loc.len == 0
+    return Result[Url, String].err("empty redirect Location header")
+  end
+  if str.starts_with(loc, "http://") or str.starts_with(loc, "https://")
+    return parse(loc)
+  end
+  if str.starts_with(loc, "//")
+    return parse("#{base.scheme}:#{loc}")
+  end
+  if loc[0] == '/'
+    return parse("#{base.origin()}#{loc}")
+  end
+  dir = base_dir_path(base.path)
+  parse("#{base.origin()}#{dir}#{loc}")
+end

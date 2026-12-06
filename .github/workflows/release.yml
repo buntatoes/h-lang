@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.2.0)"
+        description: "Release version without leading v (e.g. 0.3.0)"
         required: true
-        default: "0.2.0"
+        default: "0.3.0"
 
 jobs:
   package-linux-x86_64:
@@ -49,6 +49,7 @@ jobs:
           "$HLC" -c -O2 --target "$TGT" compiler/ -o win-rel-objs/hlc.obj
           "$HLC" -c -O2 --target "$TGT" tools/hlfmt.hl -o win-rel-objs/hlfmt.obj
           "$HLC" -c -O2 --target "$TGT" tools/hl_lsp.hl -o win-rel-objs/hl-lsp.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hlpkg.hl -o win-rel-objs/hlpkg.obj
           "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_cpp.hl -o win-rel-objs/hl-bindgen-cpp.obj
           "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_dotnet.hl -o win-rel-objs/hl-bindgen-dotnet.obj
           "$HLC" -c -O2 --target "$TGT" apps/hlcheck/main.hl -o win-rel-objs/hlcheck.obj
@@ -157,6 +158,8 @@ jobs:
 
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-rel-objs\hl_os_win32.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_tls.c /Fo:win-rel-objs\hl_tls.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_ffi.c /Fo:win-rel-objs\hl_ffi.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_nogc_rt.c /Fo:win-rel-objs\hl_nogc_rt.obj
@@ -169,6 +172,7 @@ jobs:
             win-rel-objs\hl_gc.obj `
             win-rel-objs\hl_runtime_core.obj `
             win-rel-objs\hl_os_win32.obj `
+            win-rel-objs\hl_tls.obj `
             win-rel-objs\hl_ffi.obj `
             win-rel-objs\hl_hostfxr.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -179,7 +183,7 @@ jobs:
             win-rel-objs\hl_nogc_rt.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
+          $sysLibs = @('ws2_32.lib', 'secur32.lib', 'crypt32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
 
           # Link native Windows hlc.exe against LLVM-C.lib
           & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-rel-objs\hlc.obj $rtLib win-rel-objs\LLVM-C.lib @sysLibs "/OUT:$pkgDir\bin\hlc.exe"
@@ -187,7 +191,7 @@ jobs:
           Copy-Item 'C:\Program Files\LLVM\bin\LLVM-C.dll' (Join-Path $pkgDir 'bin\LLVM-C.dll')
 
           # Link zero-LLVM pure-H tools and apps
-          foreach ($tool in @('hlfmt', 'hl-lsp', 'hl-bindgen-cpp', 'hl-bindgen-dotnet', 'hlcheck', 'hlrun')) {
+          foreach ($tool in @('hlfmt', 'hl-lsp', 'hlpkg', 'hl-bindgen-cpp', 'hl-bindgen-dotnet', 'hlcheck', 'hlrun')) {
             & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-rel-objs\$tool.obj" $rtLib @sysLibs "/OUT:$pkgDir\bin\$tool.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -223,6 +227,10 @@ jobs:
             $hc = (& ".\$pkgName\bin\hlcheck.exe" $smokeFile) -join "`n"
             if ($LASTEXITCODE -ne 0 -or $hc -notlike '*0 issue(s)*') { throw "FAIL hlcheck.exe: $hc" }
             Write-Host "  PASS native Windows hlcheck.exe"
+
+            $hp = (& ".\$pkgName\bin\hlpkg.exe" --version) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $hp -ne 'hlpkg 0.3.0') { throw "FAIL hlpkg.exe: $hp" }
+            Write-Host "  PASS native Windows hlpkg.exe -> $hp"
           } finally {
             Pop-Location
           }
@@ -236,6 +244,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test systems_abi_test" }
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\hash_compress_test.hl
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test hash_compress_test" }
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\net_url_tar_test.hl
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test net_url_tar_test" }
           Write-Host "  PASS native Windows hlc.exe test suites"
 
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()

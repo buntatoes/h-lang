@@ -1,0 +1,515 @@
+import "std/test" as t
+import "std/url" as url
+import "std/net" as net
+import "std/tls" as tls
+import "std/http" as http
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+import "std/time" as time
+import "std/thread" as thread
+import "std/result" as result
+import "std/compress/gzip" as gzip
+import "std/archive/tar" as tar
+
+def append_tar_octal(hdr: Array[U8], off: Usize, width: Usize, val: U64) -> Void
+  digits = width - 1
+  v = val
+  i = digits
+  while i > 0
+    i -= 1
+    hdr[off + i] = ('0'.to_u64 + (v & 7)).to_u8
+    v = v >> 3
+  end
+  hdr[off + digits] = 0
+end
+
+def append_tar_entry(
+  out: Array[U8],
+  name: String,
+  type_flag: U8,
+  payload: Slice[U8]
+) -> Void
+  hdr = Array[U8].new()
+  i: Usize = 0
+  while i < 512
+    hdr.push(0)
+    i += 1
+  end
+
+  ni: Usize = 0
+  while ni < name.len and ni < 100
+    hdr[ni] = name[ni]
+    ni += 1
+  end
+
+  mode_val: U64 = 420
+  if type_flag == '5'
+    mode_val = 493
+  end
+  append_tar_octal(hdr, 100, 8, mode_val)
+  append_tar_octal(hdr, 108, 8, 0)
+  append_tar_octal(hdr, 116, 8, 0)
+  append_tar_octal(hdr, 124, 12, payload.len.to_u64)
+  append_tar_octal(hdr, 136, 12, 1700000000)
+
+  # Fill checksum field [148..156) with spaces before summing
+  ci: Usize = 148
+  while ci < 156
+    hdr[ci] = ' '
+    ci += 1
+  end
+
+  hdr[156] = type_flag
+  hdr[257] = 'u'
+  hdr[258] = 's'
+  hdr[259] = 't'
+  hdr[260] = 'a'
+  hdr[261] = 'r'
+  hdr[262] = 0
+  hdr[263] = '0'
+  hdr[264] = '0'
+
+  csum: U64 = 0
+  si: Usize = 0
+  while si < 512
+    csum += hdr[si].to_u64
+    si += 1
+  end
+  append_tar_octal(hdr, 148, 7, csum)
+  hdr[155] = ' '
+
+  hi: Usize = 0
+  while hi < 512
+    out.push(hdr[hi])
+    hi += 1
+  end
+
+  pi: Usize = 0
+  while pi < payload.len
+    out.push(payload[pi])
+    pi += 1
+  end
+
+  rem = payload.len % 512
+  if rem != 0
+    pad = 512 - rem
+    zi: Usize = 0
+    while zi < pad
+      out.push(0)
+      zi += 1
+    end
+  end
+end
+
+def finish_tar_eof(out: Array[U8]) -> Void
+  i: Usize = 0
+  while i < 1024
+    out.push(0)
+    i += 1
+  end
+end
+
+def str_bytes(s: String) -> Array[U8]
+  b = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b.push(s[i])
+    i += 1
+  end
+  b
+end
+
+def make_pax_record(key: String, val: String) -> Array[U8]
+  body = " #{key}=#{val}\n"
+  # Compute total length including decimal prefix digits
+  digits: Usize = 2
+  total = digits + body.len
+  if total >= 100
+    digits = 3
+    total = digits + body.len
+  end
+  line = "#{total}#{body}"
+  str_bytes(line)
+end
+
+def test_url_parse_and_redirect_resolution() -> Void
+  r1 = url.parse("https://example.com/pkg/demo-0.1.0.tar.gz?dl=1#frag")
+  t.assert(result.is_ok(r1), "url.parse https")
+  match r1
+  when .ok(u)
+    t.assert_eq_str(u.scheme, "https", "https scheme")
+    t.assert_eq_str(u.host, "example.com", "https host")
+    t.assert_eq_i64(u.port.to_i64, 443, "https default port")
+    t.assert_eq_str(u.path, "/pkg/demo-0.1.0.tar.gz", "https path")
+    t.assert_eq_str(u.query, "dl=1", "https query")
+    t.assert_eq_str(u.request_target(), "/pkg/demo-0.1.0.tar.gz?dl=1", "request_target")
+    t.assert_eq_str(u.host_header(), "example.com", "default port host_header")
+
+    rel1 = url.resolve_redirect(u, "/v2/final.tar.gz")
+    match rel1
+    when .ok(u2)
+      t.assert_eq_str(u2.to_string(), "https://example.com/v2/final.tar.gz", "root-relative redirect")
+    when .err(e)
+      t.fail("rel1 err: #{e}")
+    end
+
+    rel2 = url.resolve_redirect(u, "sub/next.tgz")
+    match rel2
+    when .ok(u3)
+      t.assert_eq_str(u3.to_string(), "https://example.com/pkg/sub/next.tgz", "dir-relative redirect")
+    when .err(e)
+      t.fail("rel2 err: #{e}")
+    end
+
+    rel3 = url.resolve_redirect(u, "//cdn.example.net:8443/a.tar.gz")
+    match rel3
+    when .ok(u4)
+      t.assert_eq_str(u4.scheme, "https", "scheme-relative scheme")
+      t.assert_eq_str(u4.host, "cdn.example.net", "scheme-relative host")
+      t.assert_eq_i64(u4.port.to_i64, 8443, "scheme-relative port")
+    when .err(e)
+      t.fail("rel3 err: #{e}")
+    end
+  when .err(e)
+    t.fail("url.parse r1 failed: #{e}")
+  end
+
+  r_v6 = url.parse("http://[::1]:8080/health")
+  t.assert(result.is_ok(r_v6), "url.parse IPv6 literal")
+  match r_v6
+  when .ok(uv6)
+    t.assert_eq_str(uv6.host, "::1", "IPv6 host unbracketed")
+    t.assert_eq_i64(uv6.port.to_i64, 8080, "IPv6 port")
+    t.assert_eq_str(uv6.host_header(), "[::1]:8080", "IPv6 bracketed host_header")
+  when .err(e)
+    t.fail("url.parse IPv6 failed: #{e}")
+  end
+
+  # Negative URL cases
+  t.assert(result.is_err(url.parse("ftp://example.com/file")), "reject unsupported scheme")
+  t.assert(result.is_err(url.parse("http://127.0.0.1:70000/x")), "reject port > 65535")
+  t.assert(result.is_err(url.parse("http:///missing-host")), "reject empty host")
+  t.assert(result.is_err(url.parse("http://[::1:8080/unclosed")), "reject unclosed IPv6 bracket")
+end
+
+def test_dns_ipv6_and_socket_timeouts() -> Void
+  res_v4 = net.resolve("127.0.0.1")
+  t.assert(result.is_ok(res_v4), "net.resolve numeric IPv4")
+  match res_v4
+  when .ok(addrs)
+    t.assert(addrs.len >= 1, "numeric IPv4 non-empty")
+    t.assert_eq_str(addrs[0], "127.0.0.1", "numeric IPv4 exact")
+  when .err(e)
+    t.fail("net.resolve 127.0.0.1: #{e}")
+  end
+
+  res_lh = net.resolve("localhost")
+  t.assert(result.is_ok(res_lh), "net.resolve localhost")
+  match res_lh
+  when .ok(addrs)
+    t.assert(addrs.len >= 1, "localhost resolved >= 1 addr")
+  when .err(e)
+    t.fail("net.resolve localhost: #{e}")
+  end
+
+  # Negative DNS cases
+  t.assert(result.is_err(net.resolve("")), "reject empty hostname")
+  t.assert(result.is_err(net.resolve("invalid host with spaces")), "reject invalid hostname")
+
+  # Dual-stack IPv6 loopback TCP roundtrip (when kernel IPv6 loopback is enabled)
+  v6_ln = net.tcp_listen("::1", 0)
+  match v6_ln
+  when .ok(srv6)
+    p6 = srv6.local_port()
+    t.assert(p6 > 0, "IPv6 local_port > 0")
+    th6 = thread.spawn(fn() -> Void do
+      acc = srv6.accept()
+      match acc
+      when .ok(peer)
+        msg = peer.read_str(32)
+        match msg
+        when .ok(s)
+          if s == "v6-ping"
+            _ = peer.write_str("v6-pong")
+          end
+        when .err(_)
+        end
+        peer.close()
+      when .err(_)
+      end
+    end)
+
+    cli6 = net.tcp_connect("::1", p6)
+    t.assert(result.is_ok(cli6), "IPv6 tcp_connect")
+    match cli6
+    when .ok(c6)
+      _ = c6.write_str("v6-ping")
+      got6 = c6.read_str(32)
+      match got6
+      when .ok(s6)
+        t.assert_eq_str(s6, "v6-pong", "IPv6 TCP roundtrip")
+      when .err(e)
+        t.fail("IPv6 read err: #{e}")
+      end
+      c6.close()
+    when .err(e)
+      t.fail("IPv6 connect err: #{e}")
+    end
+    _ = th6.join()
+    srv6.close()
+  when .err(_)
+    # Kernel or container without ::1 loopback configured
+  end
+
+  # Socket read timeout enforcement via set_timeout_ms
+  ln_t = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_t), "timeout listener")
+  match ln_t
+  when .ok(srv_t)
+    pt = srv_t.local_port()
+    th_t = thread.spawn(fn() -> Void do
+      acc_t = srv_t.accept()
+      match acc_t
+      when .ok(peer_t)
+        # Hold socket open without writing so client read hits SO_RCVTIMEO
+        time.sleep_ms(220)
+        peer_t.close()
+      when .err(_)
+      end
+    end)
+
+    cli_t = net.tcp_connect_timeout("127.0.0.1", pt, 2000)
+    t.assert(result.is_ok(cli_t), "tcp_connect_timeout")
+    match cli_t
+    when .ok(ct)
+      t.assert(ct.set_timeout_ms(60), "set_timeout_ms(60)")
+      sw = Stopwatch.new()
+      tbuf = Heap.alloc_slice[U8](16)
+      rd = ct.read_bytes(tbuf)
+      Heap.free_slice(tbuf)
+      elapsed = sw.elapsed_ms()
+      t.assert(result.is_err(rd), "read_bytes times out on silent peer")
+      t.assert(elapsed < 2000, "timeout returned promptly")
+      ct.close()
+    when .err(e)
+      t.fail("tcp_connect_timeout err: #{e}")
+    end
+    _ = th_t.join()
+    srv_t.close()
+  when .err(e)
+    t.fail("timeout listener err: #{e}")
+  end
+end
+
+def read_until_headers_done(conn: TcpStream) -> String
+  buf = ""
+  while !str.contains(buf, "\r\n\r\n")
+    part = conn.read_str(1024)
+    match part
+    when .ok(s)
+      if s.len == 0
+        break
+      end
+      buf = buf + s
+    when .err(_)
+      break
+    end
+  end
+  buf
+end
+
+def test_http_chunked_redirects_and_gzip_client() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "http client test listener")
+  match ln_r
+  when .ok(srv)
+    port = srv.local_port()
+
+    # Pre-build a gzip-compressed binary payload containing NUL and 0xFF bytes
+    raw_bin = Array[U8].new()
+    raw_bin.push(0x89)
+    raw_bin.push(0x00)
+    raw_bin.push(0xFF)
+    tag = str_bytes("gzip-binary-ok")
+    ti: Usize = 0
+    while ti < tag.len
+      raw_bin.push(tag[ti])
+      ti += 1
+    end
+    gz_payload = gzip.compress(raw_bin.as_slice)
+
+    th = thread.spawn(fn() -> Void do
+      req_num: I32 = 0
+      while req_num < 4
+        acc = srv.accept()
+        match acc
+        when .ok(conn)
+          req_head = read_until_headers_done(conn)
+          if str.starts_with(req_head, "GET /start ")
+            resp = "HTTP/1.1 302 Found\r\nLocation: /mid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = conn.write_str(resp)
+          elsif str.starts_with(req_head, "GET /mid ")
+            resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:#{port}/chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = conn.write_str(resp)
+          elsif str.starts_with(req_head, "GET /chunked ")
+            resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Route: chunked-ok\r\nConnection: close\r\n\r\n5;ext=alpha\r\nhello\r\n7\r\n-chunk!\r\n0\r\n\r\n"
+            _ = conn.write_str(resp)
+          elsif str.starts_with(req_head, "GET /gzip-bin ")
+            hdr = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/octet-stream\r\nContent-Length: #{gz_payload.len}\r\nConnection: close\r\n\r\n"
+            _ = conn.write_str(hdr)
+            _ = conn.write_bytes(gz_payload.as_slice)
+          end
+          conn.close()
+        when .err(_)
+          break
+        end
+        req_num += 1
+      end
+    end)
+
+    # 1. Follow 302 -> 301 -> 200 with chunked transfer decoding
+    r_redir = http.get("http://127.0.0.1:#{port}/start", 5000)
+    t.assert(result.is_ok(r_redir), "http.get redirect + chunked")
+    match r_redir
+    when .ok(resp)
+      t.assert_eq_i64(resp.status.to_i64, 200, "redirect final status 200")
+      t.assert_eq_str(resp.body, "hello-chunk!", "chunked body decoded")
+      t.assert_eq_str(resp.header("x-route") ?? "", "chunked-ok", "case-insensitive header")
+    when .err(e)
+      t.fail("http.get redirect failed: #{e}")
+    end
+
+    # 2. Binary gzip Content-Encoding auto-decompression via http.get_bytes
+    r_gz = http.get_bytes("http://127.0.0.1:#{port}/gzip-bin", 5000)
+    t.assert(result.is_ok(r_gz), "http.get_bytes gzip")
+    match r_gz
+    when .ok(got)
+      t.assert_eq_i64(got.len.to_i64, raw_bin.len.to_i64, "gzip decoded byte length")
+      t.assert_eq_i64(got[0].to_i64, 0x89, "gzip byte 0")
+      t.assert_eq_i64(got[1].to_i64, 0x00, "gzip interior NUL byte")
+      t.assert_eq_i64(got[2].to_i64, 0xFF, "gzip 0xFF byte")
+      t.assert_eq_str(got.as_slice.slice(3, got.len).to_string, "gzip-binary-ok", "gzip tail text")
+    when .err(e)
+      t.fail("http.get_bytes gzip failed: #{e}")
+    end
+
+    _ = th.join()
+    srv.close()
+  when .err(e)
+    t.fail("http listener err: #{e}")
+  end
+end
+
+def test_tar_and_targz_extract_and_traversal_guard() -> Void
+  empty_b = Array[U8].new()
+  tar_buf = Array[U8].new()
+
+  # Top-level wrapper directory (GitHub release tarball layout)
+  append_tar_entry(tar_buf, "demo_pkg-0.1.0/", '5', empty_b.as_slice)
+
+  # Standard USTAR file
+  toml_b = str_bytes("[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\n")
+  append_tar_entry(tar_buf, "demo_pkg-0.1.0/h.toml", '0', toml_b.as_slice)
+
+  # PAX extended header ('x') overriding a > 100-char path
+  long_rel = "src/deeply/nested/module/tree/with/a/path/longer/than/one/hundred/bytes/for/pax/header/verification/leaf.hl"
+  pax_full = "demo_pkg-0.1.0/#{long_rel}"
+  pax_rec = make_pax_record("path", pax_full)
+  append_tar_entry(tar_buf, "PaxHeader/leaf.hl", 'x', pax_rec.as_slice)
+  leaf_b = str_bytes("def leaf_val() -> I64\n  42\nend\n")
+  append_tar_entry(tar_buf, "demo_pkg-0.1.0/truncated.hl", '0', leaf_b.as_slice)
+
+  # GNU LongLink ('L') entry
+  gnu_rel = "src/gnu_longlink_directory_segment_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa/mod_gnu.hl"
+  gnu_full_z = Array[U8].new()
+  gnu_s = "demo_pkg-0.1.0/#{gnu_rel}"
+  gi: Usize = 0
+  while gi < gnu_s.len
+    gnu_full_z.push(gnu_s[gi])
+    gi += 1
+  end
+  gnu_full_z.push(0)
+  append_tar_entry(tar_buf, "././@LongLink", 'L', gnu_full_z.as_slice)
+  gnu_b = str_bytes("def gnu_val() -> I64\n  99\nend\n")
+  append_tar_entry(tar_buf, "demo_pkg-0.1.0/short_gnu.hl", '0', gnu_b.as_slice)
+
+  finish_tar_eof(tar_buf)
+
+  # Verify tar.read_tar listing
+  list_r = tar.read_tar(tar_buf.as_slice)
+  t.assert(result.is_ok(list_r), "tar.read_tar ok")
+  match list_r
+  when .ok(entries)
+    t.assert_eq_i64(entries.len.to_i64, 4, "tar entry count (dir + 3 files)")
+    t.assert_eq_str(entries[2].name, pax_full, "PAX long path resolved")
+    t.assert_eq_str(entries[3].name, gnu_s, "GNU LongLink path resolved")
+  when .err(e)
+    t.fail("tar.read_tar err: #{e}")
+  end
+
+  # Compress to .tar.gz and extract with top-level directory stripping
+  gz_tar = gzip.compress(tar_buf.as_slice)
+  tmp_root = path.join(fs.temp_dir(), "hl_tar_test_#{time.now_ns()}")
+  _ = fs.remove_all(tmp_root)
+
+  ext_r = tar.extract_tar_gz(gz_tar.as_slice, tmp_root, true)
+  t.assert(result.is_ok(ext_r), "tar.extract_tar_gz ok")
+  match ext_r
+  when .ok(written)
+    t.assert_eq_i64(written.to_i64, 3, "extracted 3 regular files")
+    t.assert(fs.is_file(path.join(tmp_root, "h.toml")), "stripped h.toml exists")
+    pax_disk = fs.read_file(path.join(tmp_root, long_rel)) ?? ""
+    t.assert(str.contains(pax_disk, "42"), "PAX extracted file content")
+    gnu_disk = fs.read_file(path.join(tmp_root, gnu_rel)) ?? ""
+    t.assert(str.contains(gnu_disk, "99"), "GNU LongLink extracted file content")
+  when .err(e)
+    t.fail("tar.extract_tar_gz err: #{e}")
+  end
+  _ = fs.remove_all(tmp_root)
+
+  # Negative: reject '../' path traversal
+  evil_rel = Array[U8].new()
+  evil_b = str_bytes("pwn")
+  append_tar_entry(evil_rel, "pkg/../../escape.txt", '0', evil_b.as_slice)
+  finish_tar_eof(evil_rel)
+  evil_dir = path.join(fs.temp_dir(), "hl_tar_evil_#{time.now_ns()}")
+  r_evil1 = tar.extract_tar(evil_rel.as_slice, evil_dir, true)
+  t.assert(result.is_err(r_evil1), "reject '..' traversal in tar")
+  _ = fs.remove_all(evil_dir)
+
+  # Negative: reject leading '/' absolute path
+  evil_abs = Array[U8].new()
+  append_tar_entry(evil_abs, "/etc/escape_abs.txt", '0', evil_b.as_slice)
+  finish_tar_eof(evil_abs)
+  r_evil2 = tar.extract_tar(evil_abs.as_slice, evil_dir, false)
+  t.assert(result.is_err(r_evil2), "reject absolute path in tar")
+  _ = fs.remove_all(evil_dir)
+end
+
+def test_tls_invalid_record_rejection() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "non-tls listener")
+  match ln_r
+  when .ok(srv)
+    port = srv.local_port()
+    th = thread.spawn(fn() -> Void do
+      acc = srv.accept()
+      match acc
+      when .ok(peer)
+        _ = peer.set_timeout_ms(2000)
+        _ = peer.read_str(512)
+        _ = peer.write_str("HTTP/1.0 400 Plaintext\r\n\r\n")
+        peer.close()
+      when .err(_)
+      end
+    end)
+
+    tls_r = tls.connect("127.0.0.1", port, 3000)
+    t.assert(result.is_err(tls_r), "tls.connect rejects plaintext peer")
+    _ = th.join()
+    srv.close()
+  when .err(e)
+    t.fail("non-tls listener err: #{e}")
+  end
+end

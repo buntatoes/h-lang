@@ -1,0 +1,1933 @@
+# Self-contained SHA-256, DEFLATE/gzip/tar/zip archive extraction, and HTTP/HTTPS
+# package downloader for hlc (written within the --emit-c bootstrap subset).
+
+import os
+
+class PkgErrBox
+  msg: String?
+
+  def initialize()
+    @msg = nil
+  end
+
+  def fail(m: String) -> Void
+    if @msg == nil
+      @msg = m
+    end
+  end
+
+  def has_err() -> Bool
+    @msg != nil
+  end
+end
+
+# ---------- 1. Binary, Hex, CRC-32, & FIPS 180-4 SHA-256 ----------
+
+@[nogc]
+def pa_rotr32(x: U32, n: U32) -> U32
+  (x >> n) | (x << (32 - n))
+end
+
+@[nogc]
+def pa_u16_le(b: Slice[U8], off: Usize) -> U16
+  b[off].to_u16 | (b[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def pa_u32_le(b: Slice[U8], off: Usize) -> U32
+  b[off].to_u32 | (b[off + 1].to_u32 << 8) | (b[off + 2].to_u32 << 16) | (b[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def pa_u32_be(b: Slice[U8], off: Usize) -> U32
+  (b[off].to_u32 << 24) | (b[off + 1].to_u32 << 16) | (b[off + 2].to_u32 << 8) | b[off + 3].to_u32
+end
+
+@[nogc]
+def pa_crc32(data: Slice[U8]) -> U32
+  crc: U32 = 0xFFFFFFFF
+  i: Usize = 0
+  while i < data.len
+    crc = crc ^ data[i].to_u32
+    bit: I32 = 0
+    while bit < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      bit += 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+def pa_zero_u8(n: Usize) -> Array[U8]
+  a = Array[U8].new()
+  i: Usize = 0
+  while i < n
+    a.push(0)
+    i += 1
+  end
+  a
+end
+
+def pa_zero_u16(n: Usize) -> Array[U16]
+  a = Array[U16].new()
+  i: Usize = 0
+  while i < n
+    a.push(0)
+    i += 1
+  end
+  a
+end
+
+def pa_zero_u32(n: Usize) -> Array[U32]
+  a = Array[U32].new()
+  i: Usize = 0
+  while i < n
+    a.push(0)
+    i += 1
+  end
+  a
+end
+
+def pa_zero_i32(n: Usize) -> Array[I32]
+  a = Array[I32].new()
+  i: Usize = 0
+  while i < n
+    a.push(0)
+    i += 1
+  end
+  a
+end
+
+def pa_zero_usize(n: Usize) -> Array[Usize]
+  a = Array[Usize].new()
+  i: Usize = 0
+  while i < n
+    a.push(0)
+    i += 1
+  end
+  a
+end
+
+def pa_make_sha256_k() -> Array[U32]
+  k: Array[U32] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]
+  k
+end
+
+def pa_sha256_block(h: Array[U32], k: Array[U32], w: Array[U32], blk: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < 16
+    w[i] = pa_u32_be(blk, i * 4)
+    i += 1
+  end
+  while i < 64
+    s0 = pa_rotr32(w[i - 15], 7) ^ pa_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+    s1 = pa_rotr32(w[i - 2], 17) ^ pa_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    i += 1
+  end
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  e = h[4]
+  f = h[5]
+  g = h[6]
+  hv = h[7]
+  r: Usize = 0
+  while r < 64
+    s1 = pa_rotr32(e, 6) ^ pa_rotr32(e, 11) ^ pa_rotr32(e, 25)
+    ch = (e & f) ^ ((~e) & g)
+    t1 = hv + s1 + ch + k[r] + w[r]
+    s0 = pa_rotr32(a, 2) ^ pa_rotr32(a, 13) ^ pa_rotr32(a, 22)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    t2 = s0 + maj
+    hv = g
+    g = f
+    f = e
+    e = d + t1
+    d = c
+    c = b
+    b = a
+    a = t1 + t2
+    r += 1
+  end
+  h[0] = h[0] + a
+  h[1] = h[1] + b
+  h[2] = h[2] + c
+  h[3] = h[3] + d
+  h[4] = h[4] + e
+  h[5] = h[5] + f
+  h[6] = h[6] + g
+  h[7] = h[7] + hv
+end
+
+def pkg_sha256_hex(data: Slice[U8]) -> String
+  k = pa_make_sha256_k()
+  w = pa_zero_u32(64)
+  h: Array[U32] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  ]
+
+  off: Usize = 0
+  while off + 64 <= data.len
+    pa_sha256_block(h, k, w, data.slice(off, off + 64))
+    off += 64
+  end
+
+  buf = pa_zero_u8(64)
+  blen: Usize = 0
+  while off < data.len
+    buf[blen] = data[off]
+    blen += 1
+    off += 1
+  end
+  buf[blen] = 0x80
+  blen += 1
+  if blen > 56
+    pa_sha256_block(h, k, w, buf.as_slice)
+    buf = pa_zero_u8(64)
+  end
+  bits: U64 = data.len.to_u64 * 8
+  bi: Usize = 0
+  while bi < 8
+    buf[56 + bi] = ((bits >> ((7 - bi).to_u64 * 8)) & 0xFF).to_u8
+    bi += 1
+  end
+  pa_sha256_block(h, k, w, buf.as_slice)
+
+  hex_chars = "0123456789abcdef"
+  out = Array[U8].new()
+  wi: Usize = 0
+  while wi < 8
+    word = h[wi]
+    bj: Usize = 0
+    while bj < 4
+      bv = ((word >> ((3 - bj).to_u32 * 8)) & 0xFF).to_usize
+      out.push(hex_chars[bv >> 4])
+      out.push(hex_chars[bv & 15])
+      bj += 1
+    end
+    wi += 1
+  end
+  out.as_slice.to_string
+end
+
+# ---------- 2. RFC 1951 DEFLATE & RFC 1952 Gzip Decompression ----------
+
+class PaHuff
+  counts: Array[I32]
+  symbols: Array[U16]
+
+  def initialize()
+    @counts = pa_zero_i32(16)
+    @symbols = pa_zero_u16(288)
+  end
+
+  def build(lengths: Slice[U8], count: Usize) -> Bool
+    i: Usize = 0
+    while i < 16
+      @counts[i] = 0
+      i += 1
+    end
+    i = 0
+    while i < count
+      ln = lengths[i].to_i32
+      if ln < 0 or ln > 15
+        return false
+      end
+      if ln > 0
+        @counts[ln.to_usize] = @counts[ln.to_usize] + 1
+      end
+      i += 1
+    end
+    left: I32 = 1
+    bl: Usize = 1
+    while bl <= 15
+      left = (left << 1) - @counts[bl]
+      if left < 0
+        return false
+      end
+      bl += 1
+    end
+    offs = pa_zero_usize(16)
+    off: Usize = 0
+    bl = 1
+    while bl <= 15
+      offs[bl] = off
+      off += @counts[bl].to_usize
+      bl += 1
+    end
+    i = 0
+    while i < count
+      ln = lengths[i].to_usize
+      if ln > 0
+        pos = offs[ln]
+        @symbols[pos] = i.to_u16
+        offs[ln] = pos + 1
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+class PaBitReader
+  src: Slice[U8]
+  pos: Usize
+  bit_buf: U64
+  bit_cnt: U32
+
+  def initialize(@src: Slice[U8], @pos: Usize)
+    @bit_buf = 0
+    @bit_cnt = 0
+  end
+
+  def ensure_bits(n: U32) -> Bool
+    while @bit_cnt < n
+      if @pos >= @src.len
+        return false
+      end
+      @bit_buf = @bit_buf | (@src[@pos].to_u64 << @bit_cnt.to_u64)
+      @pos += 1
+      @bit_cnt += 8
+    end
+    true
+  end
+
+  def read_bits(n: U32) -> I32
+    if n == 0
+      return 0
+    end
+    if !self.ensure_bits(n)
+      return -1
+    end
+    mask: U64 = (1.to_u64 << n.to_u64) - 1
+    v = (@bit_buf & mask).to_i32
+    @bit_buf = @bit_buf >> n.to_u64
+    @bit_cnt -= n
+    v
+  end
+
+  def align_byte() -> Void
+    rem = @bit_cnt & 7
+    if rem > 0
+      @bit_buf = @bit_buf >> rem.to_u64
+      @bit_cnt -= rem
+    end
+  end
+
+  def read_u8_aligned() -> I32
+    if @bit_cnt >= 8
+      v = (@bit_buf & 0xFF).to_i32
+      @bit_buf = @bit_buf >> 8
+      @bit_cnt -= 8
+      return v
+    end
+    if @pos >= @src.len
+      return -1
+    end
+    b = @src[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def byte_pos() -> Usize
+    @pos - (@bit_cnt / 8).to_usize
+  end
+
+  def decode_sym(ht: PaHuff) -> I32
+    code: I32 = 0
+    first: I32 = 0
+    idx: I32 = 0
+    len: Usize = 1
+    while len <= 15
+      bit = self.read_bits(1)
+      if bit < 0
+        return -1
+      end
+      code = code | bit
+      cnt = ht.counts[len]
+      if code - cnt < first
+        return ht.symbols[(idx + (code - first)).to_usize].to_i32
+      end
+      idx += cnt
+      first = (first + cnt) << 1
+      code = code << 1
+      len += 1
+    end
+    -1
+  end
+end
+
+def pkg_inflate_from(br: PaBitReader, out: Array[U8], err: PkgErrBox) -> Bool
+  len_base: Array[U16] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+  ]
+  len_extra: Array[U8] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+  ]
+  dist_base: Array[U16] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+  ]
+  dist_extra: Array[U8] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+  ]
+  cl_order: Array[U8] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  ]
+
+  lit_t = PaHuff.new()
+  dist_t = PaHuff.new()
+  cl_t = PaHuff.new()
+
+  bfinal = false
+  while !bfinal
+    bf = br.read_bits(1)
+    bt = br.read_bits(2)
+    if bf < 0 or bt < 0
+      err.fail("truncated DEFLATE block header")
+      return false
+    end
+    bfinal = (bf == 1)
+
+    if bt == 0
+      br.align_byte()
+      b0 = br.read_u8_aligned()
+      b1 = br.read_u8_aligned()
+      b2 = br.read_u8_aligned()
+      b3 = br.read_u8_aligned()
+      if b0 < 0 or b1 < 0 or b2 < 0 or b3 < 0
+        err.fail("truncated stored DEFLATE block")
+        return false
+      end
+      blen = (b0 | (b1 << 8)).to_usize
+      nlen = (b2 | (b3 << 8)).to_usize
+      if (blen ^ 0xFFFF) != nlen
+        err.fail("corrupt stored DEFLATE block length")
+        return false
+      end
+      si: Usize = 0
+      while si < blen
+        vb = br.read_u8_aligned()
+        if vb < 0
+          err.fail("truncated stored DEFLATE payload")
+          return false
+        end
+        out.push(vb.to_u8)
+        si += 1
+      end
+    elsif bt == 1 or bt == 2
+      if bt == 1
+        flens = pa_zero_u8(288)
+        i: Usize = 0
+        while i <= 143
+          flens[i] = 8
+          i += 1
+        end
+        while i <= 255
+          flens[i] = 9
+          i += 1
+        end
+        while i <= 279
+          flens[i] = 7
+          i += 1
+        end
+        while i <= 287
+          flens[i] = 8
+          i += 1
+        end
+        dlens = pa_zero_u8(30)
+        i = 0
+        while i < 30
+          dlens[i] = 5
+          i += 1
+        end
+        if !lit_t.build(flens.as_slice, 288) or !dist_t.build(dlens.as_slice, 30)
+          err.fail("failed building fixed Huffman tables")
+          return false
+        end
+      else
+        hlit_r = br.read_bits(5)
+        hdist_r = br.read_bits(5)
+        hclen_r = br.read_bits(4)
+        if hlit_r < 0 or hdist_r < 0 or hclen_r < 0
+          err.fail("truncated dynamic Huffman header")
+          return false
+        end
+        hlit = hlit_r.to_usize + 257
+        hdist = hdist_r.to_usize + 1
+        hclen = hclen_r.to_usize + 4
+        if hlit > 286 or hdist > 30
+          err.fail("invalid dynamic Huffman counts")
+          return false
+        end
+        cl_lens = pa_zero_u8(19)
+        ci: Usize = 0
+        while ci < hclen
+          cv = br.read_bits(3)
+          if cv < 0
+            err.fail("truncated code-length alphabet")
+            return false
+          end
+          cl_lens[cl_order[ci].to_usize] = cv.to_u8
+          ci += 1
+        end
+        if !cl_t.build(cl_lens.as_slice, 19)
+          err.fail("invalid code-length Huffman tree")
+          return false
+        end
+        all_lens = pa_zero_u8(320)
+        total_codes = hlit + hdist
+        ai: Usize = 0
+        while ai < total_codes
+          sym = br.decode_sym(cl_t)
+          if sym < 0
+            err.fail("corrupt dynamic Huffman code lengths")
+            return false
+          end
+          if sym < 16
+            all_lens[ai] = sym.to_u8
+            ai += 1
+          elsif sym == 16
+            if ai == 0
+              err.fail("invalid repeat-previous at start of dynamic lengths")
+              return false
+            end
+            rep_r = br.read_bits(2)
+            if rep_r < 0
+              err.fail("truncated repeat count in dynamic lengths")
+              return false
+            end
+            rep = rep_r.to_usize + 3
+            prev = all_lens[ai - 1]
+            if ai + rep > total_codes
+              err.fail("dynamic Huffman repeat overflow")
+              return false
+            end
+            ri: Usize = 0
+            while ri < rep
+              all_lens[ai] = prev
+              ai += 1
+              ri += 1
+            end
+          elsif sym == 17 or sym == 18
+            ebits: U32 = 3
+            base_z: Usize = 3
+            if sym == 18
+              ebits = 7
+              base_z = 11
+            end
+            zr = br.read_bits(ebits)
+            if zr < 0
+              err.fail("truncated zero-run in dynamic lengths")
+              return false
+            end
+            zcnt = base_z + zr.to_usize
+            if ai + zcnt > total_codes
+              err.fail("dynamic Huffman zero-run overflow")
+              return false
+            end
+            zi: Usize = 0
+            while zi < zcnt
+              all_lens[ai] = 0
+              ai += 1
+              zi += 1
+            end
+          else
+            err.fail("invalid code-length symbol")
+            return false
+          end
+        end
+        all_sl = all_lens.as_slice
+        if !lit_t.build(all_sl.slice(0, hlit), hlit) or !dist_t.build(all_sl.slice(hlit, hlit + hdist), hdist)
+          err.fail("invalid dynamic literal/distance Huffman tree")
+          return false
+        end
+      end
+
+      while true
+        sym = br.decode_sym(lit_t)
+        if sym < 0
+          err.fail("corrupt DEFLATE Huffman stream")
+          return false
+        end
+        if sym < 256
+          out.push(sym.to_u8)
+        elsif sym == 256
+          break
+        else
+          lidx = (sym - 257).to_usize
+          if lidx >= 29
+            err.fail("invalid DEFLATE length symbol")
+            return false
+          end
+          lex = br.read_bits(len_extra[lidx].to_u32)
+          if lex < 0
+            err.fail("truncated DEFLATE length extra bits")
+            return false
+          end
+          mlen = len_base[lidx].to_usize + lex.to_usize
+
+          dsym = br.decode_sym(dist_t)
+          if dsym < 0 or dsym >= 30
+            err.fail("invalid DEFLATE distance symbol")
+            return false
+          end
+          dex = br.read_bits(dist_extra[dsym.to_usize].to_u32)
+          if dex < 0
+            err.fail("truncated DEFLATE distance extra bits")
+            return false
+          end
+          mdist = dist_base[dsym.to_usize].to_usize + dex.to_usize
+          if mdist == 0 or mdist > out.len
+            err.fail("DEFLATE backreference distance out of bounds")
+            return false
+          end
+          copy_i: Usize = 0
+          while copy_i < mlen
+            b = out[out.len - mdist]
+            out.push(b)
+            copy_i += 1
+          end
+        end
+      end
+    else
+      err.fail("reserved DEFLATE block type 3")
+      return false
+    end
+  end
+  true
+end
+
+def pkg_inflate(src: Slice[U8], err: PkgErrBox) -> Array[U8]?
+  out = Array[U8].new()
+  br = PaBitReader.new(src, 0)
+  if !pkg_inflate_from(br, out, err)
+    return nil
+  end
+  out
+end
+
+def pkg_gunzip(src: Slice[U8], err: PkgErrBox) -> Array[U8]?
+  if src.len < 18
+    err.fail("truncated gzip stream")
+    return nil
+  end
+  out = Array[U8].new()
+  pos: Usize = 0
+  while pos < src.len
+    if pos + 10 > src.len
+      err.fail("truncated gzip member header")
+      return nil
+    end
+    if src[pos] != 0x1F or src[pos + 1] != 0x8B or src[pos + 2] != 8
+      err.fail("invalid gzip header magic or compression method")
+      return nil
+    end
+    flg = src[pos + 3]
+    pos += 10
+    if (flg & 0x04) != 0
+      if pos + 2 > src.len
+        err.fail("truncated gzip FEXTRA")
+        return nil
+      end
+      xlen = pa_u16_le(src, pos).to_usize
+      pos += 2
+      if pos + xlen > src.len
+        err.fail("truncated gzip FEXTRA data")
+        return nil
+      end
+      pos += xlen
+    end
+    if (flg & 0x08) != 0
+      while pos < src.len and src[pos] != 0
+        pos += 1
+      end
+      if pos >= src.len
+        err.fail("unterminated gzip FNAME")
+        return nil
+      end
+      pos += 1
+    end
+    if (flg & 0x10) != 0
+      while pos < src.len and src[pos] != 0
+        pos += 1
+      end
+      if pos >= src.len
+        err.fail("unterminated gzip FCOMMENT")
+        return nil
+      end
+      pos += 1
+    end
+    if (flg & 0x02) != 0
+      if pos + 2 > src.len
+        err.fail("truncated gzip FHCRC")
+        return nil
+      end
+      pos += 2
+    end
+
+    member_start = out.len
+    br = PaBitReader.new(src, pos)
+    if !pkg_inflate_from(br, out, err)
+      return nil
+    end
+    br.align_byte()
+    pos = br.byte_pos()
+    if pos + 8 > src.len
+      err.fail("truncated gzip member trailer")
+      return nil
+    end
+    want_crc = pa_u32_le(src, pos)
+    want_isize = pa_u32_le(src, pos + 4)
+    pos += 8
+
+    member_sl = out.as_slice.slice(member_start, out.len)
+    got_crc = pa_crc32(member_sl)
+    got_isize = (member_sl.len.to_u64 & 0xFFFFFFFF).to_u32
+    if got_crc != want_crc or got_isize != want_isize
+      err.fail("gzip CRC-32 or ISIZE mismatch")
+      return nil
+    end
+  end
+  out
+end
+
+# ---------- 3. Safe Path Sanitizer & Tar / Zip Package Extractor ----------
+
+def pa_str_index_of(s: String, needle: U8) -> I64
+  i: Usize = 0
+  while i < s.len
+    if s[i] == needle
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def pa_starts_with(s: String, pre: String) -> Bool
+  if s.len < pre.len
+    return false
+  end
+  s.slice(0, pre.len).to_string == pre
+end
+
+def pa_sanitize_rel_path(raw_name: String, err: PkgErrBox) -> String?
+  if raw_name.len == 0
+    return ""
+  end
+  i: Usize = 0
+  while i < raw_name.len
+    if raw_name[i] == 0
+      err.fail("invalid NUL byte in archive entry path")
+      return nil
+    end
+    i += 1
+  end
+  if raw_name[0] == '/' or raw_name[0] == '\\'
+    err.fail("unsafe absolute path '#{raw_name}' in package archive")
+    return nil
+  end
+  if raw_name.len >= 2 and raw_name[1] == ':'
+    err.fail("unsafe drive path '#{raw_name}' in package archive")
+    return nil
+  end
+
+  segs = Array[String].new()
+  start: Usize = 0
+  j: Usize = 0
+  while j <= raw_name.len
+    is_end = (j == raw_name.len)
+    is_sep = false
+    if !is_end
+      is_sep = (raw_name[j] == '/' or raw_name[j] == '\\')
+    end
+    if is_end or is_sep
+      if j > start
+        seg = raw_name.slice(start, j).to_string
+        if seg == ".."
+          err.fail("unsafe '..' path traversal in package archive entry '#{raw_name}'")
+          return nil
+        end
+        if seg != "."
+          segs.push(seg)
+        end
+      end
+      start = j + 1
+    end
+    j += 1
+  end
+
+  out = ""
+  si: Usize = 0
+  while si < segs.len
+    if si > 0
+      out = out + "/"
+    end
+    out = out + segs[si]
+    si += 1
+  end
+  out
+end
+
+class PaArchiveItem
+  name: String
+  is_dir: Bool
+  mode: U32
+  data_off: Usize
+  data_len: Usize
+  comp_method: U16
+
+  def initialize(@name: String, @is_dir: Bool, @mode: U32, @data_off: Usize, @data_len: Usize, @comp_method: U16)
+  end
+end
+
+def pa_detect_top_dir(items: Array[PaArchiveItem]) -> String
+  top = ""
+  i: Usize = 0
+  while i < items.len
+    nm = items[i].name
+    if nm.len > 0 and nm != "pax_global_header"
+      sl = pa_str_index_of(nm, '/')
+      if sl < 0
+        if items[i].is_dir and (top.len == 0 or top == nm)
+          top = nm
+        else
+          return ""
+        end
+      else
+        first = nm.slice(0, sl.to_usize).to_string
+        if top.len == 0
+          top = first
+        elsif top != first
+          return ""
+        end
+      end
+    end
+    i += 1
+  end
+  top
+end
+
+def pa_trim_tar_cstr(sl: Slice[U8]) -> String
+  n: Usize = 0
+  while n < sl.len and sl[n] != 0
+    n += 1
+  end
+  sl.slice(0, n).to_string
+end
+
+def pa_parse_octal(sl: Slice[U8]) -> U64
+  if sl.len >= 8 and (sl[0] & 0x80) != 0
+    v: U64 = (sl[0] & 0x7F).to_u64
+    i: Usize = 1
+    while i < sl.len
+      v = (v << 8) | sl[i].to_u64
+      i += 1
+    end
+    return v
+  end
+  i: Usize = 0
+  while i < sl.len and (sl[i] == ' ' or sl[i] == 0)
+    i += 1
+  end
+  val: U64 = 0
+  while i < sl.len
+    b = sl[i]
+    if b < '0' or b > '7'
+      break
+    end
+    val = (val << 3) + (b - '0').to_u64
+    i += 1
+  end
+  val
+end
+
+def pa_parse_pax_kv(payload: Slice[U8], out_path: Array[String], out_size: Array[U64]) -> Void
+  pos: Usize = 0
+  while pos < payload.len
+    sp = pos
+    rlen: Usize = 0
+    has_d = false
+    while sp < payload.len and payload[sp] >= '0' and payload[sp] <= '9'
+      rlen = rlen * 10 + (payload[sp] - '0').to_usize
+      has_d = true
+      sp += 1
+    end
+    if !has_d or sp >= payload.len or payload[sp] != ' ' or rlen <= (sp - pos + 1)
+      break
+    end
+    rend = pos + rlen
+    if rend > payload.len
+      rend = payload.len
+    end
+    vend = rend
+    if vend > sp + 1 and payload[vend - 1] == '\n'
+      vend -= 1
+    end
+    kv = payload.slice(sp + 1, vend).to_string
+    eq_i = pa_str_index_of(kv, '=')
+    if eq_i > 0
+      k = kv.slice(0, eq_i.to_usize).to_string
+      v = kv.slice(eq_i.to_usize + 1, kv.len).to_string
+      if k == "path"
+        if out_path.len == 0
+          out_path.push(v)
+        else
+          out_path[0] = v
+        end
+      elsif k == "size"
+        sv: U64 = 0
+        si: Usize = 0
+        ok_d = (v.len > 0)
+        while si < v.len
+          if v[si] < '0' or v[si] > '9'
+            ok_d = false
+            break
+          end
+          sv = sv * 10 + (v[si] - '0').to_u64
+          si += 1
+        end
+        if ok_d
+          if out_size.len == 0
+            out_size.push(sv)
+          else
+            out_size[0] = sv
+          end
+        end
+      end
+    end
+    pos = rend
+  end
+end
+
+def pa_extract_tar_bytes(raw: Slice[U8], dest_dir: String, err: PkgErrBox) -> Bool
+  items = Array[PaArchiveItem].new()
+  off: Usize = 0
+  next_path = ""
+  has_next_path = false
+  next_sz: U64 = 0
+  has_next_sz = false
+
+  while off + 512 <= raw.len
+    hdr = raw.slice(off, off + 512)
+    all_z = true
+    zi: Usize = 0
+    while zi < 512
+      if hdr[zi] != 0
+        all_z = false
+        break
+      end
+      zi += 1
+    end
+    if all_z
+      break
+    end
+
+    name = pa_trim_tar_cstr(hdr.slice(0, 100))
+    mode = pa_parse_octal(hdr.slice(100, 108)).to_u32
+    sz = pa_parse_octal(hdr.slice(124, 136))
+    tflag = hdr[156]
+    if tflag == 0
+      tflag = '0'
+    end
+    magic = pa_trim_tar_cstr(hdr.slice(257, 263))
+    if pa_starts_with(magic, "ustar")
+      prefix = pa_trim_tar_cstr(hdr.slice(345, 500))
+      if prefix.len > 0
+        name = "#{prefix}/#{name}"
+      end
+    end
+
+    data_off = off + 512
+    padded = ((sz + 511) & (~(511.to_u64))).to_usize
+    if data_off > raw.len or sz.to_usize > raw.len - data_off or padded > raw.len - data_off
+      err.fail("truncated tar archive entry '#{name}'")
+      return false
+    end
+    payload = raw.slice(data_off, data_off + sz.to_usize)
+
+    if tflag == 'L'
+      next_path = pa_trim_tar_cstr(payload)
+      has_next_path = true
+    elsif tflag == 'x'
+      pp = Array[String].new()
+      ps = Array[U64].new()
+      pa_parse_pax_kv(payload, pp, ps)
+      if pp.len > 0
+        next_path = pp[0]
+        has_next_path = true
+      end
+      if ps.len > 0
+        next_sz = ps[0]
+        has_next_sz = true
+      end
+    elsif tflag != 'g' and tflag != 'K'
+      eff_name = name
+      if has_next_path
+        eff_name = next_path
+      end
+      eff_sz = sz
+      if has_next_sz
+        eff_sz = next_sz
+      end
+      has_next_path = false
+      has_next_sz = false
+
+      clean_opt = pa_sanitize_rel_path(eff_name, err)
+      if clean_opt == nil
+        return false
+      end
+      if clean_opt != nil
+        if tflag == '5'
+          items.push(PaArchiveItem.new(clean_opt, true, mode, data_off, 0, 0))
+        elsif tflag == '0' or tflag == '7'
+          items.push(PaArchiveItem.new(clean_opt, false, mode, data_off, eff_sz.to_usize, 0))
+        end
+      end
+    end
+
+    off = data_off + padded
+  end
+
+  if !os.mkdir_all(dest_dir)
+    err.fail("cannot create package directory '#{dest_dir}'")
+    return false
+  end
+
+  top = pa_detect_top_dir(items)
+  ii: Usize = 0
+  while ii < items.len
+    it = items[ii]
+    rel = it.name
+    if top.len > 0
+      if rel == top
+        ii += 1
+        next
+      end
+      tp = "#{top}/"
+      if pa_starts_with(rel, tp)
+        rel = rel.slice(tp.len, rel.len).to_string
+      end
+    end
+    if rel.len > 0 and rel != "pax_global_header"
+      dst = "#{dest_dir}/#{rel}"
+      if it.is_dir
+        if !os.mkdir_all(dst)
+          err.fail("failed creating directory '#{dst}'")
+          return false
+        end
+      else
+        pdir = os.parent_dir_os(dst)
+        if pdir.len > 0 and pdir != "." and !os.mkdir_all(pdir)
+          err.fail("failed creating parent directory '#{pdir}'")
+          return false
+        end
+        fbytes = raw.slice(it.data_off, it.data_off + it.data_len)
+        if !os.write_bytes(dst, fbytes)
+          err.fail("failed writing extracted file '#{dst}'")
+          return false
+        end
+        if (it.mode & 0x49) != 0
+          os.chmod_exec(dst)
+        end
+      end
+    end
+    ii += 1
+  end
+  true
+end
+
+def pa_extract_zip_bytes(raw: Slice[U8], dest_dir: String, err: PkgErrBox) -> Bool
+  if raw.len < 22
+    err.fail("truncated ZIP archive")
+    return false
+  end
+  # Locate End of Central Directory (0x06054b50) scanning backward
+  min_pos: Usize = 0
+  if raw.len > 65557
+    min_pos = raw.len - 65557
+  end
+  eocd: I64 = -1
+  p = raw.len - 22
+  while true
+    if pa_u32_le(raw, p) == 0x06054b50
+      eocd = p.to_i64
+      break
+    end
+    if p == min_pos
+      break
+    end
+    p -= 1
+  end
+  if eocd < 0
+    err.fail("ZIP End-of-Central-Directory signature not found")
+    return false
+  end
+
+  ep = eocd.to_usize
+  total_entries = pa_u16_le(raw, ep + 10).to_usize
+  cd_size = pa_u32_le(raw, ep + 12).to_usize
+  cd_off = pa_u32_le(raw, ep + 16).to_usize
+  if total_entries == 0xFFFF or cd_off == 0xFFFFFFFF
+    err.fail("ZIP64 package archives are not supported")
+    return false
+  end
+  if cd_off > raw.len or cd_size > raw.len - cd_off
+    err.fail("ZIP central directory out of bounds")
+    return false
+  end
+
+  items = Array[PaArchiveItem].new()
+  uncomp_lens = Array[Usize].new()
+  crcs = Array[U32].new()
+
+  cpos = cd_off
+  ei: Usize = 0
+  while ei < total_entries
+    if cpos + 46 > raw.len or pa_u32_le(raw, cpos) != 0x02014b50
+      err.fail("corrupt ZIP central directory entry")
+      return false
+    end
+    gp_flags = pa_u16_le(raw, cpos + 8)
+    if (gp_flags & 1) != 0
+      err.fail("encrypted ZIP entries are not supported")
+      return false
+    end
+    method = pa_u16_le(raw, cpos + 10)
+    crc = pa_u32_le(raw, cpos + 16)
+    comp_sz = pa_u32_le(raw, cpos + 20).to_usize
+    uncomp_sz = pa_u32_le(raw, cpos + 24).to_usize
+    fn_len = pa_u16_le(raw, cpos + 28).to_usize
+    ex_len = pa_u16_le(raw, cpos + 30).to_usize
+    cm_len = pa_u16_le(raw, cpos + 32).to_usize
+    lh_off = pa_u32_le(raw, cpos + 42).to_usize
+    if cpos + 46 + fn_len + ex_len + cm_len > raw.len
+      err.fail("truncated ZIP central directory filename")
+      return false
+    end
+    raw_fn = raw.slice(cpos + 46, cpos + 46 + fn_len).to_string
+    is_d = (raw_fn.len > 0 and (raw_fn[raw_fn.len - 1] == '/' or raw_fn[raw_fn.len - 1] == '\\'))
+    clean_opt = pa_sanitize_rel_path(raw_fn, err)
+    if clean_opt == nil
+      return false
+    end
+    if clean_opt != nil
+      if lh_off + 30 > raw.len or pa_u32_le(raw, lh_off) != 0x04034b50
+        err.fail("corrupt ZIP local file header")
+        return false
+      end
+      lfn = pa_u16_le(raw, lh_off + 26).to_usize
+      lex = pa_u16_le(raw, lh_off + 28).to_usize
+      doff = lh_off + 30 + lfn + lex
+      if doff > raw.len or comp_sz > raw.len - doff
+        err.fail("ZIP entry payload out of bounds")
+        return false
+      end
+      items.push(PaArchiveItem.new(clean_opt, is_d, 0, doff, comp_sz, method))
+      uncomp_lens.push(uncomp_sz)
+      crcs.push(crc)
+    end
+    cpos = cpos + 46 + fn_len + ex_len + cm_len
+    ei += 1
+  end
+
+  if !os.mkdir_all(dest_dir)
+    err.fail("cannot create package directory '#{dest_dir}'")
+    return false
+  end
+  top = pa_detect_top_dir(items)
+  ii: Usize = 0
+  while ii < items.len
+    it = items[ii]
+    rel = it.name
+    if top.len > 0
+      if rel == top
+        ii += 1
+        next
+      end
+      tp = "#{top}/"
+      if pa_starts_with(rel, tp)
+        rel = rel.slice(tp.len, rel.len).to_string
+      end
+    end
+    if rel.len > 0
+      dst = "#{dest_dir}/#{rel}"
+      if it.is_dir
+        if !os.mkdir_all(dst)
+          err.fail("failed creating directory '#{dst}'")
+          return false
+        end
+      else
+        pdir = os.parent_dir_os(dst)
+        if pdir.len > 0 and pdir != "." and !os.mkdir_all(pdir)
+          err.fail("failed creating parent directory '#{pdir}'")
+          return false
+        end
+        comp_sl = raw.slice(it.data_off, it.data_off + it.data_len)
+        if it.comp_method == 0
+          if comp_sl.len != uncomp_lens[ii] or pa_crc32(comp_sl) != crcs[ii]
+            err.fail("ZIP stored entry CRC/length mismatch on '#{rel}'")
+            return false
+          end
+          if !os.write_bytes(dst, comp_sl)
+            err.fail("failed writing ZIP entry '#{dst}'")
+            return false
+          end
+        elsif it.comp_method == 8
+          inf = pkg_inflate(comp_sl, err)
+          if inf == nil
+            return false
+          end
+          if inf != nil
+            isl = inf.as_slice
+            if isl.len != uncomp_lens[ii] or pa_crc32(isl) != crcs[ii]
+              err.fail("ZIP deflated entry CRC/length mismatch on '#{rel}'")
+              return false
+            end
+            if !os.write_bytes(dst, isl)
+              err.fail("failed writing ZIP entry '#{dst}'")
+              return false
+            end
+          end
+        else
+          err.fail("unsupported ZIP compression method #{it.comp_method}")
+          return false
+        end
+      end
+    end
+    ii += 1
+  end
+  true
+end
+
+def pkg_extract_archive(data: Slice[U8], dest_dir: String, err: PkgErrBox) -> Bool
+  if data.len >= 4 and data[0] == 0x50 and data[1] == 0x4B and data[2] == 0x03 and data[3] == 0x04
+    return pa_extract_zip_bytes(data, dest_dir, err)
+  end
+  if data.len >= 2 and data[0] == 0x1F and data[1] == 0x8B
+    tar_arr = pkg_gunzip(data, err)
+    if tar_arr == nil
+      return false
+    end
+    if tar_arr != nil
+      return pa_extract_tar_bytes(tar_arr.as_slice, dest_dir, err)
+    end
+  end
+  pa_extract_tar_bytes(data, dest_dir, err)
+end
+
+# ---------- 4. HTTP/1.1 + HTTPS Downloader (Chunked, Gzip, Redirects) ----------
+
+def pa_to_lower(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b >= 'A' and b <= 'Z'
+      out.push(b + 32)
+    else
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def pa_trim(s: String) -> String
+  a: Usize = 0
+  while a < s.len and (s[a] == ' ' or s[a] == '\t' or s[a] == '\r' or s[a] == '\n')
+    a += 1
+  end
+  b = s.len
+  while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r' or s[b - 1] == '\n')
+    b -= 1
+  end
+  s.slice(a, b).to_string
+end
+
+def pa_contains(s: String, sub: String) -> Bool
+  if sub.len == 0
+    return true
+  end
+  if sub.len > s.len
+    return false
+  end
+  i: Usize = 0
+  lim = s.len - sub.len
+  while i <= lim
+    if s.slice(i, i + sub.len).to_string == sub
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+class PaUrl
+  scheme: String
+  host: String
+  port: U16
+  target: String
+
+  def initialize(@scheme: String, @host: String, @port: U16, @target: String)
+  end
+
+  def host_hdr() -> String
+    def_p: U16 = 80
+    if @scheme == "https"
+      def_p = 443
+    end
+    bh = @host
+    if pa_str_index_of(@host, ':') >= 0 and (bh.len == 0 or bh[0] != '[')
+      bh = "[#{@host}]"
+    end
+    if @port == def_p
+      return bh
+    end
+    "#{bh}:#{@port}"
+  end
+end
+
+def pa_parse_url(raw: String, err: PkgErrBox) -> PaUrl?
+  s = pa_trim(raw)
+  fi = pa_str_index_of(s, '#')
+  if fi >= 0
+    s = s.slice(0, fi.to_usize).to_string
+  end
+  scheme = ""
+  rest = ""
+  if pa_starts_with(s, "http://")
+    scheme = "http"
+    rest = s.slice(7, s.len).to_string
+  elsif pa_starts_with(s, "https://")
+    scheme = "https"
+    rest = s.slice(8, s.len).to_string
+  else
+    err.fail("unsupported package URL '#{raw}' (expected https:// or http://)")
+    return nil
+  end
+
+  auth = rest
+  target = "/"
+  sl_i = pa_str_index_of(rest, '/')
+  q_i = pa_str_index_of(rest, '?')
+  sp_i: I64 = -1
+  if sl_i >= 0 and q_i >= 0
+    if sl_i < q_i
+      sp_i = sl_i
+    else
+      sp_i = q_i
+    end
+  elsif sl_i >= 0
+    sp_i = sl_i
+  elsif q_i >= 0
+    sp_i = q_i
+  end
+  if sp_i >= 0
+    auth = rest.slice(0, sp_i.to_usize).to_string
+    tail = rest.slice(sp_i.to_usize, rest.len).to_string
+    if tail.len > 0
+      if tail[0] == '?'
+        target = "/#{tail}"
+      else
+        target = tail
+      end
+    end
+  end
+
+  if auth.len == 0
+    err.fail("empty host in package URL '#{raw}'")
+    return nil
+  end
+
+  port: U16 = 80
+  if scheme == "https"
+    port = 443
+  end
+  host = auth
+  if auth[0] == '['
+    cb = pa_str_index_of(auth, ']')
+    if cb < 0
+      err.fail("unclosed IPv6 bracket in URL '#{raw}'")
+      return nil
+    end
+    host = auth.slice(1, cb.to_usize).to_string
+    aft = auth.slice(cb.to_usize + 1, auth.len).to_string
+    if aft.len > 1 and aft[0] == ':'
+      pv: I64 = 0
+      pi: Usize = 1
+      while pi < aft.len
+        if aft[pi] < '0' or aft[pi] > '9'
+          err.fail("invalid port in URL '#{raw}'")
+          return nil
+        end
+        pv = pv * 10 + (aft[pi] - '0').to_i64
+        pi += 1
+      end
+      if pv <= 0 or pv > 65535
+        err.fail("port out of range in URL '#{raw}'")
+        return nil
+      end
+      port = pv.to_u16
+    end
+  else
+    ci = pa_str_index_of(auth, ':')
+    if ci >= 0
+      host = auth.slice(0, ci.to_usize).to_string
+      ps = auth.slice(ci.to_usize + 1, auth.len).to_string
+      if ps.len == 0
+        err.fail("empty port in URL '#{raw}'")
+        return nil
+      end
+      pv: I64 = 0
+      pi: Usize = 0
+      while pi < ps.len
+        if ps[pi] < '0' or ps[pi] > '9'
+          err.fail("invalid port in URL '#{raw}'")
+          return nil
+        end
+        pv = pv * 10 + (ps[pi] - '0').to_i64
+        pi += 1
+      end
+      if pv <= 0 or pv > 65535
+        err.fail("port out of range in URL '#{raw}'")
+        return nil
+      end
+      port = pv.to_u16
+    end
+  end
+
+  if host.len == 0
+    err.fail("empty host in URL '#{raw}'")
+    return nil
+  end
+  PaUrl.new(scheme, host, port, target)
+end
+
+def pa_resolve_redirect(base: PaUrl, loc_raw: String, err: PkgErrBox) -> PaUrl?
+  loc = pa_trim(loc_raw)
+  if loc.len == 0
+    err.fail("empty redirect Location header")
+    return nil
+  end
+  if pa_starts_with(loc, "http://") or pa_starts_with(loc, "https://")
+    return pa_parse_url(loc, err)
+  end
+  if pa_starts_with(loc, "//")
+    return pa_parse_url("#{base.scheme}:#{loc}", err)
+  end
+  if loc[0] == '/'
+    return pa_parse_url("#{base.scheme}://#{base.host_hdr()}#{loc}", err)
+  end
+  pa_parse_url("#{base.scheme}://#{base.host_hdr()}/#{loc}", err)
+end
+
+def pa_find_crlfcrlf(b: Slice[U8]) -> I64
+  if b.len < 4
+    return -1
+  end
+  i: Usize = 0
+  while i + 3 < b.len
+    if b[i] == '\r' and b[i + 1] == '\n' and b[i + 2] == '\r' and b[i + 3] == '\n'
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def pa_find_crlf(b: Slice[U8], start: Usize) -> I64
+  i = start
+  while i + 1 < b.len
+    if b[i] == '\r' and b[i + 1] == '\n'
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def pa_hex_nib(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  end
+  if b >= 'A' and b <= 'F'
+    return (b - 'A' + 10).to_i32
+  end
+  if b >= 'a' and b <= 'f'
+    return (b - 'a' + 10).to_i32
+  end
+  -1
+end
+
+def pa_parse_chunk_sz(line: Slice[U8]) -> I64
+  i: Usize = 0
+  while i < line.len and (line[i] == ' ' or line[i] == '\t')
+    i += 1
+  end
+  val: I64 = 0
+  digs: Usize = 0
+  while i < line.len
+    b = line[i]
+    if b == ';' or b == ' ' or b == '\t'
+      break
+    end
+    nb = pa_hex_nib(b)
+    if nb < 0
+      return -1
+    end
+    val = (val << 4) | nb.to_i64
+    digs += 1
+    i += 1
+  end
+  if digs == 0
+    return -1
+  end
+  val
+end
+
+def pa_chunked_done(body: Slice[U8]) -> I32
+  pos: Usize = 0
+  while true
+    le = pa_find_crlf(body, pos)
+    if le < 0
+      return 0
+    end
+    csz = pa_parse_chunk_sz(body.slice(pos, le.to_usize))
+    if csz < 0
+      return -1
+    end
+    pos = le.to_usize + 2
+    if csz == 0
+      if pos + 2 <= body.len and body[pos] == '\r' and body[pos + 1] == '\n'
+        return 1
+      end
+      if pa_find_crlfcrlf(body.slice(pos, body.len)) >= 0
+        return 1
+      end
+      return 0
+    end
+    u = csz.to_usize
+    if pos + u + 2 > body.len
+      return 0
+    end
+    if body[pos + u] != '\r' or body[pos + u + 1] != '\n'
+      return -1
+    end
+    pos = pos + u + 2
+  end
+  0
+end
+
+def pa_decode_chunked(body: Slice[U8], err: PkgErrBox) -> Array[U8]?
+  out = Array[U8].new()
+  pos: Usize = 0
+  while pos < body.len
+    le = pa_find_crlf(body, pos)
+    if le < 0
+      err.fail("truncated chunk header in HTTP response")
+      return nil
+    end
+    csz = pa_parse_chunk_sz(body.slice(pos, le.to_usize))
+    if csz < 0
+      err.fail("invalid chunk size in HTTP response")
+      return nil
+    end
+    pos = le.to_usize + 2
+    if csz == 0
+      return out
+    end
+    u = csz.to_usize
+    if pos + u + 2 > body.len
+      err.fail("truncated chunk data in HTTP response")
+      return nil
+    end
+    i: Usize = 0
+    while i < u
+      out.push(body[pos + i])
+      i += 1
+    end
+    pos = pos + u + 2
+  end
+  err.fail("unterminated chunked HTTP response")
+  nil
+end
+
+class PaHttpResp
+  status: I32
+  location: String
+  content_encoding: String
+  body: Array[U8]
+
+  def initialize(@status: I32, @location: String, @content_encoding: String, @body: Array[U8])
+  end
+end
+
+def pa_parse_u64_dec(s: String) -> I64
+  t = pa_trim(s)
+  if t.len == 0
+    return -1
+  end
+  v: I64 = 0
+  i: Usize = 0
+  while i < t.len
+    if t[i] < '0' or t[i] > '9'
+      return -1
+    end
+    v = v * 10 + (t[i] - '0').to_i64
+    i += 1
+  end
+  v
+end
+
+def pa_wire_done(acc: Slice[U8]) -> I32
+  sep = pa_find_crlfcrlf(acc)
+  if sep < 0
+    return 0
+  end
+  head_s = acc.slice(0, sep.to_usize).to_string
+  body_sl = acc.slice(sep.to_usize + 4, acc.len)
+
+  has_clen = false
+  clen: Usize = 0
+  is_chunked = false
+  status: I32 = 0
+
+  start: Usize = 0
+  line_no: I32 = 0
+  i: Usize = 0
+  while i <= head_s.len
+    if i == head_s.len or head_s[i] == '\n'
+      ln = pa_trim(head_s.slice(start, i).to_string)
+      start = i + 1
+      if ln.len > 0
+        if line_no == 0
+          sp1 = pa_str_index_of(ln, ' ')
+          if sp1 > 0
+            rest = pa_trim(ln.slice(sp1.to_usize + 1, ln.len).to_string)
+            sp2 = pa_str_index_of(rest, ' ')
+            code_s = rest
+            if sp2 > 0
+              code_s = rest.slice(0, sp2.to_usize).to_string
+            end
+            pv = pa_parse_u64_dec(code_s)
+            if pv > 0
+              status = pv.to_i32
+            end
+          end
+        else
+          ci = pa_str_index_of(ln, ':')
+          if ci > 0
+            k = pa_to_lower(pa_trim(ln.slice(0, ci.to_usize).to_string))
+            v = pa_to_lower(pa_trim(ln.slice(ci.to_usize + 1, ln.len).to_string))
+            if k == "content-length"
+              cv = pa_parse_u64_dec(v)
+              if cv >= 0
+                has_clen = true
+                clen = cv.to_usize
+              end
+            elsif k == "transfer-encoding" and pa_contains(v, "chunked")
+              is_chunked = true
+            end
+          end
+        end
+        line_no += 1
+      end
+    end
+    i += 1
+  end
+
+  if status == 204 or status == 304
+    return 1
+  end
+  if is_chunked
+    return pa_chunked_done(body_sl)
+  end
+  if has_clen
+    if body_sl.len >= clen
+      return 1
+    end
+    return 0
+  end
+  0
+end
+
+def pa_decode_http_resp(acc: Slice[U8], err: PkgErrBox) -> PaHttpResp?
+  sep = pa_find_crlfcrlf(acc)
+  if sep < 0
+    err.fail("incomplete HTTP response from package host")
+    return nil
+  end
+  head_s = acc.slice(0, sep.to_usize).to_string
+  body_sl = acc.slice(sep.to_usize + 4, acc.len)
+
+  status: I32 = 0
+  loc = ""
+  cenc = ""
+  has_clen = false
+  clen: Usize = 0
+  is_chunked = false
+
+  start: Usize = 0
+  line_no: I32 = 0
+  i: Usize = 0
+  while i <= head_s.len
+    if i == head_s.len or head_s[i] == '\n'
+      ln = pa_trim(head_s.slice(start, i).to_string)
+      start = i + 1
+      if ln.len > 0
+        if line_no == 0
+          sp1 = pa_str_index_of(ln, ' ')
+          if sp1 > 0
+            rest = pa_trim(ln.slice(sp1.to_usize + 1, ln.len).to_string)
+            sp2 = pa_str_index_of(rest, ' ')
+            code_s = rest
+            if sp2 > 0
+              code_s = rest.slice(0, sp2.to_usize).to_string
+            end
+            pv = pa_parse_u64_dec(code_s)
+            if pv > 0
+              status = pv.to_i32
+            end
+          end
+        else
+          ci = pa_str_index_of(ln, ':')
+          if ci > 0
+            k = pa_to_lower(pa_trim(ln.slice(0, ci.to_usize).to_string))
+            v_orig = pa_trim(ln.slice(ci.to_usize + 1, ln.len).to_string)
+            v_low = pa_to_lower(v_orig)
+            if k == "location"
+              loc = v_orig
+            elsif k == "content-encoding"
+              cenc = v_low
+            elsif k == "content-length"
+              cv = pa_parse_u64_dec(v_low)
+              if cv >= 0
+                has_clen = true
+                clen = cv.to_usize
+              end
+            elsif k == "transfer-encoding" and pa_contains(v_low, "chunked")
+              is_chunked = true
+            end
+          end
+        end
+        line_no += 1
+      end
+    end
+    i += 1
+  end
+
+  if status <= 0
+    err.fail("malformed HTTP status line from package host")
+    return nil
+  end
+
+  decoded = Array[U8].new()
+  if status != 204 and status != 304
+    if is_chunked
+      ch_opt = pa_decode_chunked(body_sl, err)
+      if ch_opt == nil
+        return nil
+      end
+      if ch_opt != nil
+        decoded = ch_opt
+      end
+    else
+      take = body_sl.len
+      if has_clen and clen < take
+        take = clen
+      end
+      bi: Usize = 0
+      while bi < take
+        decoded.push(body_sl[bi])
+        bi += 1
+      end
+    end
+    if (cenc == "gzip" or cenc == "x-gzip") and decoded.len > 0
+      ugz = pkg_gunzip(decoded.as_slice, err)
+      if ugz == nil
+        return nil
+      end
+      if ugz != nil
+        decoded = ugz
+      end
+    end
+  end
+
+  PaHttpResp.new(status, loc, cenc, decoded)
+end
+
+def pa_fetch_once(u: PaUrl, err: PkgErrBox) -> PaHttpResp?
+  req = "GET #{u.target} HTTP/1.1\r\nHost: #{u.host_hdr()}\r\nUser-Agent: hlc-pkg/0.3\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+  fd = os.c_net_tcp_connect_ex(u.host.cstr, u.port, 20000)
+  if fd < 0
+    if fd == -2
+      err.fail("cannot resolve package host '#{u.host}'")
+    elsif fd == -4
+      err.fail("connection timed out to #{u.host}:#{u.port}")
+    else
+      err.fail("failed connecting to #{u.host}:#{u.port}")
+    end
+    return nil
+  end
+  _ = os.c_net_set_timeout(fd, 30000)
+
+  acc = Array[U8].new()
+  scratch_arr = pa_zero_u8(16384)
+  scratch = scratch_arr.as_slice
+
+  if u.scheme == "https"
+    ebuf_arr = pa_zero_u8(512)
+    ebuf = ebuf_arr.as_slice
+    tls_c = os.c_tls_connect(fd, u.host.cstr, 0, ebuf.ptr, ebuf.len)
+    if tls_c == nil
+      os.c_net_close(fd)
+      tmsg = String.from_cstr(ebuf.ptr)
+      if tmsg.len == 0
+        tmsg = "TLS handshake failed for #{u.host}"
+      end
+      err.fail(tmsg)
+      return nil
+    end
+    if tls_c != nil
+      wn = os.c_tls_write(tls_c, req.cstr, req.len)
+      if wn < 0
+        os.c_tls_close(tls_c)
+        err.fail("TLS write failed to #{u.host}")
+        return nil
+      end
+      while true
+        rn = os.c_tls_read(tls_c, scratch.ptr, scratch.len)
+        if rn < 0
+          os.c_tls_close(tls_c)
+          err.fail("TLS read failed from #{u.host}")
+          return nil
+        end
+        if rn == 0
+          break
+        end
+        ri: Usize = 0
+        while ri < rn.to_usize
+          acc.push(scratch[ri])
+          ri += 1
+        end
+        wd = pa_wire_done(acc.as_slice)
+        if wd < 0
+          os.c_tls_close(tls_c)
+          err.fail("malformed chunked HTTP response from #{u.host}")
+          return nil
+        end
+        if wd == 1
+          break
+        end
+      end
+      os.c_tls_close(tls_c)
+    end
+  else
+    sent: Usize = 0
+    while sent < req.len
+      wn = os.c_net_tcp_send(fd, req.cstr.offset(sent.to_i64), req.len - sent)
+      if wn <= 0
+        os.c_net_close(fd)
+        err.fail("HTTP send failed to #{u.host}")
+        return nil
+      end
+      sent += wn.to_usize
+    end
+    while true
+      rn = os.c_net_tcp_recv(fd, scratch.ptr, scratch.len)
+      if rn < 0
+        os.c_net_close(fd)
+        err.fail("HTTP read failed from #{u.host}")
+        return nil
+      end
+      if rn == 0
+        break
+      end
+      ri: Usize = 0
+      while ri < rn.to_usize
+        acc.push(scratch[ri])
+        ri += 1
+      end
+      wd = pa_wire_done(acc.as_slice)
+      if wd < 0
+        os.c_net_close(fd)
+        err.fail("malformed chunked HTTP response from #{u.host}")
+        return nil
+      end
+      if wd == 1
+        break
+      end
+    end
+    os.c_net_close(fd)
+  end
+
+  pa_decode_http_resp(acc.as_slice, err)
+end
+
+def pkg_download_url(raw_url: String, err: PkgErrBox) -> Array[U8]?
+  u_opt = pa_parse_url(raw_url, err)
+  if u_opt == nil
+    return nil
+  end
+  if u_opt != nil
+    cur = u_opt
+    redirects: I32 = 0
+    while true
+      resp_opt = pa_fetch_once(cur, err)
+      if resp_opt == nil
+        return nil
+      end
+      if resp_opt != nil
+        resp = resp_opt
+        st = resp.status
+        if st == 301 or st == 302 or st == 303 or st == 307 or st == 308
+          if resp.location.len == 0
+            err.fail("redirect HTTP #{st} missing Location header for '#{raw_url}'")
+            return nil
+          end
+          if redirects >= 5
+            err.fail("exceeded maximum redirects (5) for '#{raw_url}'")
+            return nil
+          end
+          nxt_opt = pa_resolve_redirect(cur, resp.location, err)
+          if nxt_opt == nil
+            return nil
+          end
+          if nxt_opt != nil
+            cur = nxt_opt
+          end
+          redirects += 1
+          next
+        end
+        if st < 200 or st >= 300
+          err.fail("HTTP #{st} fetching '#{raw_url}'")
+          return nil
+        end
+        return resp.body
+      end
+    end
+  end
+  nil
+end

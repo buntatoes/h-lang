@@ -15,6 +15,25 @@ extern "C" def c_path_kind(path: Ptr[U8]) -> I32 = "hl_path_kind"
 extern "C" def c_list_dir(path: Ptr[U8], out_kinds: Ptr[Ptr[U8]?], out_count: Ptr[Usize]) -> Ptr[Ptr[U8]]? = "hl_list_dir"
 extern "C" def c_os_name() -> Ptr[U8] = "hl_os_name"
 extern "C" def c_temp_dir(buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_temp_dir"
+extern "C" def c_mkdir(path: Ptr[U8], mode: I32) -> I32 = "hl_mkdir"
+extern "C" def c_rmdir(path: Ptr[U8]) -> I32 = "hl_fs_rmdir"
+extern "C" def c_chmod(path: Ptr[U8], mode: I32) -> I32 = "hl_fs_chmod"
+extern "C" def c_lpath_kind(path: Ptr[U8]) -> I32 = "hl_lpath_kind"
+extern "C" def c_net_tcp_connect_ex(host: Ptr[U8], port: U16, timeout_ms: I64) -> I64 = "hl_net_tcp_connect_ex"
+extern "C" def c_net_set_timeout(h: I64, timeout_ms: I64) -> I32 = "hl_net_set_timeout"
+extern "C" def c_net_tcp_send(h: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_net_tcp_send"
+extern "C" def c_net_tcp_recv(h: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_net_tcp_recv"
+extern "C" def c_net_close(h: I64) -> Void = "hl_net_close"
+extern "C" def c_tls_connect(
+  tcp_h: I64,
+  server_name: Ptr[U8],
+  insecure_skip_verify: I32,
+  err_buf: Ptr[U8],
+  err_cap: Usize
+) -> Ptr[Void]? = "hl_tls_connect"
+extern "C" def c_tls_read(conn: Ptr[Void], buf: Ptr[U8], len: Usize) -> I64 = "hl_tls_read"
+extern "C" def c_tls_write(conn: Ptr[Void], buf: Ptr[U8], len: Usize) -> I64 = "hl_tls_write"
+extern "C" def c_tls_close(conn: Ptr[Void]) -> Void = "hl_tls_close"
 
 def argc() -> I32
   c_argc()
@@ -163,4 +182,70 @@ def list_dir_names(path: String) -> Array[String]?
     return out
   end
   nil
+end
+
+def write_bytes(path: String, data: Slice[U8]) -> Bool
+  c_write_file(path.cstr, data.ptr, data.len) == 0
+end
+
+def parent_dir_os(p: String) -> String
+  i = p.len
+  while i > 0
+    i -= 1
+    if p[i] == '/' or p[i] == '\\'
+      if i == 0
+        return "/"
+      end
+      if i == 2 and p[1] == ':'
+        return p.slice(0, 3).to_string
+      end
+      return p.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def mkdir_all(dir_path: String) -> Bool
+  if dir_path.len == 0
+    return false
+  end
+  if is_dir(dir_path)
+    return true
+  end
+  parent = parent_dir_os(dir_path)
+  if parent != dir_path and parent != "." and parent.len > 0 and !is_dir(parent)
+    if !mkdir_all(parent)
+      return false
+    end
+  end
+  if is_dir(dir_path)
+    return true
+  end
+  c_mkdir(dir_path.cstr, 493) == 0 or is_dir(dir_path)
+end
+
+def remove_all(target_path: String) -> Bool
+  lk = c_lpath_kind(target_path.cstr)
+  if lk == 0
+    return true
+  end
+  if lk == 3 or lk != 2
+    return c_remove_file(target_path.cstr) == 0
+  end
+  names = list_dir_names(target_path)
+  if names != nil
+    i: Usize = 0
+    while i < names.len
+      child = "#{target_path}/#{names[i]}"
+      if !remove_all(child)
+        return false
+      end
+      i += 1
+    end
+  end
+  c_rmdir(target_path.cstr) == 0
+end
+
+def chmod_exec(path: String) -> Void
+  _ = c_chmod(path.cstr, 493)
 end

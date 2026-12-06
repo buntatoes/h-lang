@@ -98,8 +98,8 @@
               <span>Cold-starts from <code>hlc_seed.c</code> with a C11 compiler and LLVM 19+; standalone runtime</span>
             </div>
             <div class="fact-item">
-              <strong>30 <code>std/</code> modules</strong>
-              <span>64-bit <code>File</code>, SHA-256, DEFLATE/ZIP/bzip2, atomics, <code>ffi</code>, JSON, HTTP/SSE</span>
+              <strong>Built-in <code>std/</code> &amp; <code>hlpkg</code></strong>
+              <span>64-bit <code>File</code>, SHA-256, archives, TLS/HTTPS, atomics, <code>ffi</code>, <code>h.lock</code></span>
             </div>
             <div class="fact-item">
               <strong>Zero-LLVM <code>hl-lsp</code></strong>
@@ -292,7 +292,7 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">Standard library</p>
-            <h2>30 modules written in H, plus 3 runtime bridges.</h2>
+            <h2>Core modules written in H, plus foreign runtime bridges.</h2>
             <p class="lede">Search by module or symbol, filter by category, and click any card to inspect its API and honest limits.</p>
           </div>
         </div>
@@ -356,19 +356,19 @@
             <h3>Works today</h3>
             <ul class="check-list">
               <li><span class="check-mark">+</span><span><strong>Linux &amp; Windows x86_64 binaries:</strong> Native ELF and Windows COFF builds verified on GitHub Actions (GCC, Clang, MinGW, and MSVC <code>cl.exe</code>/<code>link.exe</code>).</span></li>
-              <li><span class="check-mark">+</span><span><strong>64-bit streaming I/O &amp; assets:</strong> Chunked/random-access <code>File</code>, <code>BufReader</code>, <code>std/binary</code>, <code>std/utf16</code>, OS CSPRNG, and compile-time <code>Embed.bytes</code>/<code>Embed.str</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Concurrent HTTP/1.1 &amp; SSE:</strong> Multi-threaded <code>HttpServer.accept_conn()</code>, custom headers, URL query decoding, binary responses, and Server-Sent Events.</span></li>
+              <li><span class="check-mark">+</span><span><strong>64-bit streaming I/O, archives &amp; assets:</strong> Chunked/random-access <code>File</code>, <code>std/binary</code>, <code>std/utf16</code>, SHA-256, DEFLATE/gzip/bzip2/ZIP/<code>.tar.gz</code>, and compile-time <code>Embed.bytes</code>/<code>Embed.str</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Networking, TLS &amp; HTTP/1.1:</strong> Dual-stack IPv4/IPv6 + DNS (<code>std/net</code>), OS-verified client TLS 1.2/1.3 (<code>std/tls</code>), HTTPS client (chunked, redirects, gzip), and concurrent HTTP/SSE server (<code>std/http</code>).</span></li>
               <li><span class="check-mark">+</span><span><strong>Systems &amp; native libraries:</strong> <code>--no-gc</code>, <code>--shared</code> (<code>.so</code>/<code>.dll</code> + <code>--def</code>), <code>--static-lib</code>, <code>@[packed]</code>/<code>@[align]</code>/<code>union</code>, cross-ABI <code>@[callconv]</code>, constant COM vtables, LLVM inline/module <code>asm</code>, atomics, and <code>@[thread_local]</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Full H toolchain:</strong> <code>hlc</code> (build/run/test/<code>-g</code>), <code>hlfmt</code>, zero-LLVM <code>hl-lsp</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, <code>hlcheck</code>, and <code>hlrun</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Self-hosted toolchain &amp; <code>hlpkg</code>:</strong> <code>hlc</code>, <code>hlpkg</code> (<code>seed</code>/<code>pin</code>/<code>sync</code>/<code>drop</code> with SHA-256 <code>h.lock</code>), <code>hlfmt</code>, zero-LLVM <code>hl-lsp</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, <code>hlcheck</code>, and <code>hlrun</code>.</span></li>
             </ul>
           </div>
 
           <div class="status-card is-limits">
-            <h3>Not yet / Current limits</h3>
+            <h3>Architectural scope &amp; limits</h3>
             <ul class="check-list">
-              <li><span class="limit-mark">-</span><span><strong>Networking limits:</strong> <code>std/net</code> supports IPv4 numeric addresses only — no DNS resolution, no IPv6, no socket timeouts, and no TLS/HTTPS.</span></li>
-              <li><span class="limit-mark">-</span><span><strong>HTTP limits:</strong> <code>std/http</code> implements <code>Content-Length</code> framing and SSE streams — no chunked transfer encoding and no HTTP/2.</span></li>
-              <li><span class="limit-mark">-</span><span><strong>Ecosystem &amp; platform:</strong> No package manager or registry yet. Tested on x86_64 Linux and Windows (no macOS or ARM64 CI yet).</span></li>
+              <li><span class="limit-mark">-</span><span><strong>Platform scope:</strong> Verified on <code>x86_64</code> Linux and Windows (no macOS or ARM64 CI yet). Version-by-version changes are tracked in <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</span></li>
+              <li><span class="limit-mark">-</span><span><strong>TLS &amp; HTTP scope:</strong> <code>std/tls</code> provides verified client TLS (OpenSSL <code>dlopen</code> on POSIX, Win32 Schannel on Windows; no server-side TLS listener). <code>std/http</code> speaks HTTP/1.1 + SSE (no HTTP/2 or HTTP/3).</span></li>
+              <li><span class="limit-mark">-</span><span><strong>Decentralized packages:</strong> <code>hlpkg</code> pins GitHub/URL archives by SHA-256 in <code>h.lock</code> alongside lockfile-free local paths (no centralized package registry).</span></li>
               <li><span class="limit-mark">-</span><span><strong>Systems &amp; C++ scope:</strong> <code>--no-gc</code> rejects <code>class</code>, <code>Array[T]</code>, and GC <code>String</code> construction; <code>struct</code>/<code>union</code> layout has no sub-byte C bitfields; C++ COM works via constant vtables while C++ classes/templates require <code>hl-bindgen-cpp</code>.</span></li>
             </ul>
           </div>
@@ -484,13 +484,14 @@
                 <span class="badge badge-neutral">Apache-2.0</span>
               </div>
             </div>
-            <p class="card-copy built-copy"><code>hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlcheck</code>, <code>hlrun</code>, <code>hl-bindgen-cpp</code>, and <code>hl-bindgen-dotnet</code> — all written in H and built by <code>hlc</code> itself.</p>
+            <p class="card-copy built-copy"><code>hlc</code>, <code>hlpkg</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlcheck</code>, <code>hlrun</code>, <code>hl-bindgen-cpp</code>, and <code>hl-bindgen-dotnet</code> — all written in H and built by <code>hlc</code> itself.</p>
             <ul class="check-list">
               <li><span class="check-mark">+</span><span><strong>Verified self-hosting:</strong> <code>hlc</code> bootstraps from <code>bootstrap/hlc_seed.c</code>, passes a 3-stage byte-identical fixed-point check, and shares <code>compiler/typecheck.hl</code> directly with <code>hl-lsp</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Runtime boundary:</strong> All seven binaries link H's runtime object (<code>runtime/hl_gc.hl</code>, <code>runtime/hl_runtime.hl</code>, and small C OS shims); only <code>hlc</code> links <code>libLLVM</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Runtime boundary:</strong> All toolchain binaries link H's runtime object (<code>runtime/hl_gc.hl</code>, <code>runtime/hl_runtime.hl</code>, and small C OS shims); only <code>hlc</code> links <code>libLLVM</code>.</span></li>
             </ul>
             <div class="api-chips">
               <span class="api-chip">hlc</span>
+              <span class="api-chip">hlpkg</span>
               <span class="api-chip">hlfmt</span>
               <span class="api-chip">hl-lsp</span>
               <span class="api-chip">hlcheck</span>
@@ -528,7 +529,7 @@
               <button class="file-tab" type="button" role="tab" aria-selected="true" data-install="gcc">Linux (GCC)</button>
               <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="clang">Linux (Clang)</button>
               <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="win">Windows Cross</button>
-              <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="toml">h.toml</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="false" data-install="toml">hlpkg &amp; h.toml</button>
             </div>
             <button class="mini-btn" type="button" id="install-copy"><span class="copy-label">Copy</span></button>
           </div>
@@ -544,6 +545,7 @@
       <p class="footer-copy">H, the language. <code>h-lang</code>, the repository. Copyright 2026 buntatoes &middot; Apache License 2.0.</p>
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/buntatoes/h-lang">GitHub</a>
+        <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">Changelog</a>
         <a href="https://github.com/buntatoes/h-lang/blob/main/wiki/Home.md">Wiki</a>
         <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a>
         <a href="https://github.com/buntatoes/h-lang/blob/main/CONTRIBUTING.md">Contributing</a>

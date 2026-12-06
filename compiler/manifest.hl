@@ -1,0 +1,674 @@
+# Shared h.toml manifest, h.lock lockfile, and package cache path resolver
+# used by both hlc and hl-lsp (zero libLLVM, zero network calls).
+
+import os
+
+def mf_is_sep(b: U8) -> Bool
+  b == '/' or b == '\\'
+end
+
+def mf_strip_slash(p: String) -> String
+  end_i = p.len
+  while end_i > 1 and mf_is_sep(p[end_i - 1])
+    if end_i == 3 and p[1] == ':'
+      break
+    end
+    end_i -= 1
+  end
+  p.slice(0, end_i).to_string
+end
+
+def mf_is_abs(p: String) -> Bool
+  if p.len == 0
+    return false
+  end
+  if mf_is_sep(p[0])
+    return true
+  end
+  p.len >= 2 and p[1] == ':'
+end
+
+def mf_trim(s: String) -> String
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t' or s[start] == '\r' or s[start] == '\n')
+    start += 1
+  end
+  stop = s.len
+  while stop > start and (s[stop - 1] == ' ' or s[stop - 1] == '\t' or s[stop - 1] == '\r' or s[stop - 1] == '\n')
+    stop -= 1
+  end
+  s.slice(start, stop).to_string
+end
+
+def mf_unquote(s: String) -> String
+  t = mf_trim(s)
+  if t.len >= 2 and t[0] == 34 and t[t.len - 1] == 34
+    return t.slice(1, t.len - 1).to_string
+  end
+  t
+end
+
+def mf_starts_with(s: String, pre: String) -> Bool
+  if s.len < pre.len
+    return false
+  end
+  s.slice(0, pre.len).to_string == pre
+end
+
+def mf_split_lines(s: String) -> Array[String]
+  out = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '\n'
+      stop = i
+      if stop > start and s[stop - 1] == '\r'
+        stop -= 1
+      end
+      out.push(s.slice(start, stop).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  if start < s.len
+    stop = s.len
+    if stop > start and s[stop - 1] == '\r'
+      stop -= 1
+    end
+    out.push(s.slice(start, stop).to_string)
+  end
+  out
+end
+
+def mf_strip_inline_comment(ln: String) -> String
+  in_q = false
+  i: Usize = 0
+  while i < ln.len
+    b = ln[i]
+    if b == 34
+      in_q = !in_q
+    elsif b == '#' and !in_q
+      return mf_trim(ln.slice(0, i).to_string)
+    end
+    i += 1
+  end
+  mf_trim(ln)
+end
+
+# DepSpec.kind: 0 = local path (universal/offline), 1 = remote archive (github or url)
+class DepSpec
+  name: String
+  kind: I32
+  local_path: String
+  raw_local_path: String
+  url: String
+  github: String
+  tag: String
+  rev: String
+
+  def initialize(
+    @name: String,
+    @kind: I32,
+    @local_path: String,
+    @raw_local_path: String,
+    @url: String,
+    @github: String,
+    @tag: String,
+    @rev: String
+  )
+  end
+end
+
+class ManifestData
+  found: Bool
+  dir_path: String
+  name: String
+  version: String
+  entry: String
+  raw_entry: String
+  opt: I32
+  debug: Bool
+  nogc: Bool
+  libs: String
+  deps: Array[DepSpec]
+  err_msg: String?
+
+  def initialize()
+    @found = false
+    @dir_path = "."
+    @name = ""
+    @version = "0.1.0"
+    @entry = ""
+    @raw_entry = ""
+    @opt = -1
+    @debug = false
+    @nogc = false
+    @libs = ""
+    @deps = Array[DepSpec].new()
+    @err_msg = nil
+  end
+end
+
+class LockEntry
+  name: String
+  url: String
+  sha256: String
+
+  def initialize(@name: String, @url: String, @sha256: String)
+  end
+end
+
+class LockFileData
+  found: Bool
+  entries: Array[LockEntry]
+
+  def initialize()
+    @found = false
+    @entries = Array[LockEntry].new()
+  end
+
+  def find_by_name(name: String) -> LockEntry?
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].name == name
+        return @entries[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def upsert(name: String, url: String, sha256: String) -> Void
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].name == name
+        @entries[i].url = url
+        @entries[i].sha256 = sha256
+        return
+      end
+      i += 1
+    end
+    @entries.push(LockEntry.new(name, url, sha256))
+  end
+
+  def remove_name(name: String) -> Void
+    kept = Array[LockEntry].new()
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].name != name
+        kept.push(@entries[i])
+      end
+      i += 1
+    end
+    @entries = kept
+  end
+end
+
+def github_archive_url(gh: String, tag: String, rev: String) -> String
+  if tag.len > 0
+    return "https://github.com/#{gh}/archive/refs/tags/#{tag}.tar.gz"
+  end
+  if rev.len > 0
+    return "https://github.com/#{gh}/archive/#{rev}.tar.gz"
+  end
+  ""
+end
+
+def parse_inline_dep_table(dep_name: String, dir_path: String, body: String) -> DepSpec?
+  # Split comma-separated k = "v" pairs outside quotes
+  pairs = Array[String].new()
+  in_q = false
+  start: Usize = 0
+  i: Usize = 0
+  while i < body.len
+    b = body[i]
+    if b == 34
+      in_q = !in_q
+    elsif b == ',' and !in_q
+      pairs.push(mf_trim(body.slice(start, i).to_string))
+      start = i + 1
+    end
+    i += 1
+  end
+  if start < body.len
+    pairs.push(mf_trim(body.slice(start, body.len).to_string))
+  end
+
+  p_val = ""
+  u_val = ""
+  gh_val = ""
+  tag_val = ""
+  rev_val = ""
+
+  pi: Usize = 0
+  while pi < pairs.len
+    item = pairs[pi]
+    if item.len > 0
+      eq_i: I64 = -1
+      j: Usize = 0
+      while j < item.len
+        if item[j] == '='
+          eq_i = j.to_i64
+          break
+        end
+        j += 1
+      end
+      if eq_i <= 0
+        return nil
+      end
+      k = mf_trim(item.slice(0, eq_i.to_usize).to_string)
+      v = mf_unquote(item.slice(eq_i.to_usize + 1, item.len).to_string)
+      if k == "path"
+        p_val = v
+      elsif k == "url"
+        u_val = v
+      elsif k == "github"
+        gh_val = v
+      elsif k == "tag"
+        tag_val = v
+      elsif k == "rev"
+        rev_val = v
+      end
+    end
+    pi += 1
+  end
+
+  if p_val.len > 0
+    resolved = p_val
+    if dir_path.len > 0 and dir_path != "." and !mf_is_abs(p_val)
+      resolved = "#{mf_strip_slash(dir_path)}/#{p_val}"
+    end
+    return DepSpec.new(dep_name, 0, resolved, p_val, "", "", "", "")
+  end
+
+  if gh_val.len > 0
+    u = github_archive_url(gh_val, tag_val, rev_val)
+    if u.len == 0
+      return nil
+    end
+    return DepSpec.new(dep_name, 1, "", "", u, gh_val, tag_val, rev_val)
+  end
+
+  if u_val.len > 0
+    return DepSpec.new(dep_name, 1, "", "", u_val, "", "", "")
+  end
+
+  nil
+end
+
+def load_manifest_data(dir_path: String) -> ManifestData
+  cfg = ManifestData.new()
+  dclean = "."
+  if dir_path.len > 0 and dir_path != "."
+    dclean = mf_strip_slash(dir_path)
+  end
+  cfg.dir_path = dclean
+
+  mpath = "h.toml"
+  if dclean != "."
+    mpath = "#{dclean}/h.toml"
+  end
+  src = os.read_file(mpath)
+  if src == nil
+    return cfg
+  end
+  cfg.found = true
+  if src != nil
+    section = ""
+    lines = mf_split_lines(src)
+    i: Usize = 0
+    while i < lines.len
+      ln = mf_strip_inline_comment(lines[i])
+      if ln.len == 0
+        i += 1
+        next
+      end
+      if ln[0] == '[' and ln[ln.len - 1] == ']'
+        section = mf_trim(ln.slice(1, ln.len - 1).to_string)
+        i += 1
+        next
+      end
+      eq_idx: I64 = -1
+      in_q = false
+      j: Usize = 0
+      while j < ln.len
+        if ln[j] == 34
+          in_q = !in_q
+        elsif ln[j] == '=' and !in_q
+          eq_idx = j.to_i64
+          break
+        end
+        j += 1
+      end
+      if eq_idx > 0
+        k = mf_trim(ln.slice(0, eq_idx.to_usize).to_string)
+        rhs_raw = mf_trim(ln.slice(eq_idx.to_usize + 1, ln.len).to_string)
+        if section == "dependencies"
+          if rhs_raw.len >= 2 and rhs_raw[0] == '{' and rhs_raw[rhs_raw.len - 1] == '}'
+            tbody = mf_trim(rhs_raw.slice(1, rhs_raw.len - 1).to_string)
+            dspec = parse_inline_dep_table(k, dclean, tbody)
+            if dspec == nil
+              cfg.err_msg = "invalid dependency specification for '#{k}' in #{mpath}"
+            elsif dspec != nil
+              cfg.deps.push(dspec)
+            end
+          else
+            v = mf_unquote(rhs_raw)
+            dep_p = v
+            if dclean != "." and !mf_is_abs(v)
+              dep_p = "#{dclean}/#{v}"
+            end
+            cfg.deps.push(DepSpec.new(k, 0, dep_p, v, "", "", "", ""))
+          end
+        else
+          v = mf_unquote(rhs_raw)
+          if k == "name"
+            cfg.name = v
+          elsif k == "version"
+            cfg.version = v
+          elsif k == "entry"
+            cfg.raw_entry = v
+            if dclean != "."
+              cfg.entry = "#{dclean}/#{v}"
+            else
+              cfg.entry = v
+            end
+          elsif k == "opt"
+            if v == "0"
+              cfg.opt = 0
+            elsif v == "1"
+              cfg.opt = 1
+            elsif v == "2"
+              cfg.opt = 2
+            elsif v == "3"
+              cfg.opt = 3
+            end
+          elsif k == "debug"
+            cfg.debug = (v == "true")
+          elsif k == "nogc"
+            cfg.nogc = (v == "true")
+          elsif k == "libs"
+            cfg.libs = v
+          end
+        end
+      end
+      i += 1
+    end
+  end
+  cfg
+end
+
+def load_lockfile(dir_path: String) -> LockFileData
+  lf = LockFileData.new()
+  lpath = "h.lock"
+  if dir_path.len > 0 and dir_path != "."
+    lpath = "#{mf_strip_slash(dir_path)}/h.lock"
+  end
+  src = os.read_file(lpath)
+  if src == nil
+    return lf
+  end
+  lf.found = true
+  if src != nil
+    in_pkg = false
+    cur_name = ""
+    cur_url = ""
+    cur_sha = ""
+    lines = mf_split_lines(src)
+    i: Usize = 0
+    while i < lines.len
+      ln = mf_strip_inline_comment(lines[i])
+      if ln.len == 0
+        i += 1
+        next
+      end
+      if ln == "[[package]]"
+        if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
+          lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha))
+        end
+        in_pkg = true
+        cur_name = ""
+        cur_url = ""
+        cur_sha = ""
+        i += 1
+        next
+      end
+      if ln[0] == '['
+        if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
+          lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha))
+        end
+        in_pkg = false
+        i += 1
+        next
+      end
+      if in_pkg
+        eq_i: I64 = -1
+        j: Usize = 0
+        while j < ln.len
+          if ln[j] == '='
+            eq_i = j.to_i64
+            break
+          end
+          j += 1
+        end
+        if eq_i > 0
+          k = mf_trim(ln.slice(0, eq_i.to_usize).to_string)
+          v = mf_unquote(ln.slice(eq_i.to_usize + 1, ln.len).to_string)
+          if k == "name"
+            cur_name = v
+          elsif k == "url"
+            cur_url = v
+          elsif k == "sha256"
+            cur_sha = v
+          end
+        end
+      end
+      i += 1
+    end
+    if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
+      lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha))
+    end
+  end
+  lf
+end
+
+def format_lockfile(lf: LockFileData) -> String
+  # Sort entries alphabetically by name for deterministic lockfiles
+  sorted = Array[LockEntry].new()
+  i: Usize = 0
+  while i < lf.entries.len
+    sorted.push(lf.entries[i])
+    i += 1
+  end
+  si: Usize = 1
+  while si < sorted.len
+    cur = sorted[si]
+    sj = si
+    while sj > 0 and os.str_less_os(cur.name, sorted[sj - 1].name)
+      sorted[sj] = sorted[sj - 1]
+      sj -= 1
+    end
+    sorted[sj] = cur
+    si += 1
+  end
+
+  out = "# Generated by hlc — commit this file for reproducible builds\nversion = 1\n"
+  k: Usize = 0
+  while k < sorted.len
+    e = sorted[k]
+    out = out + "\n[[package]]\n"
+    out = out + "name = \"#{e.name}\"\n"
+    out = out + "url = \"#{e.url}\"\n"
+    out = out + "sha256 = \"#{e.sha256}\"\n"
+    k += 1
+  end
+  out
+end
+
+def detect_pkg_cache_dir() -> String
+  exp = os.getenv("H_PKG_CACHE")
+  if exp != nil
+    if exp.len > 0
+      return mf_strip_slash(exp)
+    end
+  end
+  if os.os_name() == "windows"
+    lad = os.getenv("LOCALAPPDATA")
+    if lad != nil
+      if lad.len > 0
+        return "#{mf_strip_slash(lad)}\\h\\pkg"
+      end
+    end
+    up = os.getenv("USERPROFILE")
+    if up != nil
+      if up.len > 0
+        return "#{mf_strip_slash(up)}\\.cache\\h\\pkg"
+      end
+    end
+    return "#{mf_strip_slash(os.temp_dir())}\\h-pkg"
+  end
+  xdg = os.getenv("XDG_CACHE_HOME")
+  if xdg != nil
+    if xdg.len > 0
+      return "#{mf_strip_slash(xdg)}/h/pkg"
+    end
+  end
+  hm = os.getenv("HOME")
+  if hm != nil
+    if hm.len > 0
+      return "#{mf_strip_slash(hm)}/.cache/h/pkg"
+    end
+  end
+  "#{mf_strip_slash(os.temp_dir())}/h-pkg"
+end
+
+def cached_pkg_dir(cache_root: String, name: String, sha256: String) -> String
+  prefix = sha256
+  if prefix.len > 16
+    prefix = prefix.slice(0, 16).to_string
+  end
+  if os.os_name() == "windows"
+    return "#{mf_strip_slash(cache_root)}\\#{name}-#{prefix}"
+  end
+  "#{mf_strip_slash(cache_root)}/#{name}-#{prefix}"
+end
+
+def is_pkg_cached(pkg_dir: String) -> Bool
+  os.file_exists("#{mf_strip_slash(pkg_dir)}/.hl_ok")
+end
+
+def format_dep_toml_line(d: DepSpec) -> String
+  if d.kind == 0
+    return "#{d.name} = \"#{d.raw_local_path}\""
+  end
+  if d.github.len > 0
+    if d.tag.len > 0
+      return "#{d.name} = { github = \"#{d.github}\", tag = \"#{d.tag}\" }"
+    end
+    return "#{d.name} = { github = \"#{d.github}\", rev = \"#{d.rev}\" }"
+  end
+  "#{d.name} = { url = \"#{d.url}\" }"
+end
+
+def format_manifest_toml(cfg: ManifestData) -> String
+  out = "[package]\n"
+  if cfg.name.len > 0
+    out = out + "name = \"#{cfg.name}\"\n"
+  end
+  if cfg.version.len > 0
+    out = out + "version = \"#{cfg.version}\"\n"
+  end
+  ent = cfg.raw_entry
+  if ent.len == 0
+    ent = "src/main.hl"
+  end
+  out = out + "entry = \"#{ent}\"\n"
+  if cfg.opt >= 0
+    out = out + "opt = #{cfg.opt}\n"
+  end
+  if cfg.debug
+    out = out + "debug = true\n"
+  end
+  if cfg.nogc
+    out = out + "nogc = true\n"
+  end
+  if cfg.libs.len > 0
+    out = out + "libs = \"#{cfg.libs}\"\n"
+  end
+  if cfg.deps.len > 0
+    out = out + "\n[dependencies]\n"
+    i: Usize = 0
+    while i < cfg.deps.len
+      out = out + format_dep_toml_line(cfg.deps[i]) + "\n"
+      i += 1
+    end
+  end
+  out
+end
+
+# Walk cached + local dependencies for read-only consumers (e.g. hl-lsp or offline resolution)
+def collect_cached_dep_dirs(root_dir: String, out_names: Array[String], out_dirs: Array[String]) -> Void
+  lf = load_lockfile(root_dir)
+  cache_root = detect_pkg_cache_dir()
+  queue = Array[String].new()
+  seen_dirs = Array[String].new()
+  queue.push(root_dir)
+
+  qi: Usize = 0
+  while qi < queue.len
+    cur_dir = queue[qi]
+    qi += 1
+    already = false
+    si: Usize = 0
+    while si < seen_dirs.len
+      if seen_dirs[si] == cur_dir
+        already = true
+        break
+      end
+      si += 1
+    end
+    if already
+      next
+    end
+    seen_dirs.push(cur_dir)
+
+    mf = load_manifest_data(cur_dir)
+    if !mf.found
+      next
+    end
+    di: Usize = 0
+    while di < mf.deps.len
+      d = mf.deps[di]
+      resolved_dir = ""
+      if d.kind == 0
+        resolved_dir = d.local_path
+      else
+        le = lf.find_by_name(d.name)
+        if le != nil
+          cand = cached_pkg_dir(cache_root, d.name, le.sha256)
+          if is_pkg_cached(cand)
+            resolved_dir = cand
+          end
+        end
+      end
+
+      if resolved_dir.len > 0
+        exists_n = false
+        ei: Usize = 0
+        while ei < out_names.len
+          if out_names[ei] == d.name
+            exists_n = true
+            break
+          end
+          ei += 1
+        end
+        if !exists_n
+          out_names.push(d.name)
+          out_dirs.push(resolved_dir)
+        end
+        queue.push(resolved_dir)
+      end
+      di += 1
+    end
+  end
+end

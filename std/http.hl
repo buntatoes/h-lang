@@ -1,10 +1,13 @@
-# HTTP/1.1 server and client built on std/net, std/json, and std/map.
+# HTTP/1.1 server and client (http:// & https://, chunked decoding, gzip, and redirects).
 
 import net
+import tls
+import url
 import map
 import str
 import json
 import result
+import "std/compress/gzip" as gzip
 
 def hex_nibble(b: U8) -> I32
   if b >= 48 and b <= 57
@@ -91,12 +94,28 @@ class HttpResponse
   reason: String
   content_type: String
   body: String
+  body_bytes: Array[U8]
   header_names: Array[String]
   header_vals: Array[String]
 
   def initialize(@status: I32, @reason: String, @content_type: String, @body: String)
+    @body_bytes = Array[U8].new()
+    bi: Usize = 0
+    while bi < @body.len
+      @body_bytes.push(@body[bi])
+      bi += 1
+    end
     @header_names = Array[String].new()
     @header_vals = Array[String].new()
+  end
+
+  def bytes() -> Slice[U8]
+    @body_bytes.as_slice
+  end
+
+  def set_body_bytes(raw: Array[U8]) -> Void
+    @body_bytes = raw
+    @body = raw.as_slice.to_string
   end
 
   def set_header(name: String, val: String) -> Void
@@ -457,4 +476,432 @@ end
 
 def http_post_json(host: String, port: U16, path: String, payload: JsonValue) -> Result[HttpResponse, String]
   http_request(host, port, "POST", path, json.stringify(payload), "application/json")
+end
+
+# ---------- Binary-Safe HTTP/1.1 + HTTPS Client (Chunked, Gzip, Redirects) ----------
+
+def find_crlf_crlf_bytes(buf: Slice[U8]) -> I64
+  if buf.len < 4
+    return -1
+  end
+  i: Usize = 0
+  while i + 3 < buf.len
+    if buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n'
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def find_crlf_at(buf: Slice[U8], start: Usize) -> I64
+  i = start
+  while i + 1 < buf.len
+    if buf[i] == '\r' and buf[i + 1] == '\n'
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def parse_hex_chunk_size(line: Slice[U8]) -> Result[Usize, String]
+  i: Usize = 0
+  while i < line.len and (line[i] == ' ' or line[i] == '\t')
+    i += 1
+  end
+  val: Usize = 0
+  digits: Usize = 0
+  while i < line.len
+    b = line[i]
+    if b == ';' or b == ' ' or b == '\t'
+      break
+    end
+    nib = hex_nibble(b)
+    if nib < 0
+      return Result[Usize, String].err("invalid hex digit in chunked transfer-encoding size")
+    end
+    val = (val << 4) | nib.to_usize
+    digits += 1
+    i += 1
+  end
+  if digits == 0
+    return Result[Usize, String].err("empty chunk size in chunked transfer-encoding")
+  end
+  Result[Usize, String].ok(val)
+end
+
+def try_decode_chunked(buf: Slice[U8]) -> I32
+  # Returns: 1 if complete terminal 0-chunk seen, 0 if incomplete (need more bytes), -1 if malformed
+  pos: Usize = 0
+  while true
+    le = find_crlf_at(buf, pos)
+    if le < 0
+      return 0
+    end
+    sz_res = parse_hex_chunk_size(buf.slice(pos, le.to_usize))
+    match sz_res
+    when .err(_)
+      return -1
+    when .ok(csz)
+      pos = le.to_usize + 2
+      if csz == 0
+        # Expect trailing CRLF (or trailers ending in CRLFCRLF)
+        if pos + 2 <= buf.len and buf[pos] == '\r' and buf[pos + 1] == '\n'
+          return 1
+        end
+        tr_end = find_crlf_crlf_bytes(buf.slice(pos, buf.len))
+        if tr_end >= 0
+          return 1
+        end
+        return 0
+      end
+      if pos + csz + 2 > buf.len
+        return 0
+      end
+      if buf[pos + csz] != '\r' or buf[pos + csz + 1] != '\n'
+        return -1
+      end
+      pos = pos + csz + 2
+    end
+  end
+  0
+end
+
+def decode_chunked_bytes(buf: Slice[U8]) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  pos: Usize = 0
+  while pos < buf.len
+    le = find_crlf_at(buf, pos)
+    if le < 0
+      return Result[Array[U8], String].err("truncated chunk header in HTTP response")
+    end
+    csz = parse_hex_chunk_size(buf.slice(pos, le.to_usize))?
+    pos = le.to_usize + 2
+    if csz == 0
+      return Result[Array[U8], String].ok(out)
+    end
+    if pos + csz + 2 > buf.len
+      return Result[Array[U8], String].err("truncated chunk payload in HTTP response")
+    end
+    if buf[pos + csz] != '\r' or buf[pos + csz + 1] != '\n'
+      return Result[Array[U8], String].err("missing CRLF after HTTP chunk")
+    end
+    i: Usize = 0
+    while i < csz
+      out.push(buf[pos + i])
+      i += 1
+    end
+    pos = pos + csz + 2
+  end
+  Result[Array[U8], String].err("unterminated chunked HTTP response")
+end
+
+struct WireHeadInfo
+  has_clen: Bool
+  clen: Usize
+  is_chunked: Bool
+  status_code: I32
+end
+
+def inspect_wire_headers(head_sl: Slice[U8]) -> WireHeadInfo
+  head_s = head_sl.to_string
+  lines = str.split(head_s, '\n')
+  status_code: I32 = 0
+  if lines.len > 0
+    sp = str.split(str.trim(lines[0]), ' ')
+    if sp.len >= 2
+      status_code = (str.parse_i64(sp[1]) ?? 0).to_i32
+    end
+  end
+  has_clen = false
+  clen: Usize = 0
+  is_chunked = false
+  i: Usize = 1
+  while i < lines.len
+    ln = str.trim(lines[i])
+    cpos = str.index_of(ln, ":")
+    if cpos != nil and cpos > 0
+      k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+      v = str.to_lower(str.trim(ln.slice(cpos + 1, ln.len).to_string))
+      if k == "content-length"
+        pv = str.parse_u64(v)
+        if pv != nil
+          has_clen = true
+          clen = pv.to_usize
+        end
+      elsif k == "transfer-encoding" and str.contains(v, "chunked")
+        is_chunked = true
+      end
+    end
+    i += 1
+  end
+  WireHeadInfo.new(has_clen, clen, is_chunked, status_code)
+end
+
+def finalize_wire_response(raw_bytes: Slice[U8], method: String) -> Result[HttpResponse, String]
+  sep = find_crlf_crlf_bytes(raw_bytes)
+  if sep < 0
+    return Result[HttpResponse, String].err("incomplete HTTP response headers")
+  end
+  head_sl = raw_bytes.slice(0, sep.to_usize)
+  body_sl = raw_bytes.slice(sep.to_usize + 4, raw_bytes.len)
+  info = inspect_wire_headers(head_sl)
+
+  resp = parse_response(head_sl.to_string + "\r\n\r\n")?
+  if method == "HEAD" or resp.status == 204 or resp.status == 304
+    resp.set_body_bytes(Array[U8].new())
+    return Result[HttpResponse, String].ok(resp)
+  end
+
+  decoded = Array[U8].new()
+  if info.is_chunked
+    decoded = decode_chunked_bytes(body_sl)?
+  else
+    take = body_sl.len
+    if info.has_clen and info.clen < take
+      take = info.clen
+    end
+    i: Usize = 0
+    while i < take
+      decoded.push(body_sl[i])
+      i += 1
+    end
+  end
+
+  ce = str.to_lower(resp.header("content-encoding") ?? "")
+  if ce == "gzip" or ce == "x-gzip"
+    if decoded.len > 0
+      unpacked = gzip.decompress(decoded.as_slice)?
+      decoded = unpacked
+    end
+  end
+
+  resp.set_body_bytes(decoded)
+  Result[HttpResponse, String].ok(resp)
+end
+
+def wire_buffer_complete(acc: Slice[U8], method: String) -> Result[Bool, String]
+  sep = find_crlf_crlf_bytes(acc)
+  if sep < 0
+    return Result[Bool, String].ok(false)
+  end
+  head_sl = acc.slice(0, sep.to_usize)
+  body_sl = acc.slice(sep.to_usize + 4, acc.len)
+  info = inspect_wire_headers(head_sl)
+  if method == "HEAD" or info.status_code == 204 or info.status_code == 304
+    return Result[Bool, String].ok(true)
+  end
+  if info.is_chunked
+    st = try_decode_chunked(body_sl)
+    if st < 0
+      return Result[Bool, String].err("malformed chunked HTTP response body")
+    end
+    return Result[Bool, String].ok(st == 1)
+  end
+  if info.has_clen
+    return Result[Bool, String].ok(body_sl.len >= info.clen)
+  end
+  Result[Bool, String].ok(false)
+end
+
+def exchange_tcp_http(
+  u: Url,
+  method: String,
+  req_head: String,
+  body: Slice[U8],
+  timeout_ms: I64
+) -> Result[HttpResponse, String]
+  conn = net.tcp_connect_timeout(u.host, u.port, timeout_ms)?
+  defer conn.close()
+  if timeout_ms > 0
+    _ = conn.set_timeout_ms(timeout_ms)
+  end
+  _ = conn.write_str(req_head)?
+  if body.len > 0
+    _ = conn.write_bytes(body)?
+  end
+
+  acc = Array[U8].new()
+  scratch = Heap.alloc_slice[U8](16384)
+  defer Heap.free_slice(scratch)
+  while true
+    n = conn.read_bytes(scratch)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      acc.push(scratch[i])
+      i += 1
+    end
+    done = wire_buffer_complete(acc.as_slice, method)?
+    if done
+      break
+    end
+  end
+  finalize_wire_response(acc.as_slice, method)
+end
+
+def open_tls_conn(u: Url, timeout_ms: I64, insecure_skip_verify: Bool) -> Result[TlsStream, String]
+  if insecure_skip_verify
+    return tls.connect_insecure(u.host, u.port, timeout_ms)
+  end
+  tls.connect(u.host, u.port, timeout_ms)
+end
+
+def exchange_tls_http(
+  u: Url,
+  method: String,
+  req_head: String,
+  body: Slice[U8],
+  timeout_ms: I64,
+  insecure_skip_verify: Bool
+) -> Result[HttpResponse, String]
+  conn = open_tls_conn(u, timeout_ms, insecure_skip_verify)?
+  defer conn.close()
+  _ = conn.write_str(req_head)?
+  if body.len > 0
+    _ = conn.write_bytes(body)?
+  end
+
+  acc = Array[U8].new()
+  scratch = Heap.alloc_slice[U8](16384)
+  defer Heap.free_slice(scratch)
+  while true
+    n = conn.read_bytes(scratch)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      acc.push(scratch[i])
+      i += 1
+    end
+    done = wire_buffer_complete(acc.as_slice, method)?
+    if done
+      break
+    end
+  end
+  finalize_wire_response(acc.as_slice, method)
+end
+
+def dispatch_http_exchange(
+  u: Url,
+  method: String,
+  req_head: String,
+  body: Slice[U8],
+  timeout_ms: I64,
+  insecure_skip_verify: Bool
+) -> Result[HttpResponse, String]
+  if u.scheme == "https"
+    return exchange_tls_http(u, method, req_head, body, timeout_ms, insecure_skip_verify)
+  end
+  exchange_tcp_http(u, method, req_head, body, timeout_ms)
+end
+
+def is_redirect_status(code: I32) -> Bool
+  code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+end
+
+def request_url(
+  method: String,
+  raw_url: String,
+  body: Slice[U8],
+  content_type: String = "application/octet-stream",
+  extra_headers: StrMap? = nil,
+  timeout_ms: I64 = 15000,
+  max_redirects: I32 = 5,
+  insecure_skip_verify: Bool = false
+) -> Result[HttpResponse, String]
+  cur_url = url.parse(raw_url)?
+  cur_method = method
+  cur_body = body
+  redirects: I32 = 0
+  keep_auth = true
+
+  while true
+    head = "#{cur_method} #{cur_url.request_target()} HTTP/1.1\r\n"
+    head = head + "Host: #{cur_url.host_header()}\r\n"
+    head = head + "User-Agent: h-http/0.3\r\n"
+    head = head + "Accept-Encoding: gzip\r\n"
+    if cur_body.len > 0 or cur_method == "POST" or cur_method == "PUT" or cur_method == "PATCH"
+      head = head + "Content-Type: #{content_type}\r\n"
+      head = head + "Content-Length: #{cur_body.len}\r\n"
+    end
+    head = head + "Connection: close\r\n"
+
+    if extra_headers != nil
+      ks = extra_headers.all_keys()
+      i: Usize = 0
+      while i < ks.len
+        k = ks[i]
+        low = str.to_lower(k)
+        if low != "host" and low != "content-length" and low != "connection"
+          if low == "authorization" and !keep_auth
+            i += 1
+            next
+          end
+          if low == "content-type" and (cur_body.len > 0 or cur_method == "POST" or cur_method == "PUT" or cur_method == "PATCH")
+            i += 1
+            next
+          end
+          v = extra_headers.get(k) ?? ""
+          head = head + "#{k}: #{v}\r\n"
+        end
+        i += 1
+      end
+    end
+    head = head + "\r\n"
+
+    resp = dispatch_http_exchange(cur_url, cur_method, head, cur_body, timeout_ms, insecure_skip_verify)?
+
+    if is_redirect_status(resp.status)
+      loc = resp.header("location")
+      if loc != nil and loc.len > 0
+        if redirects >= max_redirects
+          return Result[HttpResponse, String].err("exceeded maximum HTTP redirects (#{max_redirects}) for '#{raw_url}'")
+        end
+        next_url = url.resolve_redirect(cur_url, loc)?
+        if next_url.host != cur_url.host or next_url.scheme != cur_url.scheme or next_url.port != cur_url.port
+          keep_auth = false
+        end
+        if resp.status == 303 or ((resp.status == 301 or resp.status == 302) and cur_method == "POST")
+          cur_method = "GET"
+          empty_b: Array[U8] = Array[U8].new()
+          cur_body = empty_b.as_slice
+        end
+        cur_url = next_url
+        redirects += 1
+        next
+      end
+    end
+
+    return Result[HttpResponse, String].ok(resp)
+  end
+  Result[HttpResponse, String].err("HTTP request failed")
+end
+
+def get(raw_url: String, timeout_ms: I64 = 15000) -> Result[HttpResponse, String]
+  empty_b = Array[U8].new()
+  request_url("GET", raw_url, empty_b.as_slice, "text/plain", nil, timeout_ms, 5, false)
+end
+
+def get_bytes(raw_url: String, timeout_ms: I64 = 30000) -> Result[Array[U8], String]
+  resp = get(raw_url, timeout_ms)?
+  if resp.status < 200 or resp.status >= 300
+    return Result[Array[U8], String].err("HTTP #{resp.status} #{resp.reason} for '#{raw_url}'")
+  end
+  Result[Array[U8], String].ok(resp.body_bytes)
+end
+
+def post_json_url(raw_url: String, payload: JsonValue, timeout_ms: I64 = 15000) -> Result[HttpResponse, String]
+  js = json.stringify(payload)
+  raw = Array[U8].new()
+  i: Usize = 0
+  while i < js.len
+    raw.push(js[i])
+    i += 1
+  end
+  request_url("POST", raw_url, raw.as_slice, "application/json", nil, timeout_ms, 5, false)
 end

@@ -318,6 +318,76 @@ def type_mangle(t: TypeRef) -> String
   end
 end
 
+def type_mangle_unique(t: TypeRef) -> String
+  match t.kind
+  when .ptr_t
+    inn = t.inner
+    if inn != nil
+      return "Ptr_#{type_mangle_unique(inn)}"
+    end
+    "Ptr"
+  when .array_t
+    inn = t.inner
+    if inn != nil
+      return "Arr_#{type_mangle_unique(inn)}"
+    end
+    "Arr"
+  when .slice_t
+    inn = t.inner
+    if inn != nil
+      return "Slice_#{type_mangle_unique(inn)}"
+    end
+    "Slice"
+  when .static_array_t
+    inn = t.inner
+    if inn != nil
+      return "SArr_#{type_mangle_unique(inn)}_#{t.arr_len}"
+    end
+    "SArr"
+  when .opt_t
+    inn = t.inner
+    if inn != nil
+      return "Opt_#{type_mangle_unique(inn)}"
+    end
+    "Opt"
+  when .fn_t
+    s = "Fn"
+    if t.fn_nogc
+      s = "RawFn"
+      if t.fn_callconv.len > 0
+        s = "RawFn_cc_#{t.fn_callconv}"
+      end
+    end
+    i: Usize = 0
+    while i < t.fn_params.len
+      s = "#{s}_#{type_mangle_unique(t.fn_params[i])}"
+      i += 1
+    end
+    r = t.fn_ret
+    if r != nil
+      s = "#{s}_R_#{type_mangle_unique(r)}"
+    end
+    s
+  when .named_t
+    base = t.name
+    if t.resolved_mod >= 0
+      base = "m#{t.resolved_mod}_#{t.name}"
+    end
+    if t.type_args.len == 0
+      return base
+    end
+    s = base
+    i: Usize = 0
+    while i < t.type_args.len
+      s = "#{s}__#{type_mangle_unique(t.type_args[i])}"
+      i += 1
+    end
+    s
+  else
+    type_mangle(t)
+  end
+end
+
 def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRef
   if names.len == 0
     return t

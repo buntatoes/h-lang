@@ -38,6 +38,7 @@ echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC =
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.obj"
 "$SEED_HLC" -c --target "$TARGET" runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os_win32.c -o "$OUT_DIR/lib/hl_os_win32.obj"
+"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr_win32.obj"
@@ -46,13 +47,14 @@ rm -f "$OUT_DIR/lib/libhl_runtime_win.a" "$OUT_DIR/lib/libhl_runtime_nogc_win.a"
   "$OUT_DIR/lib/hl_gc.obj" \
   "$OUT_DIR/lib/hl_runtime_core.obj" \
   "$OUT_DIR/lib/hl_os_win32.obj" \
+  "$OUT_DIR/lib/hl_tls_win32.obj" \
   "$OUT_DIR/lib/hl_ffi_win32.obj" \
   "$OUT_DIR/lib/hl_hostfxr_win32.obj"
 "$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_nogc_win.a" \
   "$OUT_DIR/lib/hl_ffi_win32.obj" \
   "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
 
-for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_ffi_win32.obj" "$OUT_DIR/lib/hl_nogc_rt_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
+for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_tls_win32.obj" "$OUT_DIR/lib/hl_ffi_win32.obj" "$OUT_DIR/lib/hl_nogc_rt_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
   if ! file "$obj" | grep -qi "COFF"; then
     echo "error: expected COFF object for $obj, got: $(file "$obj")" >&2
     exit 1
@@ -81,7 +83,7 @@ if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
   "$MINGW_CXX" -std=c++17 -O2 -I. -c "$OUT_DIR/tmp/counter_win_shim.cpp" -o "$OUT_DIR/tmp/counter_win_shim.obj"
   "$SEED_HLC" -c --target "$TARGET" examples/cpp_interop/main.hl -o "$OUT_DIR/tmp/cpp_interop.obj"
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_interop.obj" "$OUT_DIR/tmp/counter_win_shim.obj" "$RT_WIN" \
-    -static -lws2_32 -lm \
+    -static -lws2_32 -lsecur32 -lcrypt32 -lm \
     -o "$OUT_DIR/bin/cpp_interop.exe"
 
   "$BINDGEN" examples/cpp_real_header/ledger.hpp --abi msvc --dll \
@@ -90,7 +92,7 @@ if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
   "$MINGW_CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I. -c "$OUT_DIR/tmp/ledger_win_shim.cpp" -o "$OUT_DIR/tmp/ledger_win_shim.obj"
   "$SEED_HLC" -c --target "$TARGET" examples/cpp_real_header/main.hl -o "$OUT_DIR/tmp/cpp_real_header.obj"
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_real_header.obj" "$OUT_DIR/tmp/ledger_win_shim.obj" "$RT_WIN" \
-    -static -lws2_32 -lm \
+    -static -lws2_32 -lsecur32 -lcrypt32 -lm \
     -o "$OUT_DIR/bin/cpp_real_header.exe"
 fi
 
@@ -135,6 +137,7 @@ import "tests/io_fs_embed_test" as io_t
 import "tests/http_and_ergonomics_test" as http_t
 import "tests/systems_abi_test" as sys_t
 import "tests/hash_compress_test" as hc_t
+import "tests/net_url_tar_test" as nut_t
 
 def main() -> I32
   gc.test_gc_reclaims_dead_garbage()
@@ -165,6 +168,12 @@ def main() -> I32
   hc_t.test_sha1_and_sha256_streaming_and_nogc_digest()
   hc_t.test_flate_dynamic_and_lz77_roundtrip()
   hc_t.test_gzip_bzip2_and_zip_archives()
+
+  nut_t.test_url_parse_and_redirect_resolution()
+  nut_t.test_dns_ipv6_and_socket_timeouts()
+  nut_t.test_http_chunked_redirects_and_gzip_client()
+  nut_t.test_tar_and_targz_extract_and_traversal_guard()
+  nut_t.test_tls_invalid_record_rejection()
 
   t.assert_eq_str(env.os_name(), "windows", "win env.os_name")
 

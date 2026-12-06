@@ -1,7 +1,11 @@
 import result
+import str
 
+extern "C" def c_net_resolve(host: Ptr[U8], out_buf: Ptr[U8], out_cap: Usize) -> I64 = "hl_net_resolve"
 extern "C" def c_net_tcp_listen(host: Ptr[U8], port: U16) -> I64 = "hl_net_tcp_listen"
 extern "C" def c_net_tcp_connect(host: Ptr[U8], port: U16) -> I64 = "hl_net_tcp_connect"
+extern "C" def c_net_tcp_connect_ex(host: Ptr[U8], port: U16, timeout_ms: I64) -> I64 = "hl_net_tcp_connect_ex"
+extern "C" def c_net_set_timeout(h: I64, timeout_ms: I64) -> I32 = "hl_net_set_timeout"
 extern "C" def c_net_tcp_accept(listen_h: I64) -> I64 = "hl_net_tcp_accept"
 extern "C" def c_net_tcp_send(h: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_net_tcp_send"
 extern "C" def c_net_tcp_recv(h: I64, buf: Ptr[U8], len: Usize) -> I64 = "hl_net_tcp_recv"
@@ -80,6 +84,23 @@ class TcpStream
     Result[Usize, String].ok(n.to_usize)
   end
 
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    if @handle < 0
+      return false
+    end
+    c_net_set_timeout(@handle, timeout_ms) == 0
+  end
+
+  def raw_handle() -> I64
+    @handle
+  end
+
+  def detach() -> I64
+    h = @handle
+    @handle = -1
+    h
+  end
+
   def close() -> Void
     if @handle >= 0
       c_net_close(@handle)
@@ -112,6 +133,23 @@ class TcpListener
     Result[TcpStream, String].ok(TcpStream.new(ch))
   end
 
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    if @handle < 0
+      return false
+    end
+    c_net_set_timeout(@handle, timeout_ms) == 0
+  end
+
+  def raw_handle() -> I64
+    @handle
+  end
+
+  def detach() -> I64
+    h = @handle
+    @handle = -1
+    h
+  end
+
   def close() -> Void
     if @handle >= 0
       c_net_close(@handle)
@@ -120,13 +158,39 @@ class TcpListener
   end
 end
 
+def resolve(host: String) -> Result[Array[String], String]
+  with_arena(2048) do |a|
+    sl = a.alloc_slice[U8](1024)
+    n = c_net_resolve(host.cstr, sl.ptr, sl.len)
+    if n < 0
+      return Result[Array[String], String].err("cannot resolve host '#{host}'")
+    end
+    raw = String.from_bytes(sl.ptr, n.to_usize)
+    parts = str.split(raw, '\n')
+    out = Array[String].new()
+    i: Usize = 0
+    while i < parts.len
+      item = str.trim(parts[i])
+      if item.len > 0
+        out.push(item)
+      end
+      i += 1
+    end
+    if out.len == 0
+      return Result[Array[String], String].err("cannot resolve host '#{host}'")
+    end
+    return Result[Array[String], String].ok(out)
+  end
+  Result[Array[String], String].err("resolve failed")
+end
+
 def tcp_listen(host: String, port: U16) -> Result[TcpListener, String]
   h = c_net_tcp_listen(host.cstr, port)
   if h == -1
     return Result[TcpListener, String].err("socket() failed")
   end
   if h == -2
-    return Result[TcpListener, String].err("invalid IPv4 host '#{host}'")
+    return Result[TcpListener, String].err("cannot resolve bind host '#{host}'")
   end
   if h == -3
     return Result[TcpListener, String].err("bind() failed on #{host}:#{port}")
@@ -137,18 +201,25 @@ def tcp_listen(host: String, port: U16) -> Result[TcpListener, String]
   Result[TcpListener, String].ok(TcpListener.new(h))
 end
 
-def tcp_connect(host: String, port: U16) -> Result[TcpStream, String]
-  h = c_net_tcp_connect(host.cstr, port)
+def tcp_connect_timeout(host: String, port: U16, timeout_ms: I64) -> Result[TcpStream, String]
+  h = c_net_tcp_connect_ex(host.cstr, port, timeout_ms)
   if h == -1
     return Result[TcpStream, String].err("socket() failed")
   end
   if h == -2
-    return Result[TcpStream, String].err("invalid IPv4 host '#{host}'")
+    return Result[TcpStream, String].err("cannot resolve host '#{host}'")
+  end
+  if h == -4
+    return Result[TcpStream, String].err("connect() timed out to #{host}:#{port}")
   end
   if h < 0
     return Result[TcpStream, String].err("connect() failed to #{host}:#{port}")
   end
   Result[TcpStream, String].ok(TcpStream.new(h))
+end
+
+def tcp_connect(host: String, port: U16) -> Result[TcpStream, String]
+  tcp_connect_timeout(host, port, 0)
 end
 
 class UdpSocket
@@ -170,7 +241,7 @@ class UdpSocket
     end
     n = c_net_udp_send_to(@handle, host.cstr, port, data.cstr, data.len)
     if n == -2
-      return Result[Usize, String].err("invalid IPv4 host '#{host}'")
+      return Result[Usize, String].err("cannot resolve host '#{host}'")
     end
     if n < 0
       return Result[Usize, String].err("sendto failed")
@@ -193,6 +264,23 @@ class UdpSocket
     Result[String, String].ok("")
   end
 
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    if @handle < 0
+      return false
+    end
+    c_net_set_timeout(@handle, timeout_ms) == 0
+  end
+
+  def raw_handle() -> I64
+    @handle
+  end
+
+  def detach() -> I64
+    h = @handle
+    @handle = -1
+    h
+  end
+
   def close() -> Void
     if @handle >= 0
       c_net_close(@handle)
@@ -207,7 +295,7 @@ def udp_bind(host: String, port: U16) -> Result[UdpSocket, String]
     return Result[UdpSocket, String].err("udp socket() failed")
   end
   if h == -2
-    return Result[UdpSocket, String].err("invalid IPv4 host '#{host}'")
+    return Result[UdpSocket, String].err("cannot resolve bind host '#{host}'")
   end
   if h < 0
     return Result[UdpSocket, String].err("udp bind() failed")

@@ -82,6 +82,7 @@ jobs:
           import "tests/http_and_ergonomics_test" as http_t
           import "tests/systems_abi_test" as sys_t
           import "tests/hash_compress_test" as hc_t
+          import "tests/net_url_tar_test" as nut_t
 
           def main() -> I32
             gc.test_gc_reclaims_dead_garbage()
@@ -108,6 +109,11 @@ jobs:
             hc_t.test_sha1_and_sha256_streaming_and_nogc_digest()
             hc_t.test_flate_dynamic_and_lz77_roundtrip()
             hc_t.test_gzip_bzip2_and_zip_archives()
+            nut_t.test_url_parse_and_redirect_resolution()
+            nut_t.test_dns_ipv6_and_socket_timeouts()
+            nut_t.test_http_chunked_redirects_and_gzip_client()
+            nut_t.test_tar_and_targz_extract_and_traversal_guard()
+            nut_t.test_tls_invalid_record_rejection()
             t.assert_eq_str(env.os_name(), "windows", "win env.os_name")
             t.assert(env.set("HL_WIN_TEST_ENV", "win_ok"), "win env.set")
             t.assert_eq_str(env.get("HL_WIN_TEST_ENV") ?? "", "win_ok", "win env.get")
@@ -241,6 +247,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-objs\hl_os_win32.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_tls.c /Fo:win-objs\hl_tls.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_ffi.c /Fo:win-objs\hl_ffi.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_nogc_rt.c /Fo:win-objs\hl_nogc_rt.obj
@@ -252,6 +260,7 @@ jobs:
             win-objs\hl_gc.obj `
             win-objs\hl_runtime_core.obj `
             win-objs\hl_os_win32.obj `
+            win-objs\hl_tls.obj `
             win-objs\hl_ffi.obj `
             win-objs\hl_hostfxr.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -267,7 +276,7 @@ jobs:
           cl.exe /nologo /std:c++17 /EHsc /O2 /MT /W3 /WX /I. /c win-objs\ledger_msvc_shim.cpp /Fo:win-objs\ledger_msvc_shim.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
+          $sysLibs = @('ws2_32.lib', 'secur32.lib', 'crypt32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
           foreach ($name in @('hello', 'arena_printf', 'collections', 'http_json_api', 'win_gc_runner', 'hlcheck', 'hlrun', 'dotnet_interop', 'dotnet_bindgen')) {
             & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-objs\$name.obj" win-objs\libhl_runtime_win.lib @sysLibs "/OUT:win-objs\$name.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

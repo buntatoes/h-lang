@@ -3,7 +3,7 @@
 # Set LLVM_STATIC=1 (recommended on Ubuntu/Debian CI) to link LLVM statically into hlc.
 set -eu
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.0}"
 OUT_DIR="${2:-dist}"
 LLVM_STATIC="${LLVM_STATIC:-0}"
 
@@ -66,6 +66,7 @@ if command -v strip >/dev/null 2>&1; then
     "$PKG_DIR/bin/hlc" \
     "$PKG_DIR/bin/hlfmt" \
     "$PKG_DIR/bin/hl-lsp" \
+    "$PKG_DIR/bin/hlpkg" \
     "$PKG_DIR/bin/hl-bindgen-cpp" \
     "$PKG_DIR/bin/hl-bindgen-dotnet" \
     "$PKG_DIR/bin/hlcheck" \
@@ -107,6 +108,7 @@ if [ "$SMOKE_OUT" != '{"ok":true}' ]; then
 fi
 "$TEST_ROOT/$PKG_NAME/bin/hlfmt" --check "$TEST_ROOT/smoke.hl"
 "$TEST_ROOT/$PKG_NAME/bin/hlcheck" "$TEST_ROOT/smoke.hl" >/dev/null
+"$TEST_ROOT/$PKG_NAME/bin/hlpkg" --version >/dev/null
 
 (cd "$OUT_DIR" && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
 echo "Packaged and verified: $TARBALL"
