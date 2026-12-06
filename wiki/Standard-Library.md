@@ -1,10 +1,12 @@
 # Standard Library
 
-The **H** standard library lives in `std/` (and installs to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written entirely in H. Because the module loader searches `std/<name>.hl` and `$H_HOME/std/<name>.hl` automatically, standard modules can be imported concisely or with explicit paths:
+The **H** standard library lives in `std/` (and installs to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written in H on top of the portable C-ABI OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32). Because the module loader searches `std/<name>.hl` and `$H_HOME/std/<name>.hl` automatically, standard modules can be imported concisely or with explicit paths:
 
 ```ruby
 import math
 import "std/str" as str
+import fs
+import io
 import json
 import net
 import http
@@ -20,20 +22,25 @@ For foreign runtime bridges (`std/interop/druntime`, `std/interop/objc`, `std/in
 | Module | Purpose |
 | :--- | :--- |
 | `std/math` | C `libm` floating-point math plus `@[nogc]` integer/float helpers (`pow_i64`, `gcd`, `lcm`, `clamp`) |
-| `std/str` | ASCII string inspection, trimming, splitting, joining, case conversion, and integer parsing |
-| `std/path` | POSIX path manipulation (`dirname`, `basename`, `extension`, `stem`, `join`, `has_ext`) |
-| `std/fs` | Whole-file reading, writing, existence checks, and removal |
-| `std/process` | Process arguments (`argc`, `argv`, `args`), command execution, PID, and stderr logging |
-| `std/map` | FNV-1a string hash maps (`StrIntMap`, `StrMap`, `StrKeyMap[V]`), small linear-scan generic `Map[K, V]` / `Set[T]`, and `fnv1a` |
+| `std/str` | ASCII string inspection, trimming, splitting, joining, case-folding, replacement, and `I64`/`U64` parsing |
+| `std/path` | Slash and backslash path manipulation (`dirname`, `basename`, `extension`, `stem`, `join`, `has_ext`) |
+| `std/fs` | 64-bit chunked/random-access `File` handles, whole-file text/byte helpers, directory listing, metadata, symlinks, temp dir, and recursive mkdir/remove |
+| `std/io` | Growable `ByteBuf`, cursor-based `SliceReader`, buffered `BufReader` (with `read_line`), and `copy_chunked` |
+| `std/binary` | `@[nogc]` little-endian and big-endian `U16`/`U32`/`U64` readers and writers over `Slice[U8]` and `Ptr[U8]` |
+| `std/hex` | Hexadecimal encoding (lower/upper) and strict `Result`-returning decoding |
+| `std/utf16` | UTF-8 to/from UTF-16LE, UTF-16BE, and `U16` code-unit arrays with surrogate-pair support |
+| `std/rand` | OS CSPRNG (`getrandom` on Linux, dynamic `BCryptGenRandom` on Windows): `fill_bytes`, `bytes`, `u64`, `hex_token` |
+| `std/process` | CLI args, shell-free `spawn_argv`/`run_argv`/`capture`, piped streaming `spawn_piped`, `exe_path`, `look_path`, `print`/`flush_stdout`, `exit`, and interrupt signal watching |
+| `std/map` | FNV-1a string hash maps (`StrIntMap`, `StrMap`, `StrKeyMap[V]` with `all_keys`), small linear-scan generic `Map[K, V]` / `Set[T]`, and `fnv1a` |
 | `std/result` | Generic `Result[T, E]` enum and combinators (`is_ok`, `is_err`, `unwrap_or`) |
 | `std/test` | Native unit-test assertion library integrated with `hlc test` |
-| `std/env` | Environment variables (`get`, `get_or`, `set`, `unset`), working directory (`cwd`), and `args` |
-| `std/time` | `@[nogc]` wall-clock and monotonic nanosecond/millisecond timers, `sleep_ms`, and `Stopwatch` |
+| `std/env` | Environment variables (`get`, `get_or`, `set`, `unset`), `cwd`, `args`, `os_name`, `arch_name`, and `home_dir` |
+| `std/time` | `@[nogc]` wall-clock and monotonic timers, `sleep_ms`, `Stopwatch`, and UTC calendar `DateTime` |
 | `std/args` | Command-line flag, option, and positional argument parser (`ArgParser`) |
 | `std/json` | Recursive-descent JSON parser (`JsonValue`, `parse`) and serializer (`stringify`) |
-| `std/net` | IPv4 numeric-address TCP and UDP. Linux uses POSIX sockets. Windows uses Winsock. No DNS, no IPv6, and no TLS |
-| `std/http` | Minimal single-threaded HTTP/1.1 subset (`Content-Length`, `Connection: close`) built on `std/net` + `std/json` |
-| `std/thread` | OS threads registered with the H collector, plus `Mutex`, `CondVar`, and generic `Channel[T]` |
+| `std/net` | IPv4 numeric-address TCP and UDP (POSIX sockets on Linux, Winsock2 on Windows) with string and binary byte I/O. No DNS, no IPv6, and no TLS |
+| `std/http` | HTTP/1.1 subset built on `std/net` + `std/json`: custom headers, query decoding, binary responses, `HttpConn`, multi-threaded `accept_conn()`, and Server-Sent Events (SSE). No chunked transfer encoding and no TLS |
+| `std/thread` | OS threads registered with the H collector (POSIX pthreads / Win32 threads), plus `Mutex`, `CondVar`, and generic `Channel[T]` |
 
 ---
 
@@ -71,13 +78,18 @@ All functions in `std/math` are `@[nogc]` (including the `extern "C"` bindings t
 - `ends_with(s: String, suffix: String) -> Bool`
 - `index_of(s: String, needle: String) -> Usize?` — byte offset of first match or `nil`
 - `contains(s: String, needle: String) -> Bool`
+- `equal_fold(a: String, b: String) -> Bool` — ASCII case-insensitive equality
 - `parse_i64(s: String) -> I64?` — parses optional leading `+`/`-` and decimal digits, returning `nil` on empty or invalid input
+- `parse_u64(s: String) -> U64?` — parses unsigned decimal up to `18446744073709551615`, returning `nil` on overflow or invalid input
 
 ### Allocating Transformations
 
 - `trim(s: String) -> String` — strips leading and trailing ASCII whitespace
+- `trim_right(s: String, cutset: String) -> String` — strips trailing bytes belonging to `cutset`
 - `split(s: String, sep: U8) -> Array[String]` — splits on single-byte delimiter
+- `fields(s: String) -> Array[String]` — splits on runs of ASCII whitespace
 - `join(parts: Array[String], sep: String) -> String`
+- `replace_all(s: String, old: String, rep: String) -> String`
 - `repeat(s: String, count: I64) -> String`
 - `to_upper(s: String) -> String` — ASCII lowercase to uppercase
 - `to_lower(s: String) -> String` — ASCII uppercase to lowercase
@@ -86,36 +98,153 @@ All functions in `std/math` are `@[nogc]` (including the `extern "C"` bindings t
 
 ## `std/path`
 
-POSIX `/` path utilities:
+Cross-platform `/` and `\` path utilities:
 
-- `dirname(path: String) -> String` — parent directory (`"."` if no slash, `"/"` for root)
+- `@[nogc] is_sep(ch: U8) -> Bool`
+- `dirname(path: String) -> String` — parent directory (`"."` if no separator, `"/"` for POSIX root)
 - `basename(path: String) -> String` — final path component
 - `extension(path: String) -> String` — extension including leading `.` (e.g. `".hl"`, or `""` for dotfiles/no extension)
 - `stem(path: String) -> String` — basename without extension
-- `join(a: String, b: String) -> String` — joins with `/` without duplicating trailing slashes
+- `join(a: String, b: String) -> String` — joins without duplicating trailing separators
 - `has_ext(path: String, ext: String) -> Bool`
 
 ---
 
 ## `std/fs`
 
-Wraps the runtime file I/O primitives (`hl_read_file`, `hl_write_file`, `hl_remove_file`):
+Portable 64-bit file handles, whole-file convenience helpers, metadata queries, and filesystem manipulation backed by POSIX (`open`/`pread`/`pwrite`/`lseek`/`fsync`/`ftruncate`) on Linux and Win32 (`CreateFileW`/`ReadFile`/`WriteFile`/`SetFilePointerEx`/`FlushFileBuffers`/`SetEndOfFile`) on Windows.
 
-- `read_file(path: String) -> String?` — reads entire file into a GC-managed `String`, or `nil` on failure
-- `write_file(path: String, content: String) -> Bool` — creates or overwrites file; returns `true` on success
-- `exists(path: String) -> Bool` — returns `true` if `path` is readable
-- `remove(path: String) -> Bool` — deletes file; returns `true` on success
+### Seek Constants (`@[nogc]`)
+
+- `seek_set() -> I32` (`0`), `seek_cur() -> I32` (`1`), `seek_end() -> I32` (`2`)
+
+### 64-Bit Streaming & Random-Access `class File`
+
+- Openers:
+  - `open_read(p: String) -> Result[File, String]`
+  - `open_write(p: String) -> Result[File, String]`
+  - `open_rw(p: String) -> Result[File, String]`
+  - `open_create(p: String, mode: I32 = 420) -> Result[File, String]` — creates or truncates
+  - `open_append(p: String, mode: I32 = 420) -> Result[File, String]`
+  - `open_flags(p: String, flags: I32, mode: I32 = 420) -> Result[File, String]`
+  - `from_raw_handle(h: I64, owns: Bool = true) -> File`
+  - `stdin_file() -> File`, `stdout_file() -> File`, `stderr_file() -> File` (non-owning wrappers around standard handles)
+- Methods on `File`:
+  - `raw_handle() -> I64`, `is_pipe() -> Bool`
+  - `read(buf: Slice[U8]) -> Result[Usize, String]` — reads up to `buf.len` bytes (`0` at EOF)
+  - `read_full(buf: Slice[U8]) -> Result[Usize, String]` — loops until `buf` is filled or EOF
+  - `read_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]` — positional 64-bit read without disturbing sequential cursor
+  - `read_exact_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]` — errors on short read
+  - `write(buf: Slice[U8]) -> Result[Usize, String]`, `write_all(buf: Slice[U8]) -> Result[Usize, String]`, `write_str(s: String) -> Result[Usize, String]`
+  - `write_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]`, `write_all_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]`
+  - `seek(offset: I64, whence: I32 = 0) -> Result[I64, String]`
+  - `sync() -> Result[Bool, String]`, `size() -> Result[I64, String]`, `truncate(new_size: I64) -> Result[Bool, String]`
+  - `close() -> Void` (pair with `defer f.close()`)
+
+### Whole-File, Metadata & Directory Operations
+
+- `read_file(path: String) -> String?`, `write_file(path: String, content: String) -> Bool`
+- `read_bytes(p: String) -> Result[Array[U8], String]`, `write_bytes(p: String, data: Slice[U8]) -> Bool`
+- `exists(path: String) -> Bool`, `is_file(path: String) -> Bool`, `is_dir(path: String) -> Bool`, `is_symlink(path: String) -> Bool`, `is_executable(path: String) -> Bool`
+- `file_size(path: String) -> I64?`
+- `enum DirEntryKind` (`file`, `dir`, `symlink`, `other`), `struct DirEntry { name: String, kind: DirEntryKind }`
+- `list_dir(path: String) -> Result[Array[DirEntry], String]`, `list_names(path: String) -> Result[Array[String], String]` (lexicographically sorted)
+- `mkdir(path: String) -> Bool`, `mkdir_all(dir_path: String) -> Bool`
+- `remove(path: String) -> Bool`, `rmdir(p: String) -> Bool`, `remove_all(target_path: String) -> Bool`
+- `rename(old_path: String, new_path: String) -> Bool`, `chmod(p: String, mode: I32) -> Bool`
+- `symlink(target: String, link_path: String) -> Bool`, `readlink(p: String) -> Result[String, String]`, `realpath(p: String) -> Result[String, String]`
+- `temp_dir() -> String`
+
+---
+
+## `std/io`
+
+Byte buffers, in-memory readers, buffered line reading, and chunked copying:
+
+- `class ByteBuf`:
+  - `ByteBuf.new()`, `len() -> Usize`, `is_empty() -> Bool`, `clear() -> Void`
+  - `write_byte(b: U8)`, `write_slice(sl: Slice[U8])`, `write_str(s: String)`, `write_zeros(count: Usize)`
+  - `as_slice() -> Slice[U8]`, `to_string() -> String`
+- `class SliceReader`:
+  - `SliceReader.new(data: Slice[U8])`
+  - `remaining() -> Usize`, `read(dst: Slice[U8]) -> Usize`, `read_at(dst: Slice[U8], offset: Usize) -> Usize`
+- `class BufReader`:
+  - `BufReader.new(file: File, buf_size: Usize = 4096)` (uses an off-GC `Heap.alloc_slice[U8]` buffer; pair with `defer br.close()`)
+  - `refill() -> Result[Usize, String]`
+  - `read(dst: Slice[U8]) -> Result[Usize, String]`
+  - `read_line() -> Result[String?, String]` — reads next line stripping `\n` and trailing `\r`, returning `nil` at EOF
+  - `close() -> Void`
+- `copy_chunked(src: File, dst: File, chunk_size: Usize = 65536) -> Result[U64, String]` — streams `src` into `dst` using an off-GC buffer without loading the whole file into memory
+
+---
+
+## `std/binary`
+
+All functions in `std/binary` are `@[nogc]` and perform explicit byte-order encoding/decoding (no unaligned pointer casts):
+
+- Bounds-checked `Slice[U8]` helpers:
+  - `get_u16_le(buf, off) -> U16`, `get_u16_be(buf, off) -> U16`
+  - `get_u32_le(buf, off) -> U32`, `get_u32_be(buf, off) -> U32`
+  - `get_u64_le(buf, off) -> U64`, `get_u64_be(buf, off) -> U64`
+  - `put_u16_le(buf, off, val)`, `put_u16_be(buf, off, val)`
+  - `put_u32_le(buf, off, val)`, `put_u32_be(buf, off, val)`
+  - `put_u64_le(buf, off, val)`, `put_u64_be(buf, off, val)`
+- Unchecked `Ptr[U8]` helpers:
+  - `ptr_get_u16_le`, `ptr_get_u32_le`, `ptr_get_u64_le`
+  - `ptr_put_u16_le`, `ptr_put_u32_le`, `ptr_put_u64_le`
+
+---
+
+## `std/hex`
+
+- `encode(data: Slice[U8]) -> String` — lowercase hex string
+- `encode_upper(data: Slice[U8]) -> String` — uppercase hex string
+- `decode(s: String) -> Result[Array[U8], String]` — rejects odd-length or non-hex input
+
+---
+
+## `std/utf16`
+
+Full UTF-8 <-> UTF-16 conversion including BMP codepoints and 4-byte Unicode surrogate pairs (for Windows APIs, GPT partition names, Joliet/UDF descriptors, and FAT long filenames):
+
+- `encode_units(s: String, nul_term: Bool = false) -> Array[U16]`
+- `encode_le(s: String) -> Array[U8]`, `encode_be(s: String) -> Array[U8]`
+- `decode_units(units: Slice[U16], stop_at_nul: Bool = false) -> String`
+- `decode_le(data: Slice[U8]) -> String`, `decode_be(data: Slice[U8]) -> String`
+
+---
+
+## `std/rand`
+
+OS cryptographic random bytes backed by `getrandom` (with `/dev/urandom` fallback) on Linux and dynamically loaded `bcrypt.dll` `BCryptGenRandom` (with `SystemFunction036` fallback) on Windows:
+
+- `@[nogc] fill_bytes(buf: Slice[U8]) -> Bool`
+- `bytes(n: Usize) -> Result[Array[U8], String]`
+- `u64() -> Result[U64, String]`
+- `hex_token(num_bytes: Usize) -> Result[String, String]`
 
 ---
 
 ## `std/process`
 
-- `argc() -> I32` — argument count captured at startup by `hl_init_args`
-- `argv(idx: I32) -> String` — argument at `idx` (or `""` if out of range)
-- `args() -> Array[String]` — all command-line arguments including `argv[0]`
-- `run(cmd: String) -> I32` — executes command via `hl_run_cmd` (`system`), returning exit code (or `128` if signaled, `-1` on error)
-- `pid() -> I32` — current process ID (`getpid`)
-- `eputs(msg: String) -> Void` — writes line to stderr (`fd 2`)
+- CLI arguments & output:
+  - `argc() -> I32`, `argv(idx: I32) -> String`, `args() -> Array[String]`
+  - `print(msg: String) -> Void` (writes raw bytes without trailing newline), `flush_stdout() -> Void`, `eputs(msg: String) -> Void`
+  - `pid() -> I32`, `exe_path() -> String`, `exit(code: I32) -> Void`
+- PATH search & shell-free subprocesses:
+  - `look_path(name: String) -> String?` — searches `PATH` (handling `:` on Linux and `;` + `.exe` on Windows)
+  - `run(cmd: String) -> I32` — shell execution via `hl_run_cmd`
+  - `struct ProcessOutput { status: I32, stdout: String, stderr: String }`
+  - `class ChildProcess` (`wait() -> Result[I32, String]`, `kill(sig: I32 = 15) -> Bool`)
+  - `spawn_argv(prog: String, argv_list: Array[String]) -> Result[ChildProcess, String]`
+  - `run_argv(prog: String, argv_list: Array[String]) -> Result[I32, String]`
+  - `capture(prog: String, argv_list: Array[String]) -> Result[ProcessOutput, String]`
+  - `class PipedProcess` (`pid: I32`, `stdin: File`, `stdout: File`, `stderr: File`, `close_pipes() -> Void`, `wait() -> Result[I32, String]`, `kill(sig: I32 = 15) -> Bool`)
+  - `spawn_piped(prog: String, argv_list: Array[String]) -> Result[PipedProcess, String]` — direct argv launch with streaming stdin/stdout/stderr `File` pipes
+- Async-signal-safe interrupt handling (`SIGINT`/`SIGTERM` on Linux, `SetConsoleCtrlHandler` on Windows):
+  - `@[nogc] watch_interrupt() -> Void`
+  - `@[nogc] interrupted() -> Bool`
+  - `@[nogc] reset_interrupt() -> Void`
 
 ---
 
@@ -129,9 +258,9 @@ Wraps the runtime file I/O primitives (`hl_read_file`, `hl_write_file`, `hl_remo
 
 `StrIntMap`, `StrMap`, and generic `StrKeyMap[V]` are open-addressing hash tables backed by FNV-1a hashing, linear probing, tombstone deletion states (`0` empty, `1` occupied, `2` tombstone), initial capacity 16, and automatic 2x rehashing at 70% load factor:
 
-- `class StrIntMap` — `String -> I64` (`new()`, `set(key, val)`, `get(key) -> I64?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`)
-- `class StrMap` — `String -> String` (`new()`, `set(key, val)`, `get(key) -> String?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`)
-- `class StrKeyMap[V]` — `String -> V` (`new()`, `set(key, val)`, `get(key) -> V?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`)
+- `class StrIntMap` — `String -> I64` (`new()`, `set(key, val)`, `get(key) -> I64?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`, `all_keys() -> Array[String]`)
+- `class StrMap` — `String -> String` (`new()`, `set(key, val)`, `get(key) -> String?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`, `all_keys() -> Array[String]`)
+- `class StrKeyMap[V]` — `String -> V` (`new()`, `set(key, val)`, `get(key) -> V?`, `has(key) -> Bool`, `remove(key) -> Bool`, `len() -> Usize`, `all_keys() -> Array[String]`)
 
 ### Generic Equality-Based Collections
 
@@ -176,35 +305,39 @@ Used by `hlc test` harnesses and user test files (`*_test.hl`). Tracks global ch
 
 ## `std/env`
 
-POSIX environment and process directory helpers:
+Cross-platform environment and host identification helpers:
 
-- `get(name: String) -> String?` — wraps `getenv`
+- `get(name: String) -> String?`
 - `get_or(name: String, fallback: String) -> String`
-- `set(name: String, val: String) -> Bool` — wraps `setenv(..., overwrite = 1)`
-- `unset(name: String) -> Bool` — wraps `unsetenv`
-- `cwd() -> String` — wraps `getcwd` using a 4096-byte scoped arena buffer
-- `args() -> Array[String]` — returns all command-line arguments
+- `set(name: String, val: String) -> Bool`
+- `unset(name: String) -> Bool`
+- `cwd() -> String`
+- `args() -> Array[String]`
+- `os_name() -> String` — `"linux"` or `"windows"`
+- `arch_name() -> String` — `"x86_64"`
+- `home_dir() -> String?` — checks `HOME`, then `USERPROFILE`
 
 ---
 
 ## `std/time`
 
-Wraps POSIX `clock_gettime` and `nanosleep` with a `@[repr(C)] struct Timespec`:
+Portable clocks and UTC calendar math (POSIX `clock_gettime`/`nanosleep` on Linux, `GetSystemTimeAsFileTime`/`QueryPerformanceCounter`/`Sleep` on Windows):
 
 ### `@[nogc]` Clock & Sleep Functions
 
-- `now_ns() -> I64` — `CLOCK_REALTIME` (clock ID `0`) in nanoseconds since Unix epoch
-- `now_ms() -> I64` — wall-clock milliseconds
-- `monotonic_ns() -> I64` — `CLOCK_MONOTONIC` (clock ID `1`) in nanoseconds
-- `monotonic_ms() -> I64` — monotonic milliseconds
+- `now_ns() -> I64`, `now_ms() -> I64` — wall-clock time since Unix epoch
+- `monotonic_ns() -> I64`, `monotonic_ms() -> I64` — monotonic elapsed clock
 - `sleep_ms(ms: I64) -> Void` — sleeps for `ms` milliseconds (no-op if `ms <= 0`)
 
 ### `class Stopwatch`
 
-- `Stopwatch.new()` — captures `monotonic_ns()`
-- `elapsed_ns() -> I64`
-- `elapsed_ms() -> I64`
-- `reset() -> Void`
+- `Stopwatch.new()`, `elapsed_ns() -> I64`, `elapsed_ms() -> I64`, `reset() -> Void`
+
+### UTC Calendar (`struct DateTime`)
+
+- `struct DateTime { year: I32, month: I32, day: I32, hour: I32, minute: I32, second: I32 }`
+- `@[nogc] utc_from_unix_sec(sec: I64) -> DateTime`
+- `@[nogc] now_utc() -> DateTime`
 
 ---
 
@@ -245,45 +378,34 @@ class JsonField
 end
 ```
 
-### Constructors
+### Constructors, Parsing & Accessors
 
-- `j_null() -> JsonValue`
-- `j_bool(b: Bool) -> JsonValue`
-- `j_num(n: F64) -> JsonValue`, `j_int(n: I64) -> JsonValue`
-- `j_str(s: String) -> JsonValue`
-- `j_arr(xs: Array[JsonValue]) -> JsonValue`
-- `j_obj(fields: Array[JsonField]) -> JsonValue`
-
-### Parsing, Serialization & Accessors
-
-- `parse(src: String) -> Result[JsonValue, String]` — parses strings (including `\"`, `\\`, `\/`, `\n`, `\r`, `\t`, `\b`, `\f`, and ASCII `\uXXXX` escapes), numbers (integer, decimal, exponent), booleans, `null`, arrays, and objects; rejects trailing garbage.
+- `j_null()`, `j_bool(b)`, `j_num(n)`, `j_int(n)`, `j_str(s)`, `j_arr(xs)`, `j_obj(fields)`
+- `parse(src: String) -> Result[JsonValue, String]` — parses strings (including escapes), numbers, booleans, `null`, arrays, and objects; rejects trailing garbage.
 - `stringify(v: JsonValue) -> String` — emits compact JSON (rendering exact integer-valued `F64` numbers in `(-2^53, 2^53)` without decimal point).
 - `escape_json_str(s: String) -> String`
 - Typed extractors: `as_bool`, `as_f64`, `as_i64`, `as_str`, `as_arr`, `as_obj` (all return `T?`).
-- Object field lookups: `obj_get(v, key) -> JsonValue?`, `obj_get_str(v, key) -> String?`, `obj_get_i64(v, key) -> I64?`, `obj_get_bool(v, key) -> Bool?`.
+- Object field lookups: `obj_get`, `obj_get_str`, `obj_get_i64`, `obj_get_bool`.
 
 ---
 
 ## `std/net`
 
-IPv4 literal-address TCP and UDP networking built directly on Linux POSIX sockets (`AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, Linux `SOL_SOCKET = 1`, `SO_REUSEADDR = 2`) with `@[repr(C)] struct SockAddrIn`. Does not yet include DNS hostname resolution (`getaddrinfo`), IPv6, timeouts, or TLS:
-
-### Byte-Order & Address Helpers
-
-- `@[nogc] htons_u16(port: U16) -> U16`, `@[nogc] ntohs_u16(nport: U16) -> U16`
-- `make_ipv4_addr(host: String, port: U16, out_addr: Ptr[SockAddrIn]) -> Bool`
+IPv4 literal-address TCP and UDP networking backed by the portable runtime C-ABI (`hl_net_*`: POSIX sockets with `MSG_NOSIGNAL` on Linux, Winsock2 on Windows). Does not include DNS hostname resolution, IPv6, socket timeouts, or TLS:
 
 ### TCP
 
 - `tcp_listen(host: String, port: U16) -> Result[TcpListener, String]` — pass port `0` for an OS-assigned ephemeral port
 - `tcp_connect(host: String, port: U16) -> Result[TcpStream, String]`
 - `class TcpListener`:
-  - `local_port() -> U16` — queries bound port via `getsockname`
+  - `local_port() -> U16`
   - `accept() -> Result[TcpStream, String]`
   - `close() -> Void`
 - `class TcpStream`:
   - `write_str(data: String) -> Result[Usize, String]` — loops `send` until all bytes are written
+  - `write_bytes(data: Slice[U8]) -> Result[Usize, String]` — binary-safe slice send
   - `read_str(max_bytes: Usize) -> Result[String, String]` — reads up to `max_bytes` into a scoped arena and copies to `String`
+  - `read_bytes(buf: Slice[U8]) -> Result[Usize, String]` — binary-safe slice receive
   - `close() -> Void`
 
 ### UDP
@@ -301,84 +423,66 @@ Pair open listeners, streams, and sockets with `defer conn.close()`.
 
 ## `std/http`
 
-Minimal HTTP/1.1 request/response parser, response helpers, single-threaded server, and client built on `std/net`, `std/json`, and `std/map` (demonstrated end to end in `examples/http_json_api.hl`). Supports `Content-Length` framing and `Connection: close`; does not yet support chunked transfer encoding, keep-alive, or HTTPS/TLS.
+HTTP/1.1 subset built on `std/net`, `std/json`, and `std/map` supporting custom headers, URL percent-decoded query parameters, binary payloads, concurrent multi-threaded connection handling via `accept_conn()` / `HttpConn`, and Server-Sent Events (SSE). Supports `Content-Length` framing and `Connection: close` (plus `keep-alive` SSE streams); does not include chunked transfer encoding, HTTP/2, or HTTPS/TLS.
 
-### Request & Response Types
+### Request, Response & Query Helpers
 
+- `url_decode(s: String) -> String` — decodes `+` and `%HH` sequences
 - `class HttpRequest`:
   - Fields: `method: String`, `path: String`, `query: String`, `headers: StrMap`, `body: String`
-  - `header(name: String) -> String?` — case-insensitive header lookup (headers are normalized to lowercase on parse)
+  - `header(name: String) -> String?` — case-insensitive header lookup
+  - `query_param(key: String) -> String?` — parses and URL-decodes query key/value pairs
 - `class HttpResponse`:
   - Fields: `status: I32`, `reason: String`, `content_type: String`, `body: String`
+  - `set_header(name: String, val: String) -> Void` — sets or replaces a custom response header case-insensitively while preserving order
+  - `header(name: String) -> String?` — case-insensitive lookup (including `Content-Type`)
 - Response builders:
-  - `ok_text(body: String) -> HttpResponse` (`200 OK`, `text/plain; charset=utf-8`)
-  - `ok_json(val: JsonValue) -> HttpResponse` (`200 OK`, `application/json`)
-  - `bad_request(msg: String = "bad request") -> HttpResponse` (`400 Bad Request`)
-  - `not_found(msg: String = "not found") -> HttpResponse` (`404 Not Found`)
+  - `ok_text(body: String) -> HttpResponse`
+  - `ok_json(val: JsonValue) -> HttpResponse`
+  - `ok_bytes(content_type: String, data: Slice[U8]) -> HttpResponse` — binary-safe payload preserving embedded `0x00` bytes
+  - `bad_request(msg: String = "bad request") -> HttpResponse`
+  - `not_found(msg: String = "not found") -> HttpResponse`
 
-### Wire Framing & Parsing
+### Wire Framing, Concurrent Connections & SSE
 
-- `parse_request(raw: String) -> Result[HttpRequest, String]` — parses request line (`METHOD /path?query HTTP/1.1`), headers, and body
-- `parse_response(raw: String) -> Result[HttpResponse, String]` — parses status line, `Content-Type`, and body
-- `format_response(resp: HttpResponse) -> String` — formats an HTTP/1.1 response with `Content-Type`, `Content-Length`, and `Connection: close`
-- `read_http_stream(stream: TcpStream) -> Result[String, String]` — reads until `\r\n\r\n` and all `Content-Length` body bytes have arrived
+- `parse_request(raw: String) -> Result[HttpRequest, String]`
+- `parse_response(raw: String) -> Result[HttpResponse, String]`
+- `format_response_headers(resp: HttpResponse) -> String`, `format_response(resp: HttpResponse) -> String`
+- `read_http_stream(stream: TcpStream) -> Result[String, String]`
+- `class HttpConn`:
+  - `read_request() -> Result[HttpRequest, String]`
+  - `write_response(resp: HttpResponse) -> Result[Bool, String]`
+  - `start_sse(extra_headers: StrMap? = nil) -> Result[Bool, String]` — sends `200 OK`, `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, and optional extra headers
+  - `send_sse_event(data: String, event_name: String = "") -> Result[Bool, String]` — formats single- and multi-line SSE `data:` frames
+  - `send_sse_comment(text: String = "keepalive") -> Result[Bool, String]`
+  - `close() -> Void`
 
 ### Server & Client
 
 - `http_listen(host: String = "127.0.0.1", port: U16 = 0) -> Result[HttpServer, String]`
 - `class HttpServer`:
   - `local_port() -> U16`
-  - `serve_one(handler: Fn(HttpRequest) -> HttpResponse) -> Result[Bool, String]` — accepts one connection, parses the request, invokes `handler`, writes the response, and closes the connection via `defer`
+  - `accept_conn() -> Result[HttpConn, String]` — accepts a connection to hand off to a worker thread (for concurrent requests and long-lived SSE streams)
+  - `serve_one(handler: Fn(HttpRequest) -> HttpResponse) -> Result[Bool, String]` — accepts and serves one request inline
   - `close() -> Void`
-- `http_request(host: String, port: U16, method: String, path: String, body: String = "", content_type: String = "text/plain") -> Result[HttpResponse, String]`
+- `http_request(host: String, port: U16, method: String, path: String, body: String = "", content_type: String = "text/plain", extra_headers: StrMap? = nil) -> Result[HttpResponse, String]`
 - `http_get(host: String, port: U16, path: String) -> Result[HttpResponse, String]`
 - `http_post_json(host: String, port: U16, path: String, payload: JsonValue) -> Result[HttpResponse, String]`
-
-### Example (`examples/http_json_api.hl`)
-
-```ruby
-import http
-import json
-
-def handle_api(req: HttpRequest) -> HttpResponse
-  if req.method == "GET" and req.path == "/health"
-    return http.ok_json(json.j_obj([
-      JsonField.new("status", json.j_str("ok")),
-      JsonField.new("lang", json.j_str("H"))
-    ]))
-  end
-  http.not_found("route #{req.path} not found")
-end
-```
 
 ---
 
 ## `std/thread`
 
-Threads, mutexes, and condition variables go through `hl_thread_spawn`, `hl_mutex_*`, and `hl_cond_*`. A spawned thread is registered with the H collector so a collection can stop it.
-
-### How GC-Safe Thread Spawning Works
-
-- `spawn(task: Fn() -> Void) -> Thread` keeps the task alive until `join()` and starts it through `hl_thread_spawn`.
-- Spawned threads can allocate classes, arrays, and strings, and can pass them through `Channel[T]`, because the collector knows about those threads.
+Threads, mutexes, and condition variables go through `hl_thread_spawn`, `hl_mutex_*`, and `hl_cond_*` (POSIX pthreads on Linux, Win32 `CreateThread`/`CRITICAL_SECTION`/`CONDITION_VARIABLE` on Windows). Spawned threads are registered with the H collector so stop-the-world collections scan their stacks safely.
 
 ### Types & Functions
 
-- `spawn(task: Fn() -> Void) -> Thread`
-- `class Thread`:
-  - `join() -> Bool` — joins the thread and then drops the kept-alive task
-- `class Mutex` (backed by 64-byte `Heap.alloc[StaticArray[U64, 8]]()`):
-  - `Mutex.new()`
-  - `@[nogc] lock() -> Void`, `@[nogc] unlock() -> Void`, `@[nogc] destroy() -> Void`
-- `class CondVar` (backed by 64-byte `Heap.alloc[StaticArray[U64, 8]]()`):
-  - `CondVar.new()`
-  - `@[nogc] wait(mtx: Mutex) -> Void`, `@[nogc] signal() -> Void`, `@[nogc] broadcast() -> Void`, `@[nogc] destroy() -> Void`
+- `spawn(task: Fn() -> Void) -> Thread` — keeps the task alive until `join()`
+- `class Thread`: `join() -> Bool`
+- `class Mutex`: `Mutex.new()`, `@[nogc] lock()`, `@[nogc] unlock()`, `@[nogc] destroy()`
+- `class CondVar`: `CondVar.new()`, `@[nogc] wait(mtx: Mutex)`, `@[nogc] signal()`, `@[nogc] broadcast()`, `@[nogc] destroy()`
 - `class Channel[T]` — unbounded thread-safe MPSC/MPMC queue protected by `Mutex` + `CondVar`:
-  - `Channel[T].new()`
-  - `send(val: T) -> Bool` — returns `false` if channel is closed
-  - `recv() -> T?` — blocks until an item arrives, returning `nil` once closed and drained
-  - `close() -> Void` — marks closed and broadcasts to all waiting receivers
-  - `destroy() -> Void` — destroys underlying `CondVar` and `Mutex` (use with `defer ch.destroy()`)
+  - `Channel[T].new()`, `send(val: T) -> Bool`, `recv() -> T?`, `close() -> Void`, `destroy() -> Void`
 
 ---
 

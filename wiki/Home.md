@@ -8,11 +8,11 @@ Technical documentation for **H** (`.hl`), an early-stage ahead-of-time language
 | :--- | :--- |
 | [Getting Started](Getting-Started.md) | GCC or Clang, LLVM, `make bootstrap`, the byte-for-byte self-host check, `install.sh`, `make test`, and `h.toml` |
 | [Language Guide](Language-Guide.md) | Syntax, casing rules, built-in types, `for .. in` loops & ranges, operator overloading, default parameters, nil safety & `Bool?`, flow narrowing, UFCS chaining, `&fn`, closures, `do` blocks, payload `enum`s, `match`, `defer`, and modules |
-| [Memory Model](Memory-Model.md) | GC `class`es vs value `struct`s, `mut def`, LLVM type layouts, `String` `.rodata` coercion, `with_arena`, `Heap.alloc`/`free`, `@[nogc]` verification, `Ptr[T]` auto-deref, and NPO optionals |
+| [Memory Model](Memory-Model.md) | GC `class`es vs value `struct`s, `mut def`, LLVM type layouts, `String` `.rodata` coercion, `Embed.bytes`/`Embed.str`, `with_arena`, `Heap.alloc`/`alloc_slice`/`free`/`free_slice`, `@[nogc]` verification, `Ptr[T]` auto-deref, and NPO optionals |
 | [Generics and Interfaces](Generics-and-Interfaces.md) | Monomorphized generic types and functions, type argument inference, `interface` declarations, `< Interface` conformance, `[T: Bound]` constraints, and `Result[T, E]` with `?` propagation |
-| [Standard Library](Standard-Library.md) | Module-by-module API reference for `std/`: `math`, `str`, `path`, `fs`, `process`, `map`, `result`, `test`, `env`, `time`, `args`, `json`, `net`, `http`, and `thread` |
-| [Foreign Interop](Foreign-Interop.md) | `extern "C"`, `hl-bindgen-cpp` for one C++ header, `hl-bindgen-dotnet` from a JSON file, plus the D and Objective-C bridges |
-| [Tooling and LSP](Tooling-and-LSP.md) | `hlc` CLI flags, basic `-g` DWARF debugging, `hlc test`, `hlfmt`, zero-`libLLVM` `hl-lsp`, `hl-bindgen-cpp`, standalone install, editor setup (VS Code & Neovim), and the Makefile |
+| [Standard Library](Standard-Library.md) | Module-by-module API reference for all 20 `std/` modules: `math`, `str`, `path`, `fs`, `io`, `binary`, `hex`, `utf16`, `rand`, `process`, `map`, `result`, `test`, `env`, `time`, `args`, `json`, `net`, `http`, and `thread` |
+| [Foreign Interop](Foreign-Interop.md) | `extern "C"`, `hl-bindgen-cpp` (Itanium & MSVC ABI) for a C++ header, `hl-bindgen-dotnet` from a JSON file, plus the D and Objective-C bridges |
+| [Tooling and LSP](Tooling-and-LSP.md) | `hlc` CLI flags (`--target`, `--linker`, `--emit-c`), basic `-g` DWARF debugging, `hlc test`, `hlfmt`, zero-`libLLVM` `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, `hlrun`, standalone install, editor setup (VS Code & Neovim), and the Makefile |
 | [Compiler Architecture](Compiler-Architecture.md) | The C snapshot versus the H compiler, `typecheck.hl` and `codegen.hl`, the H collector, and the byte-for-byte self-host check |
 | [Benchmarks](Benchmarks.md) | Three small programs, one timed run each: sieve, n-body, and a JSON self-timing |
 

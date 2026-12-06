@@ -1,6 +1,8 @@
-/* H Programming Language Website Scripts */
+/* H Programming Language Interactive Site */
 (function () {
   "use strict";
+
+  const REPO_URL = "https://github.com/buntatoes/h-lang";
 
   const KEYWORDS = new Set([
     "def", "mut", "end", "struct", "class", "enum", "interface", "const",
@@ -25,10 +27,11 @@
   ]);
 
   function escapeHtml(text) {
-    return text
+    return String(text)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function wrap(cls, text) {
@@ -60,7 +63,6 @@
     while (i < n) {
       const ch = src[i];
 
-      // Line comment
       if (ch === "#") {
         let j = i;
         while (j < n && src[j] !== "\n") j++;
@@ -69,7 +71,6 @@
         continue;
       }
 
-      // Attribute @[...] or instance field @name
       if (ch === "@") {
         if (src[i + 1] === "[") {
           let j = i + 2;
@@ -96,7 +97,6 @@
         }
       }
 
-      // Double-quoted string with #{...} interpolation
       if (ch === '"') {
         let j = i + 1;
         let segStart = i;
@@ -107,9 +107,7 @@
             continue;
           }
           if (src[j] === "#" && src[j + 1] === "{") {
-            if (j > segStart) {
-              result += wrap("hl-string", src.slice(segStart, j));
-            }
+            if (j > segStart) result += wrap("hl-string", src.slice(segStart, j));
             result += wrap("hl-interp-delim", "#{");
             j += 2;
             const exprStart = j;
@@ -117,19 +115,14 @@
             let inSubStr = false;
             while (j < n && depth > 0) {
               if (inSubStr) {
-                if (src[j] === "\\") {
-                  j += 2;
-                  continue;
-                }
+                if (src[j] === "\\") { j += 2; continue; }
                 if (src[j] === '"') inSubStr = false;
                 j++;
                 continue;
               }
-              if (src[j] === '"') {
-                inSubStr = true;
-              } else if (src[j] === "{") {
-                depth++;
-              } else if (src[j] === "}") {
+              if (src[j] === '"') inSubStr = true;
+              else if (src[j] === "{") depth++;
+              else if (src[j] === "}") {
                 depth--;
                 if (depth === 0) break;
               }
@@ -149,27 +142,18 @@
           }
           j++;
         }
-        if (j > segStart) {
-          result += wrap("hl-string", src.slice(segStart, j));
-        }
+        if (j > segStart) result += wrap("hl-string", src.slice(segStart, j));
         out += result;
         prevToken = '"';
         i = j;
         continue;
       }
 
-      // Single-quoted character literal
       if (ch === "'") {
         let j = i + 1;
         while (j < n) {
-          if (src[j] === "\\") {
-            j += 2;
-            continue;
-          }
-          if (src[j] === "'") {
-            j++;
-            break;
-          }
+          if (src[j] === "\\") { j += 2; continue; }
+          if (src[j] === "'") { j++; break; }
           j++;
         }
         const tok = src.slice(i, j);
@@ -179,7 +163,6 @@
         continue;
       }
 
-      // Numbers (hex or decimal; avoid consuming range dots in 1..=5)
       if (isDigit(ch)) {
         let j = i;
         if (ch === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
@@ -199,7 +182,6 @@
         continue;
       }
 
-      // Enum variant shorthand (.ok, .err)
       if (
         ch === "." &&
         src[i + 1] !== "." &&
@@ -217,12 +199,10 @@
         continue;
       }
 
-      // Identifiers, keywords, constants, types, and function definitions
       if (isIdentStart(ch)) {
         let j = i + 1;
         while (j < n && isIdentChar(src[j])) j++;
         const word = src.slice(i, j);
-
         if (prevToken === "def") {
           out += wrap("hl-func", word);
         } else if (KEYWORDS.has(word)) {
@@ -239,12 +219,10 @@
         continue;
       }
 
-      // Multi-character operators
       let matchedOp = "";
       for (let k = 0; k < MULTI_OPS.length; k++) {
-        const op = MULTI_OPS[k];
-        if (src.startsWith(op, i)) {
-          matchedOp = op;
+        if (src.startsWith(MULTI_OPS[k], i)) {
+          matchedOp = MULTI_OPS[k];
           break;
         }
       }
@@ -262,79 +240,12 @@
         continue;
       }
 
-      // Punctuation and whitespace
-      if (ch === "\n") {
-        prevToken = "";
-      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
-        prevToken = ch;
-      }
+      if (ch === "\n") prevToken = "";
+      else if (ch !== " " && ch !== "\t" && ch !== "\r") prevToken = ch;
       out += escapeHtml(ch);
       i++;
     }
-
     return out;
-  }
-
-  function initSyntaxHighlighting() {
-    const blocks = document.querySelectorAll('code[data-lang="h"]');
-    blocks.forEach(function (el) {
-      const raw = el.textContent.replace(/^\n/, "").replace(/\n[ \t]*$/, "");
-      el.dataset.rawCode = raw;
-      el.innerHTML = highlightH(raw);
-    });
-  }
-
-  function initShowcaseTabs() {
-    const tablist = document.querySelector('[role="tablist"]');
-    if (!tablist) return;
-
-    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
-    const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
-    const fileLabel = document.getElementById("showcase-filename");
-
-    function activateTab(tab, moveFocus) {
-      const targetId = tab.getAttribute("aria-controls");
-      const filename = tab.getAttribute("data-filename") || "";
-
-      tabs.forEach(function (t) {
-        const isCurrent = t === tab;
-        t.setAttribute("aria-selected", isCurrent ? "true" : "false");
-        t.setAttribute("tabindex", isCurrent ? "0" : "-1");
-      });
-
-      panels.forEach(function (p) {
-        const isTarget = p.id === targetId;
-        p.classList.toggle("is-active", isTarget);
-        p.hidden = !isTarget;
-      });
-
-      if (fileLabel && filename) {
-        fileLabel.textContent = filename;
-      }
-
-      if (moveFocus) {
-        tab.focus();
-      }
-    }
-
-    tabs.forEach(function (tab, idx) {
-      tab.addEventListener("click", function () {
-        activateTab(tab, false);
-      });
-
-      tab.addEventListener("keydown", function (e) {
-        let nextIdx = -1;
-        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-        else if (e.key === "Home") nextIdx = 0;
-        else if (e.key === "End") nextIdx = tabs.length - 1;
-
-        if (nextIdx !== -1) {
-          e.preventDefault();
-          activateTab(tabs[nextIdx], true);
-        }
-      });
-    });
   }
 
   function copyText(text) {
@@ -360,59 +271,1390 @@
     });
   }
 
-  function initCopyButtons() {
-    const buttons = document.querySelectorAll("[data-copy-target], [data-copy-active-tab]");
-    buttons.forEach(function (btn) {
-      const labelEl = btn.querySelector(".copy-label");
-      const defaultLabel = labelEl ? labelEl.textContent : "Copy";
-      let timer = null;
-
-      btn.addEventListener("click", function () {
-        let text = "";
-        if (btn.hasAttribute("data-copy-active-tab")) {
-          const activeCode = document.querySelector('.code-panel.is-active code[data-lang="h"]');
-          if (activeCode) {
-            text = activeCode.dataset.rawCode || activeCode.textContent;
-          }
-        } else {
-          const id = btn.getAttribute("data-copy-target");
-          const target = id ? document.getElementById(id) : null;
-          if (target) {
-            text = target.getAttribute("data-copy-text") || target.textContent.trim();
-          }
-        }
-        if (!text) return;
-
-        copyText(text).then(function () {
-          btn.classList.add("is-copied");
-          if (labelEl) labelEl.textContent = "Copied";
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(function () {
-            btn.classList.remove("is-copied");
-            if (labelEl) labelEl.textContent = defaultLabel;
-          }, 1800);
-        });
-      });
-    });
+  function flashCopyButton(btn, label) {
+    const labelEl = btn.querySelector(".copy-label") || btn;
+    const prev = label || "Copy";
+    btn.classList.add("is-copied");
+    labelEl.textContent = "Copied";
+    setTimeout(function () {
+      btn.classList.remove("is-copied");
+      labelEl.textContent = prev;
+    }, 1600);
   }
 
+  /* ---------- 1. HERO SAMPLES ---------- */
+  const HERO_SAMPLES = {
+    vec2: {
+      file: "vec2.hl",
+      cmd: "$ hlc run vec2.hl",
+      out: "pos=(4, 3) len2=25 sum=15",
+      note: "Unboxed value structs, @[nogc] operator overloading, and zero-allocation range loops.",
+      code:
+`struct Vec2
+  x: F64
+  y: F64
+
+  @[nogc]
+  def +(other: Vec2) -> Vec2
+    Vec2.new(@x + other.x, @y + other.y)
+  end
+
+  @[nogc]
+  def length_sq() -> F64
+    @x * @x + @y * @y
+  end
+end
+
+def main() -> I32
+  pos = Vec2.new(3.0, 4.0) + Vec2.new(1.0, -1.0)
+  total = 0
+  for i in 1..=5
+    total += i
+  end
+  puts("pos=(#{pos.x}, #{pos.y}) len2=#{pos.length_sq} sum=#{total}")
+  0
+end`
+    },
+    nil: {
+      file: "nil.hl",
+      cmd: "$ hlc run nil.hl",
+      out: "kept=false\nparsed=42",
+      note: "Compile-time nil safety: ?? checks only nil, and postfix ? propagates Result[T, E] errors with defer cleanup.",
+      code:
+`import result
+
+def checked_div(a: I64, b: I64) -> Result[I64, String]
+  if b == 0
+    return Result[I64, String].err("division by zero")
+  end
+  Result[I64, String].ok(a / b)
+end
+
+def pipeline(x: I64, y: I64) -> Result[I64, String]
+  q = checked_div(x, y)?
+  Result[I64, String].ok(q * 2)
+end
+
+def main() -> I32
+  flag: Bool? = false
+  puts("kept=#{flag ?? true}")
+  match pipeline(42, 2)
+  when .ok(v)
+    puts("parsed=#{v}")
+  when .err(e)
+    puts("err=#{e}")
+  end
+  0
+end`
+    },
+    http: {
+      file: "sse.hl",
+      cmd: "$ hlc run sse.hl",
+      out: "GET /index.html -> 200 (Cache-Control: no-store)\nSSE event -> data: {\"pct\":100}",
+      note: "Embed.bytes bakes read-only files into .rodata at compile time; HttpConn streams Server-Sent Events on worker threads.",
+      code:
+`import http
+import map
+
+def handle_conn(conn: HttpConn) -> Void
+  defer conn.close()
+  match conn.read_request()
+  when .ok(req)
+    if req.path == "/events"
+      _ = conn.start_sse()
+      _ = conn.send_sse_event("{\"pct\":100}")
+      return
+    end
+    asset = Embed.bytes("fixtures/embed_sample.txt")
+    resp = http.ok_bytes("text/plain; charset=utf-8", asset)
+    resp.set_header("Cache-Control", "no-store")
+    resp.set_header("X-Content-Type-Options", "nosniff")
+    _ = conn.write_response(resp)
+  when .err(_)
+  end
+end`
+    },
+    arena: {
+      file: "bin.hl",
+      cmd: "$ hlc run bin.hl",
+      out: "magic=0x47505421 lba=2048",
+      note: "@[nogc] scoped arenas, manual Heap.alloc_slice buffers, and endian-safe std/binary decoding.",
+      code:
+`import binary
+
+@[nogc]
+def decode_header() -> U64
+  with_arena(256) do |scratch|
+    buf = scratch.alloc_slice[U8](16)
+    binary.put_u32_be(buf, 0, 0x47505421)
+    binary.put_u64_le(buf, 8, 2048)
+    magic = binary.get_u32_be(buf, 0)
+    lba = binary.get_u64_le(buf, 8)
+    if magic == 0x47505421
+      return lba
+    end
+  end
+  0
+end`
+    }
+  };
+
+  function initHeroShowcase() {
+    const codeEl = document.getElementById("hero-code");
+    const cmdEl = document.getElementById("hero-cmd");
+    const outEl = document.getElementById("hero-out");
+    const noteEl = document.getElementById("hero-note");
+    const tabs = Array.from(document.querySelectorAll("[data-hero-sample]"));
+    const copyBtn = document.getElementById("hero-copy");
+    const runBtn = document.getElementById("hero-run");
+    if (!codeEl || !tabs.length) return;
+
+    let currentKey = "vec2";
+
+    function render(key) {
+      const sample = HERO_SAMPLES[key];
+      if (!sample) return;
+      currentKey = key;
+      tabs.forEach(function (t) {
+        t.setAttribute("aria-selected", t.getAttribute("data-hero-sample") === key ? "true" : "false");
+      });
+      codeEl.innerHTML = highlightH(sample.code);
+      if (cmdEl) cmdEl.textContent = sample.cmd;
+      if (outEl) outEl.textContent = sample.out;
+      if (noteEl) noteEl.textContent = sample.note;
+    }
+
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        render(tab.getAttribute("data-hero-sample"));
+      });
+    });
+
+    if (runBtn && outEl) {
+      runBtn.addEventListener("click", function () {
+        const sample = HERO_SAMPLES[currentKey];
+        outEl.classList.add("is-flashing");
+        outEl.textContent = "compiling " + sample.file + "...";
+        setTimeout(function () {
+          outEl.textContent = sample.out + "\n[exit 0]";
+          outEl.classList.remove("is-flashing");
+        }, 220);
+      });
+    }
+
+    if (copyBtn) {
+      copyBtn.addEventListener("click", function () {
+        copyText(HERO_SAMPLES[currentKey].code).then(function () {
+          flashCopyButton(copyBtn, "Copy");
+        });
+      });
+    }
+
+    render("vec2");
+  }
+
+  /* ---------- 2. INTERACTIVE COMPILER LAB ---------- */
+  function initLabTabs() {
+    const tabs = Array.from(document.querySelectorAll("[data-lab-tab]"));
+    const panels = {
+      lexer: document.getElementById("lab-panel-lexer"),
+      nil: document.getElementById("lab-panel-nil"),
+      nogc: document.getElementById("lab-panel-nogc"),
+      abi: document.getElementById("lab-panel-abi")
+    };
+
+    function select(key) {
+      tabs.forEach(function (t) {
+        t.setAttribute("aria-selected", t.getAttribute("data-lab-tab") === key ? "true" : "false");
+      });
+      Object.keys(panels).forEach(function (k) {
+        if (panels[k]) panels[k].hidden = k !== key;
+      });
+    }
+
+    tabs.forEach(function (t) {
+      t.addEventListener("click", function () {
+        select(t.getAttribute("data-lab-tab"));
+      });
+    });
+
+    window.__hSelectLab = select;
+  }
+
+  /* Lab 1: Live Lexer & Bracket Disambiguator */
+  function tokenizeForLab(src) {
+    const toks = [];
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === " " || ch === "\t") { i++; continue; }
+      if (isIdentStart(ch)) {
+        let j = i + 1;
+        while (j < src.length && isIdentChar(src[j])) j++;
+        const word = src.slice(i, j);
+        if (KEYWORDS.has(word)) toks.push({ raw: word, kind: "KW", cls: "kind-kw" });
+        else if (CONSTANTS.has(word)) toks.push({ raw: word, kind: "CONST", cls: "kind-kw" });
+        else if (word[0] >= "A" && word[0] <= "Z") toks.push({ raw: word, kind: "TYPE_IDENT", cls: "kind-type" });
+        else toks.push({ raw: word, kind: "IDENT", cls: "kind-ident" });
+        i = j;
+        continue;
+      }
+      if (isDigit(ch)) {
+        let j = i;
+        if (ch === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
+          j += 2;
+          while (j < src.length && (isHexDigit(src[j]) || src[j] === "_")) j++;
+        } else {
+          while (j < src.length && (isDigit(src[j]) || src[j] === "_")) j++;
+        }
+        toks.push({ raw: src.slice(i, j), kind: "INT_LIT", cls: "kind-index" });
+        i = j;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        let j = i + 1;
+        while (j < src.length && src[j] !== q) {
+          if (src[j] === "\\") j += 2;
+          else j++;
+        }
+        if (j < src.length) j++;
+        toks.push({ raw: src.slice(i, j), kind: q === '"' ? "STR_LIT" : "CHAR_LIT", cls: "kind-array" });
+        i = j;
+        continue;
+      }
+      toks.push({ raw: ch, kind: ch === "[" ? "LBRACK" : ch === "]" ? "RBRACK" : "PUNCT", cls: "" });
+      i++;
+    }
+
+    // Annotate [ with H's single-token lookahead parser rule
+    let explanation = "";
+    let isErr = false;
+
+    for (let k = 0; k < toks.length; k++) {
+      const prev = k > 0 ? toks[k - 1] : null;
+      const cur = toks[k];
+      const next = k + 1 < toks.length ? toks[k + 1] : null;
+
+      if (prev && prev.raw === "const" && cur.kind === "TYPE_IDENT") {
+        cur.kind = "INVALID_CONST";
+        cur.cls = "kind-err";
+        isErr = true;
+        explanation = "Compile error: constants, variables, functions, and fields must start with a lowercase letter or '_'. '" + cur.raw + "' starts with a capital letter, which H reserves strictly for types.";
+      }
+
+      if (cur.raw === "[") {
+        const isPostfix = prev && (prev.kind === "IDENT" || prev.kind === "TYPE_IDENT" || prev.raw === ")" || prev.raw === "]");
+        if (!isPostfix) {
+          cur.kind = "ARRAY_LIT [";
+          cur.cls = "kind-array";
+          explanation = "Primary expression position: '[' begins an Array[T] literal (or StaticArray[T, N] when assigned to a typed binding).";
+        } else if (next && next.kind === "TYPE_IDENT") {
+          cur.kind = "GENERIC_ARGS [";
+          cur.cls = "kind-generic";
+          explanation = "Single-token lookahead sees uppercase TYPE_IDENT '" + next.raw + "' immediately after '[' -> parsed unambiguously as generic type arguments" + (prev.kind === "IDENT" ? " (must be followed by '(...)')." : ".");
+        } else {
+          cur.kind = "INDEX_OP [";
+          cur.cls = "kind-index";
+          explanation = "Single-token lookahead sees " + (next ? next.kind + " '" + next.raw + "'" : "non-type token") + " after '[' -> parsed unambiguously as element indexing (or overloaded [] lookup).";
+        }
+      }
+    }
+
+    if (!explanation) {
+      if (!toks.length) {
+        explanation = "Type any H name or expression above to watch the lexer classify tokens.";
+      } else if (toks.length === 1 && toks[0].kind === "TYPE_IDENT") {
+        explanation = "'" + toks[0].raw + "' starts with an ASCII capital letter -> parsed strictly as a type name (struct, class, enum, interface, or generic parameter).";
+      } else if (toks.length === 1 && toks[0].kind === "IDENT") {
+        explanation = "'" + toks[0].raw + "' starts with a lowercase letter or '_' -> parsed as a value, variable, constant, function, or method name.";
+      } else if (toks[0].raw === "const" && toks[1] && toks[1].kind === "IDENT") {
+        explanation = "Valid constant binding: '" + toks[1].raw + "' starts with a lowercase letter, obeying H's lexical rule.";
+      } else {
+        explanation = "Tokenized " + toks.length + " token(s) with zero grammar ambiguity.";
+      }
+    }
+
+    return { toks: toks, explanation: explanation, isErr: isErr };
+  }
+
+  function initLexerLab() {
+    const input = document.getElementById("lexer-input");
+    const tokensEl = document.getElementById("lexer-tokens");
+    const verdictEl = document.getElementById("lexer-verdict");
+    const presets = Array.from(document.querySelectorAll("[data-lexer-preset]"));
+    if (!input || !tokensEl || !verdictEl) return;
+
+    function render(val) {
+      const res = tokenizeForLab(val);
+      if (!res.toks.length) {
+        tokensEl.innerHTML = '<span style="color:var(--muted);font-family:var(--mono);font-size:13px;">(empty input)</span>';
+      } else {
+        tokensEl.innerHTML = res.toks.map(function (t) {
+          return '<span class="tok-pill ' + t.cls + '"><span class="tok-raw">' + escapeHtml(t.raw) + '</span><span class="tok-kind">' + escapeHtml(t.kind) + "</span></span>";
+        }).join("");
+      }
+      verdictEl.className = "verdict-box " + (res.isErr ? "is-err" : "is-pass");
+      verdictEl.innerHTML = "<strong>" + (res.isErr ? "Rejected by lexer/parser" : "Valid H syntax") + "</strong>" + escapeHtml(res.explanation);
+    }
+
+    input.addEventListener("input", function () {
+      presets.forEach(function (c) { c.classList.toggle("is-active", c.getAttribute("data-lexer-preset") === input.value); });
+      render(input.value);
+    });
+
+    presets.forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        const val = chip.getAttribute("data-lexer-preset");
+        input.value = val;
+        presets.forEach(function (c) { c.classList.toggle("is-active", c === chip); });
+        render(val);
+      });
+    });
+
+    render(input.value);
+  }
+
+  /* Lab 2: Nil & Flow Narrowing */
+  function initNilLab() {
+    const table = document.getElementById("nil-expr-table");
+    const flagBtns = Array.from(document.querySelectorAll("[data-nil-flag]"));
+    const userBtns = Array.from(document.querySelectorAll("[data-nil-user]"));
+    if (!table) return;
+
+    let flagVal = "nil";
+    let userVal = "some";
+
+    function render() {
+      const rows = [
+        {
+          code: "flag ?? true",
+          ok: true,
+          badge: "=> " + (flagVal === "nil" ? "true" : flagVal),
+          explain: flagVal === "false"
+            ? "Returns false! ?? only falls back when the left side is nil, never for false."
+            : flagVal === "nil"
+              ? "Left side is nil, so the fallback true is evaluated and returned as Bool."
+              : "Left side is present (true), returned directly as non-nullable Bool."
+        },
+        {
+          code: "if flag ... end",
+          ok: false,
+          badge: "COMPILE ERROR",
+          explain: "error: if condition must have type Bool, got Bool? — even when flag holds true at runtime, H rejects nullable booleans in branches."
+        },
+        {
+          code: "if flag == true ... end",
+          ok: true,
+          badge: flagVal === "true" ? "branch taken" : "branch skipped",
+          explain: "Explicit equality comparison against true produces strict Bool and compiles cleanly."
+        },
+        {
+          code: 'user&.name ?? "guest"',
+          ok: true,
+          badge: userVal === "some" ? '=> "Ada"' : '=> "guest"',
+          explain: userVal === "some"
+            ? "Safe navigation &. reads user.name (String?), then ?? unwraps to non-nullable String."
+            : "user is nil, so &. short-circuits to nil and ?? supplies \"guest\"."
+        },
+        {
+          code: "if user != nil then user.name",
+          ok: true,
+          badge: userVal === "some" ? 'narrowed -> "Ada"' : "skipped (nil)",
+          explain: "Flow narrowing refines user from User? to non-nullable User inside the branch — direct user.name access requires no unwrap."
+        }
+      ];
+
+      table.innerHTML = rows.map(function (r) {
+        return '<div class="expr-row ' + (r.ok ? "" : "is-err") + '">' +
+          '<code class="expr-code">' + highlightH(r.code) + "</code>" +
+          '<span class="badge ' + (r.ok ? "badge-pass" : "badge-err") + '">' + escapeHtml(r.badge) + "</span>" +
+          '<span class="expr-explain">' + escapeHtml(r.explain) + "</span>" +
+          "</div>";
+      }).join("");
+    }
+
+    flagBtns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        flagVal = b.getAttribute("data-nil-flag");
+        flagBtns.forEach(function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+        render();
+      });
+    });
+
+    userBtns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        userVal = b.getAttribute("data-nil-user");
+        userBtns.forEach(function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+        render();
+      });
+    });
+
+    render();
+  }
+
+  /* Lab 3: @[nogc] Allocation Verifier */
+  const NOGC_ITEMS = [
+    { id: "struct", checked: true, ok: true, code: "p = Vec2.new(v.x + 1.0, v.y)", reason: "Unboxed value struct on the stack/registers (0 heap allocations)." },
+    { id: "arena", checked: true, ok: true, code: "with_arena(256) do |a| _ = a.alloc_slice[U8](32) end", reason: "Scoped bump arena backed by malloc/free, freed automatically on scope exit." },
+    { id: "heap", checked: false, ok: true, code: "sl = Heap.alloc_slice[U8](64); defer Heap.free_slice(sl)", reason: "Manual calloc/free off the GC heap — legal in @[nogc]." },
+    { id: "embed", checked: true, ok: true, code: 'logo = Embed.bytes("logo.png")', reason: "Compile-time private .rodata slice — zero runtime allocation." },
+    { id: "extern", checked: false, ok: true, code: 'c_puts("ok")  # extern "C"', reason: 'extern "C" calls are allowed inside @[nogc] (H checks H code, not C internals).' },
+    { id: "interp", checked: true, ok: false, code: 'msg = "x=#{v.x}"', reason: "error: string interpolation allocates via hl_gc_alloc_atomic inside @[nogc]" },
+    { id: "class", checked: false, ok: false, code: 'u = Player.new("Ada", 10)', reason: "error: class instantiation allocates via hl_gc_alloc inside @[nogc]" },
+    { id: "arr", checked: false, ok: false, code: "xs = [1, 2, 3]", reason: "error: heap Array[I64] literal allocates GC memory inside @[nogc] (use StaticArray[I64, 3])" }
+  ];
+
+  function initNogcLab() {
+    const checksEl = document.getElementById("nogc-checks");
+    const previewEl = document.getElementById("nogc-preview");
+    const diagEl = document.getElementById("nogc-diag");
+    if (!checksEl || !previewEl || !diagEl) return;
+
+    function render() {
+      checksEl.innerHTML = NOGC_ITEMS.map(function (it, idx) {
+        return '<label class="nogc-toggle ' + (it.checked ? "is-checked " + (it.ok ? "is-ok" : "is-bad") : "") + '">' +
+          '<span class="nogc-toggle-main"><input type="checkbox" data-nogc-idx="' + idx + '"' + (it.checked ? " checked" : "") + '>' +
+          "<code>" + escapeHtml(it.code) + "</code></span>" +
+          '<span class="badge ' + (it.ok ? "badge-pass" : "badge-err") + '">' + (it.ok ? "@[nogc] ok" : "GC alloc") + "</span>" +
+          "</label>";
+      }).join("");
+
+      checksEl.querySelectorAll("input[data-nogc-idx]").forEach(function (cb) {
+        cb.addEventListener("change", function () {
+          const i = Number(cb.getAttribute("data-nogc-idx"));
+          NOGC_ITEMS[i].checked = cb.checked;
+          render();
+        });
+      });
+
+      const lines = [
+        { text: "@[nogc]", err: false },
+        { text: "def process(v: Vec2) -> I64", err: false }
+      ];
+      const errors = [];
+
+      NOGC_ITEMS.forEach(function (it) {
+        if (!it.checked) return;
+        const lineNum = lines.length + 1;
+        lines.push({ text: "  " + it.code, err: !it.ok });
+        if (!it.ok) {
+          errors.push("nogc.hl:" + lineNum + ": " + it.reason);
+        }
+      });
+
+      lines.push({ text: "  0", err: false });
+      lines.push({ text: "end", err: false });
+
+      previewEl.innerHTML = lines.map(function (ln, idx) {
+        const num = String(idx + 1).padStart(2, " ");
+        return '<span class="code-line' + (ln.err ? " is-error-line" : "") + '">' +
+          '<span style="color:var(--tok-comment);user-select:none;margin-right:10px;">' + num + "</span>" +
+          highlightH(ln.text) + "</span>";
+      }).join("");
+
+      if (!errors.length) {
+        diagEl.innerHTML = '<div class="diag-ok">&#10003; hlc typecheck: 0 errors — function verified @[nogc].</div>';
+      } else {
+        diagEl.innerHTML = '<div class="diag-err">' + errors.map(escapeHtml).join("<br>") +
+          "<br><br>compilation aborted (" + errors.length + " @[nogc] violation" + (errors.length === 1 ? "" : "s") + ").</div>";
+      }
+    }
+
+    render();
+  }
+
+  /* Lab 4: LLVM ABI & Memory Layout Inspector */
+  const ABI_TYPES = [
+    {
+      name: "String",
+      llvm: "{ ptr, i64 }",
+      size: "16 bytes",
+      storage: "Value (2 regs); ptr -> .rodata or hl_gc_alloc_atomic(len+1)",
+      nogc: "Literals & Embed.str: yes; + / interp: no",
+      npo: "No (String? is { i1, { ptr, i64 } })",
+      fields: [
+        { label: "ptr: Ptr[U8]", bytes: "bytes 0..7 (8B)", flex: 8, cls: "seg-ptr" },
+        { label: "len: Usize", bytes: "bytes 8..15 (8B)", flex: 8, cls: "seg-num" }
+      ],
+      note: "Base-pointer invariant: String.ptr always points to byte 0 of a NUL-terminated buffer while carrying exact length (embedded 0x00 bytes are preserved)."
+    },
+    {
+      name: "Slice[U8]",
+      llvm: "{ ptr, i64 }",
+      size: "16 bytes",
+      storage: "Non-owning view (stack / regs)",
+      nogc: "Yes (zero allocation)",
+      npo: "No (Slice[U8]? is { i1, { ptr, i64 } })",
+      fields: [
+        { label: "ptr: Ptr[U8]", bytes: "bytes 0..7 (8B)", flex: 8, cls: "seg-ptr" },
+        { label: "len: Usize", bytes: "bytes 8..15 (8B)", flex: 8, cls: "seg-num" }
+      ],
+      note: "Used for zero-copy substrings, arena.alloc_slice, Heap.alloc_slice, Embed.bytes, and chunked File/TCP I/O. Indexed accesses are bounds-checked."
+    },
+    {
+      name: "Array[T]",
+      llvm: "ptr",
+      size: "8 bytes (header: 24B on GC heap)",
+      storage: "Pointer to GC-managed HlArray { data, len, cap }",
+      nogc: "Read/len/pop: yes; new/push: no",
+      npo: "Yes (Array[T]? is 8-byte nullable ptr)",
+      fields: [
+        { label: "HlArray*", bytes: "8B ptr -> { data: ptr, len: i64, cap: i64 }", flex: 1, cls: "seg-ptr" }
+      ],
+      note: "2x geometric growth starting at capacity 4. Because Array[T] is pointer-backed, Array[T]? uses Null-Pointer Optimization with zero tag overhead."
+    },
+    {
+      name: "StaticArray[U8, 32]",
+      llvm: "[32 x i8]",
+      size: "32 bytes",
+      storage: "Inline unboxed value",
+      nogc: "Yes",
+      npo: "No",
+      fields: [
+        { label: "elem[0..7]", bytes: "0..7", flex: 1, cls: "seg-num" },
+        { label: "elem[8..15]", bytes: "8..15", flex: 1, cls: "seg-num" },
+        { label: "elem[16..23]", bytes: "16..23", flex: 1, cls: "seg-num" },
+        { label: "elem[24..31]", bytes: "24..31", flex: 1, cls: "seg-num" }
+      ],
+      note: "Fixed-size value array stored directly on the stack or embedded inline inside structs, with bounds-checked indexing."
+    },
+    {
+      name: "struct Vec2",
+      llvm: "%Vec2 = type { double, double }",
+      size: "16 bytes",
+      storage: "Unboxed value (stack / regs)",
+      nogc: "Yes",
+      npo: "No",
+      fields: [
+        { label: "x: F64", bytes: "bytes 0..7 (8B)", flex: 8, cls: "seg-num" },
+        { label: "y: F64", bytes: "bytes 8..15 (8B)", flex: 8, cls: "seg-num" }
+      ],
+      note: "Immutable by default; mut def passes a hidden Ptr[Vec2]. Add @[repr(C)] to guarantee C field order and alignment."
+    },
+    {
+      name: "class Player",
+      llvm: "ptr",
+      size: "8 bytes (instance on GC heap)",
+      storage: "Pointer from hl_gc_alloc(sizeof(%Player))",
+      nogc: "Construction: no; field reads: yes",
+      npo: "Yes (Player? is 8-byte ptr)",
+      fields: [
+        { label: "%Player*", bytes: "8B GC reference pointer", flex: 1, cls: "seg-ptr" }
+      ],
+      note: "Reference semantics: passing a class copies the 8-byte pointer. Methods may mutate @fields directly without mut def."
+    },
+    {
+      name: "Player? (NPO)",
+      llvm: "ptr",
+      size: "8 bytes",
+      storage: "Null-Pointer Optimized (null == nil)",
+      nogc: "Yes",
+      npo: "Yes (0 tag bytes)",
+      fields: [
+        { label: "ptr or null", bytes: "8B (icmp ne ptr %v, null)", flex: 1, cls: "seg-ptr" }
+      ],
+      note: "Applies automatically to Ptr[T]?, Array[T]?, MyClass?, and (@[nogc] Fn)? — zero extra memory over the non-nullable type."
+    },
+    {
+      name: "I64? (Tagged)",
+      llvm: "{ i1, i64 }",
+      size: "16 bytes (aligned)",
+      storage: "Inline tagged optional",
+      nogc: "Yes",
+      npo: "No (all bit patterns of I64 are valid values)",
+      fields: [
+        { label: "has_val: i1", bytes: "byte 0 (1B)", flex: 2, cls: "seg-tag" },
+        { label: "padding", bytes: "bytes 1..7 (7B)", flex: 5, cls: "seg-pad" },
+        { label: "val: I64", bytes: "bytes 8..15 (8B)", flex: 8, cls: "seg-num" }
+      ],
+      note: "Non-pointer types (I64?, Bool?, F64?, String?, struct?, enum?) carry an explicit i1 presence flag."
+    },
+    {
+      name: "Result[I64, String]",
+      llvm: "{ i32, [2 x i64] }",
+      size: "24 bytes",
+      storage: "Inline tagged union (monomorphized)",
+      nogc: "Construction of .ok(I64): yes",
+      npo: "No",
+      fields: [
+        { label: "tag: i32", bytes: "0..3 (4B)", flex: 4, cls: "seg-tag" },
+        { label: "pad", bytes: "4..7 (4B)", flex: 4, cls: "seg-pad" },
+        { label: "payload[0..1]", bytes: "8..23 (16B max variant)", flex: 16, cls: "seg-num" }
+      ],
+      note: "Monomorphized as Result__I64__String with zero boxing. Works directly with exhaustive match and postfix ?."
+    },
+    {
+      name: "Fn vs @[nogc] Fn",
+      llvm: "{ ptr, ptr } vs ptr",
+      size: "16 bytes vs 8 bytes",
+      storage: "Fat closure vs raw C function pointer",
+      nogc: "@[nogc] Fn: yes; capturing Fn: no",
+      npo: "@[nogc] Fn?: yes (8B); Fn?: no",
+      fields: [
+        { label: "fn_ptr", bytes: "0..7 (8B — only field for @[nogc] Fn)", flex: 8, cls: "seg-ptr" },
+        { label: "env_ptr?", bytes: "8..15 (8B — fat closure capture env)", flex: 8, cls: "seg-tag" }
+      ],
+      note: "Passing a @[nogc] Fn where a general Fn is expected auto-generates a lightweight __hl_raw_thunk wrapper that ignores env_ptr."
+    }
+  ];
+
+  function initAbiLab() {
+    const grid = document.getElementById("abi-types");
+    const stage = document.getElementById("abi-stage");
+    if (!grid || !stage) return;
+
+    function render(idx) {
+      const t = ABI_TYPES[idx];
+      grid.querySelectorAll("button").forEach(function (b, i) {
+        b.classList.toggle("is-active", i === idx);
+      });
+      stage.innerHTML =
+        '<div class="layout-meta">' +
+          "<span>H type: <strong>" + escapeHtml(t.name) + "</strong></span>" +
+          "<span>LLVM IR: <strong>" + escapeHtml(t.llvm) + "</strong></span>" +
+          "<span>Size: <strong>" + escapeHtml(t.size) + "</strong></span>" +
+          "<span>NPO: <strong>" + escapeHtml(t.npo) + "</strong></span>" +
+        "</div>" +
+        '<div class="byte-bar">' +
+          t.fields.map(function (f) {
+            return '<div class="byte-cell ' + f.cls + '" style="flex:' + f.flex + '"><strong>' + escapeHtml(f.label) + "</strong><span>" + escapeHtml(f.bytes) + "</span></div>";
+          }).join("") +
+        "</div>" +
+        '<p style="margin:10px 0 6px;font-size:13.5px;color:#f6efe9;">' + escapeHtml(t.note) + "</p>" +
+        '<p style="margin:0;font-size:12.5px;color:var(--muted);">Storage: ' + escapeHtml(t.storage) + " &middot; @[nogc]: " + escapeHtml(t.nogc) + "</p>";
+    }
+
+    grid.innerHTML = ABI_TYPES.map(function (t, i) {
+      return '<button class="chip' + (i === 0 ? " is-active" : "") + '" type="button" data-abi-idx="' + i + '">' + escapeHtml(t.name) + "</button>";
+    }).join("");
+
+    grid.querySelectorAll("button").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        render(Number(btn.getAttribute("data-abi-idx")));
+      });
+    });
+
+    render(0);
+  }
+
+  /* ---------- 3. INTERACTIVE COMPILER PIPELINE ---------- */
+  const PIPE_STAGES = [
+    {
+      title: "Stage 1 — C11 Cold-Start Seed",
+      desc: "On a machine with no existing hlc binary, GCC or Clang compiles bootstrap/hlc_seed.c together with runtime/hl_runtime.c and runtime/hl_os.c into build/seed/hlc-seed. Zig is not required.",
+      files: ["bootstrap/hlc_seed.c", "runtime/hl_runtime.c", "runtime/hl_os.c", "scripts/bootstrap.sh"],
+      cmd: "gcc -std=c11 -O2 bootstrap/hlc_seed.c runtime/hl_runtime.c runtime/hl_os.c -lLLVM-23 -lm -lpthread -ldl -o build/seed/hlc-seed",
+      limit: "Limit: --emit-c supports only the H subset used to write compiler/ itself (it prints an explicit error on unsupported features like closures or payload enums)."
+    },
+    {
+      title: "Stage 2 — Standalone H Collector & Portable OS Layer",
+      desc: "The seed compiles runtime/hl_gc.hl (conservative stop-the-world mark-and-sweep GC in H) and runtime/hl_runtime.hl, then links them with runtime/hl_os.c (or runtime/hl_os_win32.c on Windows) and runtime/hl_hostfxr.c.",
+      files: ["runtime/hl_gc.hl", "runtime/hl_runtime.hl", "runtime/hl_runtime.h", "runtime/hl_os.c", "runtime/hl_os_win32.c", "runtime/hl_hostfxr.c"],
+      cmd: "hlc-seed -c runtime/hl_gc.hl && hlc-seed -c runtime/hl_runtime.hl\ngcc -r -nostdlib hl_gc.o hl_runtime.o hl_os.o hl_hostfxr.o -o build/lib/libhl_runtime_h.o",
+      limit: "Limit: runtime/hl_runtime.hl still calls libc malloc/calloc and links libm/pthread; the collector remains linked even when user functions use @[nogc]."
+    },
+    {
+      title: "Stage 3 — Zero-LLVM Frontend & Shared Typechecker",
+      desc: "compiler/typecheck.hl enforces types, nil safety, flow narrowing, @[nogc], interfaces, exhaustiveness, and generic instantiation with zero dependency on libLLVM — shared directly by both hlc and hl-lsp.",
+      files: ["compiler/lexer.hl", "compiler/parser.hl", "compiler/ast.hl", "compiler/typecheck.hl", "tools/hl_lsp.hl"],
+      cmd: "ldd build/bin/hl-lsp  # zero libLLVM, zero libgc",
+      limit: "Limit: hl-lsp diagnostics are full multi-module typechecks, while hover, go-to-definition, document symbols, and completions are currently single-file AST lookups."
+    },
+    {
+      title: "Stage 4 — LLVM-C Backend (ELF & Windows COFF)",
+      desc: "compiler/codegen.hl lowers the checked AST through LLVM-C (LLVM 19–23), runs LLVMRunPasses (-O1 through -O3) or skips passes at -O0 / -g, emits native .o/.obj objects, and links directly via shell-free execvp / CreateProcessA.",
+      files: ["compiler/codegen.hl", "compiler/llvm_c.hl", "compiler/main.hl", "compiler/os.hl"],
+      cmd: "hlc -O2 app.hl -o app\nhlc -c --target x86_64-pc-windows-msvc app.hl -o app.obj",
+      limit: "Limit: codegen.hl can still reject a program after typechecking. DWARF -g emits scalar and pointer locals, not composite struct/class debug types yet."
+    },
+    {
+      title: "Stage 5 — 3-Stage Fixed-Point & Snapshot Reproducibility",
+      desc: "make bootstrap compiles compiler/ twice more to confirm hlc, hlc2, and hlc3 match byte for byte, confirms hlc --emit-c regenerates bootstrap/hlc_seed.c identically, and builds hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, and hlrun.",
+      files: ["Makefile", "scripts/bootstrap.sh", "scripts/test-all.sh", "scripts/build-win.sh", ".github/workflows/ci.yml"],
+      cmd: "make bootstrap && make test\ncmp -s build/bin/hlc build/stage2/hlc2 && cmp -s build/stage2/hlc2 build/stage3/hlc3",
+      limit: "Platform scope: developed on Linux x86_64 with LLVM 23 and verified on GitHub Actions for both linux-x86_64 and windows-x86_64 (MSVC + .NET 10)."
+    }
+  ];
+
+  function initPipeline() {
+    const tabs = Array.from(document.querySelectorAll("[data-pipe]"));
+    const detail = document.getElementById("pipe-detail");
+    if (!tabs.length || !detail) return;
+
+    function render(idx) {
+      const s = PIPE_STAGES[idx];
+      tabs.forEach(function (t, i) {
+        t.setAttribute("aria-selected", i === idx ? "true" : "false");
+      });
+      detail.innerHTML =
+        "<div>" +
+          "<h3>" + escapeHtml(s.title) + "</h3>" +
+          '<p style="color:var(--muted);margin:8px 0 0;font-size:14.5px;">' + escapeHtml(s.desc) + "</p>" +
+          '<div class="pipe-files">' + s.files.map(function (f) { return '<span class="file-pill">' + escapeHtml(f) + "</span>"; }).join("") + "</div>" +
+          '<div class="pipe-limit">' + escapeHtml(s.limit) + "</div>" +
+        "</div>" +
+        '<div><p class="eyebrow" style="margin-bottom:8px;">Command / artifact</p><pre class="pipe-cmd-box"><code>' + escapeHtml(s.cmd) + "</code></pre></div>";
+    }
+
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        render(Number(tab.getAttribute("data-pipe")));
+      });
+    });
+
+    render(0);
+  }
+
+  /* ---------- 4. INTERACTIVE STDLIB EXPLORER ---------- */
+  const STDLIB_MODS = [
+    {
+      name: "std/fs",
+      cat: "io",
+      path: "std/fs.hl",
+      summary: "64-bit streaming & random-access File handles, metadata, dirs, symlinks, temp_dir.",
+      apis: ["File", "open_read", "open_create", "read_at", "write_at", "seek", "sync", "truncate", "read_bytes", "list_dir", "mkdir_all", "remove_all", "temp_dir"],
+      limits: "Works on POSIX and Win32 (CreateFileW). On Windows, chmod is a path-existence check and symlink requires developer mode or privileges.",
+      code:
+`import fs
+
+def peek_header(p: String) -> Result[Array[U8], String]
+  f = fs.open_read(p)?
+  defer f.close()
+  buf: Array[U8] = [0, 0, 0, 0]
+  _ = f.read_exact_at(buf.as_slice, 512)?
+  Result[Array[U8], String].ok(buf)
+end`
+    },
+    {
+      name: "std/io",
+      cat: "io",
+      path: "std/io.hl",
+      summary: "ByteBuf, SliceReader, off-GC BufReader with read_line, and copy_chunked.",
+      apis: ["ByteBuf", "SliceReader", "BufReader", "read_line", "copy_chunked"],
+      limits: "BufReader allocates its scratch buffer off the GC heap via Heap.alloc_slice; close with defer br.close().",
+      code:
+`import fs
+import io
+
+def copy_stream(src_p: String, dst_p: String) -> Result[U64, String]
+  src = fs.open_read(src_p)?
+  defer src.close()
+  dst = fs.open_create(dst_p)?
+  defer dst.close()
+  io.copy_chunked(src, dst, 65536)
+end`
+    },
+    {
+      name: "std/http",
+      cat: "net",
+      path: "std/http.hl",
+      summary: "HTTP/1.1 subset with custom headers, query_param, ok_bytes, accept_conn(), and SSE.",
+      apis: ["HttpServer", "accept_conn", "HttpConn", "start_sse", "send_sse_event", "HttpResponse.set_header", "ok_bytes", "query_param", "url_decode", "http_request"],
+      limits: "Content-Length framing and SSE streams over IPv4 literal addresses; no chunked transfer encoding, no HTTP/2, and no TLS.",
+      code:
+`import http
+import thread
+
+def serve_sse(srv: HttpServer) -> Void
+  match srv.accept_conn()
+  when .ok(conn)
+    _ = thread.spawn(fn() -> Void do
+      defer conn.close()
+      _ = conn.read_request()
+      _ = conn.start_sse()
+      _ = conn.send_sse_event("{\"pct\":100}")
+    end)
+  when .err(_)
+  end
+end`
+    },
+    {
+      name: "std/net",
+      cat: "net",
+      path: "std/net.hl",
+      summary: "IPv4 TCP & UDP sockets (POSIX with MSG_NOSIGNAL / Winsock2) with string & binary I/O.",
+      apis: ["tcp_listen", "tcp_connect", "TcpListener", "TcpStream.read_bytes", "TcpStream.write_bytes", "udp_bind", "UdpSocket"],
+      limits: "IPv4 numeric addresses only (e.g. 127.0.0.1); no DNS resolution, no IPv6, no socket timeouts, and no TLS.",
+      code:
+`import net
+
+def ping_loopback(port: U16, raw: Slice[U8]) -> Result[Usize, String]
+  conn = net.tcp_connect("127.0.0.1", port)?
+  defer conn.close()
+  conn.write_bytes(raw)
+end`
+    },
+    {
+      name: "std/binary",
+      cat: "binary",
+      path: "std/binary.hl",
+      summary: "@[nogc] little-endian and big-endian U16/U32/U64 decoders & encoders.",
+      apis: ["@[nogc] get_u16_le", "@[nogc] get_u32_le", "@[nogc] get_u64_le", "@[nogc] get_u32_be", "@[nogc] put_u64_le", "ptr_get_u32_le"],
+      limits: "Slice helpers are bounds-checked; ptr_* helpers perform unchecked pointer indexing for hot loops.",
+      code:
+`import binary
+
+@[nogc]
+def read_gpt_lba(sector: Slice[U8]) -> U64
+  binary.get_u64_le(sector, 24)
+end`
+    },
+    {
+      name: "std/utf16",
+      cat: "binary",
+      path: "std/utf16.hl",
+      summary: "UTF-8 <-> UTF-16LE, UTF-16BE, and U16 code units with full 4-byte surrogate pairs.",
+      apis: ["encode_le", "encode_be", "encode_units", "decode_le", "decode_be", "decode_units"],
+      limits: "Invalid UTF-8 or unpaired surrogates map to U+FFFD replacement characters.",
+      code:
+`import utf16
+
+def roundtrip(name: String) -> String
+  raw = utf16.encode_le(name)
+  utf16.decode_le(raw.as_slice)
+end`
+    },
+    {
+      name: "std/hex",
+      cat: "binary",
+      path: "std/hex.hl",
+      summary: "Lowercase/uppercase hex encoding and strict Result-returning decoding.",
+      apis: ["encode", "encode_upper", "decode"],
+      limits: "decode rejects odd-length strings and any non-hex ASCII byte.",
+      code:
+`import hex
+
+def show_digest(bytes: Slice[U8]) -> String
+  hex.encode(bytes)
+end`
+    },
+    {
+      name: "std/rand",
+      cat: "binary",
+      path: "std/rand.hl",
+      summary: "OS CSPRNG via getrandom (Linux) and dynamically loaded BCryptGenRandom (Windows).",
+      apis: ["@[nogc] fill_bytes", "bytes", "u64", "hex_token"],
+      limits: "Backed strictly by the OS CSPRNG; returns an error if the OS entropy call fails.",
+      code:
+`import rand
+
+def session_token() -> Result[String, String]
+  rand.hex_token(24)
+end`
+    },
+    {
+      name: "std/process",
+      cat: "os",
+      path: "std/process.hl",
+      summary: "Shell-free spawn_argv/capture, streaming spawn_piped, look_path, exe_path, interrupt flag.",
+      apis: ["spawn_argv", "run_argv", "capture", "spawn_piped", "PipedProcess", "look_path", "exe_path", "watch_interrupt", "interrupted", "exit"],
+      limits: "Interrupt handling exposes an async-signal-safe boolean flag (SIGINT/SIGTERM on Linux, SetConsoleCtrlHandler on Windows).",
+      code:
+`import process
+
+def probe_tool(name: String) -> String
+  p = process.look_path(name) ?? return "missing"
+  match process.capture(p, ["--version"])
+  when .ok(out)
+    out.stdout
+  when .err(e)
+    e
+  end
+end`
+    },
+    {
+      name: "std/thread",
+      cat: "os",
+      path: "std/thread.hl",
+      summary: "GC-registered OS threads (pthreads / Win32 threads), Mutex, CondVar, and Channel[T].",
+      apis: ["spawn", "Thread.join", "Mutex", "CondVar", "Channel[T]"],
+      limits: "Channel[T] is unbounded; call defer ch.destroy() when finished to release OS sync handles.",
+      code:
+`import thread
+
+def parallel_sum() -> I64
+  ch = Channel[I64].new()
+  defer ch.destroy()
+  t = thread.spawn(fn() -> Void do _ = ch.send(42) end)
+  val = ch.recv() ?? 0
+  _ = t.join()
+  val
+end`
+    },
+    {
+      name: "std/json",
+      cat: "core",
+      path: "std/json.hl",
+      summary: "Recursive-descent JSON parser (JsonValue enum) and compact serializer.",
+      apis: ["JsonValue", "JsonField", "parse", "stringify", "obj_get_str", "obj_get_i64", "obj_get_bool"],
+      limits: "Numbers are stored as F64; \\uXXXX escapes currently decode ASCII codepoints.",
+      code:
+`import json
+
+def read_name(src: String) -> Result[String, String]
+  v = json.parse(src)?
+  Result[String, String].ok(json.obj_get_str(v, "name") ?? "unknown")
+end`
+    },
+    {
+      name: "std/map",
+      cat: "core",
+      path: "std/map.hl",
+      summary: "FNV-1a open-addressing StrMap/StrIntMap/StrKeyMap[V] plus generic Map[K, V] & Set[T].",
+      apis: ["StrMap", "StrIntMap", "StrKeyMap[V]", "all_keys", "Map[K, V]", "Set[T]", "@[nogc] fnv1a"],
+      limits: "Str* maps are O(1) hash tables; generic Map[K, V] and Set[T] use O(n) linear scans for small collections.",
+      code:
+`import map
+
+def headers_example() -> Array[String]
+  m = StrMap.new()
+  m.set("X-App", "H")
+  m.all_keys()
+end`
+    },
+    {
+      name: "std/str",
+      cat: "core",
+      path: "std/str.hl",
+      summary: "ASCII string search, trim/trim_right, split/fields, replace_all, equal_fold, parse_i64/u64.",
+      apis: ["trim", "trim_right", "split", "fields", "join", "replace_all", "equal_fold", "parse_i64", "parse_u64"],
+      limits: "Case folding and whitespace trimming operate on ASCII bytes, not full Unicode tables.",
+      code:
+`import str
+
+def parse_cols(line: String) -> Array[String]
+  str.fields(str.trim(line))
+end`
+    },
+    {
+      name: "std/time",
+      cat: "os",
+      path: "std/time.hl",
+      summary: "@[nogc] wall-clock & monotonic timers, sleep_ms, Stopwatch, and UTC DateTime.",
+      apis: ["@[nogc] now_ms", "@[nogc] monotonic_ns", "@[nogc] sleep_ms", "Stopwatch", "DateTime", "@[nogc] utc_from_unix_sec", "@[nogc] now_utc"],
+      limits: "Calendar conversion is UTC only (no local timezone database).",
+      code:
+`import time
+
+def elapsed_demo() -> I64
+  sw = Stopwatch.new()
+  time.sleep_ms(10)
+  sw.elapsed_ms()
+end`
+    },
+    {
+      name: "std/env",
+      cat: "os",
+      path: "std/env.hl",
+      summary: "Environment variables, cwd, CLI args, os_name, arch_name, and home_dir.",
+      apis: ["get", "get_or", "set", "unset", "cwd", "os_name", "arch_name", "home_dir"],
+      limits: "os_name returns \"linux\" or \"windows\"; arch_name returns \"x86_64\".",
+      code:
+`import env
+
+def host_label() -> String
+  "#{env.os_name()}/#{env.arch_name()}"
+end`
+    },
+    {
+      name: "std/path",
+      cat: "io",
+      path: "std/path.hl",
+      summary: "Cross-platform '/' and '\\' path splitting, joining, stem, and extension helpers.",
+      apis: ["dirname", "basename", "extension", "stem", "join", "has_ext"],
+      limits: "Lexical path manipulation only; use fs.realpath for filesystem canonicalization.",
+      code:
+`import path
+
+def out_name(src: String) -> String
+  path.join(path.dirname(src), path.stem(src) + ".obj")
+end`
+    },
+    {
+      name: "std/args",
+      cat: "core",
+      path: "std/args.hl",
+      summary: "GNU-style --key=val, -k val, boolean flags, and -- positional parser.",
+      apis: ["ArgParser", "register_flag", "parse", "has_flag", "get_opt", "positionals"],
+      limits: "No automatic --help text generator; callers format usage strings directly.",
+      code:
+`import args
+import process
+
+def parse_cli() -> Bool
+  p = ArgParser.new()
+  p.register_flag("json")
+  p.parse(process.args(), 1)
+  p.has_flag("json")
+end`
+    },
+    {
+      name: "std/math",
+      cat: "core",
+      path: "std/math.hl",
+      summary: "@[nogc] libm float bindings plus integer pow_i64, gcd, lcm, and clamp helpers.",
+      apis: ["@[nogc] sqrt", "@[nogc] sin", "@[nogc] cos", "@[nogc] pow_f64", "@[nogc] pow_i64", "@[nogc] gcd", "@[nogc] clamp_i64"],
+      limits: "Exposes the core libm subset used by benchmarks and tools.",
+      code:
+`import math
+
+@[nogc]
+def hyp(a: F64, b: F64) -> F64
+  math.sqrt(a * a + b * b)
+end`
+    },
+    {
+      name: "std/result",
+      cat: "core",
+      path: "std/result.hl",
+      summary: "Generic Result[T, E] enum integrating directly with postfix ? error propagation.",
+      apis: ["Result[T, E]", "is_ok", "is_err", "unwrap_or"],
+      limits: "Any user enum with single-payload ok(T) and err(E) variants also works with ?.",
+      code:
+`import result
+
+def or_zero(r: Result[I64, String]) -> I64
+  result.unwrap_or(r, 0)
+end`
+    },
+    {
+      name: "std/test",
+      cat: "core",
+      path: "std/test.hl",
+      summary: "Native assertion helpers paired with the built-in hlc test runner.",
+      apis: ["assert", "assert_eq", "assert_neq", "assert_eq_str", "fail", "fail_count"],
+      limits: "Discovers zero-parameter non-generic def test_*() functions in *_test.hl files.",
+      code:
+`import test
+
+def test_addition() -> Void
+  test.assert_eq(2 + 2, 4, "2 + 2")
+end`
+    },
+    {
+      name: "std/interop/dotnet",
+      cat: "interop",
+      path: "std/interop/dotnet.hl",
+      summary: "Dynamic CoreCLR hostfxr loader (Linux libhostfxr.so & Windows UTF-16LE hostfxr.dll).",
+      apis: ["open", "open_with_root", "DotNetHost.get_unmanaged_fn", "DotNetHost.get_delegate_fn", "close"],
+      limits: "Calls C-ABI primitives and sequential structs through native function pointers; zero -lhostfxr link dependency.",
+      code:
+`import "std/interop/dotnet" as dotnet
+
+def call_cs(cfg: String, dll: String) -> I64
+  h = dotnet.open(cfg) ?? return -1
+  defer h.close()
+  p = h.get_unmanaged_fn(dll, "Demo.Ops, Demo", "Add") ?? return -1
+  add = p.as_fn[@[nogc] Fn(I64, I64) -> I64]()
+  add(20, 22)
+end`
+    },
+    {
+      name: "std/interop/druntime",
+      cat: "interop",
+      path: "std/interop/druntime.hl",
+      summary: "Starts D's runtime (rt_init/rt_term) and pins D GC heap objects via DRootPin.",
+      apis: ["@[nogc] init", "@[nogc] term", "@[nogc] gc_add_root", "@[nogc] gc_collect", "DRootPin"],
+      limits: "Requires linking LDC druntime/phobos libraries for GC-enabled D modules (-betterC needs only extern \"C\").",
+      code:
+`import "std/interop/druntime" as drt
+
+def with_d() -> Bool
+  if !drt.init()
+    return false
+  end
+  defer drt.term()
+  true
+end`
+    },
+    {
+      name: "std/interop/objc",
+      cat: "interop",
+      path: "std/interop/objc.hl",
+      summary: "Linux GCC/GNUstep libobjc runtime bridge via objc_msg_lookup and H IMP callbacks.",
+      apis: ["@[nogc] get_class", "@[nogc] sel", "@[nogc] send_i64_1", "@[nogc] allocate_class_pair", "@[nogc] add_method"],
+      limits: "Targets Linux GCC/GNUstep libobjc (objc_msg_lookup) only — not Apple macOS objc_msgSend.",
+      code:
+`import "std/interop/objc" as objc
+
+@[nogc]
+def lookup(obj: Ptr[Void]) -> I64
+  objc.send_i64(obj, "value")
+end`
+    }
+  ];
+
+  function initStdlibExplorer() {
+    const grid = document.getElementById("stdlib-grid");
+    const inspector = document.getElementById("stdlib-inspector");
+    const search = document.getElementById("stdlib-search");
+    const catBtns = Array.from(document.querySelectorAll("[data-cat]"));
+    if (!grid || !inspector) return;
+
+    let activeCat = "all";
+    let query = "";
+    let selectedName = STDLIB_MODS[0].name;
+
+    function renderInspector(mod) {
+      const srcUrl = REPO_URL + "/blob/main/" + mod.path;
+      const wikiUrl = mod.cat === "interop"
+        ? REPO_URL + "/blob/main/wiki/Foreign-Interop.md"
+        : REPO_URL + "/blob/main/wiki/Standard-Library.md";
+
+      inspector.innerHTML =
+        '<div class="mod-inspector-head">' +
+          "<div><h3><code>" + escapeHtml(mod.name) + '</code></h3><p style="margin:6px 0 0;font-size:13.5px;color:var(--muted);">' + escapeHtml(mod.summary) + "</p></div>" +
+          '<span class="badge badge-crimson">' + escapeHtml(mod.cat) + "</span>" +
+        "</div>" +
+        '<div class="mod-inspector-body">' +
+          '<p class="eyebrow" style="margin-bottom:6px;">Key symbols</p>' +
+          '<div class="api-chips">' + mod.apis.map(function (a) { return '<span class="api-chip">' + escapeHtml(a) + "</span>"; }).join("") + "</div>" +
+          "<pre><code>" + highlightH(mod.code) + "</code></pre>" +
+          '<div class="pipe-limit" style="margin-top:14px;">' + escapeHtml(mod.limits) + "</div>" +
+          '<div class="mod-links">' +
+            '<a href="' + srcUrl + '" target="_blank" rel="noopener noreferrer">View ' + escapeHtml(mod.path) + " &rarr;</a>" +
+            '<a href="' + wikiUrl + '" target="_blank" rel="noopener noreferrer">Wiki reference &rarr;</a>' +
+          "</div>" +
+        "</div>";
+    }
+
+    function renderGrid() {
+      const q = query.trim().toLowerCase();
+      const filtered = STDLIB_MODS.filter(function (m) {
+        if (activeCat !== "all" && m.cat !== activeCat) return false;
+        if (!q) return true;
+        return m.name.toLowerCase().includes(q) ||
+          m.summary.toLowerCase().includes(q) ||
+          m.apis.some(function (a) { return a.toLowerCase().includes(q); });
+      });
+
+      if (!filtered.length) {
+        grid.innerHTML = '<div class="verdict-box" style="grid-column:1/-1;margin:0;"><strong>No matching modules</strong>Try clearing the search query or switching back to All.</div>';
+        return;
+      }
+
+      if (!filtered.some(function (m) { return m.name === selectedName; })) {
+        selectedName = filtered[0].name;
+      }
+
+      grid.innerHTML = filtered.map(function (m) {
+        const isSel = m.name === selectedName;
+        return '<button class="mod-card' + (isSel ? " is-selected" : "") + '" type="button" data-mod="' + escapeHtml(m.name) + '">' +
+          '<div class="mod-card-top"><span class="mod-name">' + escapeHtml(m.name) + '</span><span class="mod-tag">' + escapeHtml(m.cat) + "</span></div>" +
+          '<span class="mod-summary">' + escapeHtml(m.summary) + "</span>" +
+          "</button>";
+      }).join("");
+
+      grid.querySelectorAll("[data-mod]").forEach(function (card) {
+        card.addEventListener("click", function () {
+          selectedName = card.getAttribute("data-mod");
+          renderGrid();
+        });
+      });
+
+      const current = STDLIB_MODS.find(function (m) { return m.name === selectedName; }) || filtered[0];
+      renderInspector(current);
+    }
+
+    catBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        activeCat = btn.getAttribute("data-cat");
+        catBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+        renderGrid();
+      });
+    });
+
+    if (search) {
+      search.addEventListener("input", function () {
+        query = search.value;
+        renderGrid();
+      });
+    }
+
+    window.__hSelectStdlib = function (modName) {
+      activeCat = "all";
+      query = "";
+      if (search) search.value = "";
+      catBtns.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-cat") === "all" ? "true" : "false"); });
+      selectedName = modName;
+      renderGrid();
+    };
+
+    renderGrid();
+  }
+
+  /* ---------- 5. INTERACTIVE FOREIGN INTEROP ---------- */
+  const INTEROP_DATA = {
+    c: {
+      leftTitle: "C header (math.h / libc)",
+      leftCode:
+`/* Direct C ABI — zero wrapper needed */
+int64_t hl_win_c_mul_add(int64_t a, int64_t b, int64_t c) {
+  return a * b + c;
+}`,
+      rightTitle: "H caller (direct extern \"C\")",
+      rightCode:
+`extern "C" def hl_win_c_mul_add(
+  a: I64, b: I64, c: I64
+) -> I64 = "hl_win_c_mul_add"
+
+@[nogc]
+def main() -> I32
+  v = hl_win_c_mul_add(6, 7, 10)  # 52
+  0
+end`,
+      note: 'extern "C" compiles to a direct native call and is allowed inside @[nogc]. Plain string literals coerce to Ptr[U8]; dynamic Strings pass via s.cstr.',
+      badge: "Linux + Windows CI"
+    },
+    cpp: {
+      leftTitle: "examples/cpp_real_header/ledger.hpp",
+      leftCode:
+`namespace bank {
+enum class EntryKind { Deposit = 1, Withdraw = 2 };
+
+class Ledger {
+public:
+  Ledger(const std::string& owner, int64_t initial);
+  int64_t apply(int64_t delta);
+  int64_t apply(int64_t delta, const std::string& note);
+  std::string summary() const;
+};
+}`,
+      rightTitle: "Generated H wrapper (hl-bindgen-cpp)",
+      rightCode:
+`import "ledger_bind" as lb
+
+def main() -> I32
+  acct = Ledger.new("Grace", 120)
+  defer acct.destroy()
+  _ = acct.apply_2(30, "bonus")
+  err = lb.last_error()  # C++ exceptions trapped in shim
+  puts(acct.summary())
+  0
+end`,
+      note: "hl-bindgen-cpp generates a C++17 extern \"C\" shim trapping exceptions in thread_local storage (--abi itanium|msvc, --dll). Tested on ledger.hpp with g++, MinGW, and MSVC cl.exe /W3 /WX — not every arbitrary C++ header.",
+      badge: "g++ · MinGW · MSVC CI"
+    },
+    dotnet: {
+      leftTitle: "examples/dotnet_bindgen/bindings.json",
+      leftCode:
+`{
+  "csharp": {
+    "methods": [
+      { "name": "AddMul", "params": ["I64","I64","I64"], "ret": "I64" }
+    ]
+  },
+  "fsharp": {
+    "unions": [
+      { "name": "Shape", "cases": ["Point", "Circle(F64)", "Rect(F64,F64)"] }
+    ]
+  }
+}`,
+      rightTitle: "Generated H caller (dynamic hostfxr)",
+      rightCode:
+`import "dotnet_gen_bind" as gen
+
+def run_dotnet(cfg: String, cs_dll: String, fs_dll: String) -> Void
+  host = dotnet.open(cfg) ?? return
+  defer host.close()
+  sum = gen.cs_add_mul(host, cs_dll, 6, 6, 6)
+  s = gen.fs_scale_shape(host, fs_dll, Shape.rect(5.0, 8.0), 2.0)
+  # Two-way F# discriminated union round-trip via sequential struct
+end`,
+      note: "hl-bindgen-dotnet writes C# [UnmanagedCallersOnly] exports, two-way F# union mappers, and H wrappers. Loads libhostfxr.so or Windows UTF-16LE hostfxr.dll dynamically (zero -lhostfxr).",
+      badge: "Linux + Windows .NET 10 CI"
+    },
+    d: {
+      leftTitle: "examples/d_interop/greeter.d",
+      leftCode:
+`extern (C) void* d_account_new(const char* name, long initial) {
+  return cast(void*) new Account(name.fromStringz.idup, initial);
+}
+extern (C) long d_account_deposit(void* p, long amt) {
+  auto a = cast(Account) p;
+  a.balance += amt;
+  return a.balance;
+}`,
+      rightTitle: "H caller (std/interop/druntime)",
+      rightCode:
+`import "std/interop/druntime" as druntime
+
+def main() -> I32
+  if !druntime.init()
+    return 1
+  end
+  defer druntime.term()
+  acct = d_account_new("Ada", 100)
+  pin = DRootPin.new(acct)
+  defer pin.unpin()
+  druntime.gc_collect()
+  0
+end`,
+      note: "D -betterC needs only extern \"C\". For GC-enabled D modules, std/interop/druntime initializes druntime and pins D heap objects across D collections.",
+      badge: "Linux LDC tested"
+    },
+    objc: {
+      leftTitle: "GNUstep libobjc runtime (Linux)",
+      leftCode:
+`/* Dynamic message lookup via objc_msg_lookup */
+IMP imp = objc_msg_lookup(obj, sel_registerName("add:"));
+int64_t res = ((int64_t (*)(void*, SEL, int64_t))imp)(obj, sel, 5);`,
+      rightTitle: "H caller (std/interop/objc)",
+      rightCode:
+`import "std/interop/objc" as objc
+
+@[nogc]
+def imp_add(self_p: Ptr[Void], _cmd: Ptr[Void], x: I64) -> I64
+  x + 10
+end
+
+# Register @[nogc] H function as IMP ("q@:q") and dispatch
+# objc.send_i64_1(instance, "add:", 32)  => 42`,
+      note: "Targets Linux GCC / GNUstep libobjc (objc_msg_lookup). Apple macOS objc_msgSend is not implemented.",
+      badge: "Linux libobjc only"
+    }
+  };
+
+  function initInterop() {
+    const tabs = Array.from(document.querySelectorAll("[data-interop]"));
+    const stage = document.getElementById("interop-stage");
+    if (!tabs.length || !stage) return;
+
+    function render(key) {
+      const d = INTEROP_DATA[key];
+      tabs.forEach(function (t) {
+        t.setAttribute("aria-selected", t.getAttribute("data-interop") === key ? "true" : "false");
+      });
+      stage.innerHTML =
+        '<div class="interop-grid">' +
+          '<div class="interop-pane"><div class="interop-pane-head"><span>' + escapeHtml(d.leftTitle) + "</span></div><pre><code>" + escapeHtml(d.leftCode) + "</code></pre></div>" +
+          '<div class="interop-pane"><div class="interop-pane-head"><span>' + escapeHtml(d.rightTitle) + "</span></div><pre><code>" + highlightH(d.rightCode) + "</code></pre></div>" +
+        "</div>" +
+        '<div class="interop-foot"><p>' + escapeHtml(d.note) + '</p><span class="badge badge-crimson">' + escapeHtml(d.badge) + "</span></div>";
+    }
+
+    tabs.forEach(function (t) {
+      t.addEventListener("click", function () {
+        render(t.getAttribute("data-interop"));
+      });
+    });
+
+    render("c");
+  }
+
+  /* ---------- 6. BENCHMARKS ---------- */
   function initBenchmarks() {
     const fills = Array.from(document.querySelectorAll(".bar-fill"));
     if (!fills.length) return;
 
-    let barsVisible = false;
     let sieveMode = "linear";
 
     function applyBarWidths() {
       fills.forEach(function (bar) {
-        if (!barsVisible) {
-          bar.style.width = "0%";
-          return;
-        }
         const zoomWidth = bar.getAttribute("data-width-zoom");
         const linearWidth = bar.getAttribute("data-width");
-        const width = (sieveMode === "zoom" && zoomWidth) ? zoomWidth : linearWidth;
-        bar.style.width = width || "0%";
+        bar.style.width = (sieveMode === "zoom" && zoomWidth) ? zoomWidth : (linearWidth || "0%");
       });
 
       const rubyRow = document.getElementById("sieve-ruby-row");
@@ -420,77 +1662,209 @@
       if (rubyRow && rubyVal) {
         const isZoom = sieveMode === "zoom";
         rubyRow.classList.toggle("is-hidden-zoom", isZoom);
-        rubyVal.textContent = isZoom ? "585.97 ms (off-scale)" : "585.97 ms";
+        rubyVal.textContent = isZoom ? "605.91 ms (off-scale)" : "605.91 ms";
       }
     }
 
-    const scaleButtons = Array.from(document.querySelectorAll("[data-bench-scale]"));
-    scaleButtons.forEach(function (btn) {
+    const scaleBtns = Array.from(document.querySelectorAll("[data-bench-scale]"));
+    scaleBtns.forEach(function (btn) {
       btn.addEventListener("click", function () {
         sieveMode = btn.getAttribute("data-bench-scale") || "linear";
-        scaleButtons.forEach(function (b) {
-          const active = b === btn;
-          b.classList.toggle("is-active", active);
-          b.setAttribute("aria-pressed", active ? "true" : "false");
-        });
-        barsVisible = true;
+        scaleBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
         applyBarWidths();
       });
     });
 
-    const benchSection = document.getElementById("benchmarks");
-    if (benchSection && "IntersectionObserver" in window) {
-      const observer = new IntersectionObserver(
-        function (entries) {
-          entries.forEach(function (entry) {
-            if (entry.isIntersecting) {
-              barsVisible = true;
-              applyBarWidths();
-              observer.disconnect();
-            }
-          });
-        },
-        { threshold: 0.15 }
-      );
-      observer.observe(benchSection);
-    } else {
-      barsVisible = true;
-      applyBarWidths();
-    }
+    applyBarWidths();
   }
 
+  /* ---------- 7. INSTALL SWITCHER ---------- */
+  const INSTALL_TABS = {
+    gcc: {
+      code:
+`git clone https://github.com/buntatoes/h-lang.git
+cd h-lang
+make bootstrap
+make test
+./scripts/install.sh
+hlc run examples/hello.hl`,
+      note: "Installs hlc, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, and libhl_runtime_h.o to ~/.local."
+    },
+    clang: {
+      code:
+`git clone https://github.com/buntatoes/h-lang.git
+cd h-lang
+CC=clang ./scripts/bootstrap.sh
+make test
+./scripts/build-self.sh`,
+      note: "Bootstraps bootstrap/hlc_seed.c with Clang and rebuilds the entire toolchain from the installed hlc."
+    },
+    win: {
+      code:
+`# Cross-build Windows x86_64 .exe binaries via MinGW (+ optional Wine smoke test)
+make windows
+
+# Or emit an MSVC COFF object for cl.exe / link.exe
+./build/bin/hlc -c --target x86_64-pc-windows-msvc app.hl -o app.obj`,
+      note: "Native Windows MSVC cl.exe/link.exe and .NET 10 hostfxr.dll are exercised on every push in GitHub Actions."
+    },
+    toml: {
+      code:
+`[package]
+name = "myapp"
+entry = "src/main.hl"
+opt = 2
+debug = false
+libs = "z"
+
+[dependencies]
+mylib = "../mylib"
+
+# Run from the project directory:
+# hlc build   |   hlc run   |   hlc test`,
+      note: "h.toml supports local path dependencies, optimization level, -g DWARF debug info, and extra linker flags."
+    }
+  };
+
+  function initInstallTabs() {
+    const tabs = Array.from(document.querySelectorAll("[data-install]"));
+    const codeEl = document.getElementById("install-code");
+    const noteEl = document.getElementById("install-note");
+    const copyBtn = document.getElementById("install-copy");
+    if (!tabs.length || !codeEl) return;
+
+    let current = "gcc";
+
+    function render(key) {
+      current = key;
+      const d = INSTALL_TABS[key];
+      tabs.forEach(function (t) { t.setAttribute("aria-selected", t.getAttribute("data-install") === key ? "true" : "false"); });
+      codeEl.textContent = d.code;
+      if (noteEl) noteEl.textContent = d.note;
+    }
+
+    tabs.forEach(function (t) {
+      t.addEventListener("click", function () { render(t.getAttribute("data-install")); });
+    });
+
+    if (copyBtn) {
+      copyBtn.addEventListener("click", function () {
+        copyText(INSTALL_TABS[current].code).then(function () { flashCopyButton(copyBtn, "Copy"); });
+      });
+    }
+
+    render("gcc");
+  }
+
+  /* ---------- 8. QUICK JUMP PALETTE (/ or Ctrl+K) ---------- */
+  function initQuickJump() {
+    const modal = document.getElementById("jump-modal");
+    const input = document.getElementById("jump-input");
+    const results = document.getElementById("jump-results");
+    const openBtn = document.getElementById("jump-open");
+    const closeBtn = document.getElementById("jump-close");
+    if (!modal || !input || !results) return;
+
+    const items = [
+      { label: "Lab: Names & [...] Lexer", hint: "#lab", run: function () { location.hash = "#lab"; if (window.__hSelectLab) window.__hSelectLab("lexer"); } },
+      { label: "Lab: nil, Bool? & Flow Narrowing", hint: "#lab", run: function () { location.hash = "#lab"; if (window.__hSelectLab) window.__hSelectLab("nil"); } },
+      { label: "Lab: @[nogc] Allocation Verifier", hint: "#lab", run: function () { location.hash = "#lab"; if (window.__hSelectLab) window.__hSelectLab("nogc"); } },
+      { label: "Lab: LLVM ABI & Memory Layout", hint: "#lab", run: function () { location.hash = "#lab"; if (window.__hSelectLab) window.__hSelectLab("abi"); } },
+      { label: "Self-Hosted Compiler Pipeline", hint: "#pipeline", run: function () { location.hash = "#pipeline"; } },
+      { label: "Foreign Interop (C / C++ / C# & F# / D / Obj-C)", hint: "#interop", run: function () { location.hash = "#interop"; } },
+      { label: "Status & Single-Sample Benchmarks", hint: "#today", run: function () { location.hash = "#today"; } },
+      { label: "Build & Install from Source", hint: "#install", run: function () { location.hash = "#install"; } }
+    ].concat(STDLIB_MODS.map(function (m) {
+      return {
+        label: m.name + " — " + m.summary,
+        hint: "stdlib",
+        run: function () {
+          location.hash = "#stdlib";
+          if (window.__hSelectStdlib) window.__hSelectStdlib(m.name);
+        }
+      };
+    }));
+
+    let filtered = items;
+    let activeIdx = 0;
+
+    function renderResults() {
+      const q = input.value.trim().toLowerCase();
+      filtered = items.filter(function (it) { return !q || it.label.toLowerCase().includes(q) || it.hint.toLowerCase().includes(q); }).slice(0, 12);
+      if (activeIdx >= filtered.length) activeIdx = 0;
+      results.innerHTML = filtered.map(function (it, i) {
+        return '<button class="modal-item' + (i === activeIdx ? " is-active" : "") + '" type="button" data-jump-i="' + i + '">' +
+          "<span>" + escapeHtml(it.label) + "</span><small>" + escapeHtml(it.hint) + "</small></button>";
+      }).join("");
+      results.querySelectorAll("[data-jump-i]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const idx = Number(btn.getAttribute("data-jump-i"));
+          close();
+          if (filtered[idx]) filtered[idx].run();
+        });
+      });
+    }
+
+    function open() {
+      modal.hidden = false;
+      input.value = "";
+      activeIdx = 0;
+      renderResults();
+      input.focus();
+    }
+
+    function close() {
+      modal.hidden = true;
+    }
+
+    if (openBtn) openBtn.addEventListener("click", open);
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    modal.addEventListener("click", function (e) { if (e.target === modal) close(); });
+    input.addEventListener("input", function () { activeIdx = 0; renderResults(); });
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown") { e.preventDefault(); activeIdx = (activeIdx + 1) % Math.max(1, filtered.length); renderResults(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); activeIdx = (activeIdx - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length); renderResults(); }
+      else if (e.key === "Enter" && filtered[activeIdx]) { e.preventDefault(); const fn = filtered[activeIdx].run; close(); fn(); }
+      else if (e.key === "Escape") close();
+    });
+
+    document.addEventListener("keydown", function (e) {
+      const tag = document.activeElement && document.activeElement.tagName;
+      const inField = tag === "INPUT" || tag === "TEXTAREA";
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (modal.hidden) open(); else close();
+      } else if (e.key === "/" && !inField && modal.hidden) {
+        e.preventDefault();
+        open();
+      } else if (e.key === "Escape" && !modal.hidden) {
+        close();
+      }
+    });
+  }
+
+  /* ---------- 9. CHROME: THEME, MOBILE NAV, SCROLL RAIL ---------- */
   function initThemeToggle() {
     const root = document.documentElement;
     const btn = document.getElementById("theme-toggle");
 
-    function getInitialTheme() {
-      try {
-        const saved = localStorage.getItem("h-site-theme");
-        if (saved === "light" || saved === "dark") return saved;
-      } catch (_) {}
-      return "dark";
-    }
-
-    function applyTheme(theme) {
+    function apply(theme) {
       root.setAttribute("data-theme", theme);
-      if (btn) {
-        btn.setAttribute(
-          "aria-label",
-          theme === "dark" ? "Switch to light theme" : "Switch to dark theme"
-        );
-      }
+      if (btn) btn.setAttribute("aria-label", theme === "dark" ? "Switch to light theme" : "Switch to dark theme");
     }
 
-    applyTheme(getInitialTheme());
+    let initial = "dark";
+    try {
+      const saved = localStorage.getItem("h-site-theme");
+      if (saved === "light" || saved === "dark") initial = saved;
+    } catch (_) {}
+    apply(initial);
 
     if (btn) {
       btn.addEventListener("click", function () {
-        const current = root.getAttribute("data-theme") === "light" ? "light" : "dark";
-        const next = current === "dark" ? "light" : "dark";
-        applyTheme(next);
-        try {
-          localStorage.setItem("h-site-theme", next);
-        } catch (_) {}
+        const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+        apply(next);
+        try { localStorage.setItem("h-site-theme", next); } catch (_) {}
       });
     }
   }
@@ -500,7 +1874,7 @@
     const nav = document.getElementById("site-nav");
     if (!toggle || !nav) return;
 
-    function closeMenu() {
+    function close() {
       nav.classList.remove("is-open");
       toggle.setAttribute("aria-expanded", "false");
     }
@@ -511,68 +1885,49 @@
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
     });
 
-    nav.querySelectorAll("a").forEach(function (link) {
-      link.addEventListener("click", closeMenu);
-    });
-
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") closeMenu();
-    });
+    nav.querySelectorAll("a").forEach(function (a) { a.addEventListener("click", close); });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape") close(); });
   }
 
-  function initLab() {
-    const input = document.getElementById("name-try");
-    const nameOut = document.getElementById("name-verdict");
-    const nilOut = document.getElementById("nil-verdict");
-    const flagButtons = Array.from(document.querySelectorAll("[data-flag]"));
+  function initScrollChrome() {
+    const rail = document.getElementById("scroll-rail");
+    const navLinks = Array.from(document.querySelectorAll(".site-nav a"));
+    const sections = navLinks.map(function (a) { return document.querySelector(a.getAttribute("href")); }).filter(Boolean);
 
-    function classify(raw) {
-      const name = raw.trim();
-      if (!name) return "Type a name. A capital letter starts a type.";
-      const first = name[0];
-      if (first >= "A" && first <= "Z") return name + " is a type.";
-      if ((first >= "a" && first <= "z") || first === "_") return name + " is a value.";
-      return "That does not start a name in H.";
-    }
-
-    function showName() {
-      if (input && nameOut) nameOut.textContent = classify(input.value);
-    }
-
-    function showFlag(flag) {
-      if (!nilOut) return;
-      if (flag === "nil") nilOut.textContent = "nil ?? true is true. Nil is the only value that falls through.";
-      else if (flag === "false") nilOut.textContent = "false ?? true is false. The false is really there.";
-      else nilOut.textContent = "true ?? true is true.";
-    }
-
-    if (input) {
-      const form = document.getElementById("name-form");
-      if (form) {
-        form.addEventListener("submit", function (e) { e.preventDefault(); });
+    function onScroll() {
+      if (rail) {
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        rail.style.width = max > 0 ? Math.min(100, (window.scrollY / max) * 100) + "%" : "0%";
       }
-      input.addEventListener("input", showName);
-      showName();
+      const pos = window.scrollY + 120;
+      let currentId = "";
+      sections.forEach(function (sec) {
+        if (sec.offsetTop <= pos) currentId = "#" + sec.id;
+      });
+      navLinks.forEach(function (a) {
+        a.classList.toggle("is-current", a.getAttribute("href") === currentId);
+      });
     }
 
-    flagButtons.forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        flagButtons.forEach(function (b) {
-          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
-        });
-        showFlag(btn.getAttribute("data-flag"));
-      });
-    });
-    showFlag("nil");
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
   }
 
   document.addEventListener("DOMContentLoaded", function () {
     initThemeToggle();
     initMobileNav();
-    initSyntaxHighlighting();
-    initShowcaseTabs();
-    initCopyButtons();
+    initScrollChrome();
+    initHeroShowcase();
+    initLabTabs();
+    initLexerLab();
+    initNilLab();
+    initNogcLab();
+    initAbiLab();
+    initPipeline();
+    initStdlibExplorer();
+    initInterop();
     initBenchmarks();
-    initLab();
+    initInstallTabs();
+    initQuickJump();
   });
 })();
