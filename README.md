@@ -111,7 +111,7 @@ See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program measures and 
 
 - **Wiki ([wiki/Home.md](wiki/Home.md)):** Guides covering installation, language features, memory management, generics, the standard library, foreign interop, editor setup, compiler architecture, and benchmarks.
 - **Language Specification ([SPEC.md](SPEC.md)):** Reference of H's grammar, type rules, memory model, ABI notes, and tooling. The spec is the blueprint. A language change starts as a conversation, not a pull request.
-- **Contributing ([CONTRIBUTING.md](CONTRIBUTING.md))** and **security reports ([SECURITY.md](SECURITY.md)).**
+- **Contributing ([CONTRIBUTING.md](CONTRIBUTING.md)),** **security reports ([SECURITY.md](SECURITY.md)),** and **conduct ([CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)).** Be nice and respectful.
 
 ## License
 

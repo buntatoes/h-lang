@@ -20,3 +20,5 @@ make test
 Say what changed and which of those commands you ran. Keep the change to the files that task needs. Do not add personal names, home paths, email addresses, or machine names.
 
 Commit messages should say why the change was made, in a sentence or two.
+
+Be nice and respectful. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
