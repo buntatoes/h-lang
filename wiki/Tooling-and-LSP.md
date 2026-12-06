@@ -7,9 +7,10 @@ The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test
 ## 1. `hlc` Compiler CLI
 
 ```text
-Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
-           [--target <triple>] [--linker <gnu|msvc>] [-I <dir>]
-           [--emit-llvm] [--emit-c] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]
+Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [--shared] [--static-lib] [--no-gc]
+           [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [--target <triple>]
+           [--linker <gnu|msvc>] [-I <dir>] [--emit-llvm] [--emit-c] [--run]
+           [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib|.s|.S>] [--runtime <path>] [--version]
 ```
 
 ### Subcommands
@@ -26,15 +27,20 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3]
 | :--- | :--- |
 | `-o <path>` | Output executable or object file path (defaults to stripping `.hl` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
 | `-c` | Emit a native object file (`.o` / `.obj`) without invoking the linker |
+| `--shared` | Emit and link a native shared library (`.so` on Linux, `.dll` on Windows; omits `main` entry trampoline and emits `.init_array` / `.CRT$XCU` `llvm.global_ctors` only when non-constant global initializers exist) |
+| `--static-lib` | Emit and archive a native static library (`.a` via `ar` / MinGW `ar`, or `.lib` via `llvm-lib` / `lib.exe`), assembling any extra `.s` / `.S` files into the archive |
+| `--no-gc` | Enforce `@[nogc]` across all functions and globals, reject `class` and GC allocations, omit `runtime/hl_gc.hl`, synthesize internal bounds/slice/manual-heap/arena helpers on demand, and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (also settable via `nogc = true` in `h.toml`) |
+| `--def <file.def>` | Pass a module-definition `.def` file to MinGW or MSVC/`lld-link` when linking Windows PE DLLs (for ordinal exports or symbol aliases) |
 | `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to the linker; defaults optimization level to `-O0` unless `-O*` is explicitly supplied |
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
 | `--target <triple>` | Target triple (e.g. `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc` for Windows COFF emission) |
 | `--linker <gnu\|msvc>` | Selects linker driver (`gcc` / `x86_64-w64-mingw32-gcc` vs `lld-link` / `link.exe`) |
 | `-I <dir>` / `-I<dir>` | Adds an extra module import search directory (repeatable) |
 | `--emit-llvm` | Verify the LLVM module and print unoptimized textual LLVM IR to stdout without running `LLVMRunPasses` or emitting an object file |
-| `--emit-c` | Emit a standalone ISO C11 snapshot of the checked compiler subset (used to regenerate `bootstrap/hlc_seed.c`) |
-| `--runtime <path>` | Explicit path to the runtime object/archive (`libhl_runtime_h.o` on Linux, `libhl_runtime_win.a`/`libhl_runtime_win.lib` on Windows) |
-| `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.obj`, `*.a`, `*.lib` | Forwarded to the linker (Linux links `libhl_runtime_h.o -lm -lpthread -ldl`; zero `-lgc`) |
+| `--emit-c` | Emit a standalone ISO C11 snapshot of the checked compiler subset (used to regenerate `bootstrap/hlc_seed.c`; does not lower inline `asm`, `global_asm`, `naked` functions, cross-ABI `callconv`, or hardware atomics) |
+| `--runtime <path>` | Explicit path to the runtime object/archive (`libhl_runtime_h.o` / `libhl_runtime_nogc.a` on Linux, `libhl_runtime_win.{a,lib}` / `libhl_runtime_nogc_win.{a,lib}` on Windows) |
+| `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.obj`, `*.a`, `*.lib`, `*.s`, `*.S` | Forwarded to the linker or archiver (Linux normal builds link `libhl_runtime_h.o -lm -lpthread -ldl`; `--no-gc` links `libhl_runtime_nogc.a` without `hl_gc`) |
+| `-V`, `--version` | Print `hlc 0.2.0` and exit `0` |
 | `-h`, `--help` | Print usage text and exit `0` |
 
 ### Portable Path Resolution (`H_HOME` & `/proc/self/exe`)
@@ -134,7 +140,7 @@ Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`).
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
 ```
 
-Installs `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o` plus `std/` (and `std/interop/`) to `$PREFIX/share/h/`.
+Installs `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o`, `libhl_runtime_nogc.a`, and `std/` (all 30 modules plus `std/interop/`) to `$PREFIX/share/h/`.
 
 ### VS Code (`editors/vscode/`)
 

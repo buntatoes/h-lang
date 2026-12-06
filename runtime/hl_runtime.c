@@ -58,28 +58,44 @@ const char *hl_read_file(const char *path, size_t *out_len) {
     if (!path) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
+    int64_t hint = hl_os_file_seek_end_tell(f);
+    if (hint == -2) {
         fclose(f);
         return NULL;
     }
-    long sz = ftell(f);
-    if (sz < 0) {
-        fclose(f);
-        return NULL;
+    size_t cap = 4096;
+    if (hint > 0) {
+        cap = (hint < 67108864) ? ((size_t)hint + 1) : 67108864;
     }
-    rewind(f);
-    size_t n = (size_t)sz;
-    char *buf = (char *)hl_gc_alloc_atomic(n + 1);
-    if (n > 0) {
-        size_t got = fread(buf, 1, n, f);
-        if (got != n) {
-            fclose(f);
-            return NULL;
+    char *buf = (char *)hl_gc_alloc_atomic(cap + 1);
+    size_t len = 0;
+    for (;;) {
+        size_t rem = cap - len;
+        if (rem == 0) {
+            size_t new_cap = cap * 2;
+            if (new_cap <= cap) {
+                fclose(f);
+                return NULL;
+            }
+            char *new_buf = (char *)hl_gc_alloc_atomic(new_cap + 1);
+            if (len > 0) memcpy(new_buf, buf, len);
+            buf = new_buf;
+            cap = new_cap;
+            rem = cap - len;
+        }
+        size_t got = fread(buf + len, 1, rem, f);
+        len += got;
+        if (got < rem) {
+            if (ferror(f) != 0) {
+                fclose(f);
+                return NULL;
+            }
+            break;
         }
     }
-    buf[n] = '\0';
+    buf[len] = '\0';
     fclose(f);
-    if (out_len) *out_len = n;
+    if (out_len) *out_len = len;
     return buf;
 }
 

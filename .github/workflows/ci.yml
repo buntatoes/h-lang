@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, testing, unstable]
   pull_request:
     branches: [main]
 
@@ -80,6 +80,8 @@ jobs:
           import "tests/gc_test" as gc
           import "tests/io_fs_embed_test" as io_t
           import "tests/http_and_ergonomics_test" as http_t
+          import "tests/systems_abi_test" as sys_t
+          import "tests/hash_compress_test" as hc_t
 
           def main() -> I32
             gc.test_gc_reclaims_dead_garbage()
@@ -91,10 +93,21 @@ jobs:
             io_t.test_heap_slice_and_u64_literals()
             io_t.test_embed_str_and_bytes()
             io_t.test_chunked_file_and_fs_extras()
+            io_t.test_read_file_regular_empty_dir_and_virtual()
             io_t.test_binary_hex_utf16_and_rand()
             io_t.test_str_time_env_and_piped_process()
             http_t.test_tcp_binary_bytes()
             http_t.test_http_query_headers_binary_and_sse()
+            sys_t.test_packed_align_and_union_layout()
+            sys_t.test_bitcast_addr_of_and_com_vtable()
+            sys_t.test_cross_abi_callconv_direct_and_indirect()
+            sys_t.test_inline_asm_att_intel_cpuid_and_rdtsc()
+            sys_t.test_volatile_atomics_and_multithreaded_tls()
+            sys_t.test_std_ffi_dynlib()
+            hc_t.test_crc32_and_adler32_vectors()
+            hc_t.test_sha1_and_sha256_streaming_and_nogc_digest()
+            hc_t.test_flate_dynamic_and_lz77_roundtrip()
+            hc_t.test_gzip_bzip2_and_zip_archives()
             t.assert_eq_str(env.os_name(), "windows", "win env.os_name")
             t.assert(env.set("HL_WIN_TEST_ENV", "win_ok"), "win env.set")
             t.assert_eq_str(env.get("HL_WIN_TEST_ENV") ?? "", "win_ok", "win env.get")
@@ -133,6 +146,67 @@ jobs:
           "$HLC" -c --target "$TGT" win-objs/win_gc_runner.hl -o win-objs/win_gc_runner.obj
           rm -f win-objs/win_gc_runner.hl
 
+          cat << 'EOF' > win-objs/hsys_msvc.def
+          LIBRARY hsys_msvc
+          EXPORTS
+            hl_win_dll_ord_compute = hl_win_dll_compute @101
+          EOF
+
+          cat << 'EOF' > win-objs/hsys_msvc_dll.hl
+          @[repr(C)]
+          struct WinDllVtbl
+            compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
+          end
+
+          @[export("hl_win_dll_compute")]
+          @[callconv("winapi")]
+          def dll_compute(a: I32, b: I32, c: I32) -> I32
+            a * b + c
+          end
+
+          @[export("hl_win_dll_vtbl")]
+          const g_win_vtbl: WinDllVtbl = WinDllVtbl.new(&dll_compute)
+          EOF
+          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_dll.hl -o win-objs/hsys_msvc_dll.obj
+          rm -f win-objs/hsys_msvc_dll.hl
+
+          cat << 'EOF' > win-objs/hsys_msvc_loader.hl
+          import "std/ffi" as ffi
+
+          @[repr(C)]
+          struct WinDllVtbl
+            compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
+          end
+
+          def main() -> I32
+            lib_opt = ffi.open_cstr("hsys_msvc.dll", 0)
+            if lib_opt == nil
+              return 1
+            end
+            if lib_opt != nil
+              lib = lib_opt
+              fp = lib.sym_cstr("hl_win_dll_ord_compute")
+              vp = lib.sym_cstr("hl_win_dll_vtbl")
+              if fp == nil or vp == nil
+                return 2
+              end
+              if fp != nil and vp != nil
+                fn_c = fp.as_fn[@[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32]()
+                vtbl = vp.as_ptr[WinDllVtbl]()
+                r1 = fn_c(6, 7, 8)
+                r2 = vtbl.compute(10, 4, 2)
+                _ = lib.close()
+                if r1 == 50 and r2 == 42
+                  return 0
+                end
+              end
+            end
+            3
+          end
+          EOF
+          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_loader.hl -o win-objs/hsys_msvc_loader.obj
+          rm -f win-objs/hsys_msvc_loader.hl
+
       - uses: actions/upload-artifact@v4
         with:
           name: win-msvc-objs
@@ -167,6 +241,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-objs\hl_os_win32.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_ffi.c /Fo:win-objs\hl_ffi.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_nogc_rt.c /Fo:win-objs\hl_nogc_rt.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_hostfxr.c /Fo:win-objs\hl_hostfxr.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -174,7 +252,13 @@ jobs:
             win-objs\hl_gc.obj `
             win-objs\hl_runtime_core.obj `
             win-objs\hl_os_win32.obj `
+            win-objs\hl_ffi.obj `
             win-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          lib.exe /nologo /OUT:win-objs\libhl_runtime_nogc_win.lib `
+            win-objs\hl_ffi.obj `
+            win-objs\hl_nogc_rt.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cl.exe /nologo /std:c++17 /EHsc /O2 /MT /I. /c win-objs\counter_msvc_shim.cpp /Fo:win-objs\counter_msvc_shim.obj
@@ -193,6 +277,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-objs\cpp_real_header.obj win-objs\ledger_msvc_shim.obj win-objs\libhl_runtime_win.lib @sysLibs /OUT:win-objs\cpp_real_header.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & link.exe /NOLOGO /DLL win-objs\hsys_msvc_dll.obj win-objs\libhl_runtime_nogc_win.lib /DEF:win-objs\hsys_msvc.def kernel32.lib legacy_stdio_definitions.lib libcmt.lib /OUT:win-objs\hsys_msvc.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & link.exe /NOLOGO /SUBSYSTEM:CONSOLE win-objs\hsys_msvc_loader.obj win-objs\libhl_runtime_nogc_win.lib kernel32.lib legacy_stdio_definitions.lib libcmt.lib /OUT:win-objs\hsys_msvc_loader.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run native Windows binaries (C, GC/STW, Winsock2, hlcheck, hlrun, Visual C++)
@@ -214,6 +304,10 @@ jobs:
           Assert-WinExe '.\win-objs\http_json_api.exe' "GET /health -> 200 {`"status`":`"ok`",`"lang`":`"H`"}`nPOST /double -> 200 {`"input`":21,`"result`":42}`nGET /missing -> 404 route /missing not found"
           Assert-WinExe '.\win-objs\cpp_interop.exe' 'cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0'
           Assert-WinExe '.\win-objs\cpp_real_header.exe' 'ledger a:Ada=25 b:Grace=120(rent) b1=150 b2=120 kind=withdraw tag=tx:fee err=insufficient funds after=120'
+
+          & .\win-objs\hsys_msvc_loader.exe
+          if ($LASTEXITCODE -ne 0) { throw "FAIL hsys_msvc_loader.exe exited with $LASTEXITCODE" }
+          Write-Host "  PASS .\win-objs\hsys_msvc_loader.exe (--no-gc MSVC DLL + .def ordinal + constant COM vtable)"
 
           $gcOut = (& .\win-objs\win_gc_runner.exe) -join "`n"
           Write-Host "  $gcOut"

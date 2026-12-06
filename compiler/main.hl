@@ -9,7 +9,7 @@ import codegen
 import c_emit
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
 end
 
 def str_contains(s: String, sub: String) -> Bool
@@ -254,6 +254,55 @@ def detect_runtime_path(h_home: String, target_triple: String, linker_opt: Strin
   "build/lib/libhl_runtime_h.o"
 end
 
+def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
+  if is_windows_target(target_triple)
+    if is_msvc_target(target_triple, linker_opt)
+      wcands = [
+        "#{h_home}/libhl_runtime_nogc_win.lib",
+        "#{h_home}/lib/libhl_runtime_nogc_win.lib",
+        "#{h_home}/build-win/lib/libhl_runtime_nogc_win.lib",
+        "build-win/lib/libhl_runtime_nogc_win.lib"
+      ]
+      wi: Usize = 0
+      while wi < wcands.len
+        if os.file_exists(wcands[wi])
+          return wcands[wi]
+        end
+        wi += 1
+      end
+      return ""
+    end
+    gcands = [
+      "#{h_home}/libhl_runtime_nogc_win.a",
+      "#{h_home}/lib/libhl_runtime_nogc_win.a",
+      "#{h_home}/build-win/lib/libhl_runtime_nogc_win.a",
+      "build-win/lib/libhl_runtime_nogc_win.a"
+    ]
+    gi: Usize = 0
+    while gi < gcands.len
+      if os.file_exists(gcands[gi])
+        return gcands[gi]
+      end
+      gi += 1
+    end
+    return ""
+  end
+  cands = [
+    "#{h_home}/libhl_runtime_nogc.a",
+    "#{h_home}/lib/libhl_runtime_nogc.a",
+    "#{h_home}/build/lib/libhl_runtime_nogc.a",
+    "build/lib/libhl_runtime_nogc.a"
+  ]
+  i: Usize = 0
+  while i < cands.len
+    if os.file_exists(cands[i])
+      return cands[i]
+    end
+    i += 1
+  end
+  ""
+end
+
 class ModuleLoader
   mods: Array[ModuleAst]
   loaded_paths: Array[String]
@@ -485,33 +534,46 @@ def split_lines_nonempty(s: String) -> Array[String]
   out
 end
 
-def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+def link_with_gcc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool) -> I32
   gcc_args = Array[String].new()
+  if is_shared
+    gcc_args.push("-shared")
+  end
   if debug_info
     gcc_args.push("-g")
   end
   gcc_args.push(obj_path)
-  gcc_args.push(runtime_path)
-  gcc_args.push("-lm")
-  gcc_args.push("-lpthread")
-  gcc_args.push("-ldl")
+  if runtime_path.len > 0
+    gcc_args.push(runtime_path)
+  end
   i: Usize = 0
   while i < extra_link.len
     gcc_args.push(extra_link[i])
     i += 1
   end
+  gcc_args.push("-lm")
+  gcc_args.push("-lpthread")
+  gcc_args.push("-ldl")
   gcc_args.push("-o")
   gcc_args.push(out_path)
   os.run_argv("gcc", gcc_args)
 end
 
-def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool, def_file: String) -> I32
   args = Array[String].new()
+  if is_shared
+    args.push("-shared")
+  end
   if debug_info
     args.push("-g")
   end
   args.push(obj_path)
-  args.push(runtime_path)
+  if def_file.len > 0
+    args.push(def_file)
+  end
+  if runtime_path.len > 0
+    args.push(runtime_path)
+  end
   i: Usize = 0
   while i < extra_link.len
     args.push(extra_link[i])
@@ -528,18 +590,31 @@ def link_windows_gnu(obj_path: String, runtime_path: String, extra_link: Array[S
   rc
 end
 
-def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool) -> I32
+def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[String], out_path: String, debug_info: Bool, is_shared: Bool, def_file: String) -> I32
   args = Array[String].new()
   args.push("/NOLOGO")
+  if is_shared
+    args.push("/DLL")
+  end
   if debug_info
     args.push("/DEBUG")
   end
   if os.os_name() == "windows"
     args.push(win_slashes(obj_path))
-    args.push(win_slashes(runtime_path))
+    if runtime_path.len > 0
+      args.push(win_slashes(runtime_path))
+    end
+    if def_file.len > 0
+      args.push("/DEF:#{win_slashes(def_file)}")
+    end
   else
     args.push(obj_path)
-    args.push(runtime_path)
+    if runtime_path.len > 0
+      args.push(runtime_path)
+    end
+    if def_file.len > 0
+      args.push("/DEF:#{def_file}")
+    end
   end
   i: Usize = 0
   while i < extra_link.len
@@ -550,7 +625,10 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   args.push("advapi32.lib")
   args.push("kernel32.lib")
   args.push("legacy_stdio_definitions.lib")
-  args.push("/SUBSYSTEM:CONSOLE")
+  args.push("libcmt.lib")
+  if !is_shared
+    args.push("/SUBSYSTEM:CONSOLE")
+  end
   if os.os_name() == "windows"
     args.push("/OUT:#{win_slashes(out_path)}")
     rc_w = os.run_argv("link.exe", args)
@@ -567,6 +645,83 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   rc
 end
 
+def build_static_archive(obj_path: String, extra_link: Array[String], out_path: String, target_triple: String, linker_opt: String) -> I32
+  _ = os.remove_file(out_path)
+  temp_objs = Array[String].new()
+  objs = Array[String].new()
+  objs.push(obj_path)
+  pid = os.getpid()
+  i: Usize = 0
+  while i < extra_link.len
+    el = extra_link[i]
+    if has_suffix(el, ".o") or has_suffix(el, ".obj")
+      objs.push(el)
+    elsif has_suffix(el, ".s") or has_suffix(el, ".S")
+      tobj = join_temp("hl_asm_#{pid}_#{i}.o")
+      cc_bin = "gcc"
+      if is_windows_target(target_triple)
+        cc_bin = "x86_64-w64-mingw32-gcc"
+      end
+      arc = os.run_argv(cc_bin, ["-c", el, "-o", tobj])
+      if arc != 0
+        ti_f: Usize = 0
+        while ti_f < temp_objs.len
+          _ = os.remove_file(temp_objs[ti_f])
+          ti_f += 1
+        end
+        return arc
+      end
+      temp_objs.push(tobj)
+      objs.push(tobj)
+    end
+    i += 1
+  end
+
+  rc: I32 = 1
+  if is_windows_target(target_triple) and is_msvc_target(target_triple, linker_opt)
+    margs = Array[String].new()
+    margs.push("/NOLOGO")
+    if os.os_name() == "windows"
+      margs.push("/OUT:#{win_slashes(out_path)}")
+    else
+      margs.push("/OUT:#{out_path}")
+    end
+    oi: Usize = 0
+    while oi < objs.len
+      margs.push(objs[oi])
+      oi += 1
+    end
+    rc = os.run_argv("llvm-lib", margs)
+    if rc < 0
+      rc = os.run_argv("lib.exe", margs)
+    end
+  else
+    aargs = Array[String].new()
+    aargs.push("rcs")
+    aargs.push(out_path)
+    oi: Usize = 0
+    while oi < objs.len
+      aargs.push(objs[oi])
+      oi += 1
+    end
+    if is_windows_target(target_triple)
+      rc = os.run_argv("x86_64-w64-mingw32-ar", aargs)
+      if rc < 0
+        rc = os.run_argv("ar", aargs)
+      end
+    else
+      rc = os.run_argv("ar", aargs)
+    end
+  end
+
+  ti: Usize = 0
+  while ti < temp_objs.len
+    _ = os.remove_file(temp_objs[ti])
+    ti += 1
+  end
+  rc
+end
+
 def link_executable(
   obj_path: String,
   runtime_path: String,
@@ -576,13 +731,27 @@ def link_executable(
   target_triple: String,
   linker_opt: String
 ) -> I32
+  link_binary(obj_path, runtime_path, extra_link, out_path, debug_info, target_triple, linker_opt, false, "")
+end
+
+def link_binary(
+  obj_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  out_path: String,
+  debug_info: Bool,
+  target_triple: String,
+  linker_opt: String,
+  is_shared: Bool,
+  def_file: String
+) -> I32
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
-      return link_windows_msvc(obj_path, runtime_path, extra_link, out_path, debug_info)
+      return link_windows_msvc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file)
     end
-    return link_windows_gnu(obj_path, runtime_path, extra_link, out_path, debug_info)
+    return link_windows_gnu(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared, def_file)
   end
-  link_with_gcc(obj_path, runtime_path, extra_link, out_path, debug_info)
+  link_with_gcc(obj_path, runtime_path, extra_link, out_path, debug_info, is_shared)
 end
 
 def run_executable(exe_path: String) -> I32
@@ -718,6 +887,7 @@ def run_test_file(
 
   cg = Codegen.new(tfile)
   defer cg.dispose()
+  cg.set_target_triple(target_triple)
   if debug_info
     cg.enable_debug()
   end
@@ -832,6 +1002,7 @@ class ManifestConfig
   entry: String
   opt: I32
   debug: Bool
+  nogc: Bool
   libs: String
   dep_names: Array[String]
   dep_dirs: Array[String]
@@ -842,6 +1013,7 @@ class ManifestConfig
     @entry = ""
     @opt = -1
     @debug = false
+    @nogc = false
     @libs = ""
     @dep_names = Array[String].new()
     @dep_dirs = Array[String].new()
@@ -913,6 +1085,8 @@ def load_manifest(dir_path: String) -> ManifestConfig
           end
         elsif k == "debug"
           cfg.debug = (v == "true")
+        elsif k == "nogc"
+          cfg.nogc = (v == "true")
         elsif k == "libs"
           cfg.libs = v
         end
@@ -946,6 +1120,10 @@ def main() -> I32
   emit_llvm = false
   emit_c = false
   emit_obj_only = false
+  emit_shared = false
+  emit_static_lib = false
+  no_gc_mode = false
+  def_file = ""
   run_after = false
   test_mode = false
 
@@ -958,10 +1136,26 @@ def main() -> I32
       test_mode = true
     elsif arg == "build"
       # default build mode
+    elsif arg == "-V" or arg == "--version"
+      puts("hlc 0.2.0")
+      return 0
     elsif arg == "--emit-llvm"
       emit_llvm = true
     elsif arg == "--emit-c"
       emit_c = true
+    elsif arg == "--shared"
+      emit_shared = true
+    elsif arg == "--static-lib"
+      emit_static_lib = true
+    elsif arg == "--no-gc"
+      no_gc_mode = true
+    elsif arg == "--def"
+      if i + 1 >= n
+        os.eputs("hlc: expected .def file path after '--def'")
+        return 1
+      end
+      i += 1
+      def_file = os.argv(i)
     elsif arg == "-g"
       debug_info = true
     elsif arg == "-c"
@@ -1016,8 +1210,10 @@ def main() -> I32
       inc_dirs.push(os.argv(i))
     elsif has_prefix(arg, "-I") and arg.len > 2
       inc_dirs.push(arg.slice(2, arg.len).to_string)
-    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".obj") or has_suffix(arg, ".a") or has_suffix(arg, ".lib")
+    elsif has_prefix(arg, "-l") or has_prefix(arg, "-L") or has_prefix(arg, "-Wl,") or has_suffix(arg, ".o") or has_suffix(arg, ".obj") or has_suffix(arg, ".s") or has_suffix(arg, ".S") or has_suffix(arg, ".a") or has_suffix(arg, ".lib")
       extra_link.push(arg)
+    elsif has_suffix(arg, ".def")
+      def_file = arg
     elsif arg == "-h" or arg == "--help"
       print_usage()
       return 0
@@ -1062,6 +1258,9 @@ def main() -> I32
       end
       if !debug_info and mcfg.debug
         debug_info = true
+      end
+      if !no_gc_mode and mcfg.nogc
+        no_gc_mode = true
       end
       di: Usize = 0
       while di < mcfg.dep_names.len
@@ -1126,7 +1325,24 @@ def main() -> I32
     opt_level = 0
   end
 
+  if no_gc_mode and !runtime_explicit
+    runtime_path = detect_nogc_runtime_path(h_home, target_triple, linker_opt)
+  end
+
+  if emit_shared and emit_static_lib
+    os.eputs("hlc: '--shared' and '--static-lib' cannot be combined")
+    return 1
+  end
+
+  if run_after and (emit_shared or emit_static_lib or emit_obj_only)
+    os.eputs("hlc: '--run' cannot be combined with '-c', '--shared', or '--static-lib'")
+    return 1
+  end
+
   tc = TypeChecker.new()
+  if no_gc_mode
+    tc.enable_no_gc()
+  end
   tc.check_modules(loader.mods)
   if tc.has_err()
     di: Usize = 0
@@ -1164,6 +1380,13 @@ def main() -> I32
 
   cg = Codegen.new(entry_path)
   defer cg.dispose()
+  cg.set_target_triple(target_triple)
+  if no_gc_mode
+    cg.enable_no_gc()
+  end
+  if emit_shared or emit_static_lib
+    cg.enable_lib_mode()
+  end
   if debug_info
     cg.enable_debug()
   end
@@ -1226,7 +1449,21 @@ def main() -> I32
   temp_exe = false
   final_out = output_path
   if final_out.len == 0
-    if run_after
+    if emit_static_lib
+      base_st = strip_hl_ext(entry_path)
+      if win_target and is_msvc_target(target_triple, linker_opt)
+        final_out = "#{base_st}.lib"
+      else
+        final_out = "#{base_st}.a"
+      end
+    elsif emit_shared
+      base_sh = strip_hl_ext(entry_path)
+      if win_target
+        final_out = "#{base_sh}.dll"
+      else
+        final_out = "#{base_sh}.so"
+      end
+    elsif run_after
       if win_target
         final_out = join_temp("hl_self_run_#{pid}.exe")
       else
@@ -1241,7 +1478,17 @@ def main() -> I32
     end
   end
 
-  link_rc = link_executable(obj_path, runtime_path, extra_link, final_out, debug_info, target_triple, linker_opt)
+  if emit_static_lib
+    ar_rc = build_static_archive(obj_path, extra_link, final_out, target_triple, linker_opt)
+    _ = os.remove_file(obj_path)
+    if ar_rc != 0
+      os.eputs("hlc: static library archive failed for '#{final_out}'")
+      return 1
+    end
+    return 0
+  end
+
+  link_rc = link_binary(obj_path, runtime_path, extra_link, final_out, debug_info, target_triple, linker_opt, emit_shared, def_file)
   _ = os.remove_file(obj_path)
   if link_rc != 0
     os.eputs("hlc: link failed for '#{final_out}'")

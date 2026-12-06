@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.2.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.0"
 
 jobs:
   package-linux-x86_64:
@@ -157,6 +157,10 @@ jobs:
 
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_os_win32.c /Fo:win-rel-objs\hl_os_win32.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_ffi.c /Fo:win-rel-objs\hl_ffi.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_nogc_rt.c /Fo:win-rel-objs\hl_nogc_rt.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_hostfxr.c /Fo:win-rel-objs\hl_hostfxr.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -165,7 +169,14 @@ jobs:
             win-rel-objs\hl_gc.obj `
             win-rel-objs\hl_runtime_core.obj `
             win-rel-objs\hl_os_win32.obj `
+            win-rel-objs\hl_ffi.obj `
             win-rel-objs\hl_hostfxr.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $nogcLib = Join-Path $pkgDir 'share\h\libhl_runtime_nogc_win.lib'
+          & lib.exe /NOLOGO "/OUT:$nogcLib" `
+            win-rel-objs\hl_ffi.obj `
+            win-rel-objs\hl_nogc_rt.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $sysLibs = @('ws2_32.lib', 'advapi32.lib', 'kernel32.lib', 'legacy_stdio_definitions.lib')
@@ -216,11 +227,15 @@ jobs:
             Pop-Location
           }
 
-          # Run native Windows hlc.exe test on core and File/IO/Embed test suites
+          # Run native Windows hlc.exe test on core, File/IO/Embed, systems ABI, and hash/compress test suites
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\core_lang_test.hl
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test core_lang_test" }
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\io_fs_embed_test.hl
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test io_fs_embed_test" }
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\systems_abi_test.hl
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test systems_abi_test" }
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\hash_compress_test.hl
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test hash_compress_test" }
           Write-Host "  PASS native Windows hlc.exe test suites"
 
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()

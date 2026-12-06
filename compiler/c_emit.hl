@@ -1506,6 +1506,18 @@ class CEmitter
         elsif e.uop == UnaryOp.bit_not
           v = self.emit_expr_expected(lhs, exp)
           return CVal.new("(~(#{v.expr}))", v.ty, false)
+        elsif e.uop == UnaryOp.addr_of
+          if e.aux == "fn"
+            fe = self.find_fn_by_sym(e.resolved_sym)
+            if fe != nil
+              return CVal.new("((void *)(&#{fe.c_sym}))", e.inferred_ty ?? ast.type_fn_cc(fe.param_tys, fe.ret_ty, true, ""), false)
+            end
+          else
+            lv_p = self.emit_place_lvalue(lhs)
+            if lv_p != nil
+              return CVal.new("(&(#{lv_p.expr}))", ast.type_ptr(lv_p.ty), false)
+            end
+          end
         end
       end
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
@@ -1796,6 +1808,34 @@ class CEmitter
       return CVal.new(rtmp, ast.type_simple(TypeKind.i32_t), false)
     end
 
+    if e.aux == "sizeof"
+      targ = e.type_arg
+      if targ != nil
+        return CVal.new("((size_t)sizeof(#{self.c_type(targ)}))", ast.type_simple(TypeKind.usize_t), false)
+      end
+    end
+
+    if e.aux == "alignof"
+      targ = e.type_arg
+      if targ != nil
+        return CVal.new("((size_t)_Alignof(#{self.c_type(targ)}))", ast.type_simple(TypeKind.usize_t), false)
+      end
+    end
+
+    if e.aux == "offsetof"
+      targ = e.type_arg
+      if targ != nil and e.args.len == 1
+        ae = self.find_agg_by_type(targ)
+        if ae != nil
+          return CVal.new("((size_t)offsetof(#{ae.c_sym}, f_#{e.args[0].text}))", ast.type_simple(TypeKind.usize_t), false)
+        end
+      end
+    end
+
+    if e.aux == "static_assert"
+      return self.dummy_val(ast.type_simple(TypeKind.void_t))
+    end
+
     fe: CFn? = nil
     if e.resolved_sym.len > 0
       fe = self.find_fn_by_sym(e.resolved_sym)
@@ -1874,6 +1914,12 @@ class CEmitter
       ae = self.find_visible_agg(target_tname)
     end
     if ae != nil
+      if e.aux == "zero" and !ae.decl.is_class
+        aty_z = ast.type_named_mod(ae.decl.name, ae.owner_mod)
+        st_z = self.fresh("_stz")
+        self.emit_line("#{ae.c_sym} #{st_z} = {0};")
+        return CVal.new(st_z, aty_z, false)
+      end
       if e.aux == "new"
         aty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
         if ae.decl.is_class
@@ -1932,10 +1978,19 @@ class CEmitter
 
   def emit_chain_lhs(e: Expr, lhs: Expr) -> CVal
 
-    # Module-qualified function call (`mod.fn(...)`)
+    # Module-qualified global read or function call (`mod.fn(...)`)
     if lhs.kind == ExprKind.ident and self.find_local(lhs.text) == nil and self.find_global(lhs.text) == nil
       mid = self.find_import_mod(lhs.text)
       if mid >= 0
+        if !e.has_parens and e.args.len == 0
+          gi_m: Usize = 0
+          while gi_m < @globals.len
+            if @globals[gi_m].owner_mod == mid and @globals[gi_m].name == e.text
+              return CVal.new(@globals[gi_m].c_sym, @globals[gi_m].ty, false)
+            end
+            gi_m += 1
+          end
+        end
         fe = self.find_fn_in_mod(mid, e.text)
         if fe != nil
           return self.emit_fn_call(fe, nil, e.args, e.line)
@@ -1979,6 +2034,12 @@ class CEmitter
       if e.text == "offset" and e.args.len == 1
         ov = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.i64_t))
         return CVal.new("((#{recv.expr}) + (ptrdiff_t)(#{ov.expr}))", recv.ty, false)
+      end
+      if e.args.len == 0 and e.text == "to_usize"
+        return CVal.new("((size_t)(uintptr_t)(#{recv.expr}))", ast.type_simple(TypeKind.usize_t), false)
+      end
+      if e.args.len == 0 and e.text == "to_u64"
+        return CVal.new("((uint64_t)(uintptr_t)(#{recv.expr}))", ast.type_simple(TypeKind.u64_t), false)
       end
     end
 
@@ -2630,11 +2691,15 @@ class CEmitter
     end
     hdr.push("\n")
 
-    # Forward struct/class typedefs
+    # Forward struct/union/class typedefs
     ai = 0
     while ai < @aggs.len
       cs = @aggs[ai].c_sym
-      hdr.push("typedef struct #{cs} #{cs};\n")
+      if @aggs[ai].decl.is_union
+        hdr.push("typedef union #{cs} #{cs};\n")
+      else
+        hdr.push("typedef struct #{cs} #{cs};\n")
+      end
       ai += 1
     end
     hdr.push("\n")
@@ -2652,13 +2717,17 @@ class CEmitter
     end
     hdr.push("\n")
 
-    # Full struct/class definitions (value structs first, then classes)
+    # Full struct/union definitions (value structs/unions first, then classes)
     ai = 0
     while ai < @aggs.len
       a = @aggs[ai]
       if !a.decl.is_class
         @cur_mod_id = a.owner_mod
-        hdr.push("struct #{a.c_sym} {\n")
+        kw_ag = "struct"
+        if a.decl.is_union
+          kw_ag = "union"
+        end
+        hdr.push("#{kw_ag} #{a.c_sym} {\n")
         if a.decl.fields.len == 0
           hdr.push("  uint8_t _empty;\n")
         else

@@ -1,6 +1,6 @@
 # Foreign Interop
 
-**H** calls C directly with `extern "C"`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper (supporting both Itanium and MSVC ABIs, with C++ exceptions trapped at the wrapper). The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, overloads, an `enum class`, `std::string`, and exceptions, built with `g++`, MinGW `g++`, and MSVC `cl.exe /W3 /WX`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the two-way F# discriminated union mapping, and the matching H declarations. The call is still a native function pointer loaded dynamically from `libhostfxr.so` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. Both `linux-x86_64` and `windows-x86_64` CI jobs build and run `ledger.hpp` and the JSON `.NET` generator end to end.
+**H** calls C directly with `extern "C"` (functions and globals), exports unmangled C/Win32/COM symbols with `@[export]` and cross-ABI `@[callconv("...")]`, builds constant vtables in read-only memory without runtime constructors, and loads `.so`/`.dll` plugins at runtime through `std/ffi`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper (supporting both Itanium and MSVC ABIs, with C++ exceptions trapped at the wrapper). The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, overloads, an `enum class`, `std::string`, and exceptions, built with `g++`, MinGW `g++`, and MSVC `cl.exe /W3 /WX`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the two-way F# discriminated union mapping, and the matching H declarations. The call is still a native function pointer loaded dynamically from `libhostfxr.so` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. Both `linux-x86_64` and `windows-x86_64` CI jobs build and run `ledger.hpp`, the MSVC `--no-gc` DLL/vtable test, and the JSON `.NET` generator end to end.
 
 ---
 
@@ -17,7 +17,33 @@ extern "C" def printf(fmt: Ptr[U8], ...) -> I32
 # Local H alias mapped to an explicit C symbol name
 extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
 extern "C" def c_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+
+# Imported C global variables
+extern "C" g_c_counter: I64 = "g_c_counter"
+extern "C" const g_c_version: U32 = "g_c_version"
+
+# Unmangled C / DLL exports, cross-ABI calling conventions, and constant COM vtables
+@[export("MyPluginCalc")]
+@[callconv("win64")]
+@[nogc]
+def plugin_calc(self_p: Ptr[Void], a: I32, b: I32) -> I32
+  a * b
+end
+
+@[repr(C)]
+struct ICalcVtbl
+  calc: @[nogc] @[callconv("win64")] Fn(Ptr[Void], I32, I32) -> I32
+end
+
+@[export("g_calc_vtbl")]
+const g_calc_vtbl: ICalcVtbl = ICalcVtbl.new(&plugin_calc)
 ```
+
+### Exports, Calling Conventions, & Constant Vtable Placement
+
+- **`@[export]` / `@[export("ExactName")]`:** Disables `<mod>__` mangling on functions and globals and marks the symbol `dllexport` when targeting Windows PE (`--def <file.def>` supplies PE ordinals or aliases).
+- **`@[callconv("c" | "win64" | "sysv64" | "winapi" | "stdcall" | "vectorcall" | "naked")]`:** Supported on H functions, `extern` declarations (`extern "win64" def ...`), and `@[nogc] @[callconv("...")] Fn(...) -> R` function pointer types (distinct calling conventions do not implicitly mix).
+- **Constant globals & COM vtables:** `const` structs/arrays initialized from scalar literals, `.rodata` strings, and `&fn` function pointers fold to LLVM `constant` globals with zero `llvm.global_ctors` (landing in `.rodata` for scalar tables and `.data.rel.ro` when holding relocated pointers in PIC `.so` builds). C++ COM interfaces work directly via `@[repr(C)]` vtable structs and `field_parent_ptr`; non-COM C++ classes/templates still require `hl-bindgen-cpp`.
 
 ### ABI Rules & Type Mapping
 

@@ -41,13 +41,17 @@ esac
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
-echo "Building H GC + runtime + POSIX OS + hostfxr bridge with $SEED_HLC..."
+echo "Building H GC + runtime + POSIX OS + FFI + hostfxr bridge with $SEED_HLC..."
 "$SEED_HLC" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
 "$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
-gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
-rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_hostfxr.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
+gcc -r -nostdlib "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" -o "$OUT_DIR/lib/libhl_runtime_h.o"
+rm -f "$OUT_DIR/lib/libhl_runtime_nogc.a"
+ar rcs "$OUT_DIR/lib/libhl_runtime_nogc.a" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
 
 echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 # shellcheck disable=SC2086

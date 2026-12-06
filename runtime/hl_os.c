@@ -464,11 +464,26 @@ void hl_os_write_stdout_line(const char *data, size_t len) {
 int64_t hl_os_file_seek_end_tell(void *file_handle) {
     if (!file_handle) return -1;
     FILE *f = (FILE *)file_handle;
-    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return -2;
+    }
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        clearerr(f);
+        return -1;
+    }
     off_t sz = ftello(f);
-    if (sz < 0) return -1;
+    if (sz < 0) {
+        clearerr(f);
+        return -1;
+    }
     rewind(f);
     return (int64_t)sz;
+}
+
+int32_t hl_os_file_has_error(void *file_handle) {
+    if (!file_handle) return 1;
+    return ferror((FILE *)file_handle) != 0 ? 1 : 0;
 }
 
 int32_t hl_os_format_f64(double val, char *buf, size_t cap) {

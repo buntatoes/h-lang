@@ -33,14 +33,14 @@ make test
 `make bootstrap` does five things:
 
 1. Compiles `bootstrap/hlc_seed.c` with the small C runtime into `build/seed/hlc-seed`.
-2. Uses that seed to compile `runtime/hl_gc.hl`, `runtime/hl_runtime.hl`, and `runtime/hl_os.c` into `build/lib/libhl_runtime_h.o`.
+2. Uses that seed to compile `runtime/hl_gc.hl`, `runtime/hl_runtime.hl`, `runtime/hl_os.c`, `runtime/hl_ffi.c`, `runtime/hl_nogc_rt.c`, and `runtime/hl_hostfxr.c` into `build/lib/libhl_runtime_h.o` and `build/lib/libhl_runtime_nogc.a`.
 3. Uses the seed to compile `compiler/` into `build/bin/hlc`.
 4. Compiles the compiler twice more and checks that the three binaries match, and that `hlc --emit-c` regenerates `bootstrap/hlc_seed.c`.
 5. Builds `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` in `build/bin/`.
 
 `make test` runs the H test suites, the example programs, the negative spec checks, and the interop examples this machine can build.
 
-`make windows` cross-builds Windows executables with MinGW. Wine can run those executables. That is a smoke test. The `windows-x86_64` GitHub job is the build that uses `cl.exe` and Windows .NET.
+`make windows` cross-builds Windows executables and a `--no-gc` `.dll` with MinGW and runs them locally under Wine when installed. Wine is only a local smoke check; the `windows-x86_64` GitHub Actions job is the native Windows run using Microsoft `cl.exe`, `link.exe`, and Windows .NET.
 
 ## Standalone Installation
 
@@ -60,7 +60,8 @@ By default `PREFIX` is `$HOME/.local`. Unless `--no-build` is passed, the script
 - `$PREFIX/bin/hlcheck`
 - `$PREFIX/bin/hlrun`
 - `$PREFIX/share/h/libhl_runtime_h.o`
-- `$PREFIX/share/h/std/` (all standard library modules and `std/interop/`)
+- `$PREFIX/share/h/libhl_runtime_nogc.a`
+- `$PREFIX/share/h/std/` (all 30 standard library modules plus `std/interop/`)
 
 Ensure `$PREFIX/bin` is on your `PATH`.
 
@@ -157,6 +158,7 @@ When `hlc build` or `hlc run` is invoked with no file argument (or with a direct
 | `entry` | String | Relative path to the entry `.hl` source file (resolved relative to the manifest directory) |
 | `opt` | Integer (`0`–`3`) | Default optimization level (`-O0` through `-O3`) unless overridden on the CLI |
 | `debug` | Boolean (`true` / `false`) | Enables `-g` DWARF debug emission when `true` |
+| `nogc` | Boolean (`true` / `false`) | Enables whole-target `--no-gc` mode when `true` (omitting `runtime/hl_gc.hl` and rejecting `class`, `Array[T]`, and GC `String` construction) |
 | `libs` | String | Space-separated libraries or linker flags (bare names like `sqlite3` become `-lsqlite3`; flags starting with `-` such as `-L/opt/lib` are passed verbatim) |
 | `[dependencies]` | Section | Maps package names to local directory paths (`mylib = "../mylib"`), resolved relative to the manifest directory |
 
