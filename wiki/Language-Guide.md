@@ -563,25 +563,25 @@ end
 
 ## 10. Modules & `import`
 
-Every `.hl` file is a module. Import other modules at the top of a file:
+Every `.hln` file is a module. Import other modules at the top of a file:
 
 ```ruby
 import math_a                  # alias defaults to "math_a"
 import math_b as mb            # explicit alias "mb"
 import "std/str" as str        # path import with alias
-import http                    # resolves automatically from std/http.hl or $H_HOME/std/http.hl
+import http                    # resolves automatically from std/http.hln or $H_HOME/std/http.hln
 ```
 
 ### Resolution Order
 
-For `import target`, the compiler appends `.hl` if omitted and searches in strict order:
+For `import target`, the compiler appends `.hln` if omitted and searches in strict order:
 
-1. Explicit `[dependencies]` declared in `h.toml` (`<dep_dir>/lib.hl` -> `<dep_dir>/<name>.hl` -> `<dep_dir>/main.hl`, or `<dep_dir>/<subpath>.hl`)
-2. Relative to the importing file's directory (`<parent_dir>/<target>.hl`)
-3. Relative to the current working directory or absolute path (`<target>.hl`)
+1. Explicit `[dependencies]` declared in `h.toml` (`<dep_dir>/lib.hln` -> `<dep_dir>/<name>.hln` -> `<dep_dir>/main.hln`, or `<dep_dir>/<subpath>.hln`)
+2. Relative to the importing file's directory (`<parent_dir>/<target>.hln`)
+3. Relative to the current working directory or absolute path (`<target>.hln`)
 4. Extra include directories supplied via `-I <dir>`
-5. Local standard library directory (`std/<target>.hl`)
-6. Installed `$H_HOME` standard library directory (`$H_HOME/std/<target>.hl` and `$H_HOME/<target>.hl`, auto-detected from `/proc/self/exe` or `$H_HOME`)
+5. Local standard library directory (`std/<target>.hln`)
+6. Installed `$H_HOME` standard library directory (`$H_HOME/std/<target>.hln` and `$H_HOME/<target>.hln`, auto-detected from `/proc/self/exe` or `$H_HOME`)
 
 Cyclic imports are detected during module loading and rejected at compile time.
 

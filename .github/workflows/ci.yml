@@ -34,7 +34,7 @@ jobs:
       - name: Verify standalone install and self-hosted rebuild
         run: |
           ./scripts/install.sh --prefix=/tmp/hl_ci_install --no-build
-          (cd /tmp && /tmp/hl_ci_install/bin/hlc run "$GITHUB_WORKSPACE/examples/hello.hl")
+          (cd /tmp && /tmp/hl_ci_install/bin/hlc run "$GITHUB_WORKSPACE/examples/hello.hln")
           HLC=/tmp/hl_ci_install/bin/hlc OUT_DIR=/tmp/hl_ci_self ./scripts/build-self.sh
 
       - name: Emit Windows x86_64 MSVC COFF objects for native Windows CI
@@ -42,36 +42,36 @@ jobs:
           mkdir -p win-objs
           HLC=./build/bin/hlc
           TGT=x86_64-pc-windows-msvc
-          "$HLC" -c --target "$TGT" runtime/hl_gc.hl -o win-objs/hl_gc.obj
-          "$HLC" -c --target "$TGT" runtime/hl_runtime.hl -o win-objs/hl_runtime_core.obj
-          "$HLC" -c --target "$TGT" examples/hello.hl -o win-objs/hello.obj
-          "$HLC" -c --target "$TGT" examples/arena_printf.hl -o win-objs/arena_printf.obj
-          "$HLC" -c --target "$TGT" examples/collections.hl -o win-objs/collections.obj
-          "$HLC" -c --target "$TGT" examples/http_json_api.hl -o win-objs/http_json_api.obj
-          "$HLC" -c --target "$TGT" apps/hlcheck/main.hl -o win-objs/hlcheck.obj
-          "$HLC" -c --target "$TGT" apps/hlrun/main.hl -o win-objs/hlrun.obj
-          "$HLC" -c --target "$TGT" examples/dotnet_interop/main.hl -o win-objs/dotnet_interop.obj
+          "$HLC" -c --target "$TGT" runtime/hl_gc.hln -o win-objs/hl_gc.obj
+          "$HLC" -c --target "$TGT" runtime/hl_runtime.hln -o win-objs/hl_runtime_core.obj
+          "$HLC" -c --target "$TGT" examples/hello.hln -o win-objs/hello.obj
+          "$HLC" -c --target "$TGT" examples/arena_printf.hln -o win-objs/arena_printf.obj
+          "$HLC" -c --target "$TGT" examples/collections.hln -o win-objs/collections.obj
+          "$HLC" -c --target "$TGT" examples/http_json_api.hln -o win-objs/http_json_api.obj
+          "$HLC" -c --target "$TGT" apps/hlcheck/main.hln -o win-objs/hlcheck.obj
+          "$HLC" -c --target "$TGT" apps/hlrun/main.hln -o win-objs/hlrun.obj
+          "$HLC" -c --target "$TGT" examples/dotnet_interop/main.hln -o win-objs/dotnet_interop.obj
 
           ./build/bin/hl-bindgen-cpp examples/cpp_interop/counter.hpp --abi msvc \
             --out-cpp win-objs/counter_msvc_shim.cpp \
-            --out-hl examples/cpp_interop/counter_bind.hl
-          "$HLC" -c --target "$TGT" examples/cpp_interop/main.hl -o win-objs/cpp_interop.obj
-          rm -f examples/cpp_interop/counter_bind.hl
+            --out-hl examples/cpp_interop/counter_bind.hln
+          "$HLC" -c --target "$TGT" examples/cpp_interop/main.hln -o win-objs/cpp_interop.obj
+          rm -f examples/cpp_interop/counter_bind.hln
 
           ./build/bin/hl-bindgen-cpp examples/cpp_real_header/ledger.hpp --abi msvc --dll \
             --out-cpp win-objs/ledger_msvc_shim.cpp \
-            --out-hl examples/cpp_real_header/ledger_bind.hl
-          "$HLC" -c --target "$TGT" examples/cpp_real_header/main.hl -o win-objs/cpp_real_header.obj
-          rm -f examples/cpp_real_header/ledger_bind.hl
+            --out-hl examples/cpp_real_header/ledger_bind.hln
+          "$HLC" -c --target "$TGT" examples/cpp_real_header/main.hln -o win-objs/cpp_real_header.obj
+          rm -f examples/cpp_real_header/ledger_bind.hln
 
           ./build/bin/hl-bindgen-dotnet examples/dotnet_bindgen/bindings.json \
             --out-cs win-objs/GeneratedExports.cs \
             --out-fs win-objs/GeneratedBridge.fs \
-            --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
-          "$HLC" -c --target "$TGT" examples/dotnet_bindgen/main.hl -o win-objs/dotnet_bindgen.obj
-          rm -f examples/dotnet_bindgen/dotnet_gen_bind.hl
+            --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
+          "$HLC" -c --target "$TGT" examples/dotnet_bindgen/main.hln -o win-objs/dotnet_bindgen.obj
+          rm -f examples/dotnet_bindgen/dotnet_gen_bind.hln
 
-          cat << 'EOF' > win-objs/win_gc_runner.hl
+          cat << 'EOF' > win-objs/win_gc_runner.hln
           import "std/test" as t
           import "std/env" as env
           import "std/time" as time
@@ -149,8 +149,8 @@ jobs:
             0
           end
           EOF
-          "$HLC" -c --target "$TGT" win-objs/win_gc_runner.hl -o win-objs/win_gc_runner.obj
-          rm -f win-objs/win_gc_runner.hl
+          "$HLC" -c --target "$TGT" win-objs/win_gc_runner.hln -o win-objs/win_gc_runner.obj
+          rm -f win-objs/win_gc_runner.hln
 
           cat << 'EOF' > win-objs/hsys_msvc.def
           LIBRARY hsys_msvc
@@ -158,7 +158,7 @@ jobs:
             hl_win_dll_ord_compute = hl_win_dll_compute @101
           EOF
 
-          cat << 'EOF' > win-objs/hsys_msvc_dll.hl
+          cat << 'EOF' > win-objs/hsys_msvc_dll.hln
           @[repr(C)]
           struct WinDllVtbl
             compute: @[nogc] @[callconv("winapi")] Fn(I32, I32, I32) -> I32
@@ -173,10 +173,10 @@ jobs:
           @[export("hl_win_dll_vtbl")]
           const g_win_vtbl: WinDllVtbl = WinDllVtbl.new(&dll_compute)
           EOF
-          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_dll.hl -o win-objs/hsys_msvc_dll.obj
-          rm -f win-objs/hsys_msvc_dll.hl
+          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_dll.hln -o win-objs/hsys_msvc_dll.obj
+          rm -f win-objs/hsys_msvc_dll.hln
 
-          cat << 'EOF' > win-objs/hsys_msvc_loader.hl
+          cat << 'EOF' > win-objs/hsys_msvc_loader.hln
           import "std/ffi" as ffi
 
           @[repr(C)]
@@ -210,8 +210,8 @@ jobs:
             3
           end
           EOF
-          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_loader.hl -o win-objs/hsys_msvc_loader.obj
-          rm -f win-objs/hsys_msvc_loader.hl
+          "$HLC" --no-gc -c --target "$TGT" win-objs/hsys_msvc_loader.hln -o win-objs/hsys_msvc_loader.obj
+          rm -f win-objs/hsys_msvc_loader.hln
 
       - uses: actions/upload-artifact@v4
         with:

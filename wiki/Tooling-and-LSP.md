@@ -7,7 +7,7 @@ The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test
 ## 1. `hlc` Compiler CLI
 
 ```text
-Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [--shared] [--static-lib] [--no-gc]
+Usage: hlc [build|run|test] [file.hln|dir] [-g] [-c] [--shared] [--static-lib] [--no-gc]
            [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [--target <triple>]
            [--linker <gnu|msvc>] [-I <dir>] [--emit-llvm] [--emit-c] [--run]
            [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib|.s|.S>] [--runtime <path>] [--version]
@@ -17,19 +17,19 @@ Usage: hlc [build|run|test] [file.hl|dir] [-g] [-c] [--shared] [--static-lib] [-
 
 | Subcommand | Behavior |
 | :--- | :--- |
-| `build` (default) | Compiles input `.hl` file, directory (`<dir>/main.hl`), or `h.toml` project into a native executable |
+| `build` (default) | Compiles input `.hln` file, directory (`<dir>/main.hln`), or `h.toml` project into a native executable |
 | `run` (or `--run` / `-r`) | Compiles to a temporary binary (or `-o <out>`), executes it, deletes the temporary binary, and propagates its exit code |
-| `test` | Discovers `*_test.hl` files and `def test_*()` functions, compiles and runs a native test harness with `std/test` |
+| `test` | Discovers `*_test.hln` files and `def test_*()` functions, compiles and runs a native test harness with `std/test` |
 
 ### Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `-o <path>` | Output executable or object file path (defaults to stripping `.hl` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
+| `-o <path>` | Output executable or object file path (defaults to stripping `.hln` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
 | `-c` | Emit a native object file (`.o` / `.obj`) without invoking the linker |
 | `--shared` | Emit and link a native shared library (`.so` on Linux, `.dll` on Windows; omits `main` entry trampoline and emits `.init_array` / `.CRT$XCU` `llvm.global_ctors` only when non-constant global initializers exist) |
 | `--static-lib` | Emit and archive a native static library (`.a` via `ar` / MinGW `ar`, or `.lib` via `llvm-lib` / `lib.exe`), assembling any extra `.s` / `.S` files into the archive |
-| `--no-gc` | Enforce `@[nogc]` across all functions and globals, reject `class` and GC allocations, omit `runtime/hl_gc.hl`, synthesize internal bounds/slice/manual-heap/arena helpers on demand, and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (also settable via `nogc = true` in `h.toml`) |
+| `--no-gc` | Enforce `@[nogc]` across all functions and globals, reject `class` and GC allocations, omit `runtime/hl_gc.hln`, synthesize internal bounds/slice/manual-heap/arena helpers on demand, and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (also settable via `nogc = true` in `h.toml`) |
 | `--def <file.def>` | Pass a module-definition `.def` file to MinGW or MSVC/`lld-link` when linking Windows PE DLLs (for ordinal exports or symbol aliases) |
 | `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to the linker; defaults optimization level to `-O0` unless `-O*` is explicitly supplied |
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
@@ -65,7 +65,7 @@ Passing `-g` activates `Codegen.enable_debug()`:
 - Defaults to `-O0` (skipping `LLVMRunPasses`) and passes `-g` to `gcc` when linking so `gdb` and `lldb` resolve source file names, line numbers, stack frames, and basic local variables:
 
 ```bash
-hlc -g examples/chaining_fn.hl -o chaining_fn
+hlc -g examples/chaining_fn.hln -o chaining_fn
 gdb ./chaining_fn
 ```
 
@@ -76,30 +76,30 @@ gdb ./chaining_fn
 `hlc test [path]` automates unit testing:
 
 - Defaults to `tests` when `path` is omitted.
-- Accepts either a single `.hl` file or a directory containing `*_test.hl` files.
+- Accepts either a single `.hln` file or a directory containing `*_test.hln` files.
 - Parses each file with `Lexer` and `Parser` to collect all top-level functions matching `test_*` with zero parameters and zero type parameters.
 - Synthesizes a temporary H harness importing `std/test` and the test file, runs `TypeChecker` + `Codegen`, executes the compiled test binary, prints per-test `PASS` / `FAIL` and check counts, and exits `1` on failure.
 
 ```bash
 hlc test tests/
-hlc test tests/http_and_ergonomics_test.hl -g
+hlc test tests/http_and_ergonomics_test.hln -g
 ```
 
 ---
 
 ## 4. Canonical Source Formatter (`hlfmt`)
 
-`tools/hlfmt.hl` (`hlfmt`) formats `.hl` source files according to canonical H style:
+`tools/hlfmt.hln` (`hlfmt`) formats `.hln` source files according to canonical H style:
 
 ```bash
 # Format to stdout
-hlfmt examples/vec2.hl
+hlfmt examples/vec2.hln
 
 # Rewrite files in place
-hlfmt --write src/main.hl src/util.hl
+hlfmt --write src/main.hln src/util.hln
 
 # CI check mode (exits 1 if any file differs from canonical formatting)
-hlfmt --check compiler/*.hl std/*.hl
+hlfmt --check compiler/*.hln std/*.hln
 ```
 
 ### Formatting Rules
@@ -114,7 +114,7 @@ hlfmt --check compiler/*.hl std/*.hl
 
 ## 5. Zero-LLVM Semantic Language Server (`hl-lsp`)
 
-`tools/hl_lsp.hl` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing). Because `compiler/typecheck.hl` is written in pure H with **zero `libLLVM` dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hl`, `compiler/lexer.hl`, `compiler/ast.hl`, `compiler/parser.hl`, and `compiler/typecheck.hl`) while linking **zero `libLLVM`**.
+`tools/hl_lsp.hln` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing). Because `compiler/typecheck.hln` is written in pure H with **zero `libLLVM` dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hln`, `compiler/lexer.hln`, `compiler/ast.hln`, `compiler/parser.hln`, and `compiler/typecheck.hln`) while linking **zero `libLLVM`**.
 
 ### Current Scope & Supported Requests
 
@@ -147,14 +147,14 @@ Installs `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlche
 Contains a TextMate grammar (`syntaxes/h.tmLanguage.json`), `language-configuration.json` (comment toggling, bracket/quote pairs, `do`/`end` block folding), and `package.json`:
 
 1. Copy or symlink `editors/vscode` into `~/.vscode/extensions/h-language/`.
-2. Reload VS Code for `.hl` syntax highlighting and block folding.
+2. Reload VS Code for `.hln` syntax highlighting and block folding.
 3. Install `hl-lsp` via `./scripts/install.sh` and connect it with any generic stdio LSP extension for language ID `h`.
 
 ### Neovim (`editors/neovim/h.lua`)
 
 Drop `editors/neovim/h.lua` into `~/.config/nvim/after/plugin/h.lua` (or `require()` it from `init.lua`). It automatically configures:
 
-- `.hl` -> `h` filetype detection
+- `.hln` -> `h` filetype detection
 - 2-space indentation (`shiftwidth = 2`, `tabstop = 2`, `expandtab = true`) and `# %s` comments
 - Automatic `hl-lsp` attachment via `vim.lsp.start` rooted at `h.toml` or `.git`
 - `:HFormat` user command running `hlfmt --write` and reloading the buffer
@@ -165,25 +165,25 @@ Drop `editors/neovim/h.lua` into `~/.config/nvim/after/plugin/h.lua` (or `requir
 
 ### C++ Binding Generator (`hl-bindgen-cpp`)
 
-`tools/hl_bindgen_cpp.hl` (`hl-bindgen-cpp`) generates `extern "C"` C++17 shims and H wrapper bindings:
+`tools/hl_bindgen_cpp.hln` (`hl-bindgen-cpp`) generates `extern "C"` C++17 shims and H wrapper bindings:
 
 ```bash
 hl-bindgen-cpp <header.hpp> \
   --out-cpp <shim.cpp> \
-  --out-hl <bindings.hl> \
+  --out-hl <bindings.hln> \
   [--abi <itanium|msvc>] [--dll] \
   [--inst <fn>:<cpp_type>]
 ```
 
 ### JSON C# & F# Binding Generator (`hl-bindgen-dotnet`)
 
-`tools/hl_bindgen_dotnet.hl` (`hl-bindgen-dotnet`) reads a plain JSON spec naming C# methods and F# discriminated unions and emits matching C# exports, F# two-way union mappers, and H `DotNetHost` wrappers:
+`tools/hl_bindgen_dotnet.hln` (`hl-bindgen-dotnet`) reads a plain JSON spec naming C# methods and F# discriminated unions and emits matching C# exports, F# two-way union mappers, and H `DotNetHost` wrappers:
 
 ```bash
 hl-bindgen-dotnet <bindings.json> \
   --out-cs <Exports.cs> \
   --out-fs <Bridge.fs> \
-  --out-hl <bindings.hl>
+  --out-hl <bindings.hln>
 ```
 
 See [Foreign Interop](Foreign-Interop.md) for details on both generators.

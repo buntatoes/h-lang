@@ -1,6 +1,6 @@
 # H Programming Language Wiki
 
-Technical documentation for **H** (`.hl`), an early-stage ahead-of-time language on **Linux x86_64** and **Windows x86_64**. It uses Ruby-inspired syntax, static types, nil checks, generics, its own mark-and-sweep collector for classes and arrays, unboxed structs/unions and arenas, `@[nogc]` per-function checks, and `--no-gc` whole-program or library builds (`--shared`, `--static-lib`). It calls C directly, supports `@[export]`, cross-ABI `@[callconv]`, constant COM vtables, inline/module LLVM assembly, atomics, and `std/ffi`, and reaches C++, D, GNUstep Objective-C, C#, and F# through a C-shaped edge. The compiler is written in H. A new machine builds it from `bootstrap/hlc_seed.c` with GCC or Clang and LLVM. Zig is not required.
+Technical documentation for **H** (`.hln`), an early-stage ahead-of-time language on **Linux x86_64** and **Windows x86_64**. It uses Ruby-inspired syntax, static types, nil checks, generics, its own mark-and-sweep collector for classes and arrays, unboxed structs/unions and arenas, `@[nogc]` per-function checks, and `--no-gc` whole-program or library builds (`--shared`, `--static-lib`). It calls C directly, supports `@[export]`, cross-ABI `@[callconv]`, constant COM vtables, inline/module LLVM assembly, atomics, and `std/ffi`, and reaches C++, D, GNUstep Objective-C, C#, and F# through a C-shaped edge. The compiler is written in H. A new machine builds it from `bootstrap/hlc_seed.c` with GCC or Clang and LLVM. Zig is not required.
 
 ## Documentation Map
 
@@ -13,15 +13,15 @@ Technical documentation for **H** (`.hl`), an early-stage ahead-of-time language
 | [Standard Library](Standard-Library.md) | Module-by-module API reference for all 30 `std/` modules: `math`, `str`, `path`, `fs`, `io`, `binary`, `hex`, `utf16`, `rand`, `hash/*`, `compress/*`, `ffi`, `sync`, `process`, `map`, `result`, `test`, `env`, `time`, `args`, `json`, `net`, `http`, and `thread` |
 | [Foreign Interop](Foreign-Interop.md) | `extern "C"` functions & globals, `@[export]`, cross-ABI `@[callconv]`, constant COM vtables, `std/ffi` (`dlopen`/`LoadLibraryA`), `hl-bindgen-cpp` (Itanium & MSVC ABI), `hl-bindgen-dotnet`, plus the D and Objective-C bridges |
 | [Tooling and LSP](Tooling-and-LSP.md) | `hlc` CLI flags (`--shared`, `--static-lib`, `--no-gc`, `--def`, `.s`/`.S`, `--target`, `--linker`, `--emit-c`, `--version`), basic `-g` DWARF debugging, `hlc test`, `hlfmt`, zero-`libLLVM` `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, `hlrun`, standalone install, editor setup, and the Makefile |
-| [Compiler Architecture](Compiler-Architecture.md) | The C snapshot versus the H compiler, `typecheck.hl` and `codegen.hl`, the H collector, and the byte-for-byte self-host check |
+| [Compiler Architecture](Compiler-Architecture.md) | The C snapshot versus the H compiler, `typecheck.hln` and `codegen.hln`, the H collector, and the byte-for-byte self-host check |
 | [Benchmarks](Benchmarks.md) | Three small programs, one timed run each: sieve, n-body, and a JSON self-timing |
 
 ## Key Design Characteristics
 
 - **Unambiguous Grammar:** Uppercase identifiers (`[A-Z]`) are reserved strictly for types, while functions, methods, variables, constants, parameters, and fields start with `[a-z_]`. This allows `[...]` to disambiguate generic type arguments, element indexing, and array literals with single-token lookahead.
 - **Compile-Time Nil Safety:** All types are non-nullable by default (`T?` opts in to `nil`). Boolean operators and branch conditions reject `Bool?`, flow narrowing refines `T?` to `T` automatically, and pointer-backed optionals use Null-Pointer Optimization (NPO).
-- **Hybrid Memory Control:** Collected `class` objects and `Array[T]` values coexist with unboxed `struct` and `union` values, inline `StaticArray[T, N]`, scoped bump arenas (`with_arena`), manual `Heap` allocation, and `@[nogc]` checks. The collector is `runtime/hl_gc.hl`: `@[nogc]` checks a single function while leaving the collector in normal builds, whereas `--no-gc` omits `runtime/hl_gc.hl` across the entire target (forbidding `class`, `Array[T]`, and GC `String` allocations).
-- **Compiler:** `compiler/*.hl`, `std/*.hl`, `tools/*.hl`, and `runtime/hl_gc.hl` are H. `compiler/typecheck.hl` does not link LLVM and is what `hlc` and `hl-lsp` run first. `compiler/codegen.hl` emits LLVM for a program the typechecker has accepted. The first `hlc` on a new machine comes from `bootstrap/hlc_seed.c`.
+- **Hybrid Memory Control:** Collected `class` objects and `Array[T]` values coexist with unboxed `struct` and `union` values, inline `StaticArray[T, N]`, scoped bump arenas (`with_arena`), manual `Heap` allocation, and `@[nogc]` checks. The collector is `runtime/hl_gc.hln`: `@[nogc]` checks a single function while leaving the collector in normal builds, whereas `--no-gc` omits `runtime/hl_gc.hln` across the entire target (forbidding `class`, `Array[T]`, and GC `String` allocations).
+- **Compiler:** `compiler/*.hln`, `std/*.hln`, `tools/*.hln`, and `runtime/hl_gc.hln` are H. `compiler/typecheck.hln` does not link LLVM and is what `hlc` and `hl-lsp` run first. `compiler/codegen.hln` emits LLVM for a program the typechecker has accepted. The first `hlc` on a new machine comes from `bootstrap/hlc_seed.c`.
 
 ## Additional Repository References
 

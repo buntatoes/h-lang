@@ -15,7 +15,7 @@ def main() -> I32
   parsed = str.parse_i64("-42") ?? 0
   bad = str.parse_i64("12x") ?? -1
 
-  full = path.join("compiler", "main.hl")
+  full = path.join("compiler", "main.hln")
   st = path.stem(full)
   ex = path.extension(full)
 

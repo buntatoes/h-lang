@@ -12,7 +12,7 @@ import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hl|dir] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
 end
 
 def str_contains(s: String, sub: String) -> Bool
@@ -125,8 +125,8 @@ def join_temp(name: String) -> String
 end
 
 def strip_hl_ext(path: String) -> String
-  if has_suffix(path, ".hl") and path.len > 3
-    return path.slice(0, path.len - 3).to_string
+  if has_suffix(path, ".hln") and path.len > 4
+    return path.slice(0, path.len - 4).to_string
   end
   "a.out"
 end
@@ -159,18 +159,18 @@ def path_stem(path: String) -> String
     end
   end
   base = path.slice(start, path.len).to_string
-  if has_suffix(base, ".hl") and base.len > 3
-    return base.slice(0, base.len - 3).to_string
+  if has_suffix(base, ".hln") and base.len > 4
+    return base.slice(0, base.len - 4).to_string
   end
   base
 end
 
 def resolve_entry_path(raw: String) -> String
   cleaned = strip_trailing_slash(raw)
-  if has_suffix(cleaned, ".hl")
+  if has_suffix(cleaned, ".hln")
     return cleaned
   end
-  cand = "#{cleaned}/main.hl"
+  cand = "#{cleaned}/main.hln"
   if os.file_exists(cand)
     return cand
   end
@@ -181,7 +181,7 @@ def detect_h_home() -> String
   env_home = os.getenv("H_HOME")
   if env_home != nil
     eh = strip_trailing_slash(env_home)
-    if os.file_exists("#{eh}/std/math.hl") or os.file_exists("#{eh}/libhl_runtime_h.o") or os.file_exists("#{eh}/libhl_runtime_win.lib") or os.file_exists("#{eh}/libhl_runtime_win.a")
+    if os.file_exists("#{eh}/std/math.hln") or os.file_exists("#{eh}/libhl_runtime_h.o") or os.file_exists("#{eh}/libhl_runtime_win.lib") or os.file_exists("#{eh}/libhl_runtime_win.a")
       return eh
     end
   end
@@ -190,14 +190,14 @@ def detect_h_home() -> String
     exe_dir = path_dirname(ep)
     parent = path_dirname(exe_dir)
     share_h = "#{parent}/share/h"
-    if os.file_exists("#{share_h}/std/math.hl") or os.file_exists("#{share_h}/libhl_runtime_h.o") or os.file_exists("#{share_h}/libhl_runtime_win.lib") or os.file_exists("#{share_h}/libhl_runtime_win.a")
+    if os.file_exists("#{share_h}/std/math.hln") or os.file_exists("#{share_h}/libhl_runtime_h.o") or os.file_exists("#{share_h}/libhl_runtime_win.lib") or os.file_exists("#{share_h}/libhl_runtime_win.a")
       return share_h
     end
     grandparent = path_dirname(parent)
-    if os.file_exists("#{grandparent}/std/math.hl")
+    if os.file_exists("#{grandparent}/std/math.hln")
       return grandparent
     end
-    if os.file_exists("#{exe_dir}/std/math.hl")
+    if os.file_exists("#{exe_dir}/std/math.hln")
       return exe_dir
     end
   end
@@ -372,8 +372,8 @@ class ModuleLoader
 
   def resolve_import_path(parent_dir: String, imp_path: String) -> String
     with_ext = imp_path
-    if !has_suffix(imp_path, ".hl")
-      with_ext = "#{imp_path}.hl"
+    if !has_suffix(imp_path, ".hln")
+      with_ext = "#{imp_path}.hln"
     end
     # 1. Explicit [dependencies] from h.toml
     di: Usize = 0
@@ -381,27 +381,27 @@ class ModuleLoader
       dn = @dep_names[di]
       dd = @dep_dirs[di]
       if imp_path == dn
-        cand_lib = "#{dd}/lib.hl"
+        cand_lib = "#{dd}/lib.hln"
         if os.file_exists(cand_lib)
           return cand_lib
         end
-        cand_src_lib = "#{dd}/src/lib.hl"
+        cand_src_lib = "#{dd}/src/lib.hln"
         if os.file_exists(cand_src_lib)
           return cand_src_lib
         end
-        cand_mod = "#{dd}/#{dn}.hl"
+        cand_mod = "#{dd}/#{dn}.hln"
         if os.file_exists(cand_mod)
           return cand_mod
         end
-        cand_src_mod = "#{dd}/src/#{dn}.hl"
+        cand_src_mod = "#{dd}/src/#{dn}.hln"
         if os.file_exists(cand_src_mod)
           return cand_src_mod
         end
-        cand_main = "#{dd}/main.hl"
+        cand_main = "#{dd}/main.hln"
         if os.file_exists(cand_main)
           return cand_main
         end
-        cand_src_main = "#{dd}/src/main.hl"
+        cand_src_main = "#{dd}/src/main.hln"
         if os.file_exists(cand_src_main)
           return cand_src_main
         end
@@ -443,7 +443,7 @@ class ModuleLoader
     if os.file_exists(std_cand)
       return std_cand
     end
-    # 6. Installed H_HOME std/ directory (and direct H_HOME/std/foo.hl for `import "std/..."`)
+    # 6. Installed H_HOME std/ directory (and direct H_HOME/std/foo.hln for `import "std/..."`)
     if @h_home.len > 0 and @h_home != "."
       h_std = "#{@h_home}/std/#{with_ext}"
       if os.file_exists(h_std)
@@ -858,7 +858,7 @@ def run_test_file(
 
   pid = os.getpid()
   win_t = is_windows_target(target_triple)
-  harness_path = join_temp("hl_test_runner_#{pid}.hl")
+  harness_path = join_temp("hl_test_runner_#{pid}.hln")
   obj_path = join_temp("hl_test_runner_#{pid}.o")
   exe_path = join_temp("hl_test_runner_#{pid}")
   if win_t
@@ -985,7 +985,7 @@ def run_test_suite(
     tpath = "tests"
   end
   tpath = strip_trailing_slash(tpath)
-  if has_suffix(tpath, ".hl")
+  if has_suffix(tpath, ".hln")
     files.push(tpath)
   else
     names = os.list_dir_names(tpath)
@@ -993,7 +993,7 @@ def run_test_suite(
       ni: Usize = 0
       while ni < names.len
         nm = names[ni]
-        if has_suffix(nm, "_test.hl")
+        if has_suffix(nm, "_test.hln")
           files.push("#{tpath}/#{nm}")
         end
         ni += 1
@@ -1002,7 +1002,7 @@ def run_test_suite(
   end
 
   if files.len == 0
-    os.eputs("hlc test: no '*_test.hl' files found in '#{tpath}'")
+    os.eputs("hlc test: no '*_test.hln' files found in '#{tpath}'")
     return 1
   end
 
@@ -1200,7 +1200,7 @@ def main() -> I32
   if test_mode
     test_target = input_path
     proj_dir = ""
-    if input_path.len > 0 and !has_suffix(input_path, ".hl") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml")
+    if input_path.len > 0 and !has_suffix(input_path, ".hln") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml")
       proj_dir = strip_trailing_slash(input_path)
       if os.is_dir("#{proj_dir}/tests")
         test_target = "#{proj_dir}/tests"
@@ -1244,7 +1244,7 @@ def main() -> I32
     return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, linker_opt)
   end
 
-  if input_path.len == 0 or (!has_suffix(input_path, ".hl") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
+  if input_path.len == 0 or (!has_suffix(input_path, ".hln") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
     mproj = "."
     if input_path.len > 0
       mproj = strip_trailing_slash(input_path)
@@ -1283,12 +1283,16 @@ def main() -> I32
   end
 
   if input_path.len == 0
-    os.eputs("hlc: missing input '.hl' file, directory, or h.toml manifest")
+    os.eputs("hlc: missing input '.hln' file, directory, or h.toml manifest")
     print_usage()
     return 1
   end
 
   entry_path = resolve_entry_path(input_path)
+  if !has_suffix(entry_path, ".hln")
+    os.eputs("hlc: unsupported source file '#{entry_path}' (H source files must use the '.hln' extension)")
+    return 1
+  end
 
   loader = ModuleLoader.new()
   ii: Usize = 0

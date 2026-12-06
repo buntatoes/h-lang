@@ -1,4 +1,4 @@
-# hl-lsp — Language Server Protocol server for H (.hl) over JSON-RPC 2.0 stdio.
+# hl-lsp — Language Server Protocol server for H (.hln) over JSON-RPC 2.0 stdio.
 
 import json
 import map
@@ -220,8 +220,8 @@ def path_stem_lsp(path: String) -> String
     end
   end
   base = path.slice(start, path.len).to_string
-  if str.ends_with(base, ".hl") and base.len > 3
-    return base.slice(0, base.len - 3).to_string
+  if str.ends_with(base, ".hln") and base.len > 4
+    return base.slice(0, base.len - 4).to_string
   end
   base
 end
@@ -304,35 +304,35 @@ class LspLoader
 
   def resolve_imp(parent_dir: String, imp_path: String) -> String
     w = imp_path
-    if !str.ends_with(imp_path, ".hl")
-      w = "#{imp_path}.hl"
+    if !str.ends_with(imp_path, ".hln")
+      w = "#{imp_path}.hln"
     end
     di: Usize = 0
     while di < @dep_names.len
       dn = @dep_names[di]
       dd = @dep_dirs[di]
       if imp_path == dn
-        c_lib = "#{dd}/lib.hl"
+        c_lib = "#{dd}/lib.hln"
         if fs.exists(c_lib)
           return c_lib
         end
-        c_slib = "#{dd}/src/lib.hl"
+        c_slib = "#{dd}/src/lib.hln"
         if fs.exists(c_slib)
           return c_slib
         end
-        c_mod = "#{dd}/#{dn}.hl"
+        c_mod = "#{dd}/#{dn}.hln"
         if fs.exists(c_mod)
           return c_mod
         end
-        c_smod = "#{dd}/src/#{dn}.hl"
+        c_smod = "#{dd}/src/#{dn}.hln"
         if fs.exists(c_smod)
           return c_smod
         end
-        c_main = "#{dd}/main.hl"
+        c_main = "#{dd}/main.hln"
         if fs.exists(c_main)
           return c_main
         end
-        c_smain = "#{dd}/src/main.hl"
+        c_smain = "#{dd}/src/main.hln"
         if fs.exists(c_smain)
           return c_smain
         end

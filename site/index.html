@@ -50,7 +50,7 @@
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="H home">
         <img class="brand-logo" src="logo.png" alt="H" width="28" height="28">
-        <span class="brand-ext">.hl</span>
+        <span class="brand-ext">.hln</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="#lab">Lab</a>
@@ -103,7 +103,7 @@
             </div>
             <div class="fact-item">
               <strong>Zero-LLVM <code>hl-lsp</code></strong>
-              <span>Shares <code>compiler/typecheck.hl</code> directly without linking <code>libLLVM</code></span>
+              <span>Shares <code>compiler/typecheck.hln</code> directly without linking <code>libLLVM</code></span>
             </div>
             <div class="fact-item">
               <strong>Direct C + bridges</strong>
@@ -116,10 +116,10 @@
           <div class="code-toolbar">
             <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <div class="file-tabs" role="tablist" aria-label="Hero code examples" id="hero-tabs">
-              <button class="file-tab" type="button" role="tab" aria-selected="true" data-hero-sample="vec2">vec2.hl</button>
-              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="nil">nil.hl</button>
-              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="http">sse.hl</button>
-              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="arena">bin.hl</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="true" data-hero-sample="vec2">vec2.hln</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="nil">nil.hln</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="http">sse.hln</button>
+              <button class="file-tab" type="button" role="tab" aria-selected="false" data-hero-sample="arena">bin.hln</button>
             </div>
             <div class="toolbar-actions">
               <button class="mini-btn mini-btn-run" type="button" id="hero-run">Run &#9654;</button>
@@ -129,7 +129,7 @@
           <pre class="code-body"><code id="hero-code" data-lang="h"></code></pre>
           <div class="terminal-pane">
             <div class="terminal-head">
-              <span class="terminal-cmd" id="hero-cmd">$ hlc run vec2.hl</span>
+              <span class="terminal-cmd" id="hero-cmd">$ hlc run vec2.hln</span>
               <span>pre-verified output</span>
             </div>
             <pre class="terminal-out" id="hero-out"></pre>
@@ -146,7 +146,7 @@
           <div>
             <p class="eyebrow">Interactive language lab</p>
             <h2>Test the compiler's rules directly in the browser.</h2>
-            <p class="lede">Each interactive check below mirrors the exact rules enforced by <code>compiler/lexer.hl</code>, <code>compiler/parser.hl</code>, <code>compiler/typecheck.hl</code>, and <code>compiler/codegen.hl</code>.</p>
+            <p class="lede">Each interactive check below mirrors the exact rules enforced by <code>compiler/lexer.hln</code>, <code>compiler/parser.hln</code>, <code>compiler/typecheck.hln</code>, and <code>compiler/codegen.hln</code>.</p>
           </div>
           <div class="seg" role="tablist" aria-label="Interactive lab modes" id="lab-tabs">
             <button type="button" role="tab" aria-selected="true" aria-controls="lab-panel-lexer" data-lab-tab="lexer">1. Names &amp; [ ]</button>
@@ -221,7 +221,7 @@
                 <h3>Toggle lines inside a <code>@[nogc]</code> function.</h3>
                 <p class="lede" style="font-size:14.5px;margin-bottom:16px;">A <code>@[nogc]</code> error is a hard compile error, not a warning. Enable or disable statements below to test which operations H allows without GC allocation.</p>
                 <div class="nogc-checks" id="nogc-checks"></div>
-                <p class="fine" style="margin-top:12px;">Note: calling <code>extern "C"</code> is allowed inside <code>@[nogc]</code> (H does not verify C internals). Normal builds still link <code>runtime/hl_gc.hl</code>; pass <code>--no-gc</code> to omit the collector across the whole target.</p>
+                <p class="fine" style="margin-top:12px;">Note: calling <code>extern "C"</code> is allowed inside <code>@[nogc]</code> (H does not verify C internals). Normal builds still link <code>runtime/hl_gc.hln</code>; pass <code>--no-gc</code> to omit the collector across the whole target.</p>
               </div>
               <div>
                 <div class="live-code-box">
@@ -385,7 +385,7 @@
               <button type="button" data-bench-scale="zoom" aria-pressed="false">Zoom (H vs C)</button>
             </div>
           </div>
-          <p class="bench-caveat">One unrepeated <code>CLOCK_MONOTONIC</code> sample at <code>-O3</code> on Linux x86_64 with <code>runtime/hl_gc.hl</code> — no warmup and no median. Sieve indexes raw <code>Ptr[U8]</code> (which does not insert <code>hl_bounds_check</code>). No IR or assembly diff is claimed. JSON allocates through H's collector and has no C or Ruby twin.</p>
+          <p class="bench-caveat">One unrepeated <code>CLOCK_MONOTONIC</code> sample at <code>-O3</code> on Linux x86_64 with <code>runtime/hl_gc.hln</code> — no warmup and no median. Sieve indexes raw <code>Ptr[U8]</code> (which does not insert <code>hl_bounds_check</code>). No IR or assembly diff is claimed. JSON allocates through H's collector and has no C or Ruby twin.</p>
 
           <div class="bench-grid">
             <div class="bench-group">
@@ -420,7 +420,7 @@
 
             <div class="bench-group">
               <h4>JSON Roundtrip (20k)</h4>
-              <p class="bench-sub">GC classes/arrays via <code>runtime/hl_gc.hl</code> (no C/Ruby twin)</p>
+              <p class="bench-sub">GC classes/arrays via <code>runtime/hl_gc.hln</code> (no C/Ruby twin)</p>
               <div class="bar-row">
                 <div class="bar-label"><span>H (<code>hlc -O3</code>)</span><span>194.85 ms</span></div>
                 <div class="bar-track"><div class="bar-fill is-h" style="width:100%" data-width="100%"></div></div>
@@ -486,8 +486,8 @@
             </div>
             <p class="card-copy built-copy"><code>hlc</code>, <code>hlpkg</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlcheck</code>, <code>hlrun</code>, <code>hl-bindgen-cpp</code>, and <code>hl-bindgen-dotnet</code> — all written in H and built by <code>hlc</code> itself.</p>
             <ul class="check-list">
-              <li><span class="check-mark">+</span><span><strong>Verified self-hosting:</strong> <code>hlc</code> bootstraps from <code>bootstrap/hlc_seed.c</code>, passes a 3-stage byte-identical fixed-point check, and shares <code>compiler/typecheck.hl</code> directly with <code>hl-lsp</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Runtime boundary:</strong> All toolchain binaries link H's runtime object (<code>runtime/hl_gc.hl</code>, <code>runtime/hl_runtime.hl</code>, and small C OS shims); only <code>hlc</code> links <code>libLLVM</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Verified self-hosting:</strong> <code>hlc</code> bootstraps from <code>bootstrap/hlc_seed.c</code>, passes a 3-stage byte-identical fixed-point check, and shares <code>compiler/typecheck.hln</code> directly with <code>hl-lsp</code>.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Runtime boundary:</strong> All toolchain binaries link H's runtime object (<code>runtime/hl_gc.hln</code>, <code>runtime/hl_runtime.hln</code>, and small C OS shims); only <code>hlc</code> links <code>libLLVM</code>.</span></li>
             </ul>
             <div class="api-chips">
               <span class="api-chip">hlc</span>

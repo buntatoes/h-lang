@@ -47248,7 +47248,7 @@ static HlString hlf_manifest__format_manifest_toml(Hlt_manifest__ManifestData * 
   HlString _v25718_ent = ((_v25691_cfg)->f_raw_entry);
   bool _cond25719 = ((((_v25718_ent).len)) == (((size_t)(0LL))));
   if (_cond25719) {
-  HlString _str25720 = { (uint8_t *)"src/main.hl", 11ULL };
+  HlString _str25720 = { (uint8_t *)"src/main.hln", 12ULL };
   _v25718_ent = _str25720;
   }
   HlString _str25721 = { (uint8_t *)"entry = \"", 9ULL };
@@ -53574,7 +53574,7 @@ static int32_t hlf_pkg__cmd_seed(HlArray * _p0) {
   size_t _cl29281 = 0;
   uint8_t *_cp29282 = hl_str_concat_len(_str29280.ptr, _str29280.len, _v29250_pkg_name.ptr, _v29250_pkg_name.len, &_cl29281);
   HlString _cs29283 = { _cp29282, _cl29281 };
-  HlString _str29284 = { (uint8_t *)"\"\nversion = \"0.1.0\"\nentry = \"src/main.hl\"\nopt = 2\n", 50ULL };
+  HlString _str29284 = { (uint8_t *)"\"\nversion = \"0.1.0\"\nentry = \"src/main.hln\"\nopt = 2\n", 51ULL };
   size_t _cl29285 = 0;
   uint8_t *_cp29286 = hl_str_concat_len(_cs29283.ptr, _cs29283.len, _str29284.ptr, _str29284.len, &_cl29285);
   HlString _cs29287 = { _cp29286, _cl29285 };
@@ -53604,7 +53604,7 @@ static int32_t hlf_pkg__cmd_seed(HlArray * _p0) {
   int32_t _ret29302 = ((int32_t)(1LL));
   return _ret29302;
   }
-  HlString _str29303 = { (uint8_t *)"src/main.hl", 11ULL };
+  HlString _str29303 = { (uint8_t *)"src/main.hln", 12ULL };
   bool _r29304 = hlf_os__file_exists(_str29303);
   bool _cond29305 = (!(_r29304));
   if (_cond29305) {
@@ -53617,16 +53617,16 @@ static int32_t hlf_pkg__cmd_seed(HlArray * _p0) {
   uint8_t *_cp29312 = hl_str_concat_len(_cs29309.ptr, _cs29309.len, _str29310.ptr, _str29310.len, &_cl29311);
   HlString _cs29313 = { _cp29312, _cl29311 };
   HlString _v29314_main_src = _cs29313;
-  HlString _str29315 = { (uint8_t *)"src/main.hl", 11ULL };
+  HlString _str29315 = { (uint8_t *)"src/main.hln", 12ULL };
   int32_t _r29316 = hlf_os__write_file(_str29315, _v29314_main_src);
   }
-  HlString _str29317 = { (uint8_t *)"tests/smoke_test.hl", 19ULL };
+  HlString _str29317 = { (uint8_t *)"tests/smoke_test.hln", 20ULL };
   bool _r29318 = hlf_os__file_exists(_str29317);
   bool _cond29319 = (!(_r29318));
   if (_cond29319) {
   HlString _str29320 = { (uint8_t *)"import test\n\ndef test_smoke() -> Void\n  test.assert(true, \"smoke\")\nend\n", 71ULL };
   HlString _v29321_test_src = _str29320;
-  HlString _str29322 = { (uint8_t *)"tests/smoke_test.hl", 19ULL };
+  HlString _str29322 = { (uint8_t *)"tests/smoke_test.hln", 20ULL };
   int32_t _r29323 = hlf_os__write_file(_str29322, _v29321_test_src);
   }
   HlString _str29324 = { (uint8_t *)".gitignore", 10ULL };
@@ -54544,11 +54544,11 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   HlString _v29882_parent_dir = _p1;
   HlString _v29883_imp_path = _p2;
   HlString _v29884_with_ext = _v29883_imp_path;
-  HlString _str29885 = { (uint8_t *)".hl", 3ULL };
+  HlString _str29885 = { (uint8_t *)".hln", 4ULL };
   bool _r29886 = hlf_has_suffix(_v29883_imp_path, _str29885);
   bool _cond29887 = (!(_r29886));
   if (_cond29887) {
-  HlString _str29888 = { (uint8_t *)".hl", 3ULL };
+  HlString _str29888 = { (uint8_t *)".hln", 4ULL };
   size_t _cl29889 = 0;
   uint8_t *_cp29890 = hl_str_concat_len(_v29883_imp_path.ptr, _v29883_imp_path.len, _str29888.ptr, _str29888.len, &_cl29889);
   HlString _cs29891 = { _cp29890, _cl29889 };
@@ -54568,7 +54568,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   HlString _v29900_dd = _el29899;
   bool _cond29901 = hl_str_eq_len((_v29883_imp_path).ptr, (_v29883_imp_path).len, (_v29897_dn).ptr, (_v29897_dn).len);
   if (_cond29901) {
-  HlString _str29902 = { (uint8_t *)"/lib.hl", 7ULL };
+  HlString _str29902 = { (uint8_t *)"/lib.hln", 8ULL };
   size_t _cl29903 = 0;
   uint8_t *_cp29904 = hl_str_concat_len(_v29900_dd.ptr, _v29900_dd.len, _str29902.ptr, _str29902.len, &_cl29903);
   HlString _cs29905 = { _cp29904, _cl29903 };
@@ -54579,7 +54579,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   HlString _ret29909 = _v29906_cand_lib;
   return _ret29909;
   }
-  HlString _str29910 = { (uint8_t *)"/src/lib.hl", 11ULL };
+  HlString _str29910 = { (uint8_t *)"/src/lib.hln", 12ULL };
   size_t _cl29911 = 0;
   uint8_t *_cp29912 = hl_str_concat_len(_v29900_dd.ptr, _v29900_dd.len, _str29910.ptr, _str29910.len, &_cl29911);
   HlString _cs29913 = { _cp29912, _cl29911 };
@@ -54597,7 +54597,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   size_t _cl29922 = 0;
   uint8_t *_cp29923 = hl_str_concat_len(_cs29921.ptr, _cs29921.len, _v29897_dn.ptr, _v29897_dn.len, &_cl29922);
   HlString _cs29924 = { _cp29923, _cl29922 };
-  HlString _str29925 = { (uint8_t *)".hl", 3ULL };
+  HlString _str29925 = { (uint8_t *)".hln", 4ULL };
   size_t _cl29926 = 0;
   uint8_t *_cp29927 = hl_str_concat_len(_cs29924.ptr, _cs29924.len, _str29925.ptr, _str29925.len, &_cl29926);
   HlString _cs29928 = { _cp29927, _cl29926 };
@@ -54615,7 +54615,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   size_t _cl29937 = 0;
   uint8_t *_cp29938 = hl_str_concat_len(_cs29936.ptr, _cs29936.len, _v29897_dn.ptr, _v29897_dn.len, &_cl29937);
   HlString _cs29939 = { _cp29938, _cl29937 };
-  HlString _str29940 = { (uint8_t *)".hl", 3ULL };
+  HlString _str29940 = { (uint8_t *)".hln", 4ULL };
   size_t _cl29941 = 0;
   uint8_t *_cp29942 = hl_str_concat_len(_cs29939.ptr, _cs29939.len, _str29940.ptr, _str29940.len, &_cl29941);
   HlString _cs29943 = { _cp29942, _cl29941 };
@@ -54626,7 +54626,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   HlString _ret29947 = _v29944_cand_src_mod;
   return _ret29947;
   }
-  HlString _str29948 = { (uint8_t *)"/main.hl", 8ULL };
+  HlString _str29948 = { (uint8_t *)"/main.hln", 9ULL };
   size_t _cl29949 = 0;
   uint8_t *_cp29950 = hl_str_concat_len(_v29900_dd.ptr, _v29900_dd.len, _str29948.ptr, _str29948.len, &_cl29949);
   HlString _cs29951 = { _cp29950, _cl29949 };
@@ -54637,7 +54637,7 @@ static HlString hlf_ModuleLoader__resolve_import_path(Hlt_ModuleLoader *_self, H
   HlString _ret29955 = _v29952_cand_main;
   return _ret29955;
   }
-  HlString _str29956 = { (uint8_t *)"/src/main.hl", 12ULL };
+  HlString _str29956 = { (uint8_t *)"/src/main.hln", 13ULL };
   size_t _cl29957 = 0;
   uint8_t *_cp29958 = hl_str_concat_len(_v29900_dd.ptr, _v29900_dd.len, _str29956.ptr, _str29956.len, &_cl29957);
   HlString _cs29959 = { _cp29958, _cl29957 };
@@ -54958,7 +54958,7 @@ static int32_t hlf_ModuleLoader__load_file(Hlt_ModuleLoader *_self, HlString _p1
 }
 
 static void hlf_print_usage(void) {
-  HlString _str30167 = { (uint8_t *)"Usage: hlc [build|run|test] [file.hl|dir] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]", 329ULL };
+  HlString _str30167 = { (uint8_t *)"Usage: hlc [build|run|test] [file.hln|dir] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--linker <gnu|msvc>] [--emit-llvm] [--emit-c] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]", 330ULL };
   hlf_os__eputs(_str30167);
 }
 
@@ -55271,16 +55271,16 @@ static HlString hlf_join_temp(HlString _p0) {
 
 static HlString hlf_strip_hl_ext(HlString _p0) {
   HlString _v30342_path = _p0;
-  HlString _str30343 = { (uint8_t *)".hl", 3ULL };
+  HlString _str30343 = { (uint8_t *)".hln", 4ULL };
   bool _r30344 = hlf_has_suffix(_v30342_path, _str30343);
   bool _al30345 = _r30344;
   bool _and30346 = false;
   if (_al30345) {
-  _and30346 = ((((_v30342_path).len)) > (((size_t)(3LL))));
+  _and30346 = ((((_v30342_path).len)) > (((size_t)(4LL))));
   }
   bool _cond30347 = _and30346;
   if (_cond30347) {
-  size_t _bin30348 = (size_t)((((_v30342_path).len)) - (((size_t)(3LL))));
+  size_t _bin30348 = (size_t)((((_v30342_path).len)) - (((size_t)(4LL))));
   size_t _s030349 = ((size_t)(0LL)); size_t _s130350 = _bin30348;
   hl_slice_check(_s030349, _s130350, (_v30342_path).len);
   HlSlice _sl30351 = { (void *)((_v30342_path).ptr + _s030349), _s130350 - _s030349 };
@@ -55370,16 +55370,16 @@ static HlString hlf_path_stem(HlString _p0) {
   HlSlice _sl30398 = { (void *)((_v30385_path).ptr + _s030396), _s130397 - _s030396 };
   HlString _ts30399 = { hl_str_from_bytes((uint8_t *)((_sl30398).ptr), (_sl30398).len), (_sl30398).len };
   HlString _v30400_base = _ts30399;
-  HlString _str30401 = { (uint8_t *)".hl", 3ULL };
+  HlString _str30401 = { (uint8_t *)".hln", 4ULL };
   bool _r30402 = hlf_has_suffix(_v30400_base, _str30401);
   bool _al30403 = _r30402;
   bool _and30404 = false;
   if (_al30403) {
-  _and30404 = ((((_v30400_base).len)) > (((size_t)(3LL))));
+  _and30404 = ((((_v30400_base).len)) > (((size_t)(4LL))));
   }
   bool _cond30405 = _and30404;
   if (_cond30405) {
-  size_t _bin30406 = (size_t)((((_v30400_base).len)) - (((size_t)(3LL))));
+  size_t _bin30406 = (size_t)((((_v30400_base).len)) - (((size_t)(4LL))));
   size_t _s030407 = ((size_t)(0LL)); size_t _s130408 = _bin30406;
   hl_slice_check(_s030407, _s130408, (_v30400_base).len);
   HlSlice _sl30409 = { (void *)((_v30400_base).ptr + _s030407), _s130408 - _s030407 };
@@ -55395,14 +55395,14 @@ static HlString hlf_resolve_entry_path(HlString _p0) {
   HlString _v30413_raw = _p0;
   HlString _r30414 = hlf_strip_trailing_slash(_v30413_raw);
   HlString _v30415_cleaned = _r30414;
-  HlString _str30416 = { (uint8_t *)".hl", 3ULL };
+  HlString _str30416 = { (uint8_t *)".hln", 4ULL };
   bool _r30417 = hlf_has_suffix(_v30415_cleaned, _str30416);
   bool _cond30418 = _r30417;
   if (_cond30418) {
   HlString _ret30419 = _v30415_cleaned;
   return _ret30419;
   }
-  HlString _str30420 = { (uint8_t *)"/main.hl", 8ULL };
+  HlString _str30420 = { (uint8_t *)"/main.hln", 9ULL };
   size_t _cl30421 = 0;
   uint8_t *_cp30422 = hl_str_concat_len(_v30415_cleaned.ptr, _v30415_cleaned.len, _str30420.ptr, _str30420.len, &_cl30421);
   HlString _cs30423 = { _cp30422, _cl30421 };
@@ -55425,7 +55425,7 @@ static HlString hlf_detect_h_home(void) {
   if (_cond30432) {
   HlString _r30433 = hlf_strip_trailing_slash((_v30431_env_home.val));
   HlString _v30434_eh = _r30433;
-  HlString _str30435 = { (uint8_t *)"/std/math.hl", 12ULL };
+  HlString _str30435 = { (uint8_t *)"/std/math.hln", 13ULL };
   size_t _cl30436 = 0;
   uint8_t *_cp30437 = hl_str_concat_len(_v30434_eh.ptr, _v30434_eh.len, _str30435.ptr, _str30435.len, &_cl30436);
   HlString _cs30438 = { _cp30437, _cl30436 };
@@ -55479,7 +55479,7 @@ static HlString hlf_detect_h_home(void) {
   uint8_t *_cp30472 = hl_str_concat_len(_v30469_parent.ptr, _v30469_parent.len, _str30470.ptr, _str30470.len, &_cl30471);
   HlString _cs30473 = { _cp30472, _cl30471 };
   HlString _v30474_share_h = _cs30473;
-  HlString _str30475 = { (uint8_t *)"/std/math.hl", 12ULL };
+  HlString _str30475 = { (uint8_t *)"/std/math.hln", 13ULL };
   size_t _cl30476 = 0;
   uint8_t *_cp30477 = hl_str_concat_len(_v30474_share_h.ptr, _v30474_share_h.len, _str30475.ptr, _str30475.len, &_cl30476);
   HlString _cs30478 = { _cp30477, _cl30476 };
@@ -55521,7 +55521,7 @@ static HlString hlf_detect_h_home(void) {
   }
   HlString _r30503 = hlf_path_dirname(_v30469_parent);
   HlString _v30504_grandparent = _r30503;
-  HlString _str30505 = { (uint8_t *)"/std/math.hl", 12ULL };
+  HlString _str30505 = { (uint8_t *)"/std/math.hln", 13ULL };
   size_t _cl30506 = 0;
   uint8_t *_cp30507 = hl_str_concat_len(_v30504_grandparent.ptr, _v30504_grandparent.len, _str30505.ptr, _str30505.len, &_cl30506);
   HlString _cs30508 = { _cp30507, _cl30506 };
@@ -55531,7 +55531,7 @@ static HlString hlf_detect_h_home(void) {
   HlString _ret30511 = _v30504_grandparent;
   return _ret30511;
   }
-  HlString _str30512 = { (uint8_t *)"/std/math.hl", 12ULL };
+  HlString _str30512 = { (uint8_t *)"/std/math.hln", 13ULL };
   size_t _cl30513 = 0;
   uint8_t *_cp30514 = hl_str_concat_len(_v30467_exe_dir.ptr, _v30467_exe_dir.len, _str30512.ptr, _str30512.len, &_cl30513);
   HlString _cs30515 = { _cp30514, _cl30513 };
@@ -56575,7 +56575,7 @@ static bool hlf_run_test_file(HlString _p0, HlString _p1, HlArray * _p2, HlArray
   size_t _cl31148 = 0;
   uint8_t *_cp31149 = hl_str_concat_len(_str31144.ptr, _str31144.len, _st31147.ptr, _st31147.len, &_cl31148);
   HlString _cs31150 = { _cp31149, _cl31148 };
-  HlString _str31151 = { (uint8_t *)".hl", 3ULL };
+  HlString _str31151 = { (uint8_t *)".hln", 4ULL };
   size_t _cl31152 = 0;
   uint8_t *_cp31153 = hl_str_concat_len(_cs31150.ptr, _cs31150.len, _str31151.ptr, _str31151.len, &_cl31152);
   HlString _cs31154 = { _cp31153, _cl31152 };
@@ -56963,7 +56963,7 @@ static int32_t hlf_run_test_suite(HlString _p0, HlString _p1, HlArray * _p2, HlA
   }
   HlString _r31440 = hlf_strip_trailing_slash(_v31437_tpath);
   _v31437_tpath = _r31440;
-  HlString _str31441 = { (uint8_t *)".hl", 3ULL };
+  HlString _str31441 = { (uint8_t *)".hln", 4ULL };
   bool _r31442 = hlf_has_suffix(_v31437_tpath, _str31441);
   bool _cond31443 = _r31442;
   if (_cond31443) {
@@ -56981,7 +56981,7 @@ static int32_t hlf_run_test_suite(HlString _p0, HlString _p1, HlArray * _p2, HlA
   hl_bounds_check(_idx31450, (_v31445_names)->len);
   HlString _el31451 = ((HlString *)((_v31445_names)->data))[_idx31450];
   HlString _v31452_nm = _el31451;
-  HlString _str31453 = { (uint8_t *)"_test.hl", 8ULL };
+  HlString _str31453 = { (uint8_t *)"_test.hln", 9ULL };
   bool _r31454 = hlf_has_suffix(_v31452_nm, _str31453);
   bool _cond31455 = _r31454;
   if (_cond31455) {
@@ -57002,7 +57002,7 @@ static int32_t hlf_run_test_suite(HlString _p0, HlString _p1, HlArray * _p2, HlA
   }
   bool _cond31464 = ((((_v31436_files)->len)) == (((size_t)(0LL))));
   if (_cond31464) {
-  HlString _str31465 = { (uint8_t *)"hlc test: no '*_test.hl' files found in '", 41ULL };
+  HlString _str31465 = { (uint8_t *)"hlc test: no '*_test.hln' files found in '", 42ULL };
   size_t _cl31466 = 0;
   uint8_t *_cp31467 = hl_str_concat_len(_str31465.ptr, _str31465.len, _v31437_tpath.ptr, _v31437_tpath.len, &_cl31466);
   HlString _cs31468 = { _cp31467, _cl31466 };
@@ -57583,7 +57583,7 @@ static int32_t hlf___hl_user_main(void) {
   bool _al31771 = ((((_v31558_input_path).len)) > (((size_t)(0LL))));
   bool _and31772 = false;
   if (_al31771) {
-  HlString _str31773 = { (uint8_t *)".hl", 3ULL };
+  HlString _str31773 = { (uint8_t *)".hln", 4ULL };
   bool _r31774 = hlf_has_suffix(_v31558_input_path, _str31773);
   _and31772 = (!(_r31774));
   }
@@ -57709,7 +57709,7 @@ static int32_t hlf___hl_user_main(void) {
   bool _ol31841 = ((((_v31558_input_path).len)) == (((size_t)(0LL))));
   bool _or31842 = true;
   if (!_ol31841) {
-  HlString _str31843 = { (uint8_t *)".hl", 3ULL };
+  HlString _str31843 = { (uint8_t *)".hln", 4ULL };
   bool _r31844 = hlf_has_suffix(_v31558_input_path, _str31843);
   bool _al31845 = (!(_r31844));
   bool _and31846 = false;
@@ -57822,7 +57822,7 @@ static int32_t hlf___hl_user_main(void) {
   }
   bool _cond31896 = ((((_v31558_input_path).len)) == (((size_t)(0LL))));
   if (_cond31896) {
-  HlString _str31897 = { (uint8_t *)"hlc: missing input '.hl' file, directory, or h.toml manifest", 60ULL };
+  HlString _str31897 = { (uint8_t *)"hlc: missing input '.hln' file, directory, or h.toml manifest", 61ULL };
   hlf_os__eputs(_str31897);
   hlf_print_usage();
   int32_t _ret31898 = ((int32_t)(1LL));
@@ -57830,475 +57830,491 @@ static int32_t hlf___hl_user_main(void) {
   }
   HlString _r31899 = hlf_resolve_entry_path(_v31558_input_path);
   HlString _v31900_entry_path = _r31899;
-  Hlt_ModuleLoader *_obj31901 = (Hlt_ModuleLoader *)hl_gc_alloc(sizeof(Hlt_ModuleLoader));
-  hlf_ModuleLoader__initialize(_obj31901);
-  Hlt_ModuleLoader * _v31902_loader = _obj31901;
-  size_t _v31903_ii = ((size_t)(0LL));
+  HlString _str31901 = { (uint8_t *)".hln", 4ULL };
+  bool _r31902 = hlf_has_suffix(_v31900_entry_path, _str31901);
+  bool _cond31903 = (!(_r31902));
+  if (_cond31903) {
+  HlString _str31904 = { (uint8_t *)"hlc: unsupported source file '", 30ULL };
+  size_t _cl31905 = 0;
+  uint8_t *_cp31906 = hl_str_concat_len(_str31904.ptr, _str31904.len, _v31900_entry_path.ptr, _v31900_entry_path.len, &_cl31905);
+  HlString _cs31907 = { _cp31906, _cl31905 };
+  HlString _str31908 = { (uint8_t *)"' (H source files must use the '.hln' extension)", 48ULL };
+  size_t _cl31909 = 0;
+  uint8_t *_cp31910 = hl_str_concat_len(_cs31907.ptr, _cs31907.len, _str31908.ptr, _str31908.len, &_cl31909);
+  HlString _cs31911 = { _cp31910, _cl31909 };
+  hlf_os__eputs(_cs31911);
+  int32_t _ret31912 = ((int32_t)(1LL));
+  return _ret31912;
+  }
+  Hlt_ModuleLoader *_obj31913 = (Hlt_ModuleLoader *)hl_gc_alloc(sizeof(Hlt_ModuleLoader));
+  hlf_ModuleLoader__initialize(_obj31913);
+  Hlt_ModuleLoader * _v31914_loader = _obj31913;
+  size_t _v31915_ii = ((size_t)(0LL));
   while (1) {
-  _nxt_31905: ;
-  if (!(((_v31903_ii) < (((_v31571_inc_dirs)->len))))) goto _brk_31904;
-  size_t _idx31906 = _v31903_ii;
-  hl_bounds_check(_idx31906, (_v31571_inc_dirs)->len);
-  HlString _el31907 = ((HlString *)((_v31571_inc_dirs)->data))[_idx31906];
-  hlf_ModuleLoader__add_search_dir(_v31902_loader, _el31907);
-  size_t _bin31908 = (size_t)((_v31903_ii) + (((size_t)(1LL))));
-  _v31903_ii = _bin31908;
+  _nxt_31917: ;
+  if (!(((_v31915_ii) < (((_v31571_inc_dirs)->len))))) goto _brk_31916;
+  size_t _idx31918 = _v31915_ii;
+  hl_bounds_check(_idx31918, (_v31571_inc_dirs)->len);
+  HlString _el31919 = ((HlString *)((_v31571_inc_dirs)->data))[_idx31918];
+  hlf_ModuleLoader__add_search_dir(_v31914_loader, _el31919);
+  size_t _bin31920 = (size_t)((_v31915_ii) + (((size_t)(1LL))));
+  _v31915_ii = _bin31920;
   }
-  _brk_31904: ;
-  size_t _v31909_di2 = ((size_t)(0LL));
+  _brk_31916: ;
+  size_t _v31921_di2 = ((size_t)(0LL));
   while (1) {
-  _nxt_31911: ;
-  if (!(((_v31909_di2) < (((_v31573_dep_names)->len))))) goto _brk_31910;
-  size_t _idx31912 = _v31909_di2;
-  hl_bounds_check(_idx31912, (_v31573_dep_names)->len);
-  HlString _el31913 = ((HlString *)((_v31573_dep_names)->data))[_idx31912];
-  size_t _idx31914 = _v31909_di2;
-  hl_bounds_check(_idx31914, (_v31575_dep_dirs)->len);
-  HlString _el31915 = ((HlString *)((_v31575_dep_dirs)->data))[_idx31914];
-  hlf_ModuleLoader__add_dep(_v31902_loader, _el31913, _el31915);
-  size_t _bin31916 = (size_t)((_v31909_di2) + (((size_t)(1LL))));
-  _v31909_di2 = _bin31916;
+  _nxt_31923: ;
+  if (!(((_v31921_di2) < (((_v31573_dep_names)->len))))) goto _brk_31922;
+  size_t _idx31924 = _v31921_di2;
+  hl_bounds_check(_idx31924, (_v31573_dep_names)->len);
+  HlString _el31925 = ((HlString *)((_v31573_dep_names)->data))[_idx31924];
+  size_t _idx31926 = _v31921_di2;
+  hl_bounds_check(_idx31926, (_v31575_dep_dirs)->len);
+  HlString _el31927 = ((HlString *)((_v31575_dep_dirs)->data))[_idx31926];
+  hlf_ModuleLoader__add_dep(_v31914_loader, _el31925, _el31927);
+  size_t _bin31928 = (size_t)((_v31921_di2) + (((size_t)(1LL))));
+  _v31921_di2 = _bin31928;
   }
-  _brk_31910: ;
-  int32_t _r31917 = hlf_ModuleLoader__load_file(_v31902_loader, _v31900_entry_path, true);
-  int32_t _v31918_entry_id = _r31917;
-  HlOpt_String _v31919_lerr = ((_v31902_loader)->f_err_msg);
-  bool _ol31920 = ((_v31918_entry_id) < (((int32_t)(0LL))));
-  bool _or31921 = true;
-  if (!_ol31920) {
-  _or31921 = (_v31919_lerr.has);
+  _brk_31922: ;
+  int32_t _r31929 = hlf_ModuleLoader__load_file(_v31914_loader, _v31900_entry_path, true);
+  int32_t _v31930_entry_id = _r31929;
+  HlOpt_String _v31931_lerr = ((_v31914_loader)->f_err_msg);
+  bool _ol31932 = ((_v31930_entry_id) < (((int32_t)(0LL))));
+  bool _or31933 = true;
+  if (!_ol31932) {
+  _or31933 = (_v31931_lerr.has);
   }
-  bool _cond31922 = _or31921;
-  if (_cond31922) {
-  bool _cond31923 = (_v31919_lerr.has);
-  if (_cond31923) {
-  hlf_os__eputs((_v31919_lerr.val));
-  }
-  int32_t _ret31924 = ((int32_t)(1LL));
-  return _ret31924;
-  }
-  bool _al31925 = _v31578_debug_info;
-  bool _and31926 = false;
-  if (_al31925) {
-  _and31926 = (!(_v31577_opt_explicit));
-  }
-  bool _cond31927 = _and31926;
-  if (_cond31927) {
-  _v31576_opt_level = ((int32_t)(0LL));
-  }
-  bool _al31928 = _v31584_no_gc_mode;
-  bool _and31929 = false;
-  if (_al31928) {
-  _and31929 = (!(_v31563_runtime_explicit));
-  }
-  bool _cond31930 = _and31929;
-  if (_cond31930) {
-  HlString _r31931 = hlf_detect_nogc_runtime_path(_v31761_h_home, _v31565_target_triple, _v31567_linker_opt);
-  _v31562_runtime_path = _r31931;
-  }
-  bool _al31932 = _v31582_emit_shared;
-  bool _and31933 = false;
-  if (_al31932) {
-  _and31933 = _v31583_emit_static_lib;
-  }
-  bool _cond31934 = _and31933;
+  bool _cond31934 = _or31933;
   if (_cond31934) {
-  HlString _str31935 = { (uint8_t *)"hlc: '--shared' and '--static-lib' cannot be combined", 53ULL };
-  hlf_os__eputs(_str31935);
+  bool _cond31935 = (_v31931_lerr.has);
+  if (_cond31935) {
+  hlf_os__eputs((_v31931_lerr.val));
+  }
   int32_t _ret31936 = ((int32_t)(1LL));
   return _ret31936;
   }
-  bool _al31937 = _v31589_run_after;
+  bool _al31937 = _v31578_debug_info;
   bool _and31938 = false;
   if (_al31937) {
-  bool _ol31939 = _v31582_emit_shared;
-  bool _or31940 = true;
-  if (!_ol31939) {
-  _or31940 = _v31583_emit_static_lib;
+  _and31938 = (!(_v31577_opt_explicit));
   }
-  bool _ol31941 = _or31940;
-  bool _or31942 = true;
-  if (!_ol31941) {
-  _or31942 = _v31581_emit_obj_only;
+  bool _cond31939 = _and31938;
+  if (_cond31939) {
+  _v31576_opt_level = ((int32_t)(0LL));
   }
-  _and31938 = _or31942;
+  bool _al31940 = _v31584_no_gc_mode;
+  bool _and31941 = false;
+  if (_al31940) {
+  _and31941 = (!(_v31563_runtime_explicit));
   }
-  bool _cond31943 = _and31938;
-  if (_cond31943) {
-  HlString _str31944 = { (uint8_t *)"hlc: '--run' cannot be combined with '-c', '--shared', or '--static-lib'", 72ULL };
-  hlf_os__eputs(_str31944);
-  int32_t _ret31945 = ((int32_t)(1LL));
-  return _ret31945;
+  bool _cond31942 = _and31941;
+  if (_cond31942) {
+  HlString _r31943 = hlf_detect_nogc_runtime_path(_v31761_h_home, _v31565_target_triple, _v31567_linker_opt);
+  _v31562_runtime_path = _r31943;
   }
-  Hlt_typecheck__TypeChecker *_obj31946 = (Hlt_typecheck__TypeChecker *)hl_gc_alloc(sizeof(Hlt_typecheck__TypeChecker));
-  hlf_typecheck__TypeChecker__initialize(_obj31946);
-  Hlt_typecheck__TypeChecker * _v31947_tc = _obj31946;
-  bool _cond31948 = _v31584_no_gc_mode;
-  if (_cond31948) {
-  hlf_typecheck__TypeChecker__enable_no_gc(_v31947_tc);
+  bool _al31944 = _v31582_emit_shared;
+  bool _and31945 = false;
+  if (_al31944) {
+  _and31945 = _v31583_emit_static_lib;
   }
-  hlf_typecheck__TypeChecker__check_modules(_v31947_tc, ((_v31902_loader)->f_mods));
-  bool _r31949 = hlf_typecheck__TypeChecker__has_err(_v31947_tc);
-  bool _cond31950 = _r31949;
-  if (_cond31950) {
-  size_t _v31951_di = ((size_t)(0LL));
-  while (1) {
-  _nxt_31953: ;
-  if (!(((_v31951_di) < (((((_v31947_tc)->f_diags))->len))))) goto _brk_31952;
-  size_t _idx31954 = _v31951_di;
-  hl_bounds_check(_idx31954, (((_v31947_tc)->f_diags))->len);
-  Hlt_typecheck__TcDiag * _el31955 = ((Hlt_typecheck__TcDiag * *)((((_v31947_tc)->f_diags))->data))[_idx31954];
-  hlf_os__eputs(((_el31955)->f_formatted));
-  size_t _bin31956 = (size_t)((_v31951_di) + (((size_t)(1LL))));
-  _v31951_di = _bin31956;
+  bool _cond31946 = _and31945;
+  if (_cond31946) {
+  HlString _str31947 = { (uint8_t *)"hlc: '--shared' and '--static-lib' cannot be combined", 53ULL };
+  hlf_os__eputs(_str31947);
+  int32_t _ret31948 = ((int32_t)(1LL));
+  return _ret31948;
   }
-  _brk_31952: ;
+  bool _al31949 = _v31589_run_after;
+  bool _and31950 = false;
+  if (_al31949) {
+  bool _ol31951 = _v31582_emit_shared;
+  bool _or31952 = true;
+  if (!_ol31951) {
+  _or31952 = _v31583_emit_static_lib;
+  }
+  bool _ol31953 = _or31952;
+  bool _or31954 = true;
+  if (!_ol31953) {
+  _or31954 = _v31581_emit_obj_only;
+  }
+  _and31950 = _or31954;
+  }
+  bool _cond31955 = _and31950;
+  if (_cond31955) {
+  HlString _str31956 = { (uint8_t *)"hlc: '--run' cannot be combined with '-c', '--shared', or '--static-lib'", 72ULL };
+  hlf_os__eputs(_str31956);
   int32_t _ret31957 = ((int32_t)(1LL));
   return _ret31957;
   }
-  bool _cond31958 = _v31580_emit_c;
-  if (_cond31958) {
-  Hlt_c_emit__CEmitter *_obj31959 = (Hlt_c_emit__CEmitter *)hl_gc_alloc(sizeof(Hlt_c_emit__CEmitter));
-  hlf_c_emit__CEmitter__initialize(_obj31959);
-  Hlt_c_emit__CEmitter * _v31960_ce = _obj31959;
-  HlOpt_String _r31961 = hlf_c_emit__CEmitter__emit_checked(_v31960_ce, _v31947_tc, ((_v31902_loader)->f_mods));
-  HlOpt_String _v31962_c_src = _r31961;
-  HlOpt_String _v31963_ce_err = ((_v31960_ce)->f_err_msg);
-  bool _ol31964 = (!(_v31962_c_src.has));
-  bool _or31965 = true;
-  if (!_ol31964) {
-  _or31965 = (_v31963_ce_err.has);
+  Hlt_typecheck__TypeChecker *_obj31958 = (Hlt_typecheck__TypeChecker *)hl_gc_alloc(sizeof(Hlt_typecheck__TypeChecker));
+  hlf_typecheck__TypeChecker__initialize(_obj31958);
+  Hlt_typecheck__TypeChecker * _v31959_tc = _obj31958;
+  bool _cond31960 = _v31584_no_gc_mode;
+  if (_cond31960) {
+  hlf_typecheck__TypeChecker__enable_no_gc(_v31959_tc);
   }
-  bool _cond31966 = _or31965;
-  if (_cond31966) {
-  bool _cond31967 = (_v31963_ce_err.has);
-  if (_cond31967) {
-  hlf_os__eputs((_v31963_ce_err.val));
-  } else {
-  HlString _str31968 = { (uint8_t *)"hlc: C emission failed", 22ULL };
-  hlf_os__eputs(_str31968);
+  hlf_typecheck__TypeChecker__check_modules(_v31959_tc, ((_v31914_loader)->f_mods));
+  bool _r31961 = hlf_typecheck__TypeChecker__has_err(_v31959_tc);
+  bool _cond31962 = _r31961;
+  if (_cond31962) {
+  size_t _v31963_di = ((size_t)(0LL));
+  while (1) {
+  _nxt_31965: ;
+  if (!(((_v31963_di) < (((((_v31959_tc)->f_diags))->len))))) goto _brk_31964;
+  size_t _idx31966 = _v31963_di;
+  hl_bounds_check(_idx31966, (((_v31959_tc)->f_diags))->len);
+  Hlt_typecheck__TcDiag * _el31967 = ((Hlt_typecheck__TcDiag * *)((((_v31959_tc)->f_diags))->data))[_idx31966];
+  hlf_os__eputs(((_el31967)->f_formatted));
+  size_t _bin31968 = (size_t)((_v31963_di) + (((size_t)(1LL))));
+  _v31963_di = _bin31968;
   }
+  _brk_31964: ;
   int32_t _ret31969 = ((int32_t)(1LL));
   return _ret31969;
   }
-  bool _cond31970 = (_v31962_c_src.has);
+  bool _cond31970 = _v31580_emit_c;
   if (_cond31970) {
-  bool _cond31971 = ((((_v31560_output_path).len)) > (((size_t)(0LL))));
-  if (_cond31971) {
-  int32_t _r31972 = hlf_os__write_file(_v31560_output_path, (_v31962_c_src.val));
-  bool _cond31973 = ((_r31972) != (((int32_t)(0LL))));
-  if (_cond31973) {
-  HlString _str31974 = { (uint8_t *)"hlc: failed to write '", 22ULL };
-  size_t _cl31975 = 0;
-  uint8_t *_cp31976 = hl_str_concat_len(_str31974.ptr, _str31974.len, _v31560_output_path.ptr, _v31560_output_path.len, &_cl31975);
-  HlString _cs31977 = { _cp31976, _cl31975 };
-  HlString _str31978 = { (uint8_t *)"'", 1ULL };
-  size_t _cl31979 = 0;
-  uint8_t *_cp31980 = hl_str_concat_len(_cs31977.ptr, _cs31977.len, _str31978.ptr, _str31978.len, &_cl31979);
-  HlString _cs31981 = { _cp31980, _cl31979 };
-  hlf_os__eputs(_cs31981);
-  int32_t _ret31982 = ((int32_t)(1LL));
-  return _ret31982;
+  Hlt_c_emit__CEmitter *_obj31971 = (Hlt_c_emit__CEmitter *)hl_gc_alloc(sizeof(Hlt_c_emit__CEmitter));
+  hlf_c_emit__CEmitter__initialize(_obj31971);
+  Hlt_c_emit__CEmitter * _v31972_ce = _obj31971;
+  HlOpt_String _r31973 = hlf_c_emit__CEmitter__emit_checked(_v31972_ce, _v31959_tc, ((_v31914_loader)->f_mods));
+  HlOpt_String _v31974_c_src = _r31973;
+  HlOpt_String _v31975_ce_err = ((_v31972_ce)->f_err_msg);
+  bool _ol31976 = (!(_v31974_c_src.has));
+  bool _or31977 = true;
+  if (!_ol31976) {
+  _or31977 = (_v31975_ce_err.has);
   }
-  int32_t _ret31983 = ((int32_t)(0LL));
-  return _ret31983;
+  bool _cond31978 = _or31977;
+  if (_cond31978) {
+  bool _cond31979 = (_v31975_ce_err.has);
+  if (_cond31979) {
+  hlf_os__eputs((_v31975_ce_err.val));
+  } else {
+  HlString _str31980 = { (uint8_t *)"hlc: C emission failed", 22ULL };
+  hlf_os__eputs(_str31980);
   }
-  int32_t _r31984 = printf((const char *)(((uint8_t *)"%s")), (((_v31962_c_src.val)).ptr));
-  int32_t _ret31985 = ((int32_t)(0LL));
-  return _ret31985;
+  int32_t _ret31981 = ((int32_t)(1LL));
+  return _ret31981;
   }
+  bool _cond31982 = (_v31974_c_src.has);
+  if (_cond31982) {
+  bool _cond31983 = ((((_v31560_output_path).len)) > (((size_t)(0LL))));
+  if (_cond31983) {
+  int32_t _r31984 = hlf_os__write_file(_v31560_output_path, (_v31974_c_src.val));
+  bool _cond31985 = ((_r31984) != (((int32_t)(0LL))));
+  if (_cond31985) {
+  HlString _str31986 = { (uint8_t *)"hlc: failed to write '", 22ULL };
+  size_t _cl31987 = 0;
+  uint8_t *_cp31988 = hl_str_concat_len(_str31986.ptr, _str31986.len, _v31560_output_path.ptr, _v31560_output_path.len, &_cl31987);
+  HlString _cs31989 = { _cp31988, _cl31987 };
+  HlString _str31990 = { (uint8_t *)"'", 1ULL };
+  size_t _cl31991 = 0;
+  uint8_t *_cp31992 = hl_str_concat_len(_cs31989.ptr, _cs31989.len, _str31990.ptr, _str31990.len, &_cl31991);
+  HlString _cs31993 = { _cp31992, _cl31991 };
+  hlf_os__eputs(_cs31993);
+  int32_t _ret31994 = ((int32_t)(1LL));
+  return _ret31994;
   }
-  Hlt_codegen__Codegen *_obj31986 = (Hlt_codegen__Codegen *)hl_gc_alloc(sizeof(Hlt_codegen__Codegen));
-  hlf_codegen__Codegen__initialize(_obj31986, _v31900_entry_path);
-  Hlt_codegen__Codegen * _v31987_cg = _obj31986;
-  hlf_codegen__Codegen__set_target_triple(_v31987_cg, _v31565_target_triple);
-  bool _cond31988 = _v31584_no_gc_mode;
-  if (_cond31988) {
-  hlf_codegen__Codegen__enable_no_gc(_v31987_cg);
-  }
-  bool _ol31989 = _v31582_emit_shared;
-  bool _or31990 = true;
-  if (!_ol31989) {
-  _or31990 = _v31583_emit_static_lib;
-  }
-  bool _cond31991 = _or31990;
-  if (_cond31991) {
-  hlf_codegen__Codegen__enable_lib_mode(_v31987_cg);
-  }
-  bool _cond31992 = _v31578_debug_info;
-  if (_cond31992) {
-  hlf_codegen__Codegen__enable_debug(_v31987_cg);
-  }
-  hlf_codegen__Codegen__compile_checked(_v31987_cg, _v31947_tc, ((_v31902_loader)->f_mods));
-  HlOpt_String _v31993_cerr = ((_v31987_cg)->f_err_msg);
-  bool _cond31994 = (_v31993_cerr.has);
-  if (_cond31994) {
-  hlf_os__eputs((_v31993_cerr.val));
-  int32_t _ret31995 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
+  int32_t _ret31995 = ((int32_t)(0LL));
   return _ret31995;
   }
-  bool _cond31996 = _v31579_emit_llvm;
-  if (_cond31996) {
-  HlOpt_String _r31997 = hlf_codegen__Codegen__verify_and_print_ir(_v31987_cg);
-  HlOpt_String _v31998_ir = _r31997;
-  bool _cond31999 = (_v31998_ir.has);
-  if (_cond31999) {
-  int32_t _r32000 = printf((const char *)(((uint8_t *)"%s")), (((_v31998_ir.val)).ptr));
-  int32_t _ret32001 = ((int32_t)(0LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32001;
+  int32_t _r31996 = printf((const char *)(((uint8_t *)"%s")), (((_v31974_c_src.val)).ptr));
+  int32_t _ret31997 = ((int32_t)(0LL));
+  return _ret31997;
   }
-  HlOpt_String _v32002_verr = ((_v31987_cg)->f_err_msg);
-  bool _cond32003 = (_v32002_verr.has);
+  }
+  Hlt_codegen__Codegen *_obj31998 = (Hlt_codegen__Codegen *)hl_gc_alloc(sizeof(Hlt_codegen__Codegen));
+  hlf_codegen__Codegen__initialize(_obj31998, _v31900_entry_path);
+  Hlt_codegen__Codegen * _v31999_cg = _obj31998;
+  hlf_codegen__Codegen__set_target_triple(_v31999_cg, _v31565_target_triple);
+  bool _cond32000 = _v31584_no_gc_mode;
+  if (_cond32000) {
+  hlf_codegen__Codegen__enable_no_gc(_v31999_cg);
+  }
+  bool _ol32001 = _v31582_emit_shared;
+  bool _or32002 = true;
+  if (!_ol32001) {
+  _or32002 = _v31583_emit_static_lib;
+  }
+  bool _cond32003 = _or32002;
   if (_cond32003) {
-  hlf_os__eputs((_v32002_verr.val));
+  hlf_codegen__Codegen__enable_lib_mode(_v31999_cg);
   }
-  int32_t _ret32004 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32004;
+  bool _cond32004 = _v31578_debug_info;
+  if (_cond32004) {
+  hlf_codegen__Codegen__enable_debug(_v31999_cg);
   }
-  int32_t _r32005 = hlf_os__getpid();
-  int32_t _v32006_pid = _r32005;
-  bool _r32007 = hlf_is_windows_target(_v31565_target_triple);
-  bool _v32008_win_target = _r32007;
-  bool _cond32009 = _v31581_emit_obj_only;
-  if (_cond32009) {
-  HlString _v32010_obj_out = _v31560_output_path;
-  bool _cond32011 = ((((_v32010_obj_out).len)) == (((size_t)(0LL))));
+  hlf_codegen__Codegen__compile_checked(_v31999_cg, _v31959_tc, ((_v31914_loader)->f_mods));
+  HlOpt_String _v32005_cerr = ((_v31999_cg)->f_err_msg);
+  bool _cond32006 = (_v32005_cerr.has);
+  if (_cond32006) {
+  hlf_os__eputs((_v32005_cerr.val));
+  int32_t _ret32007 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32007;
+  }
+  bool _cond32008 = _v31579_emit_llvm;
+  if (_cond32008) {
+  HlOpt_String _r32009 = hlf_codegen__Codegen__verify_and_print_ir(_v31999_cg);
+  HlOpt_String _v32010_ir = _r32009;
+  bool _cond32011 = (_v32010_ir.has);
   if (_cond32011) {
-  bool _cond32012 = _v32008_win_target;
-  if (_cond32012) {
-  HlString _r32013 = hlf_strip_hl_ext(_v31900_entry_path);
-  HlString _str32014 = { (uint8_t *)".obj", 4ULL };
-  size_t _cl32015 = 0;
-  uint8_t *_cp32016 = hl_str_concat_len(_r32013.ptr, _r32013.len, _str32014.ptr, _str32014.len, &_cl32015);
-  HlString _cs32017 = { _cp32016, _cl32015 };
-  _v32010_obj_out = _cs32017;
+  int32_t _r32012 = printf((const char *)(((uint8_t *)"%s")), (((_v32010_ir.val)).ptr));
+  int32_t _ret32013 = ((int32_t)(0LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32013;
+  }
+  HlOpt_String _v32014_verr = ((_v31999_cg)->f_err_msg);
+  bool _cond32015 = (_v32014_verr.has);
+  if (_cond32015) {
+  hlf_os__eputs((_v32014_verr.val));
+  }
+  int32_t _ret32016 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32016;
+  }
+  int32_t _r32017 = hlf_os__getpid();
+  int32_t _v32018_pid = _r32017;
+  bool _r32019 = hlf_is_windows_target(_v31565_target_triple);
+  bool _v32020_win_target = _r32019;
+  bool _cond32021 = _v31581_emit_obj_only;
+  if (_cond32021) {
+  HlString _v32022_obj_out = _v31560_output_path;
+  bool _cond32023 = ((((_v32022_obj_out).len)) == (((size_t)(0LL))));
+  if (_cond32023) {
+  bool _cond32024 = _v32020_win_target;
+  if (_cond32024) {
+  HlString _r32025 = hlf_strip_hl_ext(_v31900_entry_path);
+  HlString _str32026 = { (uint8_t *)".obj", 4ULL };
+  size_t _cl32027 = 0;
+  uint8_t *_cp32028 = hl_str_concat_len(_r32025.ptr, _r32025.len, _str32026.ptr, _str32026.len, &_cl32027);
+  HlString _cs32029 = { _cp32028, _cl32027 };
+  _v32022_obj_out = _cs32029;
   } else {
-  HlString _r32018 = hlf_strip_hl_ext(_v31900_entry_path);
-  HlString _str32019 = { (uint8_t *)".o", 2ULL };
-  size_t _cl32020 = 0;
-  uint8_t *_cp32021 = hl_str_concat_len(_r32018.ptr, _r32018.len, _str32019.ptr, _str32019.len, &_cl32020);
-  HlString _cs32022 = { _cp32021, _cl32020 };
-  _v32010_obj_out = _cs32022;
+  HlString _r32030 = hlf_strip_hl_ext(_v31900_entry_path);
+  HlString _str32031 = { (uint8_t *)".o", 2ULL };
+  size_t _cl32032 = 0;
+  uint8_t *_cp32033 = hl_str_concat_len(_r32030.ptr, _r32030.len, _str32031.ptr, _str32031.len, &_cl32032);
+  HlString _cs32034 = { _cp32033, _cl32032 };
+  _v32022_obj_out = _cs32034;
   }
   }
-  bool _r32023 = hlf_codegen__Codegen__emit_object_file_for_target(_v31987_cg, _v32010_obj_out, _v31576_opt_level, _v31565_target_triple);
-  bool _v32024_ok_c = _r32023;
-  bool _cond32025 = (!(_v32024_ok_c));
-  if (_cond32025) {
-  HlOpt_String _v32026_oerr = ((_v31987_cg)->f_err_msg);
-  bool _cond32027 = (_v32026_oerr.has);
-  if (_cond32027) {
-  hlf_os__eputs((_v32026_oerr.val));
+  bool _r32035 = hlf_codegen__Codegen__emit_object_file_for_target(_v31999_cg, _v32022_obj_out, _v31576_opt_level, _v31565_target_triple);
+  bool _v32036_ok_c = _r32035;
+  bool _cond32037 = (!(_v32036_ok_c));
+  if (_cond32037) {
+  HlOpt_String _v32038_oerr = ((_v31999_cg)->f_err_msg);
+  bool _cond32039 = (_v32038_oerr.has);
+  if (_cond32039) {
+  hlf_os__eputs((_v32038_oerr.val));
   }
-  int32_t _ret32028 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32028;
+  int32_t _ret32040 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32040;
   }
-  int32_t _ret32029 = ((int32_t)(0LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32029;
+  int32_t _ret32041 = ((int32_t)(0LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32041;
   }
-  HlString _str32030 = { (uint8_t *)"hl_self_", 8ULL };
-  size_t _sl32031 = 0;
-  uint8_t *_sp32032 = hl_i64_to_str_len((int64_t)(_v32006_pid), &_sl32031);
-  HlString _st32033 = { _sp32032, _sl32031 };
-  size_t _cl32034 = 0;
-  uint8_t *_cp32035 = hl_str_concat_len(_str32030.ptr, _str32030.len, _st32033.ptr, _st32033.len, &_cl32034);
-  HlString _cs32036 = { _cp32035, _cl32034 };
-  HlString _str32037 = { (uint8_t *)".o", 2ULL };
-  size_t _cl32038 = 0;
-  uint8_t *_cp32039 = hl_str_concat_len(_cs32036.ptr, _cs32036.len, _str32037.ptr, _str32037.len, &_cl32038);
-  HlString _cs32040 = { _cp32039, _cl32038 };
-  HlString _r32041 = hlf_join_temp(_cs32040);
-  HlString _v32042_obj_path = _r32041;
-  bool _cond32043 = _v32008_win_target;
-  if (_cond32043) {
-  HlString _str32044 = { (uint8_t *)"hl_self_", 8ULL };
-  size_t _sl32045 = 0;
-  uint8_t *_sp32046 = hl_i64_to_str_len((int64_t)(_v32006_pid), &_sl32045);
-  HlString _st32047 = { _sp32046, _sl32045 };
-  size_t _cl32048 = 0;
-  uint8_t *_cp32049 = hl_str_concat_len(_str32044.ptr, _str32044.len, _st32047.ptr, _st32047.len, &_cl32048);
-  HlString _cs32050 = { _cp32049, _cl32048 };
-  HlString _str32051 = { (uint8_t *)".obj", 4ULL };
-  size_t _cl32052 = 0;
-  uint8_t *_cp32053 = hl_str_concat_len(_cs32050.ptr, _cs32050.len, _str32051.ptr, _str32051.len, &_cl32052);
-  HlString _cs32054 = { _cp32053, _cl32052 };
-  HlString _r32055 = hlf_join_temp(_cs32054);
-  _v32042_obj_path = _r32055;
+  HlString _str32042 = { (uint8_t *)"hl_self_", 8ULL };
+  size_t _sl32043 = 0;
+  uint8_t *_sp32044 = hl_i64_to_str_len((int64_t)(_v32018_pid), &_sl32043);
+  HlString _st32045 = { _sp32044, _sl32043 };
+  size_t _cl32046 = 0;
+  uint8_t *_cp32047 = hl_str_concat_len(_str32042.ptr, _str32042.len, _st32045.ptr, _st32045.len, &_cl32046);
+  HlString _cs32048 = { _cp32047, _cl32046 };
+  HlString _str32049 = { (uint8_t *)".o", 2ULL };
+  size_t _cl32050 = 0;
+  uint8_t *_cp32051 = hl_str_concat_len(_cs32048.ptr, _cs32048.len, _str32049.ptr, _str32049.len, &_cl32050);
+  HlString _cs32052 = { _cp32051, _cl32050 };
+  HlString _r32053 = hlf_join_temp(_cs32052);
+  HlString _v32054_obj_path = _r32053;
+  bool _cond32055 = _v32020_win_target;
+  if (_cond32055) {
+  HlString _str32056 = { (uint8_t *)"hl_self_", 8ULL };
+  size_t _sl32057 = 0;
+  uint8_t *_sp32058 = hl_i64_to_str_len((int64_t)(_v32018_pid), &_sl32057);
+  HlString _st32059 = { _sp32058, _sl32057 };
+  size_t _cl32060 = 0;
+  uint8_t *_cp32061 = hl_str_concat_len(_str32056.ptr, _str32056.len, _st32059.ptr, _st32059.len, &_cl32060);
+  HlString _cs32062 = { _cp32061, _cl32060 };
+  HlString _str32063 = { (uint8_t *)".obj", 4ULL };
+  size_t _cl32064 = 0;
+  uint8_t *_cp32065 = hl_str_concat_len(_cs32062.ptr, _cs32062.len, _str32063.ptr, _str32063.len, &_cl32064);
+  HlString _cs32066 = { _cp32065, _cl32064 };
+  HlString _r32067 = hlf_join_temp(_cs32066);
+  _v32054_obj_path = _r32067;
   }
-  bool _r32056 = hlf_codegen__Codegen__emit_object_file_for_target(_v31987_cg, _v32042_obj_path, _v31576_opt_level, _v31565_target_triple);
-  bool _v32057_ok = _r32056;
-  bool _cond32058 = (!(_v32057_ok));
-  if (_cond32058) {
-  HlOpt_String _v32059_oerr = ((_v31987_cg)->f_err_msg);
-  bool _cond32060 = (_v32059_oerr.has);
-  if (_cond32060) {
-  hlf_os__eputs((_v32059_oerr.val));
+  bool _r32068 = hlf_codegen__Codegen__emit_object_file_for_target(_v31999_cg, _v32054_obj_path, _v31576_opt_level, _v31565_target_triple);
+  bool _v32069_ok = _r32068;
+  bool _cond32070 = (!(_v32069_ok));
+  if (_cond32070) {
+  HlOpt_String _v32071_oerr = ((_v31999_cg)->f_err_msg);
+  bool _cond32072 = (_v32071_oerr.has);
+  if (_cond32072) {
+  hlf_os__eputs((_v32071_oerr.val));
   }
-  int32_t _ret32061 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32061;
+  int32_t _ret32073 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32073;
   }
-  bool _v32062_temp_exe = false;
-  HlString _v32063_final_out = _v31560_output_path;
-  bool _cond32064 = ((((_v32063_final_out).len)) == (((size_t)(0LL))));
-  if (_cond32064) {
-  bool _cond32065 = _v31583_emit_static_lib;
-  if (_cond32065) {
-  HlString _r32066 = hlf_strip_hl_ext(_v31900_entry_path);
-  HlString _v32067_base_st = _r32066;
-  bool _al32068 = _v32008_win_target;
-  bool _and32069 = false;
-  if (_al32068) {
-  bool _r32070 = hlf_is_msvc_target(_v31565_target_triple, _v31567_linker_opt);
-  _and32069 = _r32070;
+  bool _v32074_temp_exe = false;
+  HlString _v32075_final_out = _v31560_output_path;
+  bool _cond32076 = ((((_v32075_final_out).len)) == (((size_t)(0LL))));
+  if (_cond32076) {
+  bool _cond32077 = _v31583_emit_static_lib;
+  if (_cond32077) {
+  HlString _r32078 = hlf_strip_hl_ext(_v31900_entry_path);
+  HlString _v32079_base_st = _r32078;
+  bool _al32080 = _v32020_win_target;
+  bool _and32081 = false;
+  if (_al32080) {
+  bool _r32082 = hlf_is_msvc_target(_v31565_target_triple, _v31567_linker_opt);
+  _and32081 = _r32082;
   }
-  bool _cond32071 = _and32069;
-  if (_cond32071) {
-  HlString _str32072 = { (uint8_t *)".lib", 4ULL };
-  size_t _cl32073 = 0;
-  uint8_t *_cp32074 = hl_str_concat_len(_v32067_base_st.ptr, _v32067_base_st.len, _str32072.ptr, _str32072.len, &_cl32073);
-  HlString _cs32075 = { _cp32074, _cl32073 };
-  _v32063_final_out = _cs32075;
-  } else {
-  HlString _str32076 = { (uint8_t *)".a", 2ULL };
-  size_t _cl32077 = 0;
-  uint8_t *_cp32078 = hl_str_concat_len(_v32067_base_st.ptr, _v32067_base_st.len, _str32076.ptr, _str32076.len, &_cl32077);
-  HlString _cs32079 = { _cp32078, _cl32077 };
-  _v32063_final_out = _cs32079;
-  }
-  } else {
-  bool _cond32080 = _v31582_emit_shared;
-  if (_cond32080) {
-  HlString _r32081 = hlf_strip_hl_ext(_v31900_entry_path);
-  HlString _v32082_base_sh = _r32081;
-  bool _cond32083 = _v32008_win_target;
+  bool _cond32083 = _and32081;
   if (_cond32083) {
-  HlString _str32084 = { (uint8_t *)".dll", 4ULL };
+  HlString _str32084 = { (uint8_t *)".lib", 4ULL };
   size_t _cl32085 = 0;
-  uint8_t *_cp32086 = hl_str_concat_len(_v32082_base_sh.ptr, _v32082_base_sh.len, _str32084.ptr, _str32084.len, &_cl32085);
+  uint8_t *_cp32086 = hl_str_concat_len(_v32079_base_st.ptr, _v32079_base_st.len, _str32084.ptr, _str32084.len, &_cl32085);
   HlString _cs32087 = { _cp32086, _cl32085 };
-  _v32063_final_out = _cs32087;
+  _v32075_final_out = _cs32087;
   } else {
-  HlString _str32088 = { (uint8_t *)".so", 3ULL };
+  HlString _str32088 = { (uint8_t *)".a", 2ULL };
   size_t _cl32089 = 0;
-  uint8_t *_cp32090 = hl_str_concat_len(_v32082_base_sh.ptr, _v32082_base_sh.len, _str32088.ptr, _str32088.len, &_cl32089);
+  uint8_t *_cp32090 = hl_str_concat_len(_v32079_base_st.ptr, _v32079_base_st.len, _str32088.ptr, _str32088.len, &_cl32089);
   HlString _cs32091 = { _cp32090, _cl32089 };
-  _v32063_final_out = _cs32091;
+  _v32075_final_out = _cs32091;
   }
   } else {
-  bool _cond32092 = _v31589_run_after;
+  bool _cond32092 = _v31582_emit_shared;
   if (_cond32092) {
-  bool _cond32093 = _v32008_win_target;
-  if (_cond32093) {
-  HlString _str32094 = { (uint8_t *)"hl_self_run_", 12ULL };
-  size_t _sl32095 = 0;
-  uint8_t *_sp32096 = hl_i64_to_str_len((int64_t)(_v32006_pid), &_sl32095);
-  HlString _st32097 = { _sp32096, _sl32095 };
-  size_t _cl32098 = 0;
-  uint8_t *_cp32099 = hl_str_concat_len(_str32094.ptr, _str32094.len, _st32097.ptr, _st32097.len, &_cl32098);
-  HlString _cs32100 = { _cp32099, _cl32098 };
-  HlString _str32101 = { (uint8_t *)".exe", 4ULL };
-  size_t _cl32102 = 0;
-  uint8_t *_cp32103 = hl_str_concat_len(_cs32100.ptr, _cs32100.len, _str32101.ptr, _str32101.len, &_cl32102);
-  HlString _cs32104 = { _cp32103, _cl32102 };
-  HlString _r32105 = hlf_join_temp(_cs32104);
-  _v32063_final_out = _r32105;
+  HlString _r32093 = hlf_strip_hl_ext(_v31900_entry_path);
+  HlString _v32094_base_sh = _r32093;
+  bool _cond32095 = _v32020_win_target;
+  if (_cond32095) {
+  HlString _str32096 = { (uint8_t *)".dll", 4ULL };
+  size_t _cl32097 = 0;
+  uint8_t *_cp32098 = hl_str_concat_len(_v32094_base_sh.ptr, _v32094_base_sh.len, _str32096.ptr, _str32096.len, &_cl32097);
+  HlString _cs32099 = { _cp32098, _cl32097 };
+  _v32075_final_out = _cs32099;
   } else {
+  HlString _str32100 = { (uint8_t *)".so", 3ULL };
+  size_t _cl32101 = 0;
+  uint8_t *_cp32102 = hl_str_concat_len(_v32094_base_sh.ptr, _v32094_base_sh.len, _str32100.ptr, _str32100.len, &_cl32101);
+  HlString _cs32103 = { _cp32102, _cl32101 };
+  _v32075_final_out = _cs32103;
+  }
+  } else {
+  bool _cond32104 = _v31589_run_after;
+  if (_cond32104) {
+  bool _cond32105 = _v32020_win_target;
+  if (_cond32105) {
   HlString _str32106 = { (uint8_t *)"hl_self_run_", 12ULL };
   size_t _sl32107 = 0;
-  uint8_t *_sp32108 = hl_i64_to_str_len((int64_t)(_v32006_pid), &_sl32107);
+  uint8_t *_sp32108 = hl_i64_to_str_len((int64_t)(_v32018_pid), &_sl32107);
   HlString _st32109 = { _sp32108, _sl32107 };
   size_t _cl32110 = 0;
   uint8_t *_cp32111 = hl_str_concat_len(_str32106.ptr, _str32106.len, _st32109.ptr, _st32109.len, &_cl32110);
   HlString _cs32112 = { _cp32111, _cl32110 };
-  HlString _r32113 = hlf_join_temp(_cs32112);
-  _v32063_final_out = _r32113;
-  }
-  _v32062_temp_exe = true;
+  HlString _str32113 = { (uint8_t *)".exe", 4ULL };
+  size_t _cl32114 = 0;
+  uint8_t *_cp32115 = hl_str_concat_len(_cs32112.ptr, _cs32112.len, _str32113.ptr, _str32113.len, &_cl32114);
+  HlString _cs32116 = { _cp32115, _cl32114 };
+  HlString _r32117 = hlf_join_temp(_cs32116);
+  _v32075_final_out = _r32117;
   } else {
-  HlString _r32114 = hlf_strip_hl_ext(_v31900_entry_path);
-  _v32063_final_out = _r32114;
-  bool _al32115 = _v32008_win_target;
-  bool _and32116 = false;
-  if (_al32115) {
-  HlString _str32117 = { (uint8_t *)".exe", 4ULL };
-  bool _r32118 = hlf_has_suffix(_v32063_final_out, _str32117);
-  _and32116 = (!(_r32118));
+  HlString _str32118 = { (uint8_t *)"hl_self_run_", 12ULL };
+  size_t _sl32119 = 0;
+  uint8_t *_sp32120 = hl_i64_to_str_len((int64_t)(_v32018_pid), &_sl32119);
+  HlString _st32121 = { _sp32120, _sl32119 };
+  size_t _cl32122 = 0;
+  uint8_t *_cp32123 = hl_str_concat_len(_str32118.ptr, _str32118.len, _st32121.ptr, _st32121.len, &_cl32122);
+  HlString _cs32124 = { _cp32123, _cl32122 };
+  HlString _r32125 = hlf_join_temp(_cs32124);
+  _v32075_final_out = _r32125;
   }
-  bool _cond32119 = _and32116;
-  if (_cond32119) {
-  HlString _str32120 = { (uint8_t *)".exe", 4ULL };
-  size_t _cl32121 = 0;
-  uint8_t *_cp32122 = hl_str_concat_len(_v32063_final_out.ptr, _v32063_final_out.len, _str32120.ptr, _str32120.len, &_cl32121);
-  HlString _cs32123 = { _cp32122, _cl32121 };
-  _v32063_final_out = _cs32123;
+  _v32074_temp_exe = true;
+  } else {
+  HlString _r32126 = hlf_strip_hl_ext(_v31900_entry_path);
+  _v32075_final_out = _r32126;
+  bool _al32127 = _v32020_win_target;
+  bool _and32128 = false;
+  if (_al32127) {
+  HlString _str32129 = { (uint8_t *)".exe", 4ULL };
+  bool _r32130 = hlf_has_suffix(_v32075_final_out, _str32129);
+  _and32128 = (!(_r32130));
+  }
+  bool _cond32131 = _and32128;
+  if (_cond32131) {
+  HlString _str32132 = { (uint8_t *)".exe", 4ULL };
+  size_t _cl32133 = 0;
+  uint8_t *_cp32134 = hl_str_concat_len(_v32075_final_out.ptr, _v32075_final_out.len, _str32132.ptr, _str32132.len, &_cl32133);
+  HlString _cs32135 = { _cp32134, _cl32133 };
+  _v32075_final_out = _cs32135;
   }
   }
   }
   }
   }
-  bool _cond32124 = _v31583_emit_static_lib;
-  if (_cond32124) {
-  int32_t _r32125 = hlf_build_static_archive(_v32042_obj_path, _v31569_extra_link, _v32063_final_out, _v31565_target_triple, _v31567_linker_opt);
-  int32_t _v32126_ar_rc = _r32125;
-  int32_t _r32127 = hlf_os__remove_file(_v32042_obj_path);
-  bool _cond32128 = ((_v32126_ar_rc) != (((int32_t)(0LL))));
-  if (_cond32128) {
-  HlString _str32129 = { (uint8_t *)"hlc: static library archive failed for '", 40ULL };
-  size_t _cl32130 = 0;
-  uint8_t *_cp32131 = hl_str_concat_len(_str32129.ptr, _str32129.len, _v32063_final_out.ptr, _v32063_final_out.len, &_cl32130);
-  HlString _cs32132 = { _cp32131, _cl32130 };
-  HlString _str32133 = { (uint8_t *)"'", 1ULL };
-  size_t _cl32134 = 0;
-  uint8_t *_cp32135 = hl_str_concat_len(_cs32132.ptr, _cs32132.len, _str32133.ptr, _str32133.len, &_cl32134);
-  HlString _cs32136 = { _cp32135, _cl32134 };
-  hlf_os__eputs(_cs32136);
-  int32_t _ret32137 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32137;
+  bool _cond32136 = _v31583_emit_static_lib;
+  if (_cond32136) {
+  int32_t _r32137 = hlf_build_static_archive(_v32054_obj_path, _v31569_extra_link, _v32075_final_out, _v31565_target_triple, _v31567_linker_opt);
+  int32_t _v32138_ar_rc = _r32137;
+  int32_t _r32139 = hlf_os__remove_file(_v32054_obj_path);
+  bool _cond32140 = ((_v32138_ar_rc) != (((int32_t)(0LL))));
+  if (_cond32140) {
+  HlString _str32141 = { (uint8_t *)"hlc: static library archive failed for '", 40ULL };
+  size_t _cl32142 = 0;
+  uint8_t *_cp32143 = hl_str_concat_len(_str32141.ptr, _str32141.len, _v32075_final_out.ptr, _v32075_final_out.len, &_cl32142);
+  HlString _cs32144 = { _cp32143, _cl32142 };
+  HlString _str32145 = { (uint8_t *)"'", 1ULL };
+  size_t _cl32146 = 0;
+  uint8_t *_cp32147 = hl_str_concat_len(_cs32144.ptr, _cs32144.len, _str32145.ptr, _str32145.len, &_cl32146);
+  HlString _cs32148 = { _cp32147, _cl32146 };
+  hlf_os__eputs(_cs32148);
+  int32_t _ret32149 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32149;
   }
-  int32_t _ret32138 = ((int32_t)(0LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32138;
+  int32_t _ret32150 = ((int32_t)(0LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32150;
   }
-  int32_t _r32139 = hlf_link_binary(_v32042_obj_path, _v31562_runtime_path, _v31569_extra_link, _v32063_final_out, _v31578_debug_info, _v31565_target_triple, _v31567_linker_opt, _v31582_emit_shared, _v31588_def_file);
-  int32_t _v32140_link_rc = _r32139;
-  int32_t _r32141 = hlf_os__remove_file(_v32042_obj_path);
-  bool _cond32142 = ((_v32140_link_rc) != (((int32_t)(0LL))));
-  if (_cond32142) {
-  HlString _str32143 = { (uint8_t *)"hlc: link failed for '", 22ULL };
-  size_t _cl32144 = 0;
-  uint8_t *_cp32145 = hl_str_concat_len(_str32143.ptr, _str32143.len, _v32063_final_out.ptr, _v32063_final_out.len, &_cl32144);
-  HlString _cs32146 = { _cp32145, _cl32144 };
-  HlString _str32147 = { (uint8_t *)"'", 1ULL };
-  size_t _cl32148 = 0;
-  uint8_t *_cp32149 = hl_str_concat_len(_cs32146.ptr, _cs32146.len, _str32147.ptr, _str32147.len, &_cl32148);
-  HlString _cs32150 = { _cp32149, _cl32148 };
-  hlf_os__eputs(_cs32150);
-  int32_t _ret32151 = ((int32_t)(1LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32151;
+  int32_t _r32151 = hlf_link_binary(_v32054_obj_path, _v31562_runtime_path, _v31569_extra_link, _v32075_final_out, _v31578_debug_info, _v31565_target_triple, _v31567_linker_opt, _v31582_emit_shared, _v31588_def_file);
+  int32_t _v32152_link_rc = _r32151;
+  int32_t _r32153 = hlf_os__remove_file(_v32054_obj_path);
+  bool _cond32154 = ((_v32152_link_rc) != (((int32_t)(0LL))));
+  if (_cond32154) {
+  HlString _str32155 = { (uint8_t *)"hlc: link failed for '", 22ULL };
+  size_t _cl32156 = 0;
+  uint8_t *_cp32157 = hl_str_concat_len(_str32155.ptr, _str32155.len, _v32075_final_out.ptr, _v32075_final_out.len, &_cl32156);
+  HlString _cs32158 = { _cp32157, _cl32156 };
+  HlString _str32159 = { (uint8_t *)"'", 1ULL };
+  size_t _cl32160 = 0;
+  uint8_t *_cp32161 = hl_str_concat_len(_cs32158.ptr, _cs32158.len, _str32159.ptr, _str32159.len, &_cl32160);
+  HlString _cs32162 = { _cp32161, _cl32160 };
+  hlf_os__eputs(_cs32162);
+  int32_t _ret32163 = ((int32_t)(1LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32163;
   }
-  bool _cond32152 = _v31589_run_after;
-  if (_cond32152) {
-  int32_t _r32153 = hlf_run_executable(_v32063_final_out);
-  int32_t _v32154_run_rc = _r32153;
-  bool _cond32155 = _v32062_temp_exe;
-  if (_cond32155) {
-  int32_t _r32156 = hlf_os__remove_file(_v32063_final_out);
+  bool _cond32164 = _v31589_run_after;
+  if (_cond32164) {
+  int32_t _r32165 = hlf_run_executable(_v32075_final_out);
+  int32_t _v32166_run_rc = _r32165;
+  bool _cond32167 = _v32074_temp_exe;
+  if (_cond32167) {
+  int32_t _r32168 = hlf_os__remove_file(_v32075_final_out);
   }
-  int32_t _ret32157 = _v32154_run_rc;
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32157;
+  int32_t _ret32169 = _v32166_run_rc;
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32169;
   }
-  int32_t _ret32158 = ((int32_t)(0LL));
-  hlf_codegen__Codegen__dispose(_v31987_cg);
-  return _ret32158;
+  int32_t _ret32170 = ((int32_t)(0LL));
+  hlf_codegen__Codegen__dispose(_v31999_cg);
+  return _ret32170;
 }
 
 int main(int argc, char **argv) {

@@ -1,4 +1,4 @@
-# hlfmt — Canonical source formatter for H (.hl).
+# hlfmt — Canonical source formatter for H (.hln).
 
 import fs
 import env
@@ -272,7 +272,7 @@ end
 def main() -> I32
   argv = env.args()
   if argv.len < 2
-    c_eputs("Usage: hlfmt [--write|-w] [--check|-c] <file.hl> [...]")
+    c_eputs("Usage: hlfmt [--write|-w] [--check|-c] <file.hln> [...]")
     return 1
   end
 
@@ -288,7 +288,7 @@ def main() -> I32
     elsif a == "--check" or a == "-c"
       check_mode = true
     elsif a == "-h" or a == "--help"
-      puts("Usage: hlfmt [--write|-w] [--check|-c] <file.hl> [...]")
+      puts("Usage: hlfmt [--write|-w] [--check|-c] <file.hln> [...]")
       return 0
     else
       files.push(a)

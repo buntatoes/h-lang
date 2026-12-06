@@ -46,12 +46,12 @@ def test_env_and_args() -> Void
   ap = ArgParser.new()
   ap.register_flag("verbose")
   ap.register_flag("v")
-  ap.parse(["prog", "--verbose", "--out=build.bin", "-n", "42", "file1.hl", "--", "--literal"], 1)
+  ap.parse(["prog", "--verbose", "--out=build.bin", "-n", "42", "file1.hln", "--", "--literal"], 1)
   test.assert(ap.has_flag("verbose"), "flag --verbose")
   test.assert_eq_str(ap.get_opt("out") ?? "", "build.bin", "opt --out=")
   test.assert_eq_str(ap.get_opt("n") ?? "", "42", "opt -n")
   test.assert_eq(ap.positionals.len, 2, "positionals len")
-  test.assert_eq_str(ap.positionals[0], "file1.hl", "pos 0")
+  test.assert_eq_str(ap.positionals[0], "file1.hln", "pos 0")
   test.assert_eq_str(ap.positionals[1], "--literal", "pos 1 after --")
 end
 

@@ -42,8 +42,8 @@ mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
 cd "$REPO_ROOT"
 
 echo "Building H GC + runtime + POSIX OS + TLS + FFI + hostfxr bridge with $SEED_HLC..."
-"$SEED_HLC" -c runtime/hl_gc.hl -o "$OUT_DIR/lib/hl_gc.o"
-"$SEED_HLC" -c runtime/hl_runtime.hl -o "$OUT_DIR/lib/hl_runtime_core.o"
+"$SEED_HLC" -c runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.o"
+"$SEED_HLC" -c runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
@@ -70,11 +70,11 @@ if ldd "$OUT_DIR/bin/hlc" | grep -q 'libgc\.so'; then
 fi
 
 echo "Building pure-H developer tools and apps..."
-"$OUT_DIR/bin/hlc" tools/hlfmt.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
-"$OUT_DIR/bin/hlc" tools/hl_lsp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
-"$OUT_DIR/bin/hlc" tools/hlpkg.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlpkg"
-"$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
-"$OUT_DIR/bin/hlc" tools/hl_bindgen_dotnet.hl --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-dotnet"
+"$OUT_DIR/bin/hlc" tools/hlfmt.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlfmt"
+"$OUT_DIR/bin/hlc" tools/hl_lsp.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
+"$OUT_DIR/bin/hlc" tools/hlpkg.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlpkg"
+"$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
+"$OUT_DIR/bin/hlc" tools/hl_bindgen_dotnet.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-dotnet"
 "$OUT_DIR/bin/hlc" build apps/hlcheck --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlcheck"
 "$OUT_DIR/bin/hlc" build apps/hlrun --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlrun"
 

@@ -1,4 +1,4 @@
-# Static type checker and semantic verifier for H (.hl).
+# Static type checker and semantic verifier for H (.hln).
 # Pure-H, zero-LLVM pass shared by both hlc and hl-lsp.
 
 import ast

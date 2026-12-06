@@ -1,8 +1,8 @@
 # Benchmarks
 
-`benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` against `runtime/hl_gc.hl` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median.
+`benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` against `runtime/hl_gc.hln` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median.
 
-Sieve and n-body are `@[nogc]` loops. JSON allocates classes, arrays, and strings through `runtime/hl_gc.hl` (the standalone stop-the-world conservative mark-and-sweep collector written in H), and it has no C or Ruby program next to it.
+Sieve and n-body are `@[nogc]` loops. JSON allocates classes, arrays, and strings through `runtime/hl_gc.hln` (the standalone stop-the-world conservative mark-and-sweep collector written in H), and it has no C or Ruby program next to it.
 
 ---
 
@@ -24,7 +24,7 @@ From the repository root (after `make bootstrap`):
 | :--- | :--- | :--- | :--- | :--- |
 | **Sieve of Eratosthenes** | `N = 10,000,000`, `count = 664579` | 14.74 ms | 11.63 ms | 605.91 ms |
 | **N-body** | 5 bodies, `2,000,000` steps, `energy = -0.169026286` | 76.53 ms | 74.66 ms | — |
-| **JSON parse + stringify** | `20,000` roundtrips of `std/json` (`runtime/hl_gc.hl`) | 194.85 ms | — | — |
+| **JSON parse + stringify** | `20,000` roundtrips of `std/json` (`runtime/hl_gc.hln`) | 194.85 ms | — | — |
 
 ---
 
@@ -32,7 +32,7 @@ From the repository root (after `make bootstrap`):
 
 ### 1. N-body
 
-`benchmarks/nbody.hl` uses value structs and operator methods:
+`benchmarks/nbody.hln` uses value structs and operator methods:
 
 ```ruby
 @[repr(C)]
@@ -63,11 +63,11 @@ struct Vec3
 end
 ```
 
-`nbody.hl` and `nbody.c` are the same algorithm: five bodies, the same arithmetic, and `sqrt` from libm. The H side uses unboxed `struct` values and `@[nogc]` methods. The C side uses `static inline` helpers. One sample of that loop landed at 76.53 ms for H and 74.66 ms for gcc. That is one sample of this kernel. The repo has no IR or assembly diff, so it does not show that LLVM inlined the operators or that the machine code matches.
+`nbody.hln` and `nbody.c` are the same algorithm: five bodies, the same arithmetic, and `sqrt` from libm. The H side uses unboxed `struct` values and `@[nogc]` methods. The C side uses `static inline` helpers. One sample of that loop landed at 76.53 ms for H and 74.66 ms for gcc. That is one sample of this kernel. The repo has no IR or assembly diff, so it does not show that LLVM inlined the operators or that the machine code matches.
 
 ### 2. Sieve
 
-`sieve.hl` runs inside `@[nogc]` `with_arena`, takes `p = is_comp.ptr`, and indexes a `Ptr[U8]`. `compiler/codegen.hl` inserts `hl_bounds_check` for `Array`, `Slice`, and `StaticArray`. It does not insert that check for `Ptr`, so bounds checks are not in this loop.
+`sieve.hln` runs inside `@[nogc]` `with_arena`, takes `p = is_comp.ptr`, and indexes a `Ptr[U8]`. `compiler/codegen.hln` inserts `hl_bounds_check` for `Array`, `Slice`, and `StaticArray`. It does not insert that check for `Ptr`, so bounds checks are not in this loop.
 
 The setup is different. H allocates with `malloc`, zeroes the block, then walks it again to store zeros. `sieve.c` uses `calloc` and does not do that second pass. On this sample that showed up as 14.74 ms against gcc's 11.63 ms.
 
@@ -75,7 +75,7 @@ The Ruby program is MRI walking a 10-million-element `Array`. It printed 605.91 
 
 ### 3. JSON
 
-`json_bench.hl` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values. On this single run with `runtime/hl_gc.hl` it printed 194.85 ms (slower than the earlier Boehm sample because `runtime/hl_gc.hl` is a simple conservative mark-and-sweep collector without generational or thread-local arenas). There is no C or Ruby twin.
+`json_bench.hln` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values. On this single run with `runtime/hl_gc.hln` it printed 194.85 ms (slower than the earlier Boehm sample because `runtime/hl_gc.hln` is a simple conservative mark-and-sweep collector without generational or thread-local arenas). There is no C or Ruby twin.
 
 ---
 

@@ -7,13 +7,13 @@ HLC="${HLC:-$REPO_ROOT/build/bin/hlc}"
 RT="${RT:-$REPO_ROOT/build/lib/libhl_runtime_h.o}"
 
 echo "=== Compiling benchmarks (-O3) ==="
-"$HLC" -O3 "$SCRIPT_DIR/sieve.hl" --runtime "$RT" -o /tmp/hl_bench_sieve_h
+"$HLC" -O3 "$SCRIPT_DIR/sieve.hln" --runtime "$RT" -o /tmp/hl_bench_sieve_h
 gcc -O3 "$SCRIPT_DIR/sieve.c" -o /tmp/hl_bench_sieve_c
 
-"$HLC" -O3 "$SCRIPT_DIR/nbody.hl" --runtime "$RT" -o /tmp/hl_bench_nbody_h
+"$HLC" -O3 "$SCRIPT_DIR/nbody.hln" --runtime "$RT" -o /tmp/hl_bench_nbody_h
 gcc -O3 "$SCRIPT_DIR/nbody.c" -lm -o /tmp/hl_bench_nbody_c
 
-"$HLC" -O3 "$SCRIPT_DIR/json_bench.hl" --runtime "$RT" -o /tmp/hl_bench_json_h
+"$HLC" -O3 "$SCRIPT_DIR/json_bench.hln" --runtime "$RT" -o /tmp/hl_bench_json_h
 
 echo ""
 echo "=== Running Sieve of Eratosthenes (N = 10,000,000) ==="

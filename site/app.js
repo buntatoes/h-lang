@@ -285,8 +285,8 @@
   /* ---------- 1. HERO SAMPLES ---------- */
   const HERO_SAMPLES = {
     vec2: {
-      file: "vec2.hl",
-      cmd: "$ hlc run vec2.hl",
+      file: "vec2.hln",
+      cmd: "$ hlc run vec2.hln",
       out: "pos=(4, 3) len2=25 sum=15",
       note: "Unboxed value structs, @[nogc] operator overloading, and zero-allocation range loops.",
       code:
@@ -316,8 +316,8 @@ def main() -> I32
 end`
     },
     nil: {
-      file: "nil.hl",
-      cmd: "$ hlc run nil.hl",
+      file: "nil.hln",
+      cmd: "$ hlc run nil.hln",
       out: "kept=false\nparsed=42",
       note: "Compile-time nil safety: ?? checks only nil, and postfix ? propagates Result[T, E] errors with defer cleanup.",
       code:
@@ -348,8 +348,8 @@ def main() -> I32
 end`
     },
     http: {
-      file: "sse.hl",
-      cmd: "$ hlc run sse.hl",
+      file: "sse.hln",
+      cmd: "$ hlc run sse.hln",
       out: "GET /index.html -> 200 (Cache-Control: no-store)\nSSE event -> data: {\"pct\":100}",
       note: "Embed.bytes bakes read-only files into .rodata at compile time; HttpConn streams Server-Sent Events on worker threads.",
       code:
@@ -375,8 +375,8 @@ def handle_conn(conn: HttpConn) -> Void
 end`
     },
     arena: {
-      file: "bin.hl",
-      cmd: "$ hlc run bin.hl",
+      file: "bin.hln",
+      cmd: "$ hlc run bin.hln",
       out: "magic=0x47505421 lba=2048",
       note: "@[nogc] scoped arenas, manual Heap.alloc_slice buffers, and endian-safe std/binary decoding.",
       code:
@@ -739,7 +739,7 @@ end`
         const lineNum = lines.length + 1;
         lines.push({ text: "  " + it.code, err: !it.ok });
         if (!it.ok) {
-          errors.push("nogc.hl:" + lineNum + ": " + it.reason);
+          errors.push("nogc.hln:" + lineNum + ": " + it.reason);
         }
       });
 
@@ -949,24 +949,24 @@ end`
     },
     {
       title: "Stage 2 — Standalone H Collector & Portable OS Layer",
-      desc: "The seed compiles runtime/hl_gc.hl (conservative stop-the-world mark-and-sweep GC in H) and runtime/hl_runtime.hl, then links them with runtime/hl_os.c (or runtime/hl_os_win32.c on Windows) and runtime/hl_hostfxr.c.",
-      files: ["runtime/hl_gc.hl", "runtime/hl_runtime.hl", "runtime/hl_runtime.h", "runtime/hl_os.c", "runtime/hl_os_win32.c", "runtime/hl_hostfxr.c"],
-      cmd: "hlc-seed -c runtime/hl_gc.hl && hlc-seed -c runtime/hl_runtime.hl\ngcc -r -nostdlib hl_gc.o hl_runtime.o hl_os.o hl_hostfxr.o -o build/lib/libhl_runtime_h.o",
-      limit: "Limit: runtime/hl_runtime.hl still calls libc malloc/calloc and links libm/pthread; normal builds link the collector unless --no-gc is passed."
+      desc: "The seed compiles runtime/hl_gc.hln (conservative stop-the-world mark-and-sweep GC in H) and runtime/hl_runtime.hln, then links them with runtime/hl_os.c (or runtime/hl_os_win32.c on Windows) and runtime/hl_hostfxr.c.",
+      files: ["runtime/hl_gc.hln", "runtime/hl_runtime.hln", "runtime/hl_runtime.h", "runtime/hl_os.c", "runtime/hl_os_win32.c", "runtime/hl_hostfxr.c"],
+      cmd: "hlc-seed -c runtime/hl_gc.hln && hlc-seed -c runtime/hl_runtime.hln\ngcc -r -nostdlib hl_gc.o hl_runtime.o hl_os.o hl_hostfxr.o -o build/lib/libhl_runtime_h.o",
+      limit: "Limit: runtime/hl_runtime.hln still calls libc malloc/calloc and links libm/pthread; normal builds link the collector unless --no-gc is passed."
     },
     {
       title: "Stage 3 — Zero-LLVM Frontend & Shared Typechecker",
-      desc: "compiler/typecheck.hl enforces types, nil safety, flow narrowing, @[nogc], interfaces, exhaustiveness, and generic instantiation with zero dependency on libLLVM — shared directly by both hlc and hl-lsp.",
-      files: ["compiler/lexer.hl", "compiler/parser.hl", "compiler/ast.hl", "compiler/typecheck.hl", "tools/hl_lsp.hl"],
+      desc: "compiler/typecheck.hln enforces types, nil safety, flow narrowing, @[nogc], interfaces, exhaustiveness, and generic instantiation with zero dependency on libLLVM — shared directly by both hlc and hl-lsp.",
+      files: ["compiler/lexer.hln", "compiler/parser.hln", "compiler/ast.hln", "compiler/typecheck.hln", "tools/hl_lsp.hln"],
       cmd: "ldd build/bin/hl-lsp  # zero libLLVM, zero libgc",
       limit: "Limit: hl-lsp diagnostics are full multi-module typechecks, while hover, go-to-definition, document symbols, and completions are currently single-file AST lookups."
     },
     {
       title: "Stage 4 — LLVM-C Backend (ELF & Windows COFF)",
-      desc: "compiler/codegen.hl lowers the checked AST through LLVM-C (LLVM 19–23), runs LLVMRunPasses (-O1 through -O3) or skips passes at -O0 / -g, emits native .o/.obj objects, and links directly via shell-free execvp / CreateProcessA.",
-      files: ["compiler/codegen.hl", "compiler/llvm_c.hl", "compiler/main.hl", "compiler/os.hl"],
-      cmd: "hlc -O2 app.hl -o app\nhlc -c --target x86_64-pc-windows-msvc app.hl -o app.obj",
-      limit: "Limit: codegen.hl can still reject a program after typechecking. DWARF -g emits scalar and pointer locals, not composite struct/class debug types yet."
+      desc: "compiler/codegen.hln lowers the checked AST through LLVM-C (LLVM 19–23), runs LLVMRunPasses (-O1 through -O3) or skips passes at -O0 / -g, emits native .o/.obj objects, and links directly via shell-free execvp / CreateProcessA.",
+      files: ["compiler/codegen.hln", "compiler/llvm_c.hln", "compiler/main.hln", "compiler/os.hln"],
+      cmd: "hlc -O2 app.hln -o app\nhlc -c --target x86_64-pc-windows-msvc app.hln -o app.obj",
+      limit: "Limit: codegen.hln can still reject a program after typechecking. DWARF -g emits scalar and pointer locals, not composite struct/class debug types yet."
     },
     {
       title: "Stage 5 — 3-Stage Fixed-Point & Snapshot Reproducibility",
@@ -1011,7 +1011,7 @@ end`
     {
       name: "std/fs",
       cat: "io",
-      path: "std/fs.hl",
+      path: "std/fs.hln",
       summary: "64-bit streaming & random-access File handles, metadata, dirs, symlinks, temp_dir.",
       apis: ["File", "open_read", "open_create", "read_at", "write_at", "seek", "sync", "truncate", "read_bytes", "list_dir", "mkdir_all", "remove_all", "temp_dir"],
       limits: "Works on POSIX and Win32 (CreateFileW). On Windows, chmod is a path-existence check and symlink requires developer mode or privileges.",
@@ -1029,7 +1029,7 @@ end`
     {
       name: "std/io",
       cat: "io",
-      path: "std/io.hl",
+      path: "std/io.hln",
       summary: "ByteBuf, SliceReader, off-GC BufReader with read_line, and copy_chunked.",
       apis: ["ByteBuf", "SliceReader", "BufReader", "read_line", "copy_chunked"],
       limits: "BufReader allocates its scratch buffer off the GC heap via Heap.alloc_slice; close with defer br.close().",
@@ -1048,7 +1048,7 @@ end`
     {
       name: "std/http",
       cat: "net",
-      path: "std/http.hl",
+      path: "std/http.hln",
       summary: "HTTP/1.1 + HTTPS client (chunked, redirects, gzip) and concurrent server with SSE.",
       apis: ["get", "get_bytes", "request_url", "post_json_url", "HttpServer", "accept_conn", "start_sse", "send_sse_event", "ok_bytes", "query_param"],
       limits: "HTTP/1.1 framing (Content-Length, chunked, gzip, 301-308 redirects, and SSE); no HTTP/2 or server-side TLS listener.",
@@ -1062,7 +1062,7 @@ end`
     {
       name: "std/tls",
       cat: "net",
-      path: "std/tls.hl",
+      path: "std/tls.hln",
       summary: "OS-verified TLS 1.2/1.3 client streams (OpenSSL dlopen on POSIX, Schannel on Windows).",
       apis: ["TlsStream", "connect", "wrap_client", "connect_insecure", "read_bytes", "write_bytes", "set_timeout_ms"],
       limits: "Outgoing verified client TLS only (no server-side TLS listener); requires system libssl.so.3/1.1 on Linux or built-in Schannel on Windows.",
@@ -1079,7 +1079,7 @@ end`
     {
       name: "std/url",
       cat: "net",
-      path: "std/url.hl",
+      path: "std/url.hln",
       summary: "HTTP/HTTPS URL parser (including bracketed IPv6) and relative redirect resolution.",
       apis: ["Url", "parse", "resolve_redirect", "host_header", "request_target", "origin"],
       limits: "Parses http:// and https:// URLs with authority, port, path, and query.",
@@ -1093,7 +1093,7 @@ end`
     {
       name: "std/net",
       cat: "net",
-      path: "std/net.hl",
+      path: "std/net.hln",
       summary: "Dual-stack IPv4/IPv6 TCP & UDP sockets, OS DNS resolution, and socket timeouts.",
       apis: ["resolve", "tcp_listen", "tcp_connect", "tcp_connect_timeout", "TcpStream.set_timeout_ms", "udp_bind", "UdpSocket"],
       limits: "Blocking BSD/Winsock2 sockets with per-socket millisecond timeouts (no epoll/IOCP async event loop yet).",
@@ -1109,7 +1109,7 @@ end`
     {
       name: "std/archive/tar",
       cat: "binary",
-      path: "std/archive/tar.hl",
+      path: "std/archive/tar.hln",
       summary: "Pure-H POSIX USTAR, PAX extended-header, and GNU LongLink .tar / .tar.gz extractor.",
       apis: ["TarEntry", "read_tar", "extract_tar", "extract_tar_gz"],
       limits: "Read/extract support; rejects '..', absolute/drive paths, and skips symlinks/hardlinks to prevent link-escape writes.",
@@ -1123,7 +1123,7 @@ end`
     {
       name: "std/binary",
       cat: "binary",
-      path: "std/binary.hl",
+      path: "std/binary.hln",
       summary: "@[nogc] little-endian and big-endian U16/U32/U64 decoders & encoders.",
       apis: ["@[nogc] get_u16_le", "@[nogc] get_u32_le", "@[nogc] get_u64_le", "@[nogc] get_u32_be", "@[nogc] put_u64_le", "ptr_get_u32_le"],
       limits: "Slice helpers are bounds-checked; ptr_* helpers perform unchecked pointer indexing for hot loops.",
@@ -1138,7 +1138,7 @@ end`
     {
       name: "std/utf16",
       cat: "binary",
-      path: "std/utf16.hl",
+      path: "std/utf16.hln",
       summary: "UTF-8 <-> UTF-16LE, UTF-16BE, and U16 code units with full 4-byte surrogate pairs.",
       apis: ["encode_le", "encode_be", "encode_units", "decode_le", "decode_be", "decode_units"],
       limits: "Invalid UTF-8 or unpaired surrogates map to U+FFFD replacement characters.",
@@ -1153,7 +1153,7 @@ end`
     {
       name: "std/hex",
       cat: "binary",
-      path: "std/hex.hl",
+      path: "std/hex.hln",
       summary: "Lowercase/uppercase hex encoding and strict Result-returning decoding.",
       apis: ["encode", "encode_upper", "decode"],
       limits: "decode rejects odd-length strings and any non-hex ASCII byte.",
@@ -1167,7 +1167,7 @@ end`
     {
       name: "std/rand",
       cat: "binary",
-      path: "std/rand.hl",
+      path: "std/rand.hln",
       summary: "OS CSPRNG via getrandom (Linux) and dynamically loaded BCryptGenRandom (Windows).",
       apis: ["@[nogc] fill_bytes", "bytes", "u64", "hex_token"],
       limits: "Backed strictly by the OS CSPRNG; returns an error if the OS entropy call fails.",
@@ -1181,7 +1181,7 @@ end`
     {
       name: "std/process",
       cat: "os",
-      path: "std/process.hl",
+      path: "std/process.hln",
       summary: "Shell-free spawn_argv/capture, streaming spawn_piped, look_path, exe_path, interrupt flag.",
       apis: ["spawn_argv", "run_argv", "capture", "spawn_piped", "PipedProcess", "look_path", "exe_path", "watch_interrupt", "interrupted", "exit"],
       limits: "Interrupt handling exposes an async-signal-safe boolean flag (SIGINT/SIGTERM on Linux, SetConsoleCtrlHandler on Windows).",
@@ -1201,7 +1201,7 @@ end`
     {
       name: "std/thread",
       cat: "os",
-      path: "std/thread.hl",
+      path: "std/thread.hln",
       summary: "GC-registered OS threads (pthreads / Win32 threads), Mutex, CondVar, and Channel[T].",
       apis: ["spawn", "Thread.join", "Mutex", "CondVar", "Channel[T]"],
       limits: "Channel[T] is unbounded; call defer ch.destroy() when finished to release OS sync handles.",
@@ -1220,7 +1220,7 @@ end`
     {
       name: "std/json",
       cat: "core",
-      path: "std/json.hl",
+      path: "std/json.hln",
       summary: "Recursive-descent JSON parser (JsonValue enum) and compact serializer.",
       apis: ["JsonValue", "JsonField", "parse", "stringify", "obj_get_str", "obj_get_i64", "obj_get_bool"],
       limits: "Numbers are stored as F64; \\uXXXX escapes currently decode ASCII codepoints.",
@@ -1235,7 +1235,7 @@ end`
     {
       name: "std/map",
       cat: "core",
-      path: "std/map.hl",
+      path: "std/map.hln",
       summary: "FNV-1a open-addressing StrMap/StrIntMap/StrKeyMap[V] plus generic Map[K, V] & Set[T].",
       apis: ["StrMap", "StrIntMap", "StrKeyMap[V]", "all_keys", "Map[K, V]", "Set[T]", "@[nogc] fnv1a"],
       limits: "Str* maps are O(1) hash tables; generic Map[K, V] and Set[T] use O(n) linear scans for small collections.",
@@ -1251,7 +1251,7 @@ end`
     {
       name: "std/str",
       cat: "core",
-      path: "std/str.hl",
+      path: "std/str.hln",
       summary: "ASCII string search, trim/trim_right, split/fields, replace_all, equal_fold, parse_i64/u64.",
       apis: ["trim", "trim_right", "split", "fields", "join", "replace_all", "equal_fold", "parse_i64", "parse_u64"],
       limits: "Case folding and whitespace trimming operate on ASCII bytes, not full Unicode tables.",
@@ -1265,7 +1265,7 @@ end`
     {
       name: "std/time",
       cat: "os",
-      path: "std/time.hl",
+      path: "std/time.hln",
       summary: "@[nogc] wall-clock & monotonic timers, sleep_ms, Stopwatch, and UTC DateTime.",
       apis: ["@[nogc] now_ms", "@[nogc] monotonic_ns", "@[nogc] sleep_ms", "Stopwatch", "DateTime", "@[nogc] utc_from_unix_sec", "@[nogc] now_utc"],
       limits: "Calendar conversion is UTC only (no local timezone database).",
@@ -1281,7 +1281,7 @@ end`
     {
       name: "std/env",
       cat: "os",
-      path: "std/env.hl",
+      path: "std/env.hln",
       summary: "Environment variables, cwd, CLI args, os_name, arch_name, and home_dir.",
       apis: ["get", "get_or", "set", "unset", "cwd", "os_name", "arch_name", "home_dir"],
       limits: "os_name returns \"linux\" or \"windows\"; arch_name returns \"x86_64\".",
@@ -1295,7 +1295,7 @@ end`
     {
       name: "std/path",
       cat: "io",
-      path: "std/path.hl",
+      path: "std/path.hln",
       summary: "Cross-platform '/' and '\\' path splitting, joining, stem, and extension helpers.",
       apis: ["dirname", "basename", "extension", "stem", "join", "has_ext"],
       limits: "Lexical path manipulation only; use fs.realpath for filesystem canonicalization.",
@@ -1309,7 +1309,7 @@ end`
     {
       name: "std/args",
       cat: "core",
-      path: "std/args.hl",
+      path: "std/args.hln",
       summary: "GNU-style --key=val, -k val, boolean flags, and -- positional parser.",
       apis: ["ArgParser", "register_flag", "parse", "has_flag", "get_opt", "positionals"],
       limits: "No automatic --help text generator; callers format usage strings directly.",
@@ -1327,7 +1327,7 @@ end`
     {
       name: "std/math",
       cat: "core",
-      path: "std/math.hl",
+      path: "std/math.hln",
       summary: "@[nogc] libm float bindings plus integer pow_i64, gcd, lcm, and clamp helpers.",
       apis: ["@[nogc] sqrt", "@[nogc] sin", "@[nogc] cos", "@[nogc] pow_f64", "@[nogc] pow_i64", "@[nogc] gcd", "@[nogc] clamp_i64"],
       limits: "Exposes the core libm subset used by benchmarks and tools.",
@@ -1342,7 +1342,7 @@ end`
     {
       name: "std/result",
       cat: "core",
-      path: "std/result.hl",
+      path: "std/result.hln",
       summary: "Generic Result[T, E] enum integrating directly with postfix ? error propagation.",
       apis: ["Result[T, E]", "is_ok", "is_err", "unwrap_or"],
       limits: "Any user enum with single-payload ok(T) and err(E) variants also works with ?.",
@@ -1356,10 +1356,10 @@ end`
     {
       name: "std/test",
       cat: "core",
-      path: "std/test.hl",
+      path: "std/test.hln",
       summary: "Native assertion helpers paired with the built-in hlc test runner.",
       apis: ["assert", "assert_eq", "assert_neq", "assert_eq_str", "fail", "fail_count"],
-      limits: "Discovers zero-parameter non-generic def test_*() functions in *_test.hl files.",
+      limits: "Discovers zero-parameter non-generic def test_*() functions in *_test.hln files.",
       code:
 `import test
 
@@ -1370,7 +1370,7 @@ end`
     {
       name: "std/sync",
       cat: "os",
-      path: "std/sync.hl",
+      path: "std/sync.hln",
       summary: "@[nogc] AtomicI32/U32/I64/U64/Usize/Bool, memory fences, cpu_pause, and SpinLock.",
       apis: ["AtomicI32", "AtomicU32", "AtomicI64", "AtomicU64", "AtomicUsize", "AtomicBool", "SpinLock", "fence_seq_cst", "cpu_pause"],
       limits: "Built on LLVM atomicrmw/cmpxchg/fence intrinsics with compile-time orderings 0..4; SpinLock spins in user space rather than parking OS threads.",
@@ -1385,7 +1385,7 @@ end`
     {
       name: "std/ffi",
       cat: "interop",
-      path: "std/ffi.hl",
+      path: "std/ffi.hln",
       summary: "Runtime shared-library loading (dlopen/dlsym on POSIX, LoadLibraryA/GetProcAddress on Win32).",
       apis: ["DynLib", "@[nogc] open_cstr", "open", "@[nogc] open_self", "@[nogc] sym_cstr", "sym", "@[nogc] close", "last_error"],
       limits: "Uses ANSI LoadLibraryA paths on Windows (not wide UTF-16 LoadLibraryW); open_cstr/sym_cstr work under --no-gc.",
@@ -1401,7 +1401,7 @@ end`
     {
       name: "std/hash/sha256",
       cat: "binary",
-      path: "std/hash/sha256.hl",
+      path: "std/hash/sha256.hln",
       summary: "Pure-H FIPS 180-4 SHA-256 streaming hasher, hex helper, and @[nogc] fixed digest.",
       apis: ["Sha256", "update", "finish", "hex_digest", "sum_hex", "@[nogc] digest"],
       limits: "Pure H software implementation (no hardware SHA-NI intrinsics yet); digest() runs in @[nogc] and --no-gc modes.",
@@ -1416,7 +1416,7 @@ end`
     {
       name: "std/hash/sha1",
       cat: "binary",
-      path: "std/hash/sha1.hl",
+      path: "std/hash/sha1.hln",
       summary: "Pure-H FIPS 180-4 SHA-1 streaming hasher, hex helper, and @[nogc] 20-byte digest.",
       apis: ["Sha1", "update", "finish", "hex_digest", "sum_hex", "@[nogc] digest"],
       limits: "Provided for legacy checksum/protocol compatibility (e.g. WIM/Git); use SHA-256 for collision resistance.",
@@ -1430,7 +1430,7 @@ end`
     {
       name: "std/hash/crc32",
       cat: "binary",
-      path: "std/hash/crc32.hl",
+      path: "std/hash/crc32.hln",
       summary: "@[nogc] IEEE 802.3 CRC-32 checksum (0xEDB88320) for gzip, ZIP, PNG, and GPT.",
       apis: ["@[nogc] init", "@[nogc] update", "@[nogc] final", "@[nogc] sum"],
       limits: "Byte-at-a-time polynomial loop in @[nogc] H (no PCLMULQDQ SIMD table yet).",
@@ -1445,7 +1445,7 @@ end`
     {
       name: "std/hash/adler32",
       cat: "binary",
-      path: "std/hash/adler32.hl",
+      path: "std/hash/adler32.hln",
       summary: "@[nogc] RFC 1950 Adler-32 rolling checksum (modulo 65521) for zlib streams.",
       apis: ["@[nogc] init", "@[nogc] update", "@[nogc] sum"],
       limits: "Computes RFC 1950 Adler-32 over byte slices with zero heap allocation.",
@@ -1460,7 +1460,7 @@ end`
     {
       name: "std/compress/flate",
       cat: "binary",
-      path: "std/compress/flate.hl",
+      path: "std/compress/flate.hln",
       summary: "Pure-H RFC 1951 raw DEFLATE decompressor (stored/fixed/dynamic) and LZ77 encoder.",
       apis: ["inflate", "deflate"],
       limits: "inflate decodes all RFC 1951 block types; deflate emits stored or fixed-Huffman blocks (not dynamic Huffman trees) and uses GC Array[U8].",
@@ -1475,7 +1475,7 @@ end`
     {
       name: "std/compress/gzip",
       cat: "binary",
-      path: "std/compress/gzip.hl",
+      path: "std/compress/gzip.hln",
       summary: "Pure-H RFC 1952 multi-member gzip decompressor (CRC-32 + ISIZE) and compressor.",
       apis: ["decompress", "compress"],
       limits: "In-memory Slice[U8] -> Array[U8] API (requires GC mode; not streaming).",
@@ -1489,7 +1489,7 @@ end`
     {
       name: "std/compress/bzip2",
       cat: "binary",
-      path: "std/compress/bzip2.hl",
+      path: "std/compress/bzip2.hln",
       summary: "Pure-H BZh1..BZh9 multi-stream bzip2 decompressor with block & stream CRC checks.",
       apis: ["decompress"],
       limits: "Decompression only (no bzip2 compressor); allocates block tables via GC Array.",
@@ -1503,7 +1503,7 @@ end`
     {
       name: "std/compress/zip",
       cat: "binary",
-      path: "std/compress/zip.hl",
+      path: "std/compress/zip.hln",
       summary: "Pure-H ZIP archive reader and writer (Store method 0 & Deflate method 8).",
       apis: ["open_bytes", "ZipArchive.find_entry", "ZipArchive.read_entry_bytes", "ZipWriter", "add_stored", "add_deflated"],
       limits: "Standard 32-bit ZIP central directory; ZIP64 and encrypted entries are rejected.",
@@ -1519,7 +1519,7 @@ end`
     {
       name: "std/interop/dotnet",
       cat: "interop",
-      path: "std/interop/dotnet.hl",
+      path: "std/interop/dotnet.hln",
       summary: "Dynamic CoreCLR hostfxr loader (Linux libhostfxr.so & Windows UTF-16LE hostfxr.dll).",
       apis: ["open", "open_with_root", "DotNetHost.get_unmanaged_fn", "DotNetHost.get_delegate_fn", "close"],
       limits: "Calls C-ABI primitives and sequential structs through native function pointers; zero -lhostfxr link dependency.",
@@ -1537,7 +1537,7 @@ end`
     {
       name: "std/interop/druntime",
       cat: "interop",
-      path: "std/interop/druntime.hl",
+      path: "std/interop/druntime.hln",
       summary: "Starts D's runtime (rt_init/rt_term) and pins D GC heap objects via DRootPin.",
       apis: ["@[nogc] init", "@[nogc] term", "@[nogc] gc_add_root", "@[nogc] gc_collect", "DRootPin"],
       limits: "Requires linking LDC druntime/phobos libraries for GC-enabled D modules (-betterC needs only extern \"C\").",
@@ -1555,7 +1555,7 @@ end`
     {
       name: "std/interop/objc",
       cat: "interop",
-      path: "std/interop/objc.hl",
+      path: "std/interop/objc.hln",
       summary: "Linux GCC/GNUstep libobjc runtime bridge via objc_msg_lookup and H IMP callbacks.",
       apis: ["@[nogc] get_class", "@[nogc] sel", "@[nogc] send_i64_1", "@[nogc] allocate_class_pair", "@[nogc] add_method"],
       limits: "Targets Linux GCC/GNUstep libobjc (objc_msg_lookup) only — not Apple macOS objc_msgSend.",
@@ -1871,7 +1871,7 @@ cd h-lang
 make bootstrap
 make test
 ./scripts/install.sh
-hlc run examples/hello.hl`,
+hlc run examples/hello.hln`,
       note: "Installs hlc, hlpkg, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, hlrun, std/, libhl_runtime_h.o, and libhl_runtime_nogc.a to ~/.local."
     },
     clang: {
@@ -1889,7 +1889,7 @@ make test
 make windows
 
 # Or emit an MSVC COFF object / --no-gc DLL object for cl.exe & link.exe
-./build/bin/hlc --no-gc -c --target x86_64-pc-windows-msvc plugin.hl -o plugin.obj`,
+./build/bin/hlc --no-gc -c --target x86_64-pc-windows-msvc plugin.hln -o plugin.obj`,
       note: "Native Windows MSVC cl.exe/link.exe and .NET 10 hostfxr.dll are exercised on every push in GitHub Actions."
     },
     toml: {

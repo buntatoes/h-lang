@@ -2,19 +2,19 @@
 
 **H** is an early-stage ahead-of-time compiler for **Linux x86_64** and **Windows x86_64**. It emits LLVM IR through LLVM-C and links with the system C compiler. `scripts/bootstrap.sh` probes `llvm-config` from 23 down through 19. This tree is developed with LLVM 23.
 
-`hlc` runs `compiler/typecheck.hl` (no LLVM) and then `compiler/codegen.hl`. `hl-lsp` uses the same `TypeChecker`. `codegen.hl` emits LLVM for a program the typechecker has accepted. The collector is `runtime/hl_gc.hl`. The runtime beside it is `runtime/hl_runtime.hl`. A machine with no `hlc` builds the first one from `bootstrap/hlc_seed.c`.
+`hlc` runs `compiler/typecheck.hln` (no LLVM) and then `compiler/codegen.hln`. `hl-lsp` uses the same `TypeChecker`. `codegen.hln` emits LLVM for a program the typechecker has accepted. The collector is `runtime/hl_gc.hln`. The runtime beside it is `runtime/hl_runtime.hln`. A machine with no `hlc` builds the first one from `bootstrap/hlc_seed.c`.
 
 ---
 
 ## 1. C Snapshot vs. Self-Hosted Compiler
 
-| Component | C snapshot (`bootstrap/hlc_seed.c`, `runtime/hl_runtime.c`) | Self-hosted toolchain (`compiler/`, `runtime/*.hl`) |
+| Component | C snapshot (`bootstrap/hlc_seed.c`, `runtime/hl_runtime.c`) | Self-hosted toolchain (`compiler/`, `runtime/*.hln`) |
 | :--- | :--- | :--- |
-| Implementation language | C11 emitted by `hlc --emit-c` | H (`.hl`) |
+| Implementation language | C11 emitted by `hlc --emit-c` | H (`.hln`) |
 | Role | Builds the first `hlc` on a machine that has GCC or Clang and LLVM, and no `hlc` | The compiler, the collector, the runtime object, and the tools |
 | Language coverage | Whatever subset `compiler/` itself is written in | The current language, including generics and interfaces |
-| Semantic analysis | The emitted copy of `compiler/typecheck.hl` | `compiler/typecheck.hl`, then `compiler/codegen.hl` emits LLVM |
-| LLVM integration | The same LLVM-C calls, written out as C prototypes | `compiler/llvm_c.hl` |
+| Semantic analysis | The emitted copy of `compiler/typecheck.hln` | `compiler/typecheck.hln`, then `compiler/codegen.hln` emits LLVM |
+| LLVM integration | The same LLVM-C calls, written out as C prototypes | `compiler/llvm_c.hln` |
 
 `scripts/bootstrap.sh` probes `llvm-config-23` through `llvm-config-19`, then `llvm-config`. `-g` uses LLVM debug info, and this tree treats LLVM 19 as the oldest probe.
 
@@ -24,12 +24,12 @@
 
 ```mermaid
 flowchart LR
-    Src[".hl Source Modules"] --> Loader["ModuleLoader (main.hl / LspLoader)"]
-    Loader --> Lex["Lexer (compiler/lexer.hl)"]
-    Lex --> Parse["Parser (compiler/parser.hl)"]
-    Parse --> TC["Typechecker (compiler/typecheck.hl)<br/>H, no LLVM"]
+    Src[".hln Source Modules"] --> Loader["ModuleLoader (main.hln / LspLoader)"]
+    Loader --> Lex["Lexer (compiler/lexer.hln)"]
+    Lex --> Parse["Parser (compiler/parser.hln)"]
+    Parse --> TC["Typechecker (compiler/typecheck.hln)<br/>H, no LLVM"]
     TC -->|"diagnostics, no libLLVM"| LSP["hl-lsp<br/>JSON-RPC 2.0 stdio"]
-    TC -->|"accepted program"| CG["Codegen (compiler/codegen.hl)<br/>emits LLVM IR"]
+    TC -->|"accepted program"| CG["Codegen (compiler/codegen.hln)<br/>emits LLVM IR"]
     CG --> Opt["LLVMRunPasses<br/>default&lt;O1|O2|O3&gt;<br/>(skipped at -O0 / -g)"]
     Opt --> Obj["TargetMachine Emit (.o) + gcc Link"]
 ```
@@ -52,14 +52,14 @@ flowchart LR
 
 ---
 
-## 4. Runtime (`runtime/hl_runtime.hl`, `runtime/hl_gc.hl` & OS Layer)
+## 4. Runtime (`runtime/hl_runtime.hln`, `runtime/hl_gc.hln` & OS Layer)
 
-`runtime/hl_runtime.hl` and `runtime/hl_gc.hl` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32), dynamic shared-library bridge (`runtime/hl_ffi.c`), and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation in normal builds goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Normal programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`; `--no-gc` targets omit `libhl_runtime_h.o` and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_ffi` + `hl_nogc_rt`, zero `hl_gc_*` symbols).
+`runtime/hl_runtime.hln` and `runtime/hl_gc.hln` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32), dynamic shared-library bridge (`runtime/hl_ffi.c`), and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation in normal builds goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Normal programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`; `--no-gc` targets omit `libhl_runtime_h.o` and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_ffi` + `hl_nogc_rt`, zero `hl_gc_*` symbols).
 
 Exported symbol groups:
 
 - **Initialization & CLI args:** `hl_init`, `hl_init_args` (stores `g_hl_argc`/`g_hl_argv` and calls `hl_gc_init`), `hl_argc`, `hl_argv`, `hl_getpid`, `hl_os_name`, `hl_process_exit`.
-- **GC allocation:** `hl_gc_alloc` and `hl_gc_alloc_atomic` in `runtime/hl_gc.hl`, plus stop-the-world stack/register scanning hooks in `hl_os.c` / `hl_os_win32.c`.
+- **GC allocation:** `hl_gc_alloc` and `hl_gc_alloc_atomic` in `runtime/hl_gc.hln`, plus stop-the-world stack/register scanning hooks in `hl_os.c` / `hl_os_win32.c`.
 - **Growable `Array[T]`:** `hl_array_new`, `hl_array_push_slot` (2x geometric growth starting at capacity 4), `hl_array_pop_slot`, plus `hl_bounds_check` and `hl_slice_check`.
 - **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`, backing `Heap.alloc` and `Heap.alloc_slice`), `hl_manual_free` (`free`).
 - **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_os_write_stdout`, `hl_os_flush_stdout`, `hl_panic`.
@@ -69,32 +69,32 @@ Exported symbol groups:
 
 ## 5. Frontend Pipeline (`compiler/`)
 
-### `main.hl`, `os.hl` & `ModuleLoader`
+### `main.hln`, `os.hln` & `ModuleLoader`
 
 - Detects `H_HOME` via `$H_HOME`, `/proc/self/exe` (`os.exe_path()`), or working directory so `hlc` runs cleanly from any directory.
-- Resolves entry points (`.hl` file, `<dir>/main.hl`, or `h.toml` manifest including `[dependencies]`).
+- Resolves entry points (`.hln` file, `<dir>/main.hln`, or `h.toml` manifest including `[dependencies]`).
 - Loads the import graph via depth-first traversal (`load_file`), deduplicating via `loaded_paths`, detecting cycles via `visiting`, and searching `[dependencies]` -> relative dir -> CWD -> `-I` dirs -> `std/` -> `$H_HOME/std/`.
 - Populates `ModuleAst` nodes in topological dependency order (imported modules precede importers).
 
-### `lexer.hl` & `token.hl`
+### `lexer.hln` & `token.hln`
 
 - Single-pass scanner classifying uppercase identifiers (`type_ident`), lowercase identifiers/keywords (`ident` / `kw_*`), range tokens (`..`, `..=`), and `@field` (`ivar`) vs `@[` (`attr_open`).
 - Tracks nested string interpolation via `interp_depth` and `resume_string`, emitting `str_part`, embedded expression tokens, `interp_end`, and `str_end` while plain strings emit a single `string_lit`.
 - Handles multi-line chaining by peeking ahead across whitespace/comments after `\n`: if the next token starts with `.` (not `..`) or `&.`, the newline token is suppressed.
 
-### `parser.hl`, `ast.hl` & `diag.hl`
+### `parser.hln`, `ast.hln` & `diag.hln`
 
 - Recursive-descent declaration/statement parser with precedence-climbing expression parsing.
 - Parses operator overload method names (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `[]`, `[]=`) into canonical internal method names (`__op_add`, ..., `__op_index`, `__op_index_set`) and records default parameter expressions on `Param.default_val`.
 - Resolves `[...]` ambiguity with single-token lookahead (`type_ident` after `[` in postfix position parses generic type arguments; anything else parses element indexing).
-- Represents types via `TypeRef` (`ast.hl`) with structural equality (`type_eql`), deterministic name mangling (`type_mangle`), and recursive generic type substitution (`type_subst`).
-- `diag.hl` formats lexer, parser, and typechecker diagnostics with `file:line:col`, source-line extraction, aligned line-number gutter, and caret (`^`) indicator.
+- Represents types via `TypeRef` (`ast.hln`) with structural equality (`type_eql`), deterministic name mangling (`type_mangle`), and recursive generic type substitution (`type_subst`).
+- `diag.hln` formats lexer, parser, and typechecker diagnostics with `file:line:col`, source-line extraction, aligned line-number gutter, and caret (`^`) indicator.
 
 ---
 
-## 6. Single Zero-LLVM Typechecker (`compiler/typecheck.hl`)
+## 6. Single Zero-LLVM Typechecker (`compiler/typecheck.hln`)
 
-`compiler/typecheck.hl` is the single source of truth for static semantics and has **zero dependency on `llvm_c.hl` or `libLLVM`**. Both `hlc` (`compiler/main.hl`) and `hl-lsp` (`tools/hl_lsp.hl`) invoke `TypeChecker.check_modules(mods)` directly.
+`compiler/typecheck.hln` is the single source of truth for static semantics and has **zero dependency on `llvm_c.hln` or `libLLVM`**. Both `hlc` (`compiler/main.hln`) and `hl-lsp` (`tools/hl_lsp.hln`) invoke `TypeChecker.check_modules(mods)` directly.
 
 Key responsibilities:
 
@@ -109,13 +109,13 @@ Key responsibilities:
   - Generic template instantiation, structural type argument unification, explicit `< Interface` conformance, and `[T: Bound]` constraint verification
   - Postfix `?` validation on `Result[T, E]` enums and `T?` optionals
 
-`hl-lsp` links `compiler/typecheck.hl` and does not link `compiler/codegen.hl` or `libLLVM`. Its diagnostics are the typechecker's. `hlc` runs codegen after that, and codegen can still reject a program. Hover, go-to-definition, document symbols, and completions in `tools/hl_lsp.hl` look at the open file's parsed AST.
+`hl-lsp` links `compiler/typecheck.hln` and does not link `compiler/codegen.hln` or `libLLVM`. Its diagnostics are the typechecker's. `hlc` runs codegen after that, and codegen can still reject a program. Hover, go-to-definition, document symbols, and completions in `tools/hl_lsp.hln` look at the open file's parsed AST.
 
 ---
 
-## 7. LLVM backend (`compiler/codegen.hl`)
+## 7. LLVM backend (`compiler/codegen.hln`)
 
-`compiler/codegen.hl` assumes `compiler/typecheck.hl` has already validated all types, nil safety, `@[nogc]`, interfaces, and exhaustiveness, and focuses strictly on LLVM IR lowering, DWARF debug info, optimization, and object emission.
+`compiler/codegen.hln` assumes `compiler/typecheck.hln` has already validated all types, nil safety, `@[nogc]`, interfaces, and exhaustiveness, and focuses strictly on LLVM IR lowering, DWARF debug info, optimization, and object emission.
 
 ### Multi-Pass IR Emission
 
@@ -153,7 +153,7 @@ In `emit_object_file(obj_path, opt_level)`:
    - `-O2` -> `"default<O2>"` (default for `hlc build` / `hlc run`)
    - `-O3` -> `"default<O3>"`
    - `-O0` (and `-g` without explicit `-O*`) skips `LLVMRunPasses` to preserve unoptimized debug stepping.
-4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` / `.obj` object file, then archives `--static-lib` outputs (`ar` / `llvm-lib` / `lib.exe`) or invokes the linker directly via shell-free `os.run_argv` (`gcc` on Linux, or MinGW `gcc` / `lld-link` / MSVC `link.exe` on Windows, forwarding `--shared` and `--def` when building shared libraries). Compiled binaries never link `-lgc`; normal builds link `runtime/hl_gc.hl`, while `--no-gc` builds omit it completely.
+4. Calls `LLVMTargetMachineEmitToFile` to write a native `.o` / `.obj` object file, then archives `--static-lib` outputs (`ar` / `llvm-lib` / `lib.exe`) or invokes the linker directly via shell-free `os.run_argv` (`gcc` on Linux, or MinGW `gcc` / `lld-link` / MSVC `link.exe` on Windows, forwarding `--shared` and `--def` when building shared libraries). Compiled binaries never link `-lgc`; normal builds link `runtime/hl_gc.hln`, while `--no-gc` builds omit it completely.
 
 ---
 

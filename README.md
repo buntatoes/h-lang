@@ -1,4 +1,4 @@
-# H (`.hl`)
+# H (`.hln`)
 
 [![CI](https://github.com/buntatoes/h-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/buntatoes/h-lang/actions/workflows/ci.yml)
 
@@ -15,14 +15,14 @@ A compiled systems and application language for Linux and Windows x86_64. The sy
 
 ## Scope & Platforms
 
-H targets **Linux x86_64** and **Windows x86_64**. Bootstrapping from source on a new machine requires only a C11 compiler (GCC or Clang), LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/` (no Zig and no Boehm `libgc`). Release-by-release changes and current subsystem limits are tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/h-lang/releases). Note that the `.hl` file extension is also used by Haxe's HashLink for bytecode, which is an unrelated format.
+H targets **Linux x86_64** and **Windows x86_64**. Bootstrapping from source on a new machine requires only a C11 compiler (GCC or Clang), LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/` (no Zig and no Boehm `libgc`). Release-by-release changes and current subsystem limits are tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/h-lang/releases). Note that the `.hln` file extension is also used by Haxe's HashLink for bytecode, which is an unrelated format.
 
 ## Overview
 
 - **Readable syntax:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and UFCS dot-chaining (`value.step_one.step_two`) with uppercase-only type names so parsing stays unambiguous.
 - **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler enforces checks, supports flow narrowing, and provides `??`, `&.`, exhaustive `match`, and `Result[T, E]` with `?`.
-- **Ahead-of-time via LLVM:** Compiles `.hl` modules to native object files, executables, and shared or static libraries through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) with no VM or interpreter at runtime.
-- **Hybrid memory control:** Classes, dynamic arrays, and interpolated strings use `runtime/hl_gc.hl`, a conservative mark-and-sweep collector written in H. Value `struct` and `union` layouts, inline `StaticArray[T, N]`, slab arenas (`with_arena`), manual `Heap` allocation, `@[nogc]` per-function verification, and `--no-gc` collector-free builds remain available for low-level code.
+- **Ahead-of-time via LLVM:** Compiles `.hln` modules to native object files, executables, and shared or static libraries through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) with no VM or interpreter at runtime.
+- **Hybrid memory control:** Classes, dynamic arrays, and interpolated strings use `runtime/hl_gc.hln`, a conservative mark-and-sweep collector written in H. Value `struct` and `union` layouts, inline `StaticArray[T, N]`, slab arenas (`with_arena`), manual `Heap` allocation, `@[nogc]` per-function verification, and `--no-gc` collector-free builds remain available for low-level code.
 - **C ABI and foreign interop:** Direct `extern "C"` calls, `@[export]` symbols, cross-ABI calling conventions, inline/external assembly, and runtime shared-library loading (`std/ffi`), alongside C-ABI bridges and binding generators for C++, D, Objective-C, C#, and F#.
 - **Self-hosted toolchain:** The compiler (`hlc`), standard library (`std/`), package manager (`hlpkg`), formatter (`hlfmt`), language server (`hl-lsp`), and test runner (`hlc test`) are written in H and verified via a two-stage bit-for-bit fixed-point bootstrap.
 
@@ -71,7 +71,7 @@ make bootstrap
 ./scripts/install.sh
 
 # Run an H program or seed a new package
-hlc run examples/hello.hl
+hlc run examples/hello.hln
 hlpkg seed my_app
 ```
 
@@ -85,13 +85,13 @@ make test
 
 ## Microbenchmarks
 
-`benchmarks/run.sh` compiles three small programs at `-O3` with `runtime/hl_gc.hl` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median. Sieve and n-body check the same result as the C programs (664579 primes, energy `-0.169026286`). JSON allocates classes, arrays, and strings through `runtime/hl_gc.hl` and has no C or Ruby program.
+`benchmarks/run.sh` compiles three small programs at `-O3` with `runtime/hl_gc.hln` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median. Sieve and n-body check the same result as the C programs (664579 primes, energy `-0.169026286`). JSON allocates classes, arrays, and strings through `runtime/hl_gc.hln` and has no C or Ruby program.
 
 | Benchmark | H (`-O3`) | C (`gcc -O3`) | Ruby (MRI) |
 | :--- | :---: | :---: | :---: |
 | Prime Sieve (10M, `@[nogc]`, raw `Ptr[U8]`) | 14.74 ms | 11.63 ms | 605.91 ms |
 | N-Body (2M steps, `@[nogc]`, value structs) | 76.53 ms | 74.66 ms | — |
-| JSON parse + stringify (20k, `runtime/hl_gc.hl`) | 194.85 ms | — | — |
+| JSON parse + stringify (20k, `runtime/hl_gc.hln`) | 194.85 ms | — | — |
 
 See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program measures and its limits.
 

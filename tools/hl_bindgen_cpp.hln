@@ -1982,7 +1982,7 @@ end
 def main() -> I32
   n = process.argc()
   if n < 2
-    process.eputs("Usage: hl-bindgen-cpp <header.hpp> --out-cpp <shim.cpp> --out-hl <bindings.hl> [--abi <itanium|msvc>] [--dll] [--inst <fn>:<cpp_type>]")
+    process.eputs("Usage: hl-bindgen-cpp <header.hpp> --out-cpp <shim.cpp> --out-hl <bindings.hln> [--abi <itanium|msvc>] [--dll] [--inst <fn>:<cpp_type>]")
     return 1
   end
 

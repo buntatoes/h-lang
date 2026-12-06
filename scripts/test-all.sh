@@ -41,7 +41,7 @@ esac
 
 TMP_DIR="$(mktemp -d /tmp/hl_test_all.XXXXXX)"
 HTTPS_PID=""
-trap '[ -n "$HTTPS_PID" ] && kill "$HTTPS_PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hl" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hl" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hl"' EXIT
+trap '[ -n "$HTTPS_PID" ] && kill "$HTTPS_PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hln"' EXIT
 
 cd "$REPO_ROOT"
 
@@ -49,7 +49,7 @@ echo "=== 1. C snapshot reproducibility & --emit-c scope diagnostic ==="
 "$HLC" --emit-c compiler/ -o "$TMP_DIR/hlc_seed_check.c"
 cmp bootstrap/hlc_seed.c "$TMP_DIR/hlc_seed_check.c"
 
-cat << 'EOF' > "$TMP_DIR/unsupported_emit_c.hl"
+cat << 'EOF' > "$TMP_DIR/unsupported_emit_c.hln"
 def main() -> I32
   for i in 0..3
     _ = i
@@ -57,7 +57,7 @@ def main() -> I32
   0
 end
 EOF
-if "$HLC" --emit-c "$TMP_DIR/unsupported_emit_c.hl" -o "$TMP_DIR/unsupported.c" 2>"$TMP_DIR/unsupported.err"; then
+if "$HLC" --emit-c "$TMP_DIR/unsupported_emit_c.hln" -o "$TMP_DIR/unsupported.c" 2>"$TMP_DIR/unsupported.err"; then
   echo "FAIL: expected --emit-c to reject unsupported 'for' loop" >&2
   exit 1
 fi
@@ -99,24 +99,24 @@ run_example() {
   fi
 }
 
-run_example "examples/hello.hl" "Hello from H! 6 * 7 = 42"
-run_example "examples/vec2.hl" "a . b = 22"
-run_example "examples/control_flow.hl" "$(printf 'chained=25\nfound=8\nfallback=-1, resolved_flag=false')"
-run_example "examples/arena_printf.hl" "packet id=7 score=98.5"
-run_example "examples/chaining_fn.hl" "total=100, in_bounds=true"
-run_example "examples/classes_safe_nav.hl" "active=Lin:115, missing=none, mentor=Ada, none=no-mentor, fast=42"
-run_example "examples/collections.hl" "$(printf 'nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!')"
-run_example "examples/blocks_closures.hl" "fast=139, add7_twice=24, closure_sum=18"
-run_example "examples/enum_match.hl" "c=2 same=true id(score) int(42) op(plus) bits=17"
-run_example "examples/modules/main.hl" "manhattan=7, a=20, b=100, ref=60, acc=120"
-run_example "examples/stdlib_demo.hl" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hl map=24,120,-1 fs=h-std-ok"
-run_example "examples/http_json_api.hl" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
+run_example "examples/hello.hln" "Hello from H! 6 * 7 = 42"
+run_example "examples/vec2.hln" "a . b = 22"
+run_example "examples/control_flow.hln" "$(printf 'chained=25\nfound=8\nfallback=-1, resolved_flag=false')"
+run_example "examples/arena_printf.hln" "packet id=7 score=98.5"
+run_example "examples/chaining_fn.hln" "total=100, in_bounds=true"
+run_example "examples/classes_safe_nav.hln" "active=Lin:115, missing=none, mentor=Ada, none=no-mentor, fast=42"
+run_example "examples/collections.hln" "$(printf 'nogc sum=120 slice=world len=5\narr_sum=19, last=5, empty_pop=-99, sub=H!')"
+run_example "examples/blocks_closures.hln" "fast=139, add7_twice=24, closure_sum=18"
+run_example "examples/enum_match.hln" "c=2 same=true id(score) int(42) op(plus) bits=17"
+run_example "examples/modules/main.hln" "manhattan=7, a=20, b=100, ref=60, acc=120"
+run_example "examples/stdlib_demo.hln" "math=1024,12,9 str=alpha|beta|gamma,-42,-1 path=main.hln map=24,120,-1 fs=h-std-ok"
+run_example "examples/http_json_api.hln" "$(printf 'GET /health -> 200 {"status":"ok","lang":"H"}\nPOST /double -> 200 {"input":21,"result":42}\nGET /missing -> 404 route /missing not found')"
 
 # shellcheck disable=SC2086
-ir_out="$("$HLC" run --runtime "$RT" examples/llvm_c_ir.hl $LLVM_FLAGS)"
+ir_out="$("$HLC" run --runtime "$RT" examples/llvm_c_ir.hln $LLVM_FLAGS)"
 case "$ir_out" in
   *"define i64 @add(i64 %0, i64 %1)"*) ;;
-  *) echo "FAIL: examples/llvm_c_ir.hl unexpected IR" >&2; exit 1 ;;
+  *) echo "FAIL: examples/llvm_c_ir.hln unexpected IR" >&2; exit 1 ;;
 esac
 echo "  13 examples passed"
 
@@ -153,8 +153,8 @@ echo "=== 6. Negative SPEC.md enforcement checks (30 cases) ==="
 check_reject() {
   needle="$1"
   src="$2"
-  printf '%s\n' "$src" > "$TMP_DIR/neg.hl"
-  if "$HLC" "$TMP_DIR/neg.hl" --runtime "$RT" -o "$TMP_DIR/neg_bin" 2>"$TMP_DIR/neg.err"; then
+  printf '%s\n' "$src" > "$TMP_DIR/neg.hln"
+  if "$HLC" "$TMP_DIR/neg.hln" --runtime "$RT" -o "$TMP_DIR/neg_bin" 2>"$TMP_DIR/neg.err"; then
     echo "FAIL: expected rejection ($needle) for:" >&2
     printf '%s\n' "$src" >&2
     exit 1
@@ -420,18 +420,18 @@ end"
 echo "  30 negative SPEC cases passed"
 
 echo "=== 7. Multi-module visibility & ambiguity checks ==="
-cat << 'EOF' > "$TMP_DIR/mod_leaf.hl"
+cat << 'EOF' > "$TMP_DIR/mod_leaf.hln"
 struct SecretBox
   val: I64
 end
 EOF
-cat << 'EOF' > "$TMP_DIR/mod_mid.hl"
+cat << 'EOF' > "$TMP_DIR/mod_mid.hln"
 import mod_leaf
 def open_secret() -> SecretBox
   SecretBox.new(77)
 end
 EOF
-cat << 'EOF' > "$TMP_DIR/mod_dup1.hl"
+cat << 'EOF' > "$TMP_DIR/mod_dup1.hln"
 struct SharedCfg
   port: I64
 end
@@ -439,7 +439,7 @@ interface Measurable
   def measure() -> I64
 end
 EOF
-cat << 'EOF' > "$TMP_DIR/mod_dup2.hl"
+cat << 'EOF' > "$TMP_DIR/mod_dup2.hln"
 struct SharedCfg
   port: I64
 end
@@ -448,7 +448,7 @@ interface Measurable
 end
 EOF
 
-cat << 'EOF' > "$TMP_DIR/mod_pos.hl"
+cat << 'EOF' > "$TMP_DIR/mod_pos.hln"
 import mod_mid
 def main() -> I32
   b = mod_mid.open_secret()
@@ -456,7 +456,7 @@ def main() -> I32
   0
 end
 EOF
-mpos="$("$HLC" run --runtime "$RT" "$TMP_DIR/mod_pos.hl")"
+mpos="$("$HLC" run --runtime "$RT" "$TMP_DIR/mod_pos.hln")"
 if [ "$mpos" != "77" ]; then
   echo "FAIL: multi-module positive test got '$mpos'" >&2
   exit 1
@@ -491,7 +491,7 @@ echo "  multi-module checks passed"
 
 # Binary Embed.bytes check (embedded NUL bytes + PNG magic) & missing-file compile error
 printf '\211PNG\r\n\032\n\000\000\000\r\377\000B' > "$TMP_DIR/embed_bin.dat"
-cat << 'EOF' > "$TMP_DIR/embed_bin_test.hl"
+cat << 'EOF' > "$TMP_DIR/embed_bin_test.hln"
 def main() -> I32
   b = Embed.bytes("embed_bin.dat")
   if b.len != 15
@@ -506,7 +506,7 @@ def main() -> I32
   0
 end
 EOF
-eb_out="$("$HLC" run --runtime "$RT" "$TMP_DIR/embed_bin_test.hl")"
+eb_out="$("$HLC" run --runtime "$RT" "$TMP_DIR/embed_bin_test.hln")"
 if [ "$eb_out" != "embed_bin_ok=15" ]; then
   echo "FAIL: binary Embed.bytes got '$eb_out'" >&2
   exit 1
@@ -520,9 +520,9 @@ echo "  binary Embed.bytes checks passed"
 echo "=== 8. Native & managed interop bridges ==="
 "$BUILD_DIR/bin/hl-bindgen-cpp" examples/cpp_interop/counter.hpp \
   --out-cpp "$TMP_DIR/counter_shim.cpp" \
-  --out-hl examples/cpp_interop/counter_bind.hl
+  --out-hl examples/cpp_interop/counter_bind.hln
 g++ -std=c++17 -O2 -I. -c "$TMP_DIR/counter_shim.cpp" -o "$TMP_DIR/counter_shim.o"
-cpp_out="$("$HLC" run --runtime "$RT" examples/cpp_interop/main.hl "$TMP_DIR/counter_shim.o" -lstdc++)"
+cpp_out="$("$HLC" run --runtime "$RT" examples/cpp_interop/main.hln "$TMP_DIR/counter_shim.o" -lstdc++)"
 if [ "$cpp_out" != "cpp v1=15 v2=42 err=negative delta not allowed after=42 reset=0 clamp=100,0" ]; then
   echo "FAIL: C++ interop got '$cpp_out'" >&2
   exit 1
@@ -532,9 +532,9 @@ echo "  C++ interop passed"
 # Real-header C++17 interop (namespace, class, overloads, enum class, std::string, exceptions)
 "$BUILD_DIR/bin/hl-bindgen-cpp" examples/cpp_real_header/ledger.hpp \
   --out-cpp "$TMP_DIR/ledger_shim.cpp" \
-  --out-hl examples/cpp_real_header/ledger_bind.hl
+  --out-hl examples/cpp_real_header/ledger_bind.hln
 g++ -std=c++17 -Wall -Wextra -Werror -O2 -I. -c "$TMP_DIR/ledger_shim.cpp" -o "$TMP_DIR/ledger_shim.o"
-ledger_out="$("$HLC" run --runtime "$RT" examples/cpp_real_header/main.hl "$TMP_DIR/ledger_shim.o" -lstdc++)"
+ledger_out="$("$HLC" run --runtime "$RT" examples/cpp_real_header/main.hln "$TMP_DIR/ledger_shim.o" -lstdc++)"
 if [ "$ledger_out" != "ledger a:Ada=25 b:Grace=120(rent) b1=150 b2=120 kind=withdraw tag=tx:fee err=insufficient funds after=120" ]; then
   echo "FAIL: C++ real-header interop got '$ledger_out'" >&2
   exit 1
@@ -557,20 +557,20 @@ public:
 EOF
 "$BUILD_DIR/bin/hl-bindgen-cpp" "$TMP_DIR/msvc_sample.hpp" --abi msvc --dll \
   --out-cpp "$TMP_DIR/msvc_shim.cpp" \
-  --out-hl "$TMP_DIR/msvc_bind.hl"
+  --out-hl "$TMP_DIR/msvc_bind.hln"
 grep -Fq 'HL_CPP_API' "$TMP_DIR/msvc_shim.cpp"
 grep -Fq '#define HL_CPP_DLL 1' "$TMP_DIR/msvc_shim.cpp"
 grep -Fq '__declspec(dllexport)' "$TMP_DIR/msvc_shim.cpp"
 grep -Fq 'catch (...)' "$TMP_DIR/msvc_shim.cpp"
-grep -Fq 'def c_WinCalc_new(init: I32) -> Ptr[Void]' "$TMP_DIR/msvc_bind.hl"
-grep -Fq 'def c_WinCalc_scale(self_ptr: Ptr[Void], factor: U32, bias: I64) -> I32' "$TMP_DIR/msvc_bind.hl"
-grep -Fq 'def c_WinCalc_total(self_ptr: Ptr[Void]) -> U64' "$TMP_DIR/msvc_bind.hl"
-grep -Fq 'def win_id_i32(x: I32) -> I32 = "win_id_i32"' "$TMP_DIR/msvc_bind.hl"
+grep -Fq 'def c_WinCalc_new(init: I32) -> Ptr[Void]' "$TMP_DIR/msvc_bind.hln"
+grep -Fq 'def c_WinCalc_scale(self_ptr: Ptr[Void], factor: U32, bias: I64) -> I32' "$TMP_DIR/msvc_bind.hln"
+grep -Fq 'def c_WinCalc_total(self_ptr: Ptr[Void]) -> U64' "$TMP_DIR/msvc_bind.hln"
+grep -Fq 'def win_id_i32(x: I32) -> I32 = "win_id_i32"' "$TMP_DIR/msvc_bind.hln"
 echo "  MSVC hl-bindgen-cpp (--abi msvc --dll) check passed"
 
 if command -v ldc2 >/dev/null 2>&1; then
   ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of="$TMP_DIR/d_greeter.o"
-  d_out="$("$HLC" run --runtime "$RT" examples/d_interop/main.hl "$TMP_DIR/d_greeter.o" -lphobos2-ldc-shared -ldruntime-ldc-shared)"
+  d_out="$("$HLC" run --runtime "$RT" examples/d_interop/main.hln "$TMP_DIR/d_greeter.o" -lphobos2-ldc-shared -ldruntime-ldc-shared)"
   if [ "$d_out" != "d_interop bal=200 summary=Ada:200" ]; then
     echo "FAIL: D interop got '$d_out'" >&2
     exit 1
@@ -579,7 +579,7 @@ if command -v ldc2 >/dev/null 2>&1; then
 fi
 
 if printf 'int main(void){return 0;}\n' | gcc -x c - -lobjc -o "$TMP_DIR/probe_objc" >/dev/null 2>&1; then
-  objc_out="$("$HLC" run --runtime "$RT" examples/objc_interop/main.hl -lobjc)"
+  objc_out="$("$HLC" run --runtime "$RT" examples/objc_interop/main.hln -lobjc)"
   if [ "$objc_out" != "objc class=HlObjcCounter v1=42 v2=42" ]; then
     echo "FAIL: Objective-C interop got '$objc_out'" >&2
     exit 1
@@ -597,7 +597,7 @@ if command -v dotnet >/dev/null 2>&1 \
   dotnet "$SDK/Roslyn/bincore/csc.dll" -nologo -target:library -out:"$TMP_DIR/dotnet/CSharpLib.dll" "@$TMP_DIR/dotnet/refs.rsp" examples/dotnet_interop/CSharpLib.cs
   dotnet "$SDK/FSharp/fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:"$TMP_DIR/dotnet/FSharpBridge.dll" "@$TMP_DIR/dotnet/refs.rsp" -r:"$SDK/FSharp/FSharp.Core.dll" examples/dotnet_interop/FSharpBridge.fs
   cp "$SDK/FSharp/FSharp.Core.dll" "$TMP_DIR/dotnet/"
-  "$HLC" examples/dotnet_interop/main.hl --runtime "$RT" -o "$TMP_DIR/dotnet/dotnet_demo"
+  "$HLC" examples/dotnet_interop/main.hln --runtime "$RT" -o "$TMP_DIR/dotnet/dotnet_demo"
   dn_out="$("$TMP_DIR/dotnet/dotnet_demo" examples/dotnet_interop/hl_dotnet.runtimeconfig.json "$TMP_DIR/dotnet/CSharpLib.dll" "$TMP_DIR/dotnet/FSharpBridge.dll")"
   if [ "$dn_out" != "dotnet cs=42,fib=55 fs=Rect(5x8):40,Circle(4):48" ]; then
     echo "FAIL: .NET interop got '$dn_out'" >&2
@@ -610,13 +610,13 @@ if command -v dotnet >/dev/null 2>&1 \
   "$BUILD_DIR/bin/hl-bindgen-dotnet" examples/dotnet_bindgen/bindings.json \
     --out-cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs" \
     --out-fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs" \
-    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hl
+    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
   dotnet "$SDK/Roslyn/bincore/csc.dll" -nologo -target:library -out:"$TMP_DIR/dotnet_gen/CSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
     examples/dotnet_bindgen/CSharpDomain.cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs"
   dotnet "$SDK/FSharp/fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:"$TMP_DIR/dotnet_gen/FSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
     -r:"$SDK/FSharp/FSharp.Core.dll" examples/dotnet_bindgen/FSharpDomain.fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs"
   cp "$SDK/FSharp/FSharp.Core.dll" "$TMP_DIR/dotnet_gen/"
-  "$HLC" examples/dotnet_bindgen/main.hl --runtime "$RT" -o "$TMP_DIR/dotnet_gen/dotnet_bindgen_demo"
+  "$HLC" examples/dotnet_bindgen/main.hln --runtime "$RT" -o "$TMP_DIR/dotnet_gen/dotnet_bindgen_demo"
   dng_out="$("$TMP_DIR/dotnet_gen/dotnet_bindgen_demo" examples/dotnet_interop/hl_dotnet.runtimeconfig.json "$TMP_DIR/dotnet_gen/CSharpDomain.dll" "$TMP_DIR/dotnet_gen/FSharpDomain.dll")"
   if [ "$dng_out" != "gen_dotnet cs=42,fib=55,even=true,chk=105 fs=Rect(10x16):160,Circle(4):48,Point:0" ]; then
     echo "FAIL: generated .NET C#/F# bindgen got '$dng_out'" >&2
@@ -633,21 +633,21 @@ if [ "$ver_out" != "hlc 0.3.0" ]; then
 fi
 
 # Verify inline fast-path bounds & slice checks still emit exact H runtime panic diagnostics on OOB
-cat << 'EOF' > "$TMP_DIR/oob_idx.hl"
+cat << 'EOF' > "$TMP_DIR/oob_idx.hln"
 def main() -> I32
   xs = [10, 20, 30]
   puts("#{xs[3]}")
   0
 end
 EOF
-"$HLC" -O3 "$TMP_DIR/oob_idx.hl" --runtime "$RT" -o "$TMP_DIR/oob_idx_bin"
+"$HLC" -O3 "$TMP_DIR/oob_idx.hln" --runtime "$RT" -o "$TMP_DIR/oob_idx_bin"
 if (ulimit -c 0; "$TMP_DIR/oob_idx_bin") 2>"$TMP_DIR/oob_idx.err"; then
   echo "FAIL: expected OOB index binary to panic" >&2
   exit 1
 fi
 grep -Fq "H runtime panic: index 3 out of bounds for length 3" "$TMP_DIR/oob_idx.err"
 
-cat << 'EOF' > "$TMP_DIR/oob_sl.hl"
+cat << 'EOF' > "$TMP_DIR/oob_sl.hln"
 def main() -> I32
   xs = [10, 20, 30]
   s = xs.as_slice.slice(2, 5)
@@ -655,7 +655,7 @@ def main() -> I32
   0
 end
 EOF
-"$HLC" -O3 "$TMP_DIR/oob_sl.hl" --runtime "$RT" -o "$TMP_DIR/oob_sl_bin"
+"$HLC" -O3 "$TMP_DIR/oob_sl.hln" --runtime "$RT" -o "$TMP_DIR/oob_sl_bin"
 if (ulimit -c 0; "$TMP_DIR/oob_sl_bin") 2>"$TMP_DIR/oob_sl.err"; then
   echo "FAIL: expected invalid slice binary to panic" >&2
   exit 1
@@ -693,13 +693,13 @@ check_reject "unsupported memory ordering" "def main() -> I32
   0
 end"
 
-cat << 'EOF' > "$TMP_DIR/bad_nogc.hl"
+cat << 'EOF' > "$TMP_DIR/bad_nogc.hln"
 def main() -> I32
   xs = [1, 2, 3]
   xs.len.to_i32
 end
 EOF
-if "$HLC" --no-gc "$TMP_DIR/bad_nogc.hl" -o "$TMP_DIR/bad_nogc" >/dev/null 2>&1; then
+if "$HLC" --no-gc "$TMP_DIR/bad_nogc.hln" -o "$TMP_DIR/bad_nogc" >/dev/null 2>&1; then
   echo "FAIL: --no-gc accepted GC array literal" >&2
   exit 1
 fi
@@ -716,7 +716,7 @@ hl_ext_asm_mul_add:
   retq
 EOF
 
-cat << 'EOF' > "$TMP_DIR/hsys_lib.hl"
+cat << 'EOF' > "$TMP_DIR/hsys_lib.hln"
 import "std/sync" as sync
 import "std/hash/sha256" as sha256
 
@@ -773,8 +773,8 @@ def bump_counter(delta: I64) -> I64
 end
 EOF
 
-"$HLC" --no-gc --static-lib "$TMP_DIR/hsys_lib.hl" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.a"
-"$HLC" --no-gc --shared "$TMP_DIR/hsys_lib.hl" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.so"
+"$HLC" --no-gc --static-lib "$TMP_DIR/hsys_lib.hln" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.a"
+"$HLC" --no-gc --shared "$TMP_DIR/hsys_lib.hln" "$TMP_DIR/ext_helper.s" -o "$TMP_DIR/libhsys.so"
 
 if nm "$TMP_DIR/libhsys.a" | grep -Eq 'hl_gc_|libgc'; then
   echo "FAIL: --no-gc static archive unexpectedly references GC symbols" >&2
@@ -786,7 +786,7 @@ if nm -D "$TMP_DIR/libhsys.so" | grep -Eq 'hl_gc_|libgc'; then
   nm -D "$TMP_DIR/libhsys.so" >&2
   exit 1
 fi
-"$HLC" --no-gc --emit-llvm "$TMP_DIR/hsys_lib.hl" > "$TMP_DIR/hsys_lib.ll"
+"$HLC" --no-gc --emit-llvm "$TMP_DIR/hsys_lib.hln" > "$TMP_DIR/hsys_lib.ll"
 grep -Fq '@hl_hsys_vtbl = constant' "$TMP_DIR/hsys_lib.ll"
 if grep -Fq 'llvm.global_ctors' "$TMP_DIR/hsys_lib.ll"; then
   echo "FAIL: constant vtable unexpectedly emitted runtime global_ctors" >&2
@@ -843,7 +843,7 @@ if [ "$st_out" != "c_host v1=731 v2=418 h0=ba tr=42 c=10,42" ]; then
 fi
 
 # Pure --no-gc loader using raw argc/argv directly without GC String!
-cat << 'EOF' > "$TMP_DIR/nogc_ffi_loader.hl"
+cat << 'EOF' > "$TMP_DIR/nogc_ffi_loader.hln"
 import "std/ffi" as ffi
 
 extern "C" def hl_argc() -> I32 = "hl_argc"
@@ -883,7 +883,7 @@ def main() -> I32
 end
 EOF
 # Re-link libhsys.so with -Wl,--export-dynamic on loader so g_c_scale resolves from host executable
-"$HLC" --no-gc "$TMP_DIR/nogc_ffi_loader.hl" -Wl,--export-dynamic -o "$TMP_DIR/nogc_ffi_loader"
+"$HLC" --no-gc "$TMP_DIR/nogc_ffi_loader.hln" -Wl,--export-dynamic -o "$TMP_DIR/nogc_ffi_loader"
 if nm "$TMP_DIR/nogc_ffi_loader" | grep -Eq 'hl_gc_|libgc'; then
   echo "FAIL: --no-gc executable unexpectedly references GC symbols" >&2
   exit 1
@@ -910,7 +910,7 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
 
   mkdir -p "$TMP_DIR/https_root" "$TMP_DIR/ws/local_math" "$TMP_DIR/ws/demo_app" "$TMP_DIR/pkg_cache"
 
-  cat << 'EOF' > "$TMP_DIR/ws/local_math/lib.hl"
+  cat << 'EOF' > "$TMP_DIR/ws/local_math/lib.hln"
 def add_bias(v: I64) -> I64
   v + 100
 end
@@ -961,12 +961,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 port = httpd.server_address[1]
 
-# Build pkg_b-0.1.0.zip and pkg_a-0.1.0.tar.gz (both using src/lib.hl + same-named InternalCfg struct to verify module/mono symbol isolation)
+# Build pkg_b-0.1.0.zip and pkg_a-0.1.0.tar.gz (both using src/lib.hln + same-named InternalCfg struct to verify module/mono symbol isolation)
 zb = io.BytesIO()
 with zipfile.ZipFile(zb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     zf.writestr("pkg_b-0.1.0/h.toml", '[package]\nname = "pkg_b"\nversion = "0.1.0"\n')
     zf.writestr(
-        "pkg_b-0.1.0/src/lib.hl",
+        "pkg_b-0.1.0/src/lib.hln",
         "import result\n\nstruct InternalCfg\n  factor: I64\nend\n\ndef make_cfg() -> Result[InternalCfg, String]\n  Result[InternalCfg, String].ok(InternalCfg.new(7))\nend\n\ndef scale_factor() -> I64\n  match make_cfg()\n  when .ok(c)\n    c.factor\n  when .err(_)\n    0\n  end\nend\n",
     )
 (root / "pkg_b-0.1.0.zip").write_bytes(zb.getvalue())
@@ -993,7 +993,7 @@ with tarfile.open(fileobj=tb, mode="w:gz") as tf:
         b"  end\n"
         b"end\n"
     )
-    for arcname, payload in [("pkg_a-0.1.0/h.toml", toml_a), ("pkg_a-0.1.0/src/lib.hl", lib_a)]:
+    for arcname, payload in [("pkg_a-0.1.0/h.toml", toml_a), ("pkg_a-0.1.0/src/lib.hln", lib_a)]:
         ti = tarfile.TarInfo(arcname)
         ti.size = len(payload)
         ti.mode = 0o644
@@ -1016,7 +1016,7 @@ PY
   HTTPS_PORT="$(cat "$TMP_DIR/https.port")"
 
   # 1. Verify std/tls + std/http TLS CA verification & hostname SAN verification
-  cat << 'EOF' > "$TMP_DIR/tls_client_gate.hl"
+  cat << 'EOF' > "$TMP_DIR/tls_client_gate.hln"
 import "std/http" as http
 import "std/env" as env
 import "std/str" as str
@@ -1067,7 +1067,7 @@ def main() -> I32
 end
 EOF
 
-  "$HLC" "$TMP_DIR/tls_client_gate.hl" --runtime "$RT" -o "$TMP_DIR/tls_client_gate"
+  "$HLC" "$TMP_DIR/tls_client_gate.hln" --runtime "$RT" -o "$TMP_DIR/tls_client_gate"
   u_out="$(TLS_PORT="$HTTPS_PORT" TLS_TEST_MODE=untrusted SSL_CERT_FILE=/dev/null "$TMP_DIR/tls_client_gate")"
   if [ "$u_out" != "untrusted_rejected_ok" ]; then
     echo "FAIL: expected untrusted TLS cert rejection, got '$u_out'" >&2
@@ -1135,13 +1135,13 @@ PY
   wait "$HTTPS_PID" 2>/dev/null || true
   HTTPS_PID=""
 
-  cat << 'EOF' > "$TMP_DIR/ws/demo_app/src/helper.hl"
+  cat << 'EOF' > "$TMP_DIR/ws/demo_app/src/helper.hln"
 def base_input() -> I64
   6
 end
 EOF
 
-  cat << 'EOF' > "$TMP_DIR/ws/demo_app/src/main.hl"
+  cat << 'EOF' > "$TMP_DIR/ws/demo_app/src/main.hln"
 import local_math
 import pkg_a
 import helper
@@ -1153,7 +1153,7 @@ def main() -> I32
 end
 EOF
 
-  cat << 'EOF' > "$TMP_DIR/ws/demo_app/tests/smoke_test.hl"
+  cat << 'EOF' > "$TMP_DIR/ws/demo_app/tests/smoke_test.hln"
 import test
 import local_math
 import pkg_a
@@ -1173,7 +1173,7 @@ EOF
   fi
 
   # 5. hl-lsp cached h.lock + local dependency diagnostic check (zero network)
-  python3 - "$BUILD_DIR/bin/hl-lsp" "$TMP_DIR/ws/demo_app/src/main.hl" "$TMP_DIR/pkg_cache" << 'PY'
+  python3 - "$BUILD_DIR/bin/hl-lsp" "$TMP_DIR/ws/demo_app/src/main.hln" "$TMP_DIR/pkg_cache" << 'PY'
 import json, os, subprocess, sys, pathlib
 
 lsp_bin, main_hl, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]

@@ -580,7 +580,7 @@ def format_manifest_toml(cfg: ManifestData) -> String
   end
   ent = cfg.raw_entry
   if ent.len == 0
-    ent = "src/main.hl"
+    ent = "src/main.hln"
   end
   out = out + "entry = \"#{ent}\"\n"
   if cfg.opt >= 0

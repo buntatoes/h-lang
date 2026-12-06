@@ -1,6 +1,6 @@
 # Standard Library
 
-The **H** standard library lives in `std/` (and installs to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written in H on top of the portable C-ABI OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32). Because the module loader searches `std/<name>.hl` and `$H_HOME/std/<name>.hl` automatically, standard modules can be imported concisely or with explicit paths:
+The **H** standard library lives in `std/` (and installs to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written in H on top of the portable C-ABI OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32). Because the module loader searches `std/<name>.hln` and `$H_HOME/std/<name>.hln` automatically, standard modules can be imported concisely or with explicit paths:
 
 ```ruby
 import math
@@ -103,7 +103,7 @@ Cross-platform `/` and `\` path utilities:
 - `@[nogc] is_sep(ch: U8) -> Bool`
 - `dirname(path: String) -> String` — parent directory (`"."` if no separator, `"/"` for POSIX root)
 - `basename(path: String) -> String` — final path component
-- `extension(path: String) -> String` — extension including leading `.` (e.g. `".hl"`, or `""` for dotfiles/no extension)
+- `extension(path: String) -> String` — extension including leading `.` (e.g. `".hln"`, or `""` for dotfiles/no extension)
 - `stem(path: String) -> String` — basename without extension
 - `join(a: String, b: String) -> String` — joins without duplicating trailing separators
 - `has_ext(path: String, ext: String) -> Bool`
@@ -290,7 +290,7 @@ Integrates directly with the postfix `?` error propagation operator. See [Generi
 
 ## `std/test`
 
-Used by `hlc test` harnesses and user test files (`*_test.hl`). Tracks global check and failure counters:
+Used by `hlc test` harnesses and user test files (`*_test.hln`). Tracks global check and failure counters:
 
 - `reset_counts() -> Void`, `fail_count() -> I64`, `check_count() -> I64`
 - `fail(msg: String) -> Void`

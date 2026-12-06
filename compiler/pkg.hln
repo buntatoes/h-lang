@@ -345,7 +345,7 @@ def cmd_seed(args: Array[String]) -> I32
     end
   end
 
-  toml_text = "[package]\nname = \"#{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.hl\"\nopt = 2\n"
+  toml_text = "[package]\nname = \"#{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.hln\"\nopt = 2\n"
   if os.write_file("h.toml", toml_text) != 0
     os.eputs("hlpkg seed: failed writing h.toml")
     return 1
@@ -356,14 +356,14 @@ def cmd_seed(args: Array[String]) -> I32
     return 1
   end
 
-  if !os.file_exists("src/main.hl")
+  if !os.file_exists("src/main.hln")
     main_src = "def main() -> I32\n  puts(\"Hello from #{pkg_name}!\")\n  0\nend\n"
-    _ = os.write_file("src/main.hl", main_src)
+    _ = os.write_file("src/main.hln", main_src)
   end
 
-  if !os.file_exists("tests/smoke_test.hl")
+  if !os.file_exists("tests/smoke_test.hln")
     test_src = "import test\n\ndef test_smoke() -> Void\n  test.assert(true, \"smoke\")\nend\n"
-    _ = os.write_file("tests/smoke_test.hl", test_src)
+    _ = os.write_file("tests/smoke_test.hln", test_src)
   end
 
   if !os.file_exists(".gitignore")

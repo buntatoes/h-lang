@@ -1,8 +1,13 @@
 # Changelog
 
-All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases). Prior releases remain published alongside newer versions as fallback toolchains.
+All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
 ## [0.3.0] - 2026-12-06
+
+### Breaking Change — `.hln` Source File Extension Cutover
+- **Migrated H source files from `.hl` to `.hln` (legacy `.hl` support removed):**
+  - The `.hl` extension collided across GitHub with HashLink, Hyperlambda, Hyprlang, HOL Light, and existing GitHub Linguist entries (originally misread as unoccupied). H now uses `.hln` exclusively across `hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hlcheck`, `hlrun`, standard library modules, tests, editor integrations, and regenerated `bootstrap/hlc_seed.c`.
+  - Earlier pre-`0.3.0` `.hl` releases are superseded by this cutover while retaining all `0.3.0` compiler, runtime, networking, TLS, and package-manager features.
 
 ### Added
 - **DNS, Dual-Stack IPv4/IPv6, & Socket Timeouts (`std/net`):**
