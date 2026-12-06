@@ -117,7 +117,7 @@ end
 EOF
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" "$OUT_DIR/tmp/win_c_interop.hl" "$OUT_DIR/tmp/win_c_helper.obj" -o "$OUT_DIR/bin/win_c_interop.exe"
 
-# Compile Windows GC + STW threads + env/time/net smoke runner using tests/gc_test.hl
+# Compile Windows GC + STW threads + File/IO/binary/hex/utf16/rand/Embed + env/time/net smoke runner
 cat << 'EOF' > "$OUT_DIR/tmp/win_gc_runner.hl"
 import "std/test" as t
 import "std/env" as env
@@ -125,6 +125,8 @@ import "std/time" as time
 import "std/net" as net
 import "std/result" as result
 import "tests/gc_test" as gc
+import "tests/io_fs_embed_test" as io_t
+import "tests/http_and_ergonomics_test" as http_t
 
 def main() -> I32
   gc.test_gc_reclaims_dead_garbage()
@@ -133,6 +135,17 @@ def main() -> I32
   gc.test_gc_global_root_survival()
   gc.test_gc_deep_object_graph()
   gc.test_gc_multithread_stw_stress()
+
+  io_t.test_heap_slice_and_u64_literals()
+  io_t.test_embed_str_and_bytes()
+  io_t.test_chunked_file_and_fs_extras()
+  io_t.test_binary_hex_utf16_and_rand()
+  io_t.test_str_time_env_and_piped_process()
+
+  http_t.test_tcp_binary_bytes()
+  http_t.test_http_query_headers_binary_and_sse()
+
+  t.assert_eq_str(env.os_name(), "windows", "win env.os_name")
 
   t.assert(env.set("HL_WIN_TEST_ENV", "win_ok"), "win env.set")
   t.assert_eq_str(env.get("HL_WIN_TEST_ENV") ?? "", "win_ok", "win env.get")

@@ -1,0 +1,130 @@
+# Little-endian and big-endian fixed-width binary encoding/decoding helpers.
+
+@[nogc]
+def get_u16_le(buf: Slice[U8], off: Usize) -> U16
+  b0 = buf[off].to_u16
+  b1 = buf[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+@[nogc]
+def get_u16_be(buf: Slice[U8], off: Usize) -> U16
+  b0 = buf[off].to_u16
+  b1 = buf[off + 1].to_u16
+  (b0 << 8) | b1
+end
+
+@[nogc]
+def get_u32_le(buf: Slice[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def get_u32_be(buf: Slice[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+end
+
+@[nogc]
+def get_u64_le(buf: Slice[U8], off: Usize) -> U64
+  lo = get_u32_le(buf, off).to_u64
+  hi = get_u32_le(buf, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def get_u64_be(buf: Slice[U8], off: Usize) -> U64
+  hi = get_u32_be(buf, off).to_u64
+  lo = get_u32_be(buf, off + 4).to_u64
+  (hi << 32) | lo
+end
+
+@[nogc]
+def put_u16_le(buf: Slice[U8], off: Usize, val: U16) -> Void
+  buf[off] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u16_be(buf: Slice[U8], off: Usize, val: U16) -> Void
+  buf[off] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 1] = (val & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u32_le(buf: Slice[U8], off: Usize, val: U32) -> Void
+  buf[off] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u32_be(buf: Slice[U8], off: Usize, val: U32) -> Void
+  buf[off] = ((val >> 24) & 0xFF).to_u8
+  buf[off + 1] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 3] = (val & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u64_le(buf: Slice[U8], off: Usize, val: U64) -> Void
+  put_u32_le(buf, off, (val & 0xFFFFFFFF).to_u32)
+  put_u32_le(buf, off + 4, ((val >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def put_u64_be(buf: Slice[U8], off: Usize, val: U64) -> Void
+  put_u32_be(buf, off, ((val >> 32) & 0xFFFFFFFF).to_u32)
+  put_u32_be(buf, off + 4, (val & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def ptr_get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  b0 = p[off].to_u16
+  b1 = p[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+@[nogc]
+def ptr_get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  b0 = p[off].to_u32
+  b1 = p[off + 1].to_u32
+  b2 = p[off + 2].to_u32
+  b3 = p[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def ptr_get_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = ptr_get_u32_le(p, off).to_u64
+  hi = ptr_get_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def ptr_put_u16_le(p: Ptr[U8], off: Usize, val: U16) -> Void
+  p[off] = (val & 0xFF).to_u8
+  p[off + 1] = ((val >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def ptr_put_u32_le(p: Ptr[U8], off: Usize, val: U32) -> Void
+  p[off] = (val & 0xFF).to_u8
+  p[off + 1] = ((val >> 8) & 0xFF).to_u8
+  p[off + 2] = ((val >> 16) & 0xFF).to_u8
+  p[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def ptr_put_u64_le(p: Ptr[U8], off: Usize, val: U64) -> Void
+  ptr_put_u32_le(p, off, (val & 0xFFFFFFFF).to_u32)
+  ptr_put_u32_le(p, off + 4, ((val >> 32) & 0xFFFFFFFF).to_u32)
+end

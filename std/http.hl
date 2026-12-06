@@ -6,6 +6,45 @@ import str
 import json
 import result
 
+def hex_nibble(b: U8) -> I32
+  if b >= 48 and b <= 57
+    return (b - 48).to_i32
+  end
+  if b >= 65 and b <= 70
+    return (b - 55).to_i32
+  end
+  if b >= 97 and b <= 102
+    return (b - 87).to_i32
+  end
+  -1
+end
+
+def url_decode(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == 43
+      out.push(32)
+      i += 1
+    elsif b == 37 and i + 2 < s.len
+      hi = hex_nibble(s[i + 1])
+      lo = hex_nibble(s[i + 2])
+      if hi >= 0 and lo >= 0
+        out.push(((hi << 4) | lo).to_u8)
+        i += 3
+      else
+        out.push(b)
+        i += 1
+      end
+    else
+      out.push(b)
+      i += 1
+    end
+  end
+  out.as_slice.to_string
+end
+
 class HttpRequest
   method: String
   path: String
@@ -19,6 +58,32 @@ class HttpRequest
   def header(name: String) -> String?
     @headers.get(str.to_lower(name))
   end
+
+  def query_param(key: String) -> String?
+    if @query.len == 0
+      return nil
+    end
+    parts = str.split(@query, '&')
+    i: Usize = 0
+    while i < parts.len
+      part = parts[i]
+      if part.len > 0
+        epos = str.index_of(part, "=")
+        if epos != nil
+          k = url_decode(part.slice(0, epos).to_string)
+          if k == key
+            return url_decode(part.slice(epos + 1, part.len).to_string)
+          end
+        else
+          if url_decode(part) == key
+            return ""
+          end
+        end
+      end
+      i += 1
+    end
+    nil
+  end
 end
 
 class HttpResponse
@@ -26,8 +91,42 @@ class HttpResponse
   reason: String
   content_type: String
   body: String
+  header_names: Array[String]
+  header_vals: Array[String]
 
   def initialize(@status: I32, @reason: String, @content_type: String, @body: String)
+    @header_names = Array[String].new()
+    @header_vals = Array[String].new()
+  end
+
+  def set_header(name: String, val: String) -> Void
+    low = str.to_lower(name)
+    i: Usize = 0
+    while i < @header_names.len
+      if str.to_lower(@header_names[i]) == low
+        @header_names[i] = name
+        @header_vals[i] = val
+        return
+      end
+      i += 1
+    end
+    @header_names.push(name)
+    @header_vals.push(val)
+  end
+
+  def header(name: String) -> String?
+    low = str.to_lower(name)
+    i: Usize = 0
+    while i < @header_names.len
+      if str.to_lower(@header_names[i]) == low
+        return @header_vals[i]
+      end
+      i += 1
+    end
+    if low == "content-type"
+      return @content_type
+    end
+    nil
   end
 end
 
@@ -37,6 +136,10 @@ end
 
 def ok_json(val: JsonValue) -> HttpResponse
   HttpResponse.new(200, "OK", "application/json", json.stringify(val))
+end
+
+def ok_bytes(content_type: String, data: Slice[U8]) -> HttpResponse
+  HttpResponse.new(200, "OK", content_type, String.from_bytes(data.ptr, data.len))
 end
 
 def bad_request(msg: String = "bad request") -> HttpResponse
@@ -98,8 +201,21 @@ def parse_request(raw: String) -> Result[HttpRequest, String]
   Result[HttpRequest, String].ok(HttpRequest.new(method, path, query, hdrs, body))
 end
 
+def format_response_headers(resp: HttpResponse) -> String
+  head = "HTTP/1.1 #{resp.status} #{resp.reason}\r\nContent-Type: #{resp.content_type}\r\nContent-Length: #{resp.body.len}\r\nConnection: close\r\n"
+  i: Usize = 0
+  while i < resp.header_names.len
+    low = str.to_lower(resp.header_names[i])
+    if low != "content-type" and low != "content-length" and low != "connection"
+      head = head + "#{resp.header_names[i]}: #{resp.header_vals[i]}\r\n"
+    end
+    i += 1
+  end
+  head + "\r\n"
+end
+
 def format_response(resp: HttpResponse) -> String
-  "HTTP/1.1 #{resp.status} #{resp.reason}\r\nContent-Type: #{resp.content_type}\r\nContent-Length: #{resp.body.len}\r\nConnection: close\r\n\r\n#{resp.body}"
+  format_response_headers(resp) + resp.body
 end
 
 def parse_response(raw: String) -> Result[HttpResponse, String]
@@ -123,20 +239,28 @@ def parse_response(raw: String) -> Result[HttpResponse, String]
   reason = ""
   if parts.len >= 3
     reason = parts[2]
+    j: Usize = 3
+    while j < parts.len
+      reason = reason + " " + parts[j]
+      j += 1
+    end
   end
   ctype = "text/plain"
+  resp = HttpResponse.new(code, reason, ctype, body)
   for i in 1..lines.len
     ln = str.trim(lines[i])
     cpos = str.index_of(ln, ":")
     if cpos != nil and cpos > 0
-      k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+      orig_k = str.trim(ln.slice(0, cpos).to_string)
+      k = str.to_lower(orig_k)
       v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
       if k == "content-type"
-        ctype = v
+        resp.content_type = v
       end
+      resp.set_header(orig_k, v)
     end
   end
-  Result[HttpResponse, String].ok(HttpResponse.new(code, reason, ctype, body))
+  Result[HttpResponse, String].ok(resp)
 end
 
 def read_http_stream(stream: TcpStream) -> Result[String, String]
@@ -172,6 +296,92 @@ def read_http_stream(stream: TcpStream) -> Result[String, String]
   Result[String, String].ok(acc)
 end
 
+class HttpConn
+  stream: TcpStream
+  closed: Bool
+
+  def initialize(@stream: TcpStream)
+    @closed = false
+  end
+
+  def read_request() -> Result[HttpRequest, String]
+    if @closed
+      return Result[HttpRequest, String].err("connection closed")
+    end
+    raw = read_http_stream(@stream)?
+    parse_request(raw)
+  end
+
+  def write_response(resp: HttpResponse) -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("connection closed")
+    end
+    head = format_response_headers(resp)
+    _ = @stream.write_str(head)?
+    if resp.body.len > 0
+      _ = @stream.write_str(resp.body)?
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def start_sse(extra_headers: StrMap? = nil) -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("connection closed")
+    end
+    head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n"
+    if extra_headers != nil
+      ks = extra_headers.all_keys()
+      i: Usize = 0
+      while i < ks.len
+        k = ks[i]
+        low = str.to_lower(k)
+        if low != "content-type" and low != "cache-control" and low != "connection"
+          v = extra_headers.get(k) ?? ""
+          head = head + "#{k}: #{v}\r\n"
+        end
+        i += 1
+      end
+    end
+    head = head + "\r\n"
+    _ = @stream.write_str(head)?
+    Result[Bool, String].ok(true)
+  end
+
+  def send_sse_event(data: String, event_name: String = "") -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("connection closed")
+    end
+    msg = ""
+    if event_name.len > 0
+      msg = "event: #{event_name}\n"
+    end
+    lines = str.split(data, '\n')
+    i: Usize = 0
+    while i < lines.len
+      msg = msg + "data: #{lines[i]}\n"
+      i += 1
+    end
+    msg = msg + "\n"
+    _ = @stream.write_str(msg)?
+    Result[Bool, String].ok(true)
+  end
+
+  def send_sse_comment(text: String = "keepalive") -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("connection closed")
+    end
+    _ = @stream.write_str(": #{text}\n\n")?
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    if !@closed
+      @stream.close()
+      @closed = true
+    end
+  end
+end
+
 class HttpServer
   listener: TcpListener
 
@@ -182,14 +392,19 @@ class HttpServer
     @listener.local_port()
   end
 
+  def accept_conn() -> Result[HttpConn, String]
+    conn = @listener.accept()?
+    Result[HttpConn, String].ok(HttpConn.new(conn))
+  end
+
   def serve_one(handler: Fn(HttpRequest) -> HttpResponse) -> Result[Bool, String]
     conn = @listener.accept()?
     defer conn.close()
     raw = read_http_stream(conn)?
     req = parse_request(raw)?
     resp = handler(req)
-    _ = conn.write_str(format_response(resp))?
-    Result[Bool, String].ok(true)
+    hc = HttpConn.new(conn)
+    hc.write_response(resp)
   end
 
   def close() -> Void
@@ -208,12 +423,30 @@ def http_request(
   method: String,
   path: String,
   body: String = "",
-  content_type: String = "text/plain"
+  content_type: String = "text/plain",
+  extra_headers: StrMap? = nil
 ) -> Result[HttpResponse, String]
   conn = net.tcp_connect(host, port)?
   defer conn.close()
-  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n\r\n#{body}"
+  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
+  if extra_headers != nil
+    ks = extra_headers.all_keys()
+    i: Usize = 0
+    while i < ks.len
+      k = ks[i]
+      low = str.to_lower(k)
+      if low != "host" and low != "content-type" and low != "content-length" and low != "connection"
+        v = extra_headers.get(k) ?? ""
+        req = req + "#{k}: #{v}\r\n"
+      end
+      i += 1
+    end
+  end
+  req = req + "\r\n"
   _ = conn.write_str(req)?
+  if body.len > 0
+    _ = conn.write_str(body)?
+  end
   raw = read_http_stream(conn)?
   parse_response(raw)
 end

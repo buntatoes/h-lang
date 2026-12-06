@@ -56,12 +56,52 @@ int32_t hl_capture_argv(
     int32_t *out_status
 );
 void hl_os_write_stderr(const char *data, size_t len);
+void hl_os_write_stdout(const char *data, size_t len);
+void hl_os_flush_stdout(void);
 void hl_os_write_stdout_line(const char *data, size_t len);
 int64_t hl_os_file_seek_end_tell(void *file_handle);
 int32_t hl_os_format_f64(double val, char *buf, size_t cap);
 int64_t hl_exe_path(char *buf, size_t cap);
 void hl_eputs(const char *msg);
 int32_t hl_getpid(void);
+const char *hl_os_name(void);
+void hl_process_exit(int32_t code);
+
+/* Portable chunked & random-access 64-bit file handle API */
+/* flags bitmask: 1=READ, 2=WRITE, 4=CREATE, 8=TRUNC, 16=APPEND, 32=EXCL */
+int64_t hl_file_open(const char *path, int32_t flags, int32_t mode);
+int32_t hl_file_close(int64_t handle);
+int64_t hl_file_read(int64_t handle, uint8_t *buf, size_t len);
+int64_t hl_file_read_at(int64_t handle, uint8_t *buf, size_t len, int64_t offset);
+int64_t hl_file_write(int64_t handle, const uint8_t *buf, size_t len);
+int64_t hl_file_write_at(int64_t handle, const uint8_t *buf, size_t len, int64_t offset);
+int64_t hl_file_seek(int64_t handle, int64_t offset, int32_t whence);
+int32_t hl_file_sync(int64_t handle);
+int64_t hl_file_handle_size(int64_t handle);
+int32_t hl_file_truncate(int64_t handle, int64_t size);
+int64_t hl_file_std_handle(int32_t which);
+int32_t hl_file_is_pipe(int64_t handle);
+
+/* Portable filesystem extras, CSPRNG, interrupt signal flag, and piped child process */
+int32_t hl_fs_rename(const char *old_path, const char *new_path);
+int32_t hl_fs_chmod(const char *path, int32_t mode);
+int32_t hl_fs_symlink(const char *target, const char *link_path);
+int64_t hl_fs_readlink(const char *path, char *buf, size_t cap);
+int64_t hl_fs_realpath(const char *path, char *buf, size_t cap);
+int32_t hl_fs_rmdir(const char *path);
+int64_t hl_fs_temp_dir(char *buf, size_t cap);
+int32_t hl_os_random_bytes(uint8_t *buf, size_t len);
+void hl_signal_watch_interrupt(void);
+int32_t hl_signal_interrupted(void);
+void hl_signal_reset_interrupt(void);
+int32_t hl_spawn_piped(
+    const char *prog,
+    const char *const *args,
+    size_t argc,
+    int64_t *out_stdin_h,
+    int64_t *out_stdout_h,
+    int64_t *out_stderr_h
+);
 
 /* Portable environment, clocks, and networking */
 const char *hl_env_get(const char *name);

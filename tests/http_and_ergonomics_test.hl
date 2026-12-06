@@ -1,5 +1,8 @@
 import test
 import http
+import net
+import map
+import str
 import json
 import thread
 import result
@@ -170,5 +173,255 @@ def test_http_server_and_client() -> Void
     test.assert(w.join(), "http worker join")
   when .err(e)
     test.fail("http_listen failed: #{e}")
+  end
+end
+
+def test_tcp_binary_bytes() -> Void
+  lres = net.tcp_listen("127.0.0.1", 0)
+  test.assert(result.is_ok(lres), "tcp_listen binary ok")
+  match lres
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      ares = ln.accept()
+      match ares
+      when .ok(c)
+        defer c.close()
+        buf = Array[U8].new()
+        for _ in 0..8
+          buf.push(0)
+        end
+        got: Usize = 0
+        while got < 8
+          rr = c.read_bytes(buf.as_slice.slice(got, 8))
+          match rr
+          when .ok(n)
+            if n == 0
+              break
+            end
+            got += n
+          when .err(_)
+            break
+          end
+        end
+        if got > 0
+          _ = c.write_bytes(buf.as_slice.slice(0, got))
+        end
+      when .err(_)
+      end
+    end)
+
+    cres = net.tcp_connect("127.0.0.1", port)
+    match cres
+    when .ok(cli)
+      defer cli.close()
+      payload: Array[U8] = [137, 80, 78, 71, 0, 13, 10, 255]
+      wr = cli.write_bytes(payload.as_slice)
+      match wr
+      when .ok(n)
+        test.assert_eq(n.to_i64, 8, "tcp write_bytes len")
+      when .err(e)
+        test.fail("tcp write_bytes err: #{e}")
+      end
+
+      rbuf = Array[U8].new()
+      for _ in 0..8
+        rbuf.push(0)
+      end
+      got: Usize = 0
+      while got < 8
+        rr = cli.read_bytes(rbuf.as_slice.slice(got, 8))
+        match rr
+        when .ok(n)
+          if n == 0
+            break
+          end
+          got += n
+        when .err(e)
+          test.fail("tcp read_bytes err: #{e}")
+          break
+        end
+      end
+      test.assert_eq(got.to_i64, 8, "tcp read_bytes len")
+      test.assert_eq(rbuf[0].to_i64, 137, "tcp byte 0")
+      test.assert_eq(rbuf[4].to_i64, 0, "tcp embedded NUL preserved")
+      test.assert_eq(rbuf[7].to_i64, 255, "tcp byte 7")
+    when .err(e)
+      test.fail("tcp_connect err: #{e}")
+    end
+    test.assert(srv.join(), "tcp binary server join")
+  when .err(e)
+    test.fail("tcp_listen binary err: #{e}")
+  end
+end
+
+def handle_concurrent_conn(conn: HttpConn, gate: Channel[I64]) -> Void
+  defer conn.close()
+  rres = conn.read_request()
+  match rres
+  when .ok(req)
+    if req.path == "/events"
+      hdrs = StrMap.new()
+      hdrs.set("X-Stream", "live")
+      _ = conn.start_sse(hdrs)
+      topic = req.query_param("topic") ?? ""
+      _ = conn.send_sse_event("{\"topic\":\"#{topic}\",\"pct\":50}")
+      _ = gate.recv()
+      _ = conn.send_sse_event("line1\nline2", "log")
+      _ = conn.send_sse_comment("ping")
+      return
+    end
+    if req.path == "/health"
+      probe = req.header("X-Client") ?? "missing"
+      resp = http.ok_text("ok:#{probe}")
+      resp.set_header("X-Content-Type-Options", "nosniff")
+      resp.set_header("Content-Security-Policy", "default-src 'self'")
+      resp.set_header("Cache-Control", "no-cache")
+      resp.set_header("cache-control", "no-store")
+      _ = conn.write_response(resp)
+      return
+    end
+    if req.path == "/icon.bin"
+      raw: Array[U8] = [137, 80, 78, 71, 0, 1, 2, 255]
+      resp = http.ok_bytes("application/octet-stream", raw.as_slice)
+      resp.set_header("X-Binary", "yes")
+      _ = conn.write_response(resp)
+      return
+    end
+    _ = conn.write_response(http.not_found())
+  when .err(_)
+  end
+end
+
+def spawn_conn_worker(conn: HttpConn, gate: Channel[I64]) -> Thread
+  thread.spawn(fn() -> Void do
+    handle_concurrent_conn(conn, gate)
+  end)
+end
+
+def test_http_query_headers_binary_and_sse() -> Void
+  # Unit tests for url_decode and query_param
+  test.assert_eq_str(http.url_decode("hello+world%2Ftest%20%3D1"), "hello world/test =1", "url_decode")
+  pr = http.parse_request("GET /items?a=1&topic=flash+img%2Fiso&flag&empty= HTTP/1.1\r\nHost: localhost\r\n\r\n")
+  match pr
+  when .ok(req)
+    test.assert_eq_str(req.path, "/items", "parsed path")
+    test.assert_eq_str(req.query_param("a") ?? "", "1", "query_param a")
+    test.assert_eq_str(req.query_param("topic") ?? "", "flash img/iso", "query_param decoded")
+    test.assert_eq_str(req.query_param("flag") ?? "nil", "", "query_param bare flag")
+    test.assert_eq_str(req.query_param("empty") ?? "nil", "", "query_param empty")
+    test.assert(req.query_param("missing") == nil, "query_param missing nil")
+  when .err(e)
+    test.fail("parse_request query err: #{e}")
+  end
+
+  # Concurrent server: SSE stays open while /health and /icon.bin are served concurrently
+  sres = http.http_listen()
+  test.assert(result.is_ok(sres), "concurrent http_listen ok")
+  match sres
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+    gate = Channel[I64].new()
+    defer gate.destroy()
+
+    accept_loop = thread.spawn(fn() -> Void do
+      workers = Array[Thread].new()
+      for _ in 0..3
+        ares = srv.accept_conn()
+        match ares
+        when .ok(c)
+          workers.push(spawn_conn_worker(c, gate))
+        when .err(_)
+          break
+        end
+      end
+      i: Usize = 0
+      while i < workers.len
+        _ = workers[i].join()
+        i += 1
+      end
+    end)
+
+    # Open raw TCP connection for SSE stream
+    sse_res = net.tcp_connect("127.0.0.1", port)
+    match sse_res
+    when .ok(sse)
+      defer sse.close()
+      _ = sse.write_str("GET /events?topic=usb+flash%2F1 HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\n\r\n")
+
+      # Read until first SSE event arrives (server now blocks on gate.recv())
+      acc = ""
+      while !str.contains(acc, "\"pct\":50")
+        ch = sse.read_str(4096)
+        match ch
+        when .ok(chunk)
+          if chunk.len == 0
+            break
+          end
+          acc = acc + chunk
+        when .err(e)
+          test.fail("sse read 1 err: #{e}")
+          break
+        end
+      end
+      test.assert(str.contains(acc, "Content-Type: text/event-stream"), "sse content-type")
+      test.assert(str.contains(acc, "X-Stream: live"), "sse custom header")
+      test.assert(str.contains(acc, "data: {\"topic\":\"usb flash/1\",\"pct\":50}\n\n"), "sse first event")
+
+      # While SSE is held open, make two concurrent requests on the same server
+      req_hdrs = StrMap.new()
+      req_hdrs.set("X-Client", "probe")
+      hres = http.http_request("127.0.0.1", port, "GET", "/health", "", "text/plain", req_hdrs)
+      match hres
+      when .ok(res)
+        test.assert_eq(res.status, 200, "concurrent /health status")
+        test.assert_eq_str(res.body, "ok:probe", "concurrent /health custom req header echoed")
+        test.assert_eq_str(res.header("x-content-type-options") ?? "", "nosniff", "resp custom header nosniff")
+        test.assert_eq_str(res.header("Content-Security-Policy") ?? "", "default-src 'self'", "resp custom header CSP")
+        test.assert_eq_str(res.header("Cache-Control") ?? "", "no-store", "resp header overwritten case-insensitively")
+      when .err(e)
+        test.fail("concurrent /health err: #{e}")
+      end
+
+      bres = http.http_get("127.0.0.1", port, "/icon.bin")
+      match bres
+      when .ok(res)
+        test.assert_eq(res.status, 200, "concurrent /icon.bin status")
+        test.assert_eq_str(res.content_type, "application/octet-stream", "ok_bytes content-type")
+        test.assert_eq_str(res.header("X-Binary") ?? "", "yes", "ok_bytes custom header")
+        test.assert_eq(res.body.len.to_i64, 8, "ok_bytes body len")
+        test.assert_eq(res.body[0].to_i64, 137, "ok_bytes byte 0")
+        test.assert_eq(res.body[4].to_i64, 0, "ok_bytes embedded NUL")
+        test.assert_eq(res.body[7].to_i64, 255, "ok_bytes byte 7")
+      when .err(e)
+        test.fail("concurrent /icon.bin err: #{e}")
+      end
+
+      # Release SSE worker so it sends remaining events and closes cleanly
+      _ = gate.send(1)
+      while true
+        ch = sse.read_str(4096)
+        match ch
+        when .ok(chunk)
+          if chunk.len == 0
+            break
+          end
+          acc = acc + chunk
+        when .err(_)
+          break
+        end
+      end
+      test.assert(str.contains(acc, "event: log\ndata: line1\ndata: line2\n\n"), "sse multiline named event")
+      test.assert(str.contains(acc, ": ping\n\n"), "sse keepalive comment")
+    when .err(e)
+      _ = gate.send(1)
+      test.fail("sse tcp_connect err: #{e}")
+    end
+
+    test.assert(accept_loop.join(), "concurrent accept loop join")
+  when .err(e)
+    test.fail("concurrent http_listen err: #{e}")
   end
 end

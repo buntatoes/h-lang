@@ -1,0 +1,218 @@
+# Byte buffers, chunked stream copying, and buffered File line reader.
+
+import result
+import fs
+
+class ByteBuf
+  data: Array[U8]
+
+  def initialize()
+    @data = Array[U8].new()
+  end
+
+  def len() -> Usize
+    @data.len
+  end
+
+  def is_empty() -> Bool
+    @data.len == 0
+  end
+
+  def clear() -> Void
+    @data = Array[U8].new()
+  end
+
+  def write_byte(b: U8) -> Void
+    @data.push(b)
+  end
+
+  def write_slice(sl: Slice[U8]) -> Void
+    i: Usize = 0
+    while i < sl.len
+      @data.push(sl[i])
+      i += 1
+    end
+  end
+
+  def write_str(s: String) -> Void
+    self.write_slice(s.slice(0, s.len))
+  end
+
+  def write_zeros(count: Usize) -> Void
+    i: Usize = 0
+    while i < count
+      @data.push(0)
+      i += 1
+    end
+  end
+
+  def as_slice() -> Slice[U8]
+    @data.as_slice
+  end
+
+  def to_string() -> String
+    @data.as_slice.to_string
+  end
+end
+
+class SliceReader
+  data: Slice[U8]
+  pos: Usize
+
+  def initialize(@data: Slice[U8])
+    @pos = 0
+  end
+
+  def remaining() -> Usize
+    if @pos >= @data.len
+      return 0
+    end
+    @data.len - @pos
+  end
+
+  def read(dst: Slice[U8]) -> Usize
+    rem = self.remaining()
+    if rem == 0 or dst.len == 0
+      return 0
+    end
+    n = dst.len
+    if rem < n
+      n = rem
+    end
+    i: Usize = 0
+    while i < n
+      dst[i] = @data[@pos + i]
+      i += 1
+    end
+    @pos += n
+    n
+  end
+
+  def read_at(dst: Slice[U8], offset: Usize) -> Usize
+    if offset >= @data.len or dst.len == 0
+      return 0
+    end
+    avail = @data.len - offset
+    n = dst.len
+    if avail < n
+      n = avail
+    end
+    i: Usize = 0
+    while i < n
+      dst[i] = @data[offset + i]
+      i += 1
+    end
+    n
+  end
+end
+
+class BufReader
+  file: File
+  buf: Slice[U8]
+  pos: Usize
+  filled: Usize
+  eof: Bool
+  freed: Bool
+
+  def initialize(@file: File, buf_size: Usize = 4096)
+    cap = buf_size
+    if cap < 64
+      cap = 64
+    end
+    @buf = Heap.alloc_slice[U8](cap)
+    @pos = 0
+    @filled = 0
+    @eof = false
+    @freed = false
+  end
+
+  def refill() -> Result[Usize, String]
+    if @freed or @eof
+      return Result[Usize, String].ok(0)
+    end
+    n = @file.read(@buf)?
+    @pos = 0
+    @filled = n
+    if n == 0
+      @eof = true
+    end
+    Result[Usize, String].ok(n)
+  end
+
+  def read(dst: Slice[U8]) -> Result[Usize, String]
+    if dst.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    if @pos >= @filled
+      n = self.refill()?
+      if n == 0
+        return Result[Usize, String].ok(0)
+      end
+    end
+    avail = @filled - @pos
+    take = dst.len
+    if avail < take
+      take = avail
+    end
+    i: Usize = 0
+    while i < take
+      dst[i] = @buf[@pos + i]
+      i += 1
+    end
+    @pos += take
+    Result[Usize, String].ok(take)
+  end
+
+  def read_line() -> Result[String?, String]
+    line = Array[U8].new()
+    saw_any = false
+    while true
+      if @pos >= @filled
+        n = self.refill()?
+        if n == 0
+          if !saw_any
+            return Result[String?, String].ok(nil)
+          end
+          break
+        end
+      end
+      saw_any = true
+      b = @buf[@pos]
+      @pos += 1
+      if b == '\n'
+        break
+      end
+      line.push(b)
+    end
+    if line.len > 0 and line[line.len - 1] == '\r'
+      _ = line.pop()
+    end
+    Result[String?, String].ok(line.as_slice.to_string)
+  end
+
+  def close() -> Void
+    if !@freed
+      Heap.free_slice(@buf)
+      @freed = true
+    end
+  end
+end
+
+def copy_chunked(src: File, dst: File, chunk_size: Usize = 65536) -> Result[U64, String]
+  csz = chunk_size
+  if csz < 512
+    csz = 512
+  end
+  buf = Heap.alloc_slice[U8](csz)
+  defer Heap.free_slice(buf)
+  total: U64 = 0
+  while true
+    n = src.read(buf)?
+    if n == 0
+      break
+    end
+    _ = dst.write_all(buf.slice(0, n))?
+    total += n.to_u64
+  end
+  Result[U64, String].ok(total)
+end

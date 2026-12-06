@@ -34,6 +34,23 @@ class TcpStream
     Result[Usize, String].ok(total)
   end
 
+  def write_bytes(data: Slice[U8]) -> Result[Usize, String]
+    if @handle < 0
+      return Result[Usize, String].err("socket closed")
+    end
+    total: Usize = 0
+    while total < data.len
+      rem = data.len - total
+      p = data.ptr.offset(total.to_i64)
+      n = c_net_tcp_send(@handle, p, rem)
+      if n <= 0
+        return Result[Usize, String].err("send failed")
+      end
+      total += n.to_usize
+    end
+    Result[Usize, String].ok(total)
+  end
+
   def read_str(max_bytes: Usize) -> Result[String, String]
     if @handle < 0
       return Result[String, String].err("socket closed")
@@ -47,6 +64,20 @@ class TcpStream
       return Result[String, String].ok(String.from_bytes(sl.ptr, n.to_usize))
     end
     Result[String, String].ok("")
+  end
+
+  def read_bytes(buf: Slice[U8]) -> Result[Usize, String]
+    if @handle < 0
+      return Result[Usize, String].err("socket closed")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    n = c_net_tcp_recv(@handle, buf.ptr, buf.len)
+    if n < 0
+      return Result[Usize, String].err("recv failed")
+    end
+    Result[Usize, String].ok(n.to_usize)
   end
 
   def close() -> Void

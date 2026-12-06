@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -588,9 +589,13 @@ int64_t hl_net_tcp_accept(int64_t listen_handle) {
 
 int64_t hl_net_tcp_send(int64_t handle, const uint8_t *buf, size_t len) {
     if (handle < 0 || (!buf && len > 0)) return -1;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
     ssize_t n;
     do {
-        n = send((int)handle, buf, len, 0);
+        n = send((int)handle, buf, len, flags);
     } while (n < 0 && errno == EINTR);
     return n >= 0 ? (int64_t)n : -1;
 }
@@ -1097,4 +1102,370 @@ void hl_cond_destroy(void *cv) {
     if (!cv) return;
     (void)pthread_cond_destroy((pthread_cond_t *)cv);
     free(cv);
+}
+
+/* ---------- Chunked File Handles, FS Extras, CSPRNG, Signals & Piped Spawn ---------- */
+
+const char *hl_os_name(void) {
+    return "linux";
+}
+
+void hl_process_exit(int32_t code) {
+    fflush(NULL);
+    exit((int)code);
+}
+
+void hl_os_write_stdout(const char *data, size_t len) {
+    if (data && len > 0) {
+        (void)fwrite(data, 1, len, stdout);
+    }
+}
+
+void hl_os_flush_stdout(void) {
+    (void)fflush(stdout);
+}
+
+static int64_t hl_neg_errno(void) {
+    int e = errno;
+    return e > 0 ? -(int64_t)e : -1;
+}
+
+int64_t hl_file_open(const char *path, int32_t flags, int32_t mode) {
+    if (!path || path[0] == '\0') return -EINVAL;
+    int oflags = O_CLOEXEC;
+    int r = (flags & 1) != 0;
+    int w = (flags & 2) != 0;
+    if (r && w) {
+        oflags |= O_RDWR;
+    } else if (w) {
+        oflags |= O_WRONLY;
+    } else {
+        oflags |= O_RDONLY;
+    }
+    if ((flags & 4) != 0) oflags |= O_CREAT;
+    if ((flags & 8) != 0) oflags |= O_TRUNC;
+    if ((flags & 16) != 0) oflags |= O_APPEND;
+    if ((flags & 32) != 0) oflags |= O_EXCL;
+
+    int fd;
+    do {
+        fd = open(path, oflags, (mode_t)(mode > 0 ? mode : 0644));
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return hl_neg_errno();
+    return (int64_t)fd;
+}
+
+int32_t hl_file_close(int64_t handle) {
+    if (handle < 0) return -EBADF;
+    int rc;
+    do {
+        rc = close((int)handle);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int64_t hl_file_read(int64_t handle, uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -EINVAL;
+    if (len == 0) return 0;
+    size_t cap = len > 0x7ffff000U ? 0x7ffff000U : len;
+    ssize_t n;
+    do {
+        n = read((int)handle, buf, cap);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return hl_neg_errno();
+    return (int64_t)n;
+}
+
+int64_t hl_file_read_at(int64_t handle, uint8_t *buf, size_t len, int64_t offset) {
+    if (handle < 0 || offset < 0 || (!buf && len > 0)) return -EINVAL;
+    if (len == 0) return 0;
+    size_t cap = len > 0x7ffff000U ? 0x7ffff000U : len;
+    ssize_t n;
+    do {
+        n = pread((int)handle, buf, cap, (off_t)offset);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return hl_neg_errno();
+    return (int64_t)n;
+}
+
+int64_t hl_file_write(int64_t handle, const uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -EINVAL;
+    if (len == 0) return 0;
+    size_t cap = len > 0x7ffff000U ? 0x7ffff000U : len;
+    ssize_t n;
+    do {
+        n = write((int)handle, buf, cap);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return hl_neg_errno();
+    return (int64_t)n;
+}
+
+int64_t hl_file_write_at(int64_t handle, const uint8_t *buf, size_t len, int64_t offset) {
+    if (handle < 0 || offset < 0 || (!buf && len > 0)) return -EINVAL;
+    if (len == 0) return 0;
+    size_t cap = len > 0x7ffff000U ? 0x7ffff000U : len;
+    ssize_t n;
+    do {
+        n = pwrite((int)handle, buf, cap, (off_t)offset);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return hl_neg_errno();
+    return (int64_t)n;
+}
+
+int64_t hl_file_seek(int64_t handle, int64_t offset, int32_t whence) {
+    if (handle < 0) return -EBADF;
+    int w = SEEK_SET;
+    if (whence == 1) w = SEEK_CUR;
+    else if (whence == 2) w = SEEK_END;
+    off_t pos = lseek((int)handle, (off_t)offset, w);
+    if (pos < 0) return hl_neg_errno();
+    return (int64_t)pos;
+}
+
+int32_t hl_file_sync(int64_t handle) {
+    if (handle < 0) return -EBADF;
+    int rc;
+    do {
+        rc = fsync((int)handle);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int64_t hl_file_handle_size(int64_t handle) {
+    if (handle < 0) return -EBADF;
+    struct stat st;
+    if (fstat((int)handle, &st) != 0) return hl_neg_errno();
+    return (int64_t)st.st_size;
+}
+
+int32_t hl_file_truncate(int64_t handle, int64_t size) {
+    if (handle < 0 || size < 0) return -EINVAL;
+    int rc;
+    do {
+        rc = ftruncate((int)handle, (off_t)size);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int64_t hl_file_std_handle(int32_t which) {
+    if (which == 0) return (int64_t)STDIN_FILENO;
+    if (which == 1) return (int64_t)STDOUT_FILENO;
+    if (which == 2) return (int64_t)STDERR_FILENO;
+    return -1;
+}
+
+int32_t hl_file_is_pipe(int64_t handle) {
+    if (handle < 0) return 0;
+    struct stat st;
+    if (fstat((int)handle, &st) != 0) return 0;
+    return S_ISFIFO(st.st_mode) ? 1 : 0;
+}
+
+int32_t hl_fs_rename(const char *old_path, const char *new_path) {
+    if (!old_path || !new_path) return -EINVAL;
+    return rename(old_path, new_path) == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int32_t hl_fs_chmod(const char *path, int32_t mode) {
+    if (!path) return -EINVAL;
+    return chmod(path, (mode_t)mode) == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int32_t hl_fs_symlink(const char *target, const char *link_path) {
+    if (!target || !link_path) return -EINVAL;
+    return symlink(target, link_path) == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int64_t hl_fs_readlink(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap < 2) return -EINVAL;
+    ssize_t n = readlink(path, buf, cap - 1);
+    if (n < 0) return hl_neg_errno();
+    buf[n] = '\0';
+    return (int64_t)n;
+}
+
+int64_t hl_fs_realpath(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap < 2) return -EINVAL;
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return hl_neg_errno();
+    size_t n = strlen(resolved);
+    if (n >= cap) {
+        free(resolved);
+        return -ENAMETOOLONG;
+    }
+    memcpy(buf, resolved, n + 1);
+    free(resolved);
+    return (int64_t)n;
+}
+
+int32_t hl_fs_rmdir(const char *path) {
+    if (!path) return -EINVAL;
+    return rmdir(path) == 0 ? 0 : (int32_t)hl_neg_errno();
+}
+
+int64_t hl_fs_temp_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2) return -EINVAL;
+    const char *td = getenv("TMPDIR");
+    if (!td || td[0] == '\0') td = "/tmp";
+    size_t n = strlen(td);
+    if (n >= cap) return -ENAMETOOLONG;
+    memcpy(buf, td, n + 1);
+    return (int64_t)n;
+}
+
+int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
+    if (!buf && len > 0) return -EINVAL;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = getrandom(buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) {
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return (int32_t)hl_neg_errno();
+            while (off < len) {
+                ssize_t r = read(fd, buf + off, len - off);
+                if (r > 0) {
+                    off += (size_t)r;
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    int e = errno;
+                    close(fd);
+                    return e > 0 ? -e : -1;
+                }
+            }
+            close(fd);
+            return 0;
+        }
+        return (int32_t)hl_neg_errno();
+    }
+    return 0;
+}
+
+static volatile sig_atomic_t g_hl_interrupted = 0;
+
+static void hl_interrupt_handler(int sig) {
+    (void)sig;
+    g_hl_interrupted = 1;
+}
+
+void hl_signal_watch_interrupt(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = hl_interrupt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+int32_t hl_signal_interrupted(void) {
+    return g_hl_interrupted != 0 ? 1 : 0;
+}
+
+void hl_signal_reset_interrupt(void) {
+    g_hl_interrupted = 0;
+}
+
+int32_t hl_spawn_piped(
+    const char *prog,
+    const char *const *args,
+    size_t argc,
+    int64_t *out_stdin_h,
+    int64_t *out_stdout_h,
+    int64_t *out_stderr_h
+) {
+    if (!prog || prog[0] == '\0' || !out_stdin_h || !out_stdout_h || !out_stderr_h) return -EINVAL;
+    *out_stdin_h = -1;
+    *out_stdout_h = -1;
+    *out_stderr_h = -1;
+
+    int in_p[2] = {-1, -1};
+    int out_p[2] = {-1, -1};
+    int err_p[2] = {-1, -1};
+    int exec_p[2] = {-1, -1};
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0 || pipe(exec_p) != 0) {
+        int e = errno;
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        if (exec_p[0] >= 0) { close(exec_p[0]); close(exec_p[1]); }
+        return e > 0 ? -e : -1;
+    }
+    (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(err_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(exec_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(exec_p[1], F_SETFD, FD_CLOEXEC);
+
+    char **argv = (char **)calloc(argc + 2, sizeof(char *));
+    if (!argv) {
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        close(exec_p[0]); close(exec_p[1]);
+        return -ENOMEM;
+    }
+    argv[0] = (char *)prog;
+    for (size_t i = 0; i < argc; i++) {
+        argv[i + 1] = (char *)(args[i] ? args[i] : "");
+    }
+    argv[argc + 1] = NULL;
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        free(argv);
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        close(exec_p[0]); close(exec_p[1]);
+        return e > 0 ? -e : -1;
+    }
+
+    if (pid == 0) {
+        close(in_p[1]);
+        close(out_p[0]);
+        close(err_p[0]);
+        close(exec_p[0]);
+        (void)dup2(in_p[0], STDIN_FILENO);
+        (void)dup2(out_p[1], STDOUT_FILENO);
+        (void)dup2(err_p[1], STDERR_FILENO);
+        if (in_p[0] > STDERR_FILENO) close(in_p[0]);
+        if (out_p[1] > STDERR_FILENO) close(out_p[1]);
+        if (err_p[1] > STDERR_FILENO) close(err_p[1]);
+        execvp(prog, argv);
+        int e = errno;
+        ssize_t ignored = write(exec_p[1], &e, sizeof(e));
+        (void)ignored;
+        _exit(127);
+    }
+
+    free(argv);
+    close(in_p[0]);
+    close(out_p[1]);
+    close(err_p[1]);
+    close(exec_p[1]);
+
+    int child_err = 0;
+    ssize_t n = read(exec_p[0], &child_err, sizeof(child_err));
+    close(exec_p[0]);
+    if (n > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(err_p[0]);
+        return child_err > 0 ? -child_err : -1;
+    }
+
+    *out_stdin_h = (int64_t)in_p[1];
+    *out_stdout_h = (int64_t)out_p[0];
+    *out_stderr_h = (int64_t)err_p[0];
+    return (int32_t)pid;
 }

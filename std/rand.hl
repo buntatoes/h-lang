@@ -1,0 +1,56 @@
+# OS cryptographic randomness (getrandom / BCryptGenRandom).
+
+import result
+import binary
+import hex
+
+extern "C" def c_os_random_bytes(buf: Ptr[U8], len: Usize) -> I32 = "hl_os_random_bytes"
+
+@[nogc]
+def fill_bytes(buf: Slice[U8]) -> Bool
+  if buf.len == 0
+    return true
+  end
+  c_os_random_bytes(buf.ptr, buf.len) == 0
+end
+
+def bytes(n: Usize) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  if n == 0
+    return Result[Array[U8], String].ok(out)
+  end
+  tmp = Heap.alloc_slice[U8](n)
+  defer Heap.free_slice(tmp)
+  if !fill_bytes(tmp)
+    return Result[Array[U8], String].err("OS CSPRNG failed")
+  end
+  i: Usize = 0
+  while i < n
+    out.push(tmp[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def u64() -> Result[U64, String]
+  with_arena(32) do |a|
+    sl = a.alloc_slice[U8](8)
+    if !fill_bytes(sl)
+      return Result[U64, String].err("OS CSPRNG failed")
+    end
+    return Result[U64, String].ok(binary.get_u64_le(sl, 0))
+  end
+  Result[U64, String].err("OS CSPRNG failed")
+end
+
+def hex_token(num_bytes: Usize) -> Result[String, String]
+  if num_bytes == 0
+    return Result[String, String].ok("")
+  end
+  tmp = Heap.alloc_slice[U8](num_bytes)
+  defer Heap.free_slice(tmp)
+  if !fill_bytes(tmp)
+    return Result[String, String].err("OS CSPRNG failed")
+  end
+  Result[String, String].ok(hex.encode(tmp))
+end

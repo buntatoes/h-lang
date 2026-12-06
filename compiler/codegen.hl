@@ -4,6 +4,7 @@
 
 import ast
 import diag
+import os
 import typecheck
 import llvm_c
 
@@ -375,6 +376,7 @@ class Codegen
   active_yield: ActiveYield?
   thunk_counter: I64
   closure_counter: I64
+  embed_counter: I64
   has_user_main: Bool
   user_main_fn: FnEntry?
   debug_enabled: Bool
@@ -438,6 +440,7 @@ class Codegen
     @active_yield = nil
     @thunk_counter = 0
     @closure_counter = 0
+    @embed_counter = 0
     @has_user_main = false
     @user_main_fn = nil
     @debug_enabled = false
@@ -4184,6 +4187,23 @@ class Codegen
           end
         end
       end
+      if e.aux == "alloc_slice" and e.args.len == 1
+        targ = e.type_arg
+        if targ != nil
+          lv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t))
+          ln = self.coerce_to_usize(lv)
+          fa = self.find_rt_fn("hl_manual_alloc")
+          if fa != nil
+            esz = llvm_c.size_of(self.ll_type(targ))
+            total = llvm_c.build_mul(@builder, ln, esz, "hssz")
+            p = mk_call(@builder, fa.ll_ty, fa.ll_fn, [total], "hsalloc")
+            s0 = llvm_c.get_undef(@str_ty)
+            s1 = llvm_c.build_insert_value(@builder, s0, p, 0, "hsp")
+            s2 = llvm_c.build_insert_value(@builder, s1, ln, 1, "hsl")
+            return Val.new(s2, ast.type_slice(targ))
+          end
+        end
+      end
       if e.aux == "free" and e.args.len == 1
         pv = self.emit_expr_expected(e.args[0], nil)
         ff = self.find_rt_fn("hl_manual_free")
@@ -4191,6 +4211,75 @@ class Codegen
           _ = mk_call(@builder, ff.ll_ty, ff.ll_fn, [pv.ll], "")
         end
         return self.dummy_val(ast.type_simple(TypeKind.void_t))
+      end
+      if e.aux == "free_slice" and e.args.len == 1
+        sv = self.emit_expr_expected(e.args[0], nil)
+        sp = llvm_c.build_extract_value(@builder, sv.ll, 0, "hsfp")
+        ff = self.find_rt_fn("hl_manual_free")
+        if ff != nil
+          _ = mk_call(@builder, ff.ll_ty, ff.ll_fn, [sp], "")
+        end
+        return self.dummy_val(ast.type_simple(TypeKind.void_t))
+      end
+    end
+
+    if target_tname == "Embed" and (e.aux == "bytes" or e.aux == "str") and e.args.len == 1
+      rel_path = e.args[0].text
+      resolved_p = rel_path
+      if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+        mpath = @mods[@cur_mod_id.to_usize].file_path
+        slash_idx: I64 = -1
+        si = mpath.len
+        while si > 0
+          si -= 1
+          if mpath[si] == '/' or mpath[si] == '\\'
+            slash_idx = si.to_i64
+            break
+          end
+        end
+        if slash_idx >= 0
+          cand = "#{mpath.slice(0, slash_idx.to_usize).to_string}/#{rel_path}"
+          if os.file_exists(cand)
+            resolved_p = cand
+          end
+        end
+      end
+      raw_opt = os.read_file(resolved_p)
+      if raw_opt == nil
+        self.set_err(e.line, "Embed.#{e.aux}: failed to read '#{resolved_p}'")
+        if e.aux == "bytes"
+          return self.dummy_val(ast.type_slice(ast.type_simple(TypeKind.u8_t)))
+        end
+        return self.dummy_val(ast.type_simple(TypeKind.string_t))
+      end
+      if raw_opt != nil
+        data = raw_opt
+        gname = "__hl_embed_#{@embed_counter}"
+        @embed_counter += 1
+        if e.aux == "str"
+          arr_ty = llvm_c.array_type2(@i8_ty, (data.len + 1).to_u64)
+          init_v = llvm_c.const_string_in_context2(@ctx, data.cstr, data.len, 0)
+          gv = llvm_c.add_global(@mod, arr_ty, gname.cstr)
+          llvm_c.set_initializer(gv, init_v)
+          llvm_c.set_global_constant(gv, 1)
+          llvm_c.set_linkage(gv, 9)
+          s0 = llvm_c.get_undef(@str_ty)
+          s1 = llvm_c.build_insert_value(@builder, s0, gv, 0, "emp")
+          s2 = llvm_c.build_insert_value(@builder, s1, llvm_c.const_int(@i64_ty, data.len.to_u64, 0), 1, "eml")
+          return Val.new(s2, ast.type_simple(TypeKind.string_t))
+        else
+          # Always emit at least 1 NUL byte so ptr is non-null even for empty files, while preserving exact len
+          arr_ty = llvm_c.array_type2(@i8_ty, (data.len + 1).to_u64)
+          init_v = llvm_c.const_string_in_context2(@ctx, data.cstr, data.len, 0)
+          gv = llvm_c.add_global(@mod, arr_ty, gname.cstr)
+          llvm_c.set_initializer(gv, init_v)
+          llvm_c.set_global_constant(gv, 1)
+          llvm_c.set_linkage(gv, 9)
+          s0 = llvm_c.get_undef(@str_ty)
+          s1 = llvm_c.build_insert_value(@builder, s0, gv, 0, "ebp")
+          s2 = llvm_c.build_insert_value(@builder, s1, llvm_c.const_int(@i64_ty, data.len.to_u64, 0), 1, "ebl")
+          return Val.new(s2, ast.type_slice(ast.type_simple(TypeKind.u8_t)))
+        end
       end
     end
 

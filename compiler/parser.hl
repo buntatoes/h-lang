@@ -3,36 +3,36 @@ import ast
 
 def parse_int_lexeme(s: String) -> I64
   if s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
-    acc: I64 = 0
+    acc: U64 = 0
     i: Usize = 2
     while i < s.len
       c = s[i]
       if c != '_'
-        d: I64 = 0
+        d: U64 = 0
         if c >= '0' and c <= '9'
-          d = (c - '0').to_i64
+          d = (c - '0').to_u64
         elsif c >= 'a' and c <= 'f'
-          d = (c - 'a').to_i64 + 10
+          d = (c - 'a').to_u64 + 10
         elsif c >= 'A' and c <= 'F'
-          d = (c - 'A').to_i64 + 10
+          d = (c - 'A').to_u64 + 10
         end
         acc = acc * 16 + d
       end
       i += 1
     end
-    return acc
+    return acc.to_i64
   end
 
-  acc: I64 = 0
-  i: Usize = 0
-  while i < s.len
-    c = s[i]
+  acc2: U64 = 0
+  i2: Usize = 0
+  while i2 < s.len
+    c = s[i2]
     if c != '_'
-      acc = acc * 10 + (c - '0').to_i64
+      acc2 = acc2 * 10 + (c - '0').to_u64
     end
-    i += 1
+    i2 += 1
   end
-  acc
+  acc2.to_i64
 end
 
 def parse_float_lexeme(s: String) -> F64

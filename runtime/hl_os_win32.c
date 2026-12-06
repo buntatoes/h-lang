@@ -1137,3 +1137,443 @@ void hl_cond_broadcast(void *cv) {
 void hl_cond_destroy(void *cv) {
     free(cv);
 }
+
+/* ---------- Chunked File Handles, FS Extras, CSPRNG, Signals & Piped Spawn ---------- */
+
+const char *hl_os_name(void) {
+    return "windows";
+}
+
+void hl_process_exit(int32_t code) {
+    fflush(NULL);
+    exit((int)code);
+}
+
+void hl_os_write_stdout(const char *data, size_t len) {
+    if (data && len > 0) {
+        (void)fwrite(data, 1, len, stdout);
+    }
+}
+
+void hl_os_flush_stdout(void) {
+    (void)fflush(stdout);
+}
+
+static wchar_t *hl_win_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static int64_t hl_win_neg_err(void) {
+    DWORD e = GetLastError();
+    if (e == 0) return -1;
+    return -(int64_t)e;
+}
+
+int64_t hl_file_open(const char *path, int32_t flags, int32_t mode) {
+    (void)mode;
+    if (!path || path[0] == '\0') return -ERROR_INVALID_PARAMETER;
+    wchar_t *wpath = hl_win_utf8_to_wide(path);
+    if (!wpath) return -ERROR_OUTOFMEMORY;
+
+    DWORD access = 0;
+    if ((flags & 1) != 0) access |= GENERIC_READ;
+    if ((flags & 2) != 0) access |= GENERIC_WRITE;
+    if (access == 0) access = GENERIC_READ;
+    if ((flags & 16) != 0) {
+        access &= ~GENERIC_WRITE;
+        access |= FILE_APPEND_DATA;
+        if ((flags & 1) != 0) access |= GENERIC_READ;
+    }
+
+    DWORD disp = OPEN_EXISTING;
+    int create_f = (flags & 4) != 0;
+    int trunc_f = (flags & 8) != 0;
+    int excl_f = (flags & 32) != 0;
+    if (create_f && excl_f) {
+        disp = CREATE_NEW;
+    } else if (create_f && trunc_f) {
+        disp = CREATE_ALWAYS;
+    } else if (create_f) {
+        disp = OPEN_ALWAYS;
+    } else if (trunc_f) {
+        disp = TRUNCATE_EXISTING;
+    }
+
+    HANDLE h = CreateFileW(
+        wpath,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        disp,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return hl_win_neg_err();
+    return (int64_t)(uintptr_t)h;
+}
+
+int32_t hl_file_close(int64_t handle) {
+    if (handle < 0) return -ERROR_INVALID_HANDLE;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    return CloseHandle(h) ? 0 : (int32_t)hl_win_neg_err();
+}
+
+int64_t hl_file_read(int64_t handle, uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+    DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
+    DWORD got = 0;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    if (!ReadFile(h, buf, cap, &got, NULL)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
+        return -(int64_t)e;
+    }
+    return (int64_t)got;
+}
+
+int64_t hl_file_read_at(int64_t handle, uint8_t *buf, size_t len, int64_t offset) {
+    if (handle < 0 || offset < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    LARGE_INTEGER zero;
+    LARGE_INTEGER orig;
+    LARGE_INTEGER pos;
+    zero.QuadPart = 0;
+    orig.QuadPart = 0;
+    pos.QuadPart = offset;
+    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) return hl_win_neg_err();
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) return hl_win_neg_err();
+    DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, cap, &got, NULL);
+    DWORD err = ok ? 0 : GetLastError();
+    (void)SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    if (!ok) {
+        if (err == ERROR_HANDLE_EOF) return 0;
+        return err > 0 ? -(int64_t)err : -1;
+    }
+    return (int64_t)got;
+}
+
+int64_t hl_file_write(int64_t handle, const uint8_t *buf, size_t len) {
+    if (handle < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+    DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
+    DWORD wrote = 0;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    if (!WriteFile(h, buf, cap, &wrote, NULL)) return hl_win_neg_err();
+    return (int64_t)wrote;
+}
+
+int64_t hl_file_write_at(int64_t handle, const uint8_t *buf, size_t len, int64_t offset) {
+    if (handle < 0 || offset < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    LARGE_INTEGER zero;
+    LARGE_INTEGER orig;
+    LARGE_INTEGER pos;
+    zero.QuadPart = 0;
+    orig.QuadPart = 0;
+    pos.QuadPart = offset;
+    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) return hl_win_neg_err();
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) return hl_win_neg_err();
+    DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, buf, cap, &wrote, NULL);
+    DWORD err = ok ? 0 : GetLastError();
+    (void)SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    if (!ok) return err > 0 ? -(int64_t)err : -1;
+    return (int64_t)wrote;
+}
+
+int64_t hl_file_seek(int64_t handle, int64_t offset, int32_t whence) {
+    if (handle < 0) return -ERROR_INVALID_HANDLE;
+    DWORD mm = FILE_BEGIN;
+    if (whence == 1) mm = FILE_CURRENT;
+    else if (whence == 2) mm = FILE_END;
+    LARGE_INTEGER li;
+    LARGE_INTEGER out_pos;
+    li.QuadPart = offset;
+    out_pos.QuadPart = 0;
+    if (!SetFilePointerEx((HANDLE)(uintptr_t)handle, li, &out_pos, mm)) return hl_win_neg_err();
+    return (int64_t)out_pos.QuadPart;
+}
+
+int32_t hl_file_sync(int64_t handle) {
+    if (handle < 0) return -ERROR_INVALID_HANDLE;
+    return FlushFileBuffers((HANDLE)(uintptr_t)handle) ? 0 : (int32_t)hl_win_neg_err();
+}
+
+int64_t hl_file_handle_size(int64_t handle) {
+    if (handle < 0) return -ERROR_INVALID_HANDLE;
+    LARGE_INTEGER sz;
+    sz.QuadPart = 0;
+    if (!GetFileSizeEx((HANDLE)(uintptr_t)handle, &sz)) return hl_win_neg_err();
+    return (int64_t)sz.QuadPart;
+}
+
+int32_t hl_file_truncate(int64_t handle, int64_t size) {
+    if (handle < 0 || size < 0) return -ERROR_INVALID_PARAMETER;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    LARGE_INTEGER zero;
+    LARGE_INTEGER orig;
+    LARGE_INTEGER pos;
+    zero.QuadPart = 0;
+    orig.QuadPart = 0;
+    pos.QuadPart = size;
+    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) return (int32_t)hl_win_neg_err();
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) return (int32_t)hl_win_neg_err();
+    BOOL ok = SetEndOfFile(h);
+    DWORD err = ok ? 0 : GetLastError();
+    if (orig.QuadPart > size) orig.QuadPart = size;
+    (void)SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    return ok ? 0 : (err > 0 ? -(int32_t)err : -1);
+}
+
+int64_t hl_file_std_handle(int32_t which) {
+    DWORD id = STD_INPUT_HANDLE;
+    if (which == 1) id = STD_OUTPUT_HANDLE;
+    else if (which == 2) id = STD_ERROR_HANDLE;
+    else if (which != 0) return -1;
+    HANDLE h = GetStdHandle(id);
+    if (!h || h == INVALID_HANDLE_VALUE) return -1;
+    return (int64_t)(uintptr_t)h;
+}
+
+int32_t hl_file_is_pipe(int64_t handle) {
+    if (handle < 0) return 0;
+    return GetFileType((HANDLE)(uintptr_t)handle) == FILE_TYPE_PIPE ? 1 : 0;
+}
+
+int32_t hl_fs_rename(const char *old_path, const char *new_path) {
+    if (!old_path || !new_path) return -ERROR_INVALID_PARAMETER;
+    wchar_t *wo = hl_win_utf8_to_wide(old_path);
+    wchar_t *wn = hl_win_utf8_to_wide(new_path);
+    if (!wo || !wn) {
+        free(wo);
+        free(wn);
+        return -ERROR_OUTOFMEMORY;
+    }
+    BOOL ok = MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wo);
+    free(wn);
+    return ok ? 0 : (err > 0 ? -(int32_t)err : -1);
+}
+
+int32_t hl_fs_chmod(const char *path, int32_t mode) {
+    (void)mode;
+    if (!path) return -ERROR_INVALID_PARAMETER;
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES ? 0 : (int32_t)hl_win_neg_err();
+}
+
+int32_t hl_fs_symlink(const char *target, const char *link_path) {
+    if (!target || !link_path) return -ERROR_INVALID_PARAMETER;
+    wchar_t *wt = hl_win_utf8_to_wide(target);
+    wchar_t *wl = hl_win_utf8_to_wide(link_path);
+    if (!wt || !wl) {
+        free(wt);
+        free(wl);
+        return -ERROR_OUTOFMEMORY;
+    }
+    DWORD attrs = GetFileAttributesW(wt);
+    DWORD flags = ((attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ? 1U : 0U;
+    /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 0x2 */
+    BOOL ok = CreateSymbolicLinkW(wl, wt, flags | 2U);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wt);
+    free(wl);
+    return ok ? 0 : (err > 0 ? -(int32_t)err : -1);
+}
+
+int64_t hl_fs_readlink(const char *path, char *buf, size_t cap) {
+    return hl_fs_realpath(path, buf, cap);
+}
+
+int64_t hl_fs_realpath(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap < 2) return -ERROR_INVALID_PARAMETER;
+    wchar_t *wp = hl_win_utf8_to_wide(path);
+    if (!wp) return -ERROR_OUTOFMEMORY;
+    wchar_t wfull[4096];
+    DWORD n = GetFullPathNameW(wp, (DWORD)(sizeof(wfull) / sizeof(wfull[0])), wfull, NULL);
+    free(wp);
+    if (n == 0 || n >= (DWORD)(sizeof(wfull) / sizeof(wfull[0]))) return hl_win_neg_err();
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wfull, -1, buf, (int)cap, NULL, NULL);
+    if (ulen <= 0) return hl_win_neg_err();
+    return (int64_t)(ulen - 1);
+}
+
+int32_t hl_fs_rmdir(const char *path) {
+    if (!path) return -ERROR_INVALID_PARAMETER;
+    wchar_t *wp = hl_win_utf8_to_wide(path);
+    if (!wp) return -ERROR_OUTOFMEMORY;
+    BOOL ok = RemoveDirectoryW(wp);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wp);
+    return ok ? 0 : (err > 0 ? -(int32_t)err : -1);
+}
+
+int64_t hl_fs_temp_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2) return -ERROR_INVALID_PARAMETER;
+    wchar_t wtmp[4096];
+    DWORD n = GetTempPathW((DWORD)(sizeof(wtmp) / sizeof(wtmp[0])), wtmp);
+    if (n == 0 || n >= (DWORD)(sizeof(wtmp) / sizeof(wtmp[0]))) return hl_win_neg_err();
+    while (n > 1 && (wtmp[n - 1] == L'\\' || wtmp[n - 1] == L'/')) {
+        if (n == 3 && wtmp[1] == L':') break;
+        wtmp[--n] = L'\0';
+    }
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wtmp, -1, buf, (int)cap, NULL, NULL);
+    if (ulen <= 0) return hl_win_neg_err();
+    return (int64_t)(ulen - 1);
+}
+
+typedef long (WINAPI *HlBCryptGenRandomFn)(void *, unsigned char *, unsigned long, unsigned long);
+typedef unsigned char (WINAPI *HlRtlGenRandomFn)(void *, unsigned long);
+
+int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
+    if (!buf && len > 0) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+
+    static HlBCryptGenRandomFn s_bcrypt = NULL;
+    static HlRtlGenRandomFn s_rtl = NULL;
+    static int s_init = 0;
+    if (!s_init) {
+        HMODULE bm = LoadLibraryA("bcrypt.dll");
+        if (bm) {
+            s_bcrypt = (HlBCryptGenRandomFn)(void *)GetProcAddress(bm, "BCryptGenRandom");
+        }
+        if (!s_bcrypt) {
+            HMODULE am = LoadLibraryA("advapi32.dll");
+            if (am) {
+                s_rtl = (HlRtlGenRandomFn)(void *)GetProcAddress(am, "SystemFunction036");
+            }
+        }
+        s_init = 1;
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        unsigned long chunk = (len - off > 0x40000000U) ? 0x40000000U : (unsigned long)(len - off);
+        if (s_bcrypt) {
+            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
+            if (s_bcrypt(NULL, buf + off, chunk, 2UL) != 0) return -1;
+        } else if (s_rtl) {
+            if (!s_rtl(buf + off, chunk)) return -1;
+        } else {
+            return -1;
+        }
+        off += (size_t)chunk;
+    }
+    return 0;
+}
+
+static volatile LONG g_hl_win_interrupted = 0;
+
+static BOOL WINAPI hl_win_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        InterlockedExchange(&g_hl_win_interrupted, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void hl_signal_watch_interrupt(void) {
+    (void)SetConsoleCtrlHandler(hl_win_ctrl_handler, TRUE);
+}
+
+int32_t hl_signal_interrupted(void) {
+    return InterlockedCompareExchange(&g_hl_win_interrupted, 0, 0) != 0 ? 1 : 0;
+}
+
+void hl_signal_reset_interrupt(void) {
+    InterlockedExchange(&g_hl_win_interrupted, 0);
+}
+
+int32_t hl_spawn_piped(
+    const char *prog,
+    const char *const *args,
+    size_t argc,
+    int64_t *out_stdin_h,
+    int64_t *out_stdout_h,
+    int64_t *out_stderr_h
+) {
+    if (!prog || prog[0] == '\0' || !out_stdin_h || !out_stdout_h || !out_stderr_h) return -EINVAL;
+    *out_stdin_h = -1;
+    *out_stdout_h = -1;
+    *out_stderr_h = -1;
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_r = NULL, in_w = NULL;
+    HANDLE out_r = NULL, out_w = NULL;
+    HANDLE err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0) ||
+        !CreatePipe(&out_r, &out_w, &sa, 0) ||
+        !CreatePipe(&err_r, &err_w, &sa, 0)) {
+        if (in_r) CloseHandle(in_r);
+        if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r);
+        if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
+        return -1;
+    }
+
+    (void)SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    (void)SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    (void)SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    char *cmdline = hl_build_win_cmdline(prog, args, argc);
+    if (!cmdline) {
+        CloseHandle(in_r); CloseHandle(in_w);
+        CloseHandle(out_r); CloseHandle(out_w);
+        CloseHandle(err_r); CloseHandle(err_w);
+        return -ENOMEM;
+    }
+
+    fflush(NULL);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    DWORD err = ok ? 0 : GetLastError();
+    free(cmdline);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+
+    if (!ok) {
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        return hl_map_win_spawn_err(err);
+    }
+
+    CloseHandle(pi.hThread);
+    hl_proc_register(pi.dwProcessId, pi.hProcess);
+    *out_stdin_h = (int64_t)(uintptr_t)in_w;
+    *out_stdout_h = (int64_t)(uintptr_t)out_r;
+    *out_stderr_h = (int64_t)(uintptr_t)err_r;
+    return (int32_t)pi.dwProcessId;
+}

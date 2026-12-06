@@ -484,6 +484,34 @@ def main() -> I32
 end"
 echo "  multi-module checks passed"
 
+# Binary Embed.bytes check (embedded NUL bytes + PNG magic) & missing-file compile error
+printf '\211PNG\r\n\032\n\000\000\000\r\377\000B' > "$TMP_DIR/embed_bin.dat"
+cat << 'EOF' > "$TMP_DIR/embed_bin_test.hl"
+def main() -> I32
+  b = Embed.bytes("embed_bin.dat")
+  if b.len != 15
+    puts("bad_len=#{b.len}")
+    return 1
+  end
+  if b[0] != 0x89 or b[1] != 'P' or b[8] != 0 or b[12] != 0xFF or b[13] != 0 or b[14] != 0x42
+    puts("bad_bytes")
+    return 1
+  end
+  puts("embed_bin_ok=#{b.len}")
+  0
+end
+EOF
+eb_out="$("$HLC" run --runtime "$RT" "$TMP_DIR/embed_bin_test.hl")"
+if [ "$eb_out" != "embed_bin_ok=15" ]; then
+  echo "FAIL: binary Embed.bytes got '$eb_out'" >&2
+  exit 1
+fi
+check_reject "Embed.bytes: file not found" "def main() -> I32
+  _ = Embed.bytes(\"does_not_exist_12345.bin\")
+  0
+end"
+echo "  binary Embed.bytes checks passed"
+
 echo "=== 8. Native & managed interop bridges ==="
 "$BUILD_DIR/bin/hl-bindgen-cpp" examples/cpp_interop/counter.hpp \
   --out-cpp "$TMP_DIR/counter_shim.cpp" \

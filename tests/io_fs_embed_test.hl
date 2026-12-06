@@ -1,0 +1,369 @@
+import "std/test" as test
+import "std/fs" as fs
+import "std/io" as io
+import "std/binary" as binary
+import "std/hex" as hex
+import "std/utf16" as utf16
+import "std/rand" as rand
+import "std/str" as str
+import "std/time" as time
+import "std/env" as env
+import "std/path" as path
+import "std/process" as process
+import "std/result" as result
+
+@[nogc]
+def nogc_heap_slice_sum(n: Usize) -> U64
+  buf = Heap.alloc_slice[U8](n)
+  defer Heap.free_slice(buf)
+  # Verify calloc zero-initialization before writing
+  init_sum: U64 = 0
+  i: Usize = 0
+  while i < n
+    init_sum += buf[i].to_u64
+    buf[i] = (i & 0xFF).to_u8
+    i += 1
+  end
+  if init_sum != 0
+    return 999999
+  end
+  total: U64 = 0
+  j: Usize = 0
+  while j < n
+    total += buf[j].to_u64
+    j += 1
+  end
+  total
+end
+
+@[nogc]
+def nogc_embed_len() -> Usize
+  raw = Embed.bytes("fixtures/embed_sample.txt")
+  raw.len
+end
+
+def test_heap_slice_and_u64_literals() -> Void
+  test.assert_eq(nogc_heap_slice_sum(256).to_i64, 32640, "Heap.alloc_slice zero-init + nogc sum")
+
+  u32_hi: U32 = 0x80000000
+  u32_max: U32 = 0xFFFFFFFF
+  test.assert(u32_hi == 2147483648, "u32 high bit hex literal")
+  test.assert((u32_hi >> 31) == 1, "u32 logical right shift")
+  test.assert(u32_max == 4294967295, "u32 max hex literal")
+  test.assert((u32_max + 1) == 0, "u32 wrapping add")
+
+  u64_hi: U64 = 0x8000000000000000
+  u64_max_hex: U64 = 0xFFFFFFFFFFFFFFFF
+  u64_max_dec: U64 = 18446744073709551615
+  test.assert((u64_hi >> 63) == 1, "u64 high bit logical shift")
+  test.assert(u64_max_hex == u64_max_dec, "u64 max hex == dec literal")
+  test.assert((u64_max_hex + 1) == 0, "u64 wrapping add")
+end
+
+def test_embed_str_and_bytes() -> Void
+  txt = Embed.str("fixtures/embed_sample.txt")
+  raw = Embed.bytes("fixtures/embed_sample.txt")
+  test.assert_eq_str(txt, "hello embedded H\nline 2\n", "Embed.str exact content")
+  test.assert_eq(raw.len.to_i64, 24, "Embed.bytes exact len")
+  test.assert_eq(nogc_embed_len().to_i64, 24, "Embed.bytes inside @[nogc]")
+  test.assert_eq(raw[0].to_i64, 'h'.to_i64, "Embed.bytes first byte")
+  test.assert_eq(raw[raw.len - 1].to_i64, '\n'.to_i64, "Embed.bytes last byte")
+end
+
+def test_chunked_file_and_fs_extras() -> Void
+  base = path.join(fs.temp_dir(), "hl_pkg12_test_#{process.pid()}")
+  _ = fs.remove_all(base)
+  deep = path.join(path.join(base, "sub_a"), "sub_b")
+  test.assert(fs.mkdir_all(deep), "fs.mkdir_all nested dirs")
+  test.assert(fs.is_dir(deep), "nested dir exists")
+
+  fpath = path.join(deep, "data.bin")
+  f_res = fs.open_create(fpath)
+  test.assert(result.is_ok(f_res), "fs.open_create ok")
+  match f_res
+  when .ok(f)
+    w1 = f.write_str("0123456789ABCDEF")
+    test.assert(result.is_ok(w1), "File.write_str ok")
+    # Random-access write_at in the middle without moving sequential cursor
+    patch = "ZZZZ"
+    w2 = f.write_all_at(patch.slice(0, patch.len), 4)
+    test.assert(result.is_ok(w2), "File.write_all_at ok")
+    # Cursor should still be at 16
+    pos_res = f.seek(0, fs.seek_cur())
+    match pos_res
+    when .ok(p)
+      test.assert_eq(p, 16, "write_at preserved cursor at 16")
+    when .err(e)
+      test.fail("seek cur: #{e}")
+    end
+    test.assert(result.is_ok(f.sync()), "File.sync ok")
+    sz_res = f.size()
+    match sz_res
+    when .ok(sz)
+      test.assert_eq(sz, 16, "File.size == 16")
+    when .err(e)
+      test.fail("size: #{e}")
+    end
+
+    # Random-access read_exact_at
+    rbuf = Heap.alloc_slice[U8](8)
+    defer Heap.free_slice(rbuf)
+    r_at = f.read_exact_at(rbuf, 2)
+    test.assert(result.is_ok(r_at), "read_exact_at ok")
+    test.assert_eq_str(rbuf.to_string, "23ZZZZ89", "read_exact_at content")
+
+    # Seek to start and read in 5-byte chunks
+    _ = f.seek(0, fs.seek_set())
+    acc = ByteBuf.new()
+    cbuf = Heap.alloc_slice[U8](5)
+    defer Heap.free_slice(cbuf)
+    while true
+      rr = f.read_full(cbuf)
+      match rr
+      when .ok(n)
+        if n == 0
+          break
+        end
+        acc.write_slice(cbuf.slice(0, n))
+      when .err(e)
+        test.fail("read_full: #{e}")
+        break
+      end
+    end
+    test.assert_eq_str(acc.to_string(), "0123ZZZZ89ABCDEF", "chunked read_full content")
+
+    # Truncate down to 8 bytes
+    test.assert(result.is_ok(f.truncate(8)), "File.truncate ok")
+    match f.size()
+    when .ok(sz2)
+      test.assert_eq(sz2, 8, "File.size after truncate == 8")
+    when .err(e)
+      test.fail("size after truncate: #{e}")
+    end
+    f.close()
+  when .err(e)
+    test.fail("open_create: #{e}")
+  end
+
+  # Rename, symlink, readlink, realpath, read_bytes/write_bytes
+  fpath2 = path.join(deep, "renamed.bin")
+  test.assert(fs.rename(fpath, fpath2), "fs.rename ok")
+  test.assert(!fs.exists(fpath) and fs.exists(fpath2), "renamed file moved")
+  test.assert(fs.chmod(fpath2, 420), "fs.chmod ok")
+
+  rp_res = fs.realpath(fpath2)
+  test.assert(result.is_ok(rp_res), "fs.realpath ok")
+
+  if env.os_name() == "linux"
+    linkp = path.join(base, "data_link")
+    test.assert(fs.symlink(fpath2, linkp), "fs.symlink ok")
+    test.assert(fs.is_symlink(linkp), "fs.is_symlink true")
+    match fs.readlink(linkp)
+    when .ok(tgt)
+      test.assert_eq_str(tgt, fpath2, "fs.readlink matches target")
+    when .err(e)
+      test.fail("readlink: #{e}")
+    end
+    match fs.realpath(linkp)
+    when .ok(res_p)
+      test.assert(str.ends_with(res_p, "renamed.bin"), "fs.realpath resolves symlink")
+    when .err(e)
+      test.fail("realpath symlink: #{e}")
+    end
+  end
+
+  # io.copy_chunked + io.BufReader lines
+  lines_path = path.join(base, "lines.txt")
+  copy_path = path.join(base, "lines_copy.txt")
+  raw_lines = "alpha\r\nbeta\ngamma"
+  test.assert(fs.write_bytes(lines_path, raw_lines.slice(0, raw_lines.len)), "fs.write_bytes ok")
+  match fs.open_read(lines_path)
+  when .ok(sf)
+    defer sf.close()
+    match fs.open_create(copy_path)
+    when .ok(df)
+      defer df.close()
+      match io.copy_chunked(sf, df, 4)
+      when .ok(copied)
+        test.assert_eq(copied.to_i64, raw_lines.len.to_i64, "io.copy_chunked byte count")
+      when .err(e)
+        test.fail("copy_chunked: #{e}")
+      end
+    when .err(e)
+      test.fail("open copy dst: #{e}")
+    end
+  when .err(e)
+    test.fail("open copy src: #{e}")
+  end
+
+  match fs.open_read(copy_path)
+  when .ok(lf)
+    defer lf.close()
+    br = BufReader.new(lf, 64)
+    defer br.close()
+    got = Array[String].new()
+    while true
+      match br.read_line()
+      when .ok(opt_ln)
+        if opt_ln == nil
+          break
+        end
+        got.push(opt_ln)
+      when .err(e)
+        test.fail("read_line: #{e}")
+        break
+      end
+    end
+    test.assert_eq(got.len.to_i64, 3, "BufReader line count == 3")
+    test.assert_eq_str(got[0], "alpha", "BufReader strips CRLF")
+    test.assert_eq_str(got[1], "beta", "BufReader strips LF")
+    test.assert_eq_str(got[2], "gamma", "BufReader handles final line without newline")
+  when .err(e)
+    test.fail("open lines_copy: #{e}")
+  end
+
+  test.assert(fs.remove_all(base), "fs.remove_all cleans nested tree")
+  test.assert(!fs.exists(base), "base removed")
+end
+
+def test_binary_hex_utf16_and_rand() -> Void
+  # Binary LE & BE
+  buf = StaticArray[U8, 16].zero()
+  sl = buf.as_slice
+  binary.put_u16_le(sl, 0, 0x1234)
+  binary.put_u16_be(sl, 2, 0x1234)
+  binary.put_u32_le(sl, 4, 0xDEADBEEF)
+  binary.put_u64_be(sl, 8, 0x0123456789ABCDEF)
+  test.assert(binary.get_u16_le(sl, 0) == 0x1234, "u16 LE round-trip")
+  test.assert(sl[0] == 0x34 and sl[1] == 0x12, "u16 LE byte order")
+  test.assert(binary.get_u16_be(sl, 2) == 0x1234, "u16 BE round-trip")
+  test.assert(sl[2] == 0x12 and sl[3] == 0x34, "u16 BE byte order")
+  test.assert(binary.get_u32_le(sl, 4) == 0xDEADBEEF, "u32 LE round-trip")
+  test.assert(binary.get_u64_be(sl, 8) == 0x0123456789ABCDEF, "u64 BE round-trip")
+  test.assert(binary.ptr_get_u32_le(sl.ptr, 4) == 0xDEADBEEF, "ptr u32 LE round-trip")
+
+  # Hex encode/decode
+  h_lo = hex.encode(sl.slice(4, 8))
+  h_hi = hex.encode_upper(sl.slice(4, 8))
+  test.assert_eq_str(h_lo, "efbeadde", "hex.encode lowercase")
+  test.assert_eq_str(h_hi, "EFBEADDE", "hex.encode_upper")
+  match hex.decode("deadBEEF")
+  when .ok(dec)
+    test.assert_eq(dec.len.to_i64, 4, "hex.decode len")
+    test.assert(dec[0] == 0xDE and dec[1] == 0xAD and dec[2] == 0xBE and dec[3] == 0xEF, "hex.decode bytes")
+  when .err(e)
+    test.fail("hex.decode: #{e}")
+  end
+  test.assert(result.is_err(hex.decode("abc")), "hex.decode rejects odd length")
+  test.assert(result.is_err(hex.decode("zz")), "hex.decode rejects non-hex")
+
+  # UTF-16LE / UTF-16BE including BMP accented, CJK, and 4-byte surrogate pair
+  sample_bytes: Array[U8] = [
+    0x48, 0x2D, 0x63, 0x61, 0x66, 0xC3, 0xA9, 0x2D,
+    0xE6, 0xBC, 0xA2, 0x2D, 0xF0, 0x9F, 0x9A, 0x80
+  ]
+  sample = sample_bytes.as_slice.to_string
+  le = utf16.encode_le(sample)
+  be = utf16.encode_be(sample)
+  units = utf16.encode_units(sample, true)
+  test.assert_eq_str(utf16.decode_le(le.as_slice), sample, "UTF-16LE round-trip with surrogate pair")
+  test.assert_eq_str(utf16.decode_be(be.as_slice), sample, "UTF-16BE round-trip with surrogate pair")
+  test.assert_eq_str(utf16.decode_units(units.as_slice, true), sample, "UTF-16 NUL-terminated units round-trip")
+
+  # OS CSPRNG
+  t1 = rand.hex_token(24)
+  t2 = rand.hex_token(24)
+  match t1
+  when .ok(s1)
+    test.assert_eq(s1.len.to_i64, 48, "rand.hex_token(24) has 48 hex chars")
+    match t2
+    when .ok(s2)
+      test.assert(s1 != s2, "two 192-bit random tokens differ")
+    when .err(e)
+      test.fail("rand t2: #{e}")
+    end
+  when .err(e)
+    test.fail("rand t1: #{e}")
+  end
+end
+
+def test_str_time_env_and_piped_process() -> Void
+  # String additions
+  test.assert_eq_str(str.replace_all("a-{{T}}-b-{{T}}", "{{T}}", "OK"), "a-OK-b-OK", "str.replace_all")
+  test.assert(str.equal_fold("Win11.ISO", "win11.iso"), "str.equal_fold true")
+  test.assert(!str.equal_fold("abc", "abd"), "str.equal_fold false")
+  test.assert_eq_str(str.trim_right("C:\\\\", "\\"), "C:", "str.trim_right")
+  fs_parts = str.fields("  /dev/sdb1\t/mnt/usb   vfat  rw  ")
+  test.assert_eq(fs_parts.len.to_i64, 4, "str.fields count")
+  test.assert_eq_str(fs_parts[0], "/dev/sdb1", "str.fields[0]")
+  test.assert_eq_str(fs_parts[1], "/mnt/usb", "str.fields[1]")
+
+  p_max = str.parse_u64("18446744073709551615")
+  test.assert(p_max != nil, "parse_u64 max ok")
+  if p_max != nil
+    test.assert(p_max == 0xFFFFFFFFFFFFFFFF, "parse_u64 max value")
+  end
+  test.assert(str.parse_u64("18446744073709551616") == nil, "parse_u64 overflow returns nil")
+
+  # Time UTC calendar conversion
+  ep = time.utc_from_unix_sec(0)
+  test.assert(ep.year == 1970 and ep.month == 1 and ep.day == 1 and ep.hour == 0 and ep.minute == 0 and ep.second == 0, "unix epoch UTC")
+  leap = time.utc_from_unix_sec(1709164800)
+  test.assert(leap.year == 2024 and leap.month == 2 and leap.day == 29 and leap.hour == 0 and leap.minute == 0 and leap.second == 0, "2024-02-29 leap day UTC")
+  now_dt = time.now_utc()
+  test.assert(now_dt.year >= 2024 and now_dt.month >= 1 and now_dt.month <= 12, "time.now_utc plausible")
+
+  # Env & process extras
+  osn = env.os_name()
+  test.assert(osn == "linux" or osn == "windows", "env.os_name")
+  test.assert_eq_str(env.arch_name(), "x86_64", "env.arch_name")
+  test.assert(process.exe_path().len > 0, "process.exe_path non-empty")
+
+  process.watch_interrupt()
+  test.assert(!process.interrupted(), "not interrupted initially")
+  process.reset_interrupt()
+
+  # Piped child streaming IPC on Linux
+  if osn == "linux"
+    sh_path = process.look_path("sh")
+    test.assert(sh_path != nil, "process.look_path('sh') found")
+    cat_path = process.look_path("cat")
+    test.assert(cat_path != nil, "process.look_path('cat') found")
+    if cat_path != nil
+      pp_res = process.spawn_piped(cat_path, Array[String].new())
+      test.assert(result.is_ok(pp_res), "process.spawn_piped('cat') ok")
+      match pp_res
+      when .ok(pp)
+        _ = pp.stdin.write_str("event-1\nevent-2\n")
+        pp.stdin.close()
+        br = BufReader.new(pp.stdout, 128)
+        defer br.close()
+        lines = Array[String].new()
+        while true
+          match br.read_line()
+          when .ok(opt_ln)
+            if opt_ln == nil
+              break
+            end
+            lines.push(opt_ln)
+          when .err(e)
+            test.fail("piped read_line: #{e}")
+            break
+          end
+        end
+        pp.close_pipes()
+        match pp.wait()
+        when .ok(st)
+          test.assert_eq(st.to_i64, 0, "piped cat exited 0")
+        when .err(e)
+          test.fail("piped wait: #{e}")
+        end
+        test.assert_eq(lines.len.to_i64, 2, "piped cat echoed 2 lines")
+        test.assert_eq_str(lines[0], "event-1", "piped line 0")
+        test.assert_eq_str(lines[1], "event-2", "piped line 1")
+      when .err(e)
+        test.fail("spawn_piped: #{e}")
+      end
+    end
+  end
+end
