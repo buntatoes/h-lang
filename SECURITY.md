@@ -1,6 +1,6 @@
 # Security
 
-H has no release and no security bounty. The code people run is `main`.
+H 0.1.0 is a published snapshot. The code people run day to day is `main`. There is no security bounty.
 
 Report a vulnerability in the compiler, the runtime, or the standard library through [GitHub private vulnerability reporting](https://github.com/buntatoes/h-lang/security/advisories/new). Do not open a public issue for a vulnerability.
 
