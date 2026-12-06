@@ -10,7 +10,7 @@
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560;9..144,640&family=Outfit:wght@380;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Sora:wght@400;500;600&display=swap" rel="stylesheet">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://h-lang.dev/">
   <meta property="og:title" content="H — a compiled language">
@@ -36,9 +36,8 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top">
+      <a class="brand" href="#top" aria-label="H">
         <img class="brand-logo" src="logo.png" alt="" width="28" height="28">
-        <span class="brand-name">H</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="#language">Language</a>
@@ -95,26 +94,75 @@ end</code></pre>
       </div>
     </section>
 
-    <section class="band" id="language">
-      <div class="container">
-        <h2>Three rules, then you are writing H.</h2>
-        <div class="rule-grid">
-          <article>
-            <p class="rule-kicker">01</p>
-            <h3>Names tell the parser what they are.</h3>
-            <p>Types start with a capital letter. Values do not. That is how <code>Ptr[U8]</code> and <code>notes[i]</code> can share brackets.</p>
-          </article>
-          <article>
-            <p class="rule-kicker">02</p>
-            <h3><code>nil</code> is a type, not a mood.</h3>
-            <p>A value is <code>nil</code> only when its type ends in <code>?</code>. <code>Bool?</code> is not true or false until you unwrap it. <code>??</code> substitutes only for <code>nil</code>.</p>
-          </article>
-          <article>
-            <p class="rule-kicker">03</p>
-            <h3>Allocation is allowed until you say otherwise.</h3>
-            <p>Classes and strings live on H's own collector. Structs, arenas, and <code>@[nogc]</code> are how a hot function stays off that heap. The process still includes the collector.</p>
-          </article>
+    <section class="lab" id="language">
+      <div class="container lab-grid">
+        <div>
+          <p class="eyebrow">Try it</p>
+          <h2>Three rules, then you are writing H.</h2>
+          <div class="seg" role="tablist" aria-label="Language rules">
+            <button type="button" role="tab" id="tab-names" aria-selected="true" aria-controls="panel-names" tabindex="0" data-filename="names.hl">Names</button>
+            <button type="button" role="tab" id="tab-nil" aria-selected="false" aria-controls="panel-nil" tabindex="-1" data-filename="nil.hl">Nil</button>
+            <button type="button" role="tab" id="tab-nogc" aria-selected="false" aria-controls="panel-nogc" tabindex="-1" data-filename="nogc.hl">No allocation</button>
+          </div>
+
+          <form class="try-box" id="name-form">
+            <label for="name-try">Type a name</label>
+            <input id="name-try" name="name" autocomplete="off" spellcheck="false" value="Vec2">
+            <p id="name-verdict" class="verdict" role="status"></p>
+          </form>
+
+          <div class="try-box">
+            <p class="try-label"><code>flag ?? true</code></p>
+            <div class="seg seg-small" role="group" aria-label="Value of flag">
+              <button type="button" data-flag="nil" aria-pressed="true">nil</button>
+              <button type="button" data-flag="false" aria-pressed="false">false</button>
+              <button type="button" data-flag="true" aria-pressed="false">true</button>
+            </div>
+            <p id="nil-verdict" class="verdict" role="status"></p>
+          </div>
         </div>
+
+        <figure class="code-card">
+          <figcaption>
+            <span id="showcase-filename">names.hl</span>
+            <button class="copy-btn" type="button" data-copy-active-tab aria-label="Copy sample"><span class="copy-label">Copy</span></button>
+          </figcaption>
+          <div class="code-panel is-active" id="panel-names" role="tabpanel" aria-labelledby="tab-names">
+            <pre><code data-lang="h">struct Vec2
+  x: F64
+  y: F64
+end
+
+def main() -> I32
+  pos = Vec2.new(1.0, 2.0)
+  notes = ["a", "b"]
+  puts(notes[0])
+  0
+end</code></pre>
+            <p class="code-note">Types start with a capital. Values do not. <code>Vec2</code> and <code>notes[0]</code> can share brackets.</p>
+          </div>
+          <div class="code-panel" id="panel-nil" role="tabpanel" aria-labelledby="tab-nil" hidden>
+            <pre><code data-lang="h">def main() -> I32
+  flag: Bool? = false
+  kept = flag ?? true
+  puts("kept=#{kept}")
+  0
+end</code></pre>
+            <p class="code-note"><code>??</code> substitutes only for <code>nil</code>. A present <code>false</code> stays false.</p>
+          </div>
+          <div class="code-panel" id="panel-nogc" role="tabpanel" aria-labelledby="tab-nogc" hidden>
+            <pre><code data-lang="h">@[nogc]
+def length_sq(v: Vec2) -> F64
+  v.x * v.x + v.y * v.y
+end
+
+@[nogc]
+def label(v: Vec2) -> String
+  "len=#{length_sq(v)}"
+end</code></pre>
+            <p class="code-note">The second function does not compile. The string is built at runtime. Calling C is still allowed.</p>
+          </div>
+        </figure>
       </div>
     </section>
 
