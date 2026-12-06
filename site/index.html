@@ -366,7 +366,7 @@
             <ul class="check-list">
               <li><span class="limit-mark">-</span><span><strong>Networking limits:</strong> <code>std/net</code> supports IPv4 numeric addresses only — no DNS resolution, no IPv6, no socket timeouts, and no TLS/HTTPS.</span></li>
               <li><span class="limit-mark">-</span><span><strong>HTTP limits:</strong> <code>std/http</code> implements <code>Content-Length</code> framing and SSE streams — no chunked transfer encoding and no HTTP/2.</span></li>
-              <li><span class="limit-mark">-</span><span><strong>Ecosystem &amp; platform:</strong> No package registry or tagged release yet. Tested on x86_64 Linux and Windows (no macOS or ARM64 CI yet).</span></li>
+              <li><span class="limit-mark">-</span><span><strong>Ecosystem &amp; platform:</strong> No package manager or registry yet. Tested on x86_64 Linux and Windows (no macOS or ARM64 CI yet).</span></li>
               <li><span class="limit-mark">-</span><span><strong>Collector stays linked:</strong> <code>@[nogc]</code> checks individual functions, not whole programs — <code>runtime/hl_gc.hl</code> still initializes at startup.</span></li>
             </ul>
           </div>

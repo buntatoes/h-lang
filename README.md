@@ -15,7 +15,7 @@ An early-stage compiled language for Linux and Windows x86_64. The syntax is Rub
 
 ## Current limits
 
-H is developed on **Linux x86_64**. GitHub also builds and runs it on **Windows x86_64**. A new machine needs GCC or Clang, LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/`. Zig is not required. There is no package manager and no tagged release. `std/net` speaks IPv4 numeric addresses only: no DNS and no TLS. The `.hl` extension is also used by Haxe's HashLink for bytecode, which is a different format.
+H is developed on **Linux x86_64**. GitHub also builds and runs it on **Windows x86_64**. A new machine needs GCC or Clang, LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/`. Zig is not required. There is no package manager. `std/net` speaks IPv4 numeric addresses only: no DNS and no TLS. The `.hl` extension is also used by Haxe's HashLink for bytecode, which is a different format.
 
 ## Overview
 
