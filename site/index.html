@@ -7,8 +7,10 @@
   <meta name="description" content="H is an early compiled language for Linux and Windows x86_64. Ruby-inspired syntax, LLVM AOT compilation, compile-time nil safety, and @[nogc] allocation checks.">
   <meta name="theme-color" content="#d11b48">
   <link rel="canonical" href="https://h-lang.dev/">
-  <link rel="icon" type="image/png" href="logo.png">
-  <link rel="apple-touch-icon" href="logo.png">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Sora:wght@400;500;600&display=swap" rel="stylesheet">
@@ -23,13 +25,13 @@
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="H programming language website showing Ruby-inspired syntax, compile-time nil checks, and a Vec2 @[nogc] sample">
+  <meta property="og:image:alt" content="H programming language (.hln) crimson geometric logo and overview: Readable syntax. Native binary. Checked nil.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://h-lang.dev/">
   <meta name="twitter:title" content="H — a compiled language">
   <meta name="twitter:description" content="Readable syntax. Native binary. Checked nil. Early-stage LLVM AOT language for Linux and Windows x86_64 with @[nogc] checks.">
   <meta name="twitter:image" content="https://h-lang.dev/og-preview.png">
-  <meta name="twitter:image:alt" content="H programming language website showing Ruby-inspired syntax, compile-time nil checks, and a Vec2 @[nogc] sample">
+  <meta name="twitter:image:alt" content="H programming language (.hln) crimson geometric logo and overview: Readable syntax. Native binary. Checked nil.">
   <script>
     (function () {
       try {
@@ -57,7 +59,6 @@
         <a href="#pipeline">Compiler</a>
         <a href="#stdlib">Stdlib</a>
         <a href="#interop">Interop</a>
-        <a href="#today">Benchmarks</a>
         <a href="#built">Built</a>
         <a href="#install">Install</a>
       </nav>
@@ -82,6 +83,11 @@
   <main id="main">
     <!-- HERO -->
     <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-emblem">
+          <img class="hero-logo" src="logo.png" alt="H programming language logo" width="210" height="210" decoding="async" fetchpriority="high">
+        </div>
+      </div>
       <div class="container hero-grid">
         <div class="hero-copy">
           <p class="status-pill"><span class="status-dot" aria-hidden="true"></span>Early-stage · Linux &amp; Windows x86_64 · LLVM AOT</p>
@@ -341,96 +347,6 @@
       </div>
     </section>
 
-    <!-- TODAY + SINGLE-SAMPLE BENCHMARKS -->
-    <section class="section" id="today">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Honest status</p>
-            <h2>What works today, and what is not built yet.</h2>
-          </div>
-        </div>
-
-        <div class="status-grid">
-          <div class="status-card">
-            <h3>Works today</h3>
-            <ul class="check-list">
-              <li><span class="check-mark">+</span><span><strong>Linux &amp; Windows x86_64 binaries:</strong> Native ELF and Windows COFF builds verified on GitHub Actions (GCC, Clang, MinGW, and MSVC <code>cl.exe</code>/<code>link.exe</code>).</span></li>
-              <li><span class="check-mark">+</span><span><strong>64-bit streaming I/O, archives &amp; assets:</strong> Chunked/random-access <code>File</code>, <code>std/binary</code>, <code>std/utf16</code>, SHA-256, DEFLATE/gzip/bzip2/ZIP/<code>.tar.gz</code>, and compile-time <code>Embed.bytes</code>/<code>Embed.str</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Networking, TLS &amp; HTTP/1.1:</strong> Dual-stack IPv4/IPv6 + DNS (<code>std/net</code>), OS-verified client TLS 1.2/1.3 (<code>std/tls</code>), HTTPS client (chunked, redirects, gzip), and concurrent HTTP/SSE server (<code>std/http</code>).</span></li>
-              <li><span class="check-mark">+</span><span><strong>Systems &amp; native libraries:</strong> <code>--no-gc</code>, <code>--shared</code> (<code>.so</code>/<code>.dll</code> + <code>--def</code>), <code>--static-lib</code>, <code>@[packed]</code>/<code>@[align]</code>/<code>union</code>, cross-ABI <code>@[callconv]</code>, constant COM vtables, LLVM inline/module <code>asm</code>, atomics, and <code>@[thread_local]</code>.</span></li>
-              <li><span class="check-mark">+</span><span><strong>Self-hosted toolchain &amp; <code>hlpkg</code>:</strong> <code>hlc</code>, <code>hlpkg</code> (<code>seed</code>/<code>pin</code>/<code>sync</code>/<code>drop</code> with SHA-256 <code>h.lock</code>), <code>hlfmt</code>, zero-LLVM <code>hl-lsp</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-dotnet</code>, <code>hlcheck</code>, and <code>hlrun</code>.</span></li>
-            </ul>
-          </div>
-
-          <div class="status-card is-limits">
-            <h3>Architectural scope &amp; limits</h3>
-            <ul class="check-list">
-              <li><span class="limit-mark">-</span><span><strong>Platform scope:</strong> Verified on <code>x86_64</code> Linux and Windows (no macOS or ARM64 CI yet). Version-by-version changes are tracked in <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</span></li>
-              <li><span class="limit-mark">-</span><span><strong>TLS &amp; HTTP scope:</strong> <code>std/tls</code> provides verified client TLS (OpenSSL <code>dlopen</code> on POSIX, Win32 Schannel on Windows; no server-side TLS listener). <code>std/http</code> speaks HTTP/1.1 + SSE (no HTTP/2 or HTTP/3).</span></li>
-              <li><span class="limit-mark">-</span><span><strong>Decentralized packages:</strong> <code>hlpkg</code> pins GitHub/URL archives by SHA-256 in <code>h.lock</code> alongside lockfile-free local paths (no centralized package registry).</span></li>
-              <li><span class="limit-mark">-</span><span><strong>Systems &amp; C++ scope:</strong> <code>--no-gc</code> rejects <code>class</code>, <code>Array[T]</code>, and GC <code>String</code> construction; <code>struct</code>/<code>union</code> layout has no sub-byte C bitfields; C++ COM works via constant vtables while C++ classes/templates require <code>hl-bindgen-cpp</code>.</span></li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="bench-card" id="benchmarks">
-          <div class="bench-head">
-            <div>
-              <p class="eyebrow" style="margin-bottom:4px;">Single-sample microbenchmarks</p>
-              <h3>Three small programs from <code>benchmarks/run.sh</code></h3>
-            </div>
-            <div class="seg seg-sm" role="group" aria-label="Sieve bar scale">
-              <button type="button" data-bench-scale="linear" aria-pressed="true">Linear scale</button>
-              <button type="button" data-bench-scale="zoom" aria-pressed="false">Zoom (H vs C)</button>
-            </div>
-          </div>
-          <p class="bench-caveat">One unrepeated <code>CLOCK_MONOTONIC</code> sample at <code>-O3</code> on Linux x86_64 with <code>runtime/hl_gc.hln</code> — no warmup and no median. Sieve indexes raw <code>Ptr[U8]</code> (which does not insert <code>hl_bounds_check</code>). No IR or assembly diff is claimed. JSON allocates through H's collector and has no C or Ruby twin.</p>
-
-          <div class="bench-grid">
-            <div class="bench-group">
-              <h4>Prime Sieve (10M)</h4>
-              <p class="bench-sub"><code>@[nogc]</code>, <code>Ptr[U8]</code>, count = 664,579</p>
-              <div class="bar-row">
-                <div class="bar-label"><span>H (<code>hlc -O3</code>)</span><span>14.74 ms</span></div>
-                <div class="bar-track"><div class="bar-fill is-h" style="width:2.43%" data-width="2.43%" data-width-zoom="100%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-label"><span>C (<code>gcc -O3</code>)</span><span>11.63 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:1.92%" data-width="1.92%" data-width-zoom="78.9%"></div></div>
-              </div>
-              <div class="bar-row" id="sieve-ruby-row">
-                <div class="bar-label"><span>Ruby (MRI Array)</span><span id="sieve-ruby-val">605.91 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:100%" data-width="100%" data-width-zoom="100%"></div></div>
-              </div>
-            </div>
-
-            <div class="bench-group">
-              <h4>N-Body (2M steps)</h4>
-              <p class="bench-sub"><code>@[nogc]</code> value structs, energy = -0.169026286</p>
-              <div class="bar-row">
-                <div class="bar-label"><span>H (<code>hlc -O3</code>)</span><span>76.53 ms</span></div>
-                <div class="bar-track"><div class="bar-fill is-h" style="width:100%" data-width="100%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-label"><span>C (<code>gcc -O3</code>)</span><span>74.66 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:97.6%" data-width="97.6%"></div></div>
-              </div>
-            </div>
-
-            <div class="bench-group">
-              <h4>JSON Roundtrip (20k)</h4>
-              <p class="bench-sub">GC classes/arrays via <code>runtime/hl_gc.hln</code> (no C/Ruby twin)</p>
-              <div class="bar-row">
-                <div class="bar-label"><span>H (<code>hlc -O3</code>)</span><span>194.85 ms</span></div>
-                <div class="bar-track"><div class="bar-fill is-h" style="width:100%" data-width="100%"></div></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- BUILT WITH H -->
     <section class="section section-tight" id="built">
       <div class="container">
@@ -450,15 +366,15 @@
                 <h3>Cinderboot</h3>
               </div>
               <div class="built-badges">
-                <span class="badge badge-crimson">v0.0.7</span>
+                <span class="badge badge-crimson">Desktop App</span>
                 <span class="badge badge-pass">x86_64</span>
                 <span class="badge badge-neutral">GPL-3.0</span>
               </div>
             </div>
-            <p class="card-copy built-copy">Cross-platform bootable USB creator for Linux and Windows (<code>x86_64</code>, GPL-3.0), rewritten from scratch in H with 1:1 parity against its previous Go build.</p>
+            <p class="card-copy built-copy">Cross-platform bootable USB creator for Linux and Windows (<code>x86_64</code>, GPL-3.0), written in H with native Linux and Windows executables.</p>
             <ul class="check-list">
-              <li><span class="check-mark">+</span><span><strong>Compact native builds:</strong> ~577 KB Linux binary (~270 KB <code>.tar.gz</code>, dynamically linking only <code>libc</code> and <code>libm</code>) and ~695 KB Windows portable <code>.exe</code> (standard Win32/UCRT DLLs only).</span></li>
-              <li><span class="check-mark">+</span><span><strong>Pure-H core + thin OS shims:</strong> GPT, FAT32, ISO9660/Rock Ridge/Joliet, UDF 1.02, WIM <code>.swm</code> splitting, DEFLATE/gzip/bzip2/ZIP, PNG/GRUB2 themes, CLI, and loopback HTTP/SSE desktop UI, paired with two small C OS syscall shims (258 lines total) for Linux ioctls and Win32 APIs.</span></li>
+              <li><span class="check-mark">+</span><span><strong>Compact native builds:</strong> Standalone Linux ELF binary (linking only standard system libraries) and portable Windows <code>.exe</code> (standard Win32/UCRT DLLs only).</span></li>
+              <li><span class="check-mark">+</span><span><strong>Pure-H core + thin OS shims:</strong> GPT, FAT32, ISO9660/Rock Ridge/Joliet, UDF 1.02, WIM <code>.swm</code> splitting, DEFLATE/gzip/bzip2/ZIP, PNG/GRUB2 themes, CLI, and loopback HTTP/SSE desktop UI paired with minimal C shims for Linux ioctls and Win32 APIs.</span></li>
             </ul>
             <div class="api-chips">
               <span class="api-chip">GPT &amp; FAT32</span>
@@ -469,7 +385,7 @@
             </div>
             <div class="built-actions">
               <a class="btn btn-secondary btn-sm" href="https://github.com/buntatoes/cinderboot">Source</a>
-              <a class="btn btn-ghost btn-sm" href="https://github.com/buntatoes/cinderboot/releases/latest">v0.0.7 Release &rarr;</a>
+              <a class="btn btn-ghost btn-sm" href="https://github.com/buntatoes/cinderboot/releases/latest">Latest Release &rarr;</a>
             </div>
           </article>
 
@@ -542,7 +458,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-copy">H, the language. <code>h-lang</code>, the repository. Copyright 2026 buntatoes &middot; Apache License 2.0.</p>
+      <p class="footer-copy"><img class="footer-logo" src="logo.png" alt="" width="20" height="20" aria-hidden="true"><span>H, the language. <code>h-lang</code>, the repository. Copyright 2026 buntatoes &middot; Apache License 2.0.</span></p>
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/buntatoes/h-lang">GitHub</a>
         <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">Changelog</a>
