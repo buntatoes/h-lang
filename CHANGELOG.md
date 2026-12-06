@@ -2,6 +2,19 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [0.3.1] - 2026-12-06
+
+### Fixed & Optimized
+- **Segregated Slab Garbage Collector (`runtime/hl_gc.hln`):**
+  - Replaced per-object `calloc`/`free` and O(N log N) range sorting for small objects (`<= 256` bytes) with segregated `64 KiB` slabs (`16`..`256` bytes, atomic and non-atomic), bump + per-slab free-list allocation, compact `alloc_bits`/`mark_bits` bitmaps, sorted slab binary search (preserving interior-pointer slice survival), and full reclamation of empty slabs.
+  - Added a single-threaded fast-path lock bypass in `runtime/hl_os.c` and `runtime/hl_os_win32.c` that switches monotonically to mutex/critical-section locking before the first spawned thread.
+- **Win32 Stop-The-World Stack Scanning (`runtime/hl_os_win32.c`):**
+  - Enforced 16-byte `CONTEXT` alignment, used `CONTEXT_FULL`, and added a `VirtualQuery`-backed `MEM_COMMIT` readable-page fallback when a suspended thread's `ctx.Rsp` falls outside `[stack_lo, stack_hi)` or `GetThreadContext` fails.
+- **Duplicate `extern "C"` Symbol Aliasing (`compiler/ast.hln`, `compiler/typecheck.hln`, `compiler/codegen.hln`):**
+  - Tracked unique `fn_id` / `resolved_fn_id` indices so multiple `extern "C"` declarations targeting the same C symbol (such as `"malloc"` with different pointer return types) retain their own H types in LLVM codegen.
+
+---
+
 ## [0.3.0] - 2026-12-06
 
 ### Breaking Change — `.hln` Source File Extension Cutover

@@ -1,4 +1,6 @@
 # Standalone conservative mark-and-sweep garbage collector written in @[nogc] H.
+# Uses segregated 64 KiB slabs with compact alloc/mark bitmaps for small objects
+# (<= 256 bytes) and direct header-tracked allocations for large objects (> 256 bytes).
 # Exports hl_gc_init, hl_gc_alloc, hl_gc_alloc_atomic, hl_gc_add_root,
 # hl_gc_remove_root, hl_gc_collect, hl_gc_live_bytes, and hl_gc_total_collections.
 
@@ -6,6 +8,7 @@ extern "C" def c_malloc(sz: Usize) -> Ptr[Void]? = "malloc"
 extern "C" def c_calloc(n: Usize, sz: Usize) -> Ptr[Void]? = "calloc"
 extern "C" def c_free(p: Ptr[Void]?) -> Void = "free"
 extern "C" def c_memcpy(dst: Ptr[Void], src: Ptr[Void], n: Usize) -> Ptr[Void] = "memcpy"
+extern "C" def c_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
 extern "C" def hl_panic(msg: Ptr[U8]) -> Void = "hl_panic"
 
 extern "C" def hl_os_gc_init() -> Void = "hl_os_gc_init"
@@ -14,7 +17,7 @@ extern "C" def hl_os_gc_unlock() -> Void = "hl_os_gc_unlock"
 extern "C" def hl_os_gc_stop_and_scan(cb: @[nogc] Fn(Usize, Usize) -> Void) -> Void = "hl_os_gc_stop_and_scan"
 extern "C" def hl_os_gc_resume_world() -> Void = "hl_os_gc_resume_world"
 
-# 32-byte block header guarantees 16-byte payload alignment on x86_64.
+# 32-byte header for large objects (> 256 bytes); guarantees 16-byte payload alignment.
 # flags bit 0 (1): marked during current collection
 # flags bit 1 (2): atomic payload (contains no GC pointers)
 @[repr(C)]
@@ -33,30 +36,62 @@ struct HlGcRange
 end
 
 @[repr(C)]
+struct HlGcSlab
+  data_base: Usize
+  data_end: Usize
+  data_ptr: Ptr[Void]
+  alloc_bits: Ptr[U64]
+  mark_bits: Ptr[U64]
+  free_head: Ptr[Void]?
+  next_in_class: Ptr[HlGcSlab]?
+  slot_size: Usize
+  slot_count: Usize
+  word_count: Usize
+  bump_idx: Usize
+  live_count: Usize
+  cls: Usize
+  atomic: Usize
+end
+
+@[repr(C)]
+struct HlGcMarkItem
+  base: Usize
+  size: Usize
+end
+
+@[repr(C)]
 struct HlGcRoot
   base: Usize
   size: Usize
 end
 
 g_hl_gc_inited: I32 = 0
-g_hl_gc_head: Ptr[HlGcHdr]? = nil
-g_hl_gc_count: Usize = 0
 g_hl_gc_live_bytes: Usize = 0
 g_hl_gc_threshold: Usize = 8388608
-g_hl_gc_count_threshold: Usize = 65536
 g_hl_gc_min_addr: Usize = 0
 g_hl_gc_max_addr: Usize = 0
 g_hl_gc_collections: Usize = 0
 
-g_hl_gc_roots: Ptr[HlGcRoot]? = nil
-g_hl_gc_roots_len: Usize = 0
-g_hl_gc_roots_cap: Usize = 0
+# Segregated small-object slabs (classes 0..7 non-atomic, 8..15 atomic)
+g_hl_gc_class_heads: Ptr[Ptr[HlGcSlab]?]? = nil
+g_hl_gc_class_cur: Ptr[Ptr[HlGcSlab]?]? = nil
+g_hl_gc_slabs: Ptr[Ptr[HlGcSlab]]? = nil
+g_hl_gc_slabs_len: Usize = 0
+g_hl_gc_slabs_cap: Usize = 0
 
+# Large-object list (> 256 bytes)
+g_hl_gc_head: Ptr[HlGcHdr]? = nil
+g_hl_gc_count: Usize = 0
 g_hl_gc_ranges: Ptr[HlGcRange]? = nil
 g_hl_gc_ranges_len: Usize = 0
 g_hl_gc_ranges_cap: Usize = 0
 
-g_hl_gc_mstack: Ptr[Ptr[HlGcHdr]?]? = nil
+# Global roots and unified iterative mark stack
+g_hl_gc_roots: Ptr[HlGcRoot]? = nil
+g_hl_gc_roots_len: Usize = 0
+g_hl_gc_roots_cap: Usize = 0
+
+g_hl_gc_mstack: Ptr[HlGcMarkItem]? = nil
 g_hl_gc_mstack_len: Usize = 0
 g_hl_gc_mstack_cap: Usize = 0
 
@@ -66,6 +101,253 @@ def hl_gc__ptr_to_usize(p: Ptr[Void]?) -> Usize
   sp = slot.as_slice.ptr
   sp.as_ptr[Ptr[Void]?]().* = p
   sp.*
+end
+
+@[nogc]
+def hl_gc__usize_to_ptr(addr: Usize) -> Ptr[Void]
+  slot = StaticArray[Usize, 1].zero()
+  sp = slot.as_slice.ptr
+  sp.* = addr
+  sp.as_ptr[Ptr[Void]]().*
+end
+
+@[nogc]
+def hl_gc__ensure_init_locked() -> Void
+  if g_hl_gc_inited == 0
+    g_hl_gc_inited = 1
+    hl_os_gc_init()
+    ch = c_calloc(16, 8)
+    cc = c_calloc(16, 8)
+    if ch == nil or cc == nil
+      hl_panic("out of memory initializing GC")
+    end
+    if ch != nil
+      g_hl_gc_class_heads = ch.as_ptr[Ptr[HlGcSlab]?]()
+    end
+    if cc != nil
+      g_hl_gc_class_cur = cc.as_ptr[Ptr[HlGcSlab]?]()
+    end
+  end
+end
+
+@[nogc]
+def hl_gc__size_to_class(n: Usize, atomic: Bool) -> Usize
+  base: Usize = 0
+  if n <= 16
+    base = 0
+  elsif n <= 32
+    base = 1
+  elsif n <= 48
+    base = 2
+  elsif n <= 64
+    base = 3
+  elsif n <= 96
+    base = 4
+  elsif n <= 128
+    base = 5
+  elsif n <= 192
+    base = 6
+  else
+    base = 7
+  end
+  if atomic
+    return base + 8
+  end
+  base
+end
+
+@[nogc]
+def hl_gc__class_slot_size(cls: Usize) -> Usize
+  c = cls & 7
+  if c == 0
+    return 16
+  elsif c == 1
+    return 32
+  elsif c == 2
+    return 48
+  elsif c == 3
+    return 64
+  elsif c == 4
+    return 96
+  elsif c == 5
+    return 128
+  elsif c == 6
+    return 192
+  end
+  256
+end
+
+@[nogc]
+def hl_gc__zero_small(p: Ptr[Void], slot_size: Usize) -> Void
+  p64 = p.as_ptr[U64]()
+  if slot_size == 16
+    p64[0] = 0
+    p64[1] = 0
+    return
+  end
+  if slot_size == 32
+    p64[0] = 0
+    p64[1] = 0
+    p64[2] = 0
+    p64[3] = 0
+    return
+  end
+  words = slot_size >> 3
+  i: Usize = 0
+  while i < words
+    p64[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def hl_gc__insert_slab_sorted(slab: Ptr[HlGcSlab]) -> Bool
+  if g_hl_gc_slabs_len >= g_hl_gc_slabs_cap
+    ncap: Usize = 64
+    if g_hl_gc_slabs_cap > 0
+      ncap = g_hl_gc_slabs_cap * 2
+    end
+    ns = c_malloc(ncap * 8)
+    if ns == nil
+      return false
+    end
+    if ns != nil
+      old = g_hl_gc_slabs
+      if old != nil
+        if g_hl_gc_slabs_len > 0
+          _ = c_memcpy(ns, old.as_ptr[Void](), g_hl_gc_slabs_len * 8)
+        end
+        c_free(old.as_ptr[Void]())
+      end
+      g_hl_gc_slabs = ns.as_ptr[Ptr[HlGcSlab]]()
+      g_hl_gc_slabs_cap = ncap
+    end
+  end
+  slabs = g_hl_gc_slabs
+  if slabs == nil
+    return false
+  end
+  base = slab.data_base
+  i = g_hl_gc_slabs_len
+  while i > 0
+    prev = slabs[i - 1]
+    if prev.data_base <= base
+      break
+    end
+    slabs[i] = prev
+    i -= 1
+  end
+  slabs[i] = slab
+  g_hl_gc_slabs_len += 1
+  true
+end
+
+@[nogc]
+def hl_gc__new_slab(cls: Usize, slot_size: Usize, atomic: Bool) -> Ptr[HlGcSlab]?
+  slab_bytes: Usize = 65536
+  slot_count = slab_bytes / slot_size
+  word_count = (slot_count + 63) >> 6
+
+  raw_slab = c_calloc(1, 112)
+  if raw_slab == nil
+    return nil
+  end
+  raw_data = c_calloc(1, slab_bytes)
+  if raw_data == nil
+    c_free(raw_slab)
+    return nil
+  end
+  raw_ab = c_calloc(word_count, 8)
+  if raw_ab == nil
+    c_free(raw_data)
+    c_free(raw_slab)
+    return nil
+  end
+  raw_mb = c_calloc(word_count, 8)
+  if raw_mb == nil
+    c_free(raw_ab)
+    c_free(raw_data)
+    c_free(raw_slab)
+    return nil
+  end
+
+  if raw_slab != nil and raw_data != nil and raw_ab != nil and raw_mb != nil
+    slab = raw_slab.as_ptr[HlGcSlab]()
+    base = hl_gc__ptr_to_usize(raw_data)
+    end_a = base + slot_count * slot_size
+    slab.data_base = base
+    slab.data_end = end_a
+    slab.data_ptr = raw_data
+    slab.alloc_bits = raw_ab.as_ptr[U64]()
+    slab.mark_bits = raw_mb.as_ptr[U64]()
+    slab.free_head = nil
+    slab.slot_size = slot_size
+    slab.slot_count = slot_count
+    slab.word_count = word_count
+    slab.bump_idx = 0
+    slab.live_count = 0
+    slab.cls = cls
+    if atomic
+      slab.atomic = 1
+    else
+      slab.atomic = 0
+    end
+
+    if !hl_gc__insert_slab_sorted(slab)
+      c_free(raw_mb)
+      c_free(raw_ab)
+      c_free(raw_data)
+      c_free(raw_slab)
+      return nil
+    end
+
+    heads = g_hl_gc_class_heads
+    curs = g_hl_gc_class_cur
+    if heads != nil and curs != nil
+      slab.next_in_class = heads[cls]
+      heads[cls] = slab
+      curs[cls] = slab
+    end
+
+    if g_hl_gc_min_addr == 0 or base < g_hl_gc_min_addr
+      g_hl_gc_min_addr = base
+    end
+    if end_a > g_hl_gc_max_addr
+      g_hl_gc_max_addr = end_a
+    end
+    return slab
+  end
+  nil
+end
+
+@[nogc]
+def hl_gc__slab_take_slot(slab: Ptr[HlGcSlab]) -> Ptr[Void]?
+  one: U64 = 1
+  if slab.bump_idx < slab.slot_count
+    idx = slab.bump_idx
+    slab.bump_idx = idx + 1
+    wi = idx >> 6
+    bit = one << (idx & 63).to_u64
+    slab.alloc_bits[wi] = slab.alloc_bits[wi] | bit
+    slab.live_count += 1
+    g_hl_gc_live_bytes += slab.slot_size
+    return hl_gc__usize_to_ptr(slab.data_base + idx * slab.slot_size)
+  end
+  fh = slab.free_head
+  if fh != nil
+    nxt = fh.as_ptr[Ptr[Void]?]().*
+    slab.free_head = nxt
+    addr = hl_gc__ptr_to_usize(fh)
+    idx = (addr - slab.data_base) / slab.slot_size
+    wi = idx >> 6
+    bit = one << (idx & 63).to_u64
+    slab.alloc_bits[wi] = slab.alloc_bits[wi] | bit
+    slab.live_count += 1
+    g_hl_gc_live_bytes += slab.slot_size
+    hl_gc__zero_small(fh, slab.slot_size)
+    return fh
+  end
+  nil
 end
 
 @[nogc]
@@ -124,18 +406,39 @@ def hl_gc__sort_ranges(ranges: Ptr[HlGcRange], n: Usize) -> Void
 end
 
 @[nogc]
-def hl_gc__find_block(addr: Usize) -> Ptr[HlGcHdr]?
-  ranges = g_hl_gc_ranges
-  if ranges == nil
+def hl_gc__find_slab(addr: Usize) -> Ptr[HlGcSlab]?
+  slabs = g_hl_gc_slabs
+  if slabs == nil or g_hl_gc_slabs_len == 0
     return nil
   end
-  if g_hl_gc_ranges_len == 0
+  lo: Usize = 0
+  hi: Usize = g_hl_gc_slabs_len
+  while lo < hi
+    mid = lo + ((hi - lo) >> 1)
+    s = slabs[mid]
+    if addr < s.data_base
+      hi = mid
+    else
+      if addr >= s.data_end
+        lo = mid + 1
+      else
+        return s
+      end
+    end
+  end
+  nil
+end
+
+@[nogc]
+def hl_gc__find_large(addr: Usize) -> Ptr[HlGcHdr]?
+  ranges = g_hl_gc_ranges
+  if ranges == nil or g_hl_gc_ranges_len == 0
     return nil
   end
   lo: Usize = 0
   hi: Usize = g_hl_gc_ranges_len
   while lo < hi
-    mid = lo + ((hi - lo) / 2)
+    mid = lo + ((hi - lo) >> 1)
     r = ranges.offset(mid.to_i64)
     if addr < r.base
       hi = mid
@@ -151,31 +454,52 @@ def hl_gc__find_block(addr: Usize) -> Ptr[HlGcHdr]?
 end
 
 @[nogc]
-def hl_gc__mark_range(lo: Usize, hi: Usize) -> Void
-  if lo >= hi
-    return
+def hl_gc__push_mark(base: Usize, sz: Usize) -> Void
+  ms = g_hl_gc_mstack
+  if ms != nil and g_hl_gc_mstack_len < g_hl_gc_mstack_cap
+    item = ms.offset(g_hl_gc_mstack_len.to_i64)
+    item.base = base
+    item.size = sz
+    g_hl_gc_mstack_len += 1
   end
-  if g_hl_gc_ranges_len == 0 or g_hl_gc_max_addr == 0
+end
+
+@[nogc]
+def hl_gc__mark_range(lo: Usize, hi: Usize) -> Void
+  if lo >= hi or g_hl_gc_max_addr == 0
     return
   end
   mask7: Usize = 7
   p = (lo + mask7) & (~mask7)
+  min_a = g_hl_gc_min_addr
+  max_a = g_hl_gc_max_addr
+  one: U64 = 1
   flag_marked: Usize = 1
   flag_atomic: Usize = 2
   while p + 8 <= hi
     word = p.as_ptr[Usize]().*
-    if word >= g_hl_gc_min_addr and word < g_hl_gc_max_addr
-      hdr = hl_gc__find_block(word)
-      if hdr != nil
-        if (hdr.flags & flag_marked) == 0
-          hdr.flags = hdr.flags | flag_marked
-          if (hdr.flags & flag_atomic) == 0
-            ms = g_hl_gc_mstack
-            if ms != nil
-              if g_hl_gc_mstack_len < g_hl_gc_mstack_cap
-                ms[g_hl_gc_mstack_len] = hdr
-                g_hl_gc_mstack_len += 1
-              end
+    if word >= min_a and word < max_a
+      slab = hl_gc__find_slab(word)
+      if slab != nil
+        idx = (word - slab.data_base) / slab.slot_size
+        wi = idx >> 6
+        bit = one << (idx & 63).to_u64
+        if (slab.alloc_bits[wi] & bit) != 0
+          if (slab.mark_bits[wi] & bit) == 0
+            slab.mark_bits[wi] = slab.mark_bits[wi] | bit
+            if slab.atomic == 0
+              hl_gc__push_mark(slab.data_base + idx * slab.slot_size, slab.slot_size)
+            end
+          end
+        end
+      elsif g_hl_gc_ranges_len > 0
+        hdr = hl_gc__find_large(word)
+        if hdr != nil
+          if (hdr.flags & flag_marked) == 0
+            hdr.flags = hdr.flags | flag_marked
+            if (hdr.flags & flag_atomic) == 0
+              payload = hdr.as_ptr[U8]().offset(32).as_ptr[Void]()
+              hl_gc__push_mark(hl_gc__ptr_to_usize(payload), hdr.size)
             end
           end
         end
@@ -191,12 +515,8 @@ def hl_gc__drain_mark_stack() -> Void
     g_hl_gc_mstack_len -= 1
     ms = g_hl_gc_mstack
     if ms != nil
-      hdr = ms[g_hl_gc_mstack_len]
-      if hdr != nil
-        payload = hdr.as_ptr[U8]().offset(32).as_ptr[Void]()
-        base = hl_gc__ptr_to_usize(payload)
-        hl_gc__mark_range(base, base + hdr.size)
-      end
+      item = ms.offset(g_hl_gc_mstack_len.to_i64)
+      hl_gc__mark_range(item.base, item.base + item.size)
     end
   end
 end
@@ -204,13 +524,13 @@ end
 # Pre-allocate scratch tables before Stop-The-World so zero malloc/free
 # calls occur while other threads are paused.
 @[nogc]
-def hl_gc__ensure_scratch(count: Usize) -> Bool
-  if count > g_hl_gc_ranges_cap
+def hl_gc__ensure_scratch(large_count: Usize, mark_needed: Usize) -> Bool
+  if large_count > g_hl_gc_ranges_cap
     new_cap: Usize = 256
     if g_hl_gc_ranges_cap > 0
       new_cap = g_hl_gc_ranges_cap * 2
     end
-    while new_cap < count
+    while new_cap < large_count
       new_cap = new_cap * 2
     end
     nr = c_malloc(new_cap * 24)
@@ -221,18 +541,20 @@ def hl_gc__ensure_scratch(count: Usize) -> Bool
     if old_r != nil
       c_free(old_r.as_ptr[Void]())
     end
-    g_hl_gc_ranges = nr.as_ptr[HlGcRange]()
-    g_hl_gc_ranges_cap = new_cap
+    if nr != nil
+      g_hl_gc_ranges = nr.as_ptr[HlGcRange]()
+      g_hl_gc_ranges_cap = new_cap
+    end
   end
-  if count > g_hl_gc_mstack_cap
-    new_cap2: Usize = 256
+  if mark_needed > g_hl_gc_mstack_cap
+    new_cap2: Usize = 1024
     if g_hl_gc_mstack_cap > 0
       new_cap2 = g_hl_gc_mstack_cap * 2
     end
-    while new_cap2 < count
+    while new_cap2 < mark_needed
       new_cap2 = new_cap2 * 2
     end
-    nm = c_malloc(new_cap2 * 8)
+    nm = c_malloc(new_cap2 * 16)
     if nm == nil
       return false
     end
@@ -240,46 +562,64 @@ def hl_gc__ensure_scratch(count: Usize) -> Bool
     if old_m != nil
       c_free(old_m.as_ptr[Void]())
     end
-    g_hl_gc_mstack = nm.as_ptr[Ptr[HlGcHdr]?]()
-    g_hl_gc_mstack_cap = new_cap2
+    if nm != nil
+      g_hl_gc_mstack = nm.as_ptr[HlGcMarkItem]()
+      g_hl_gc_mstack_cap = new_cap2
+    end
   end
   true
 end
 
 @[nogc]
 def hl_gc__collect_locked() -> Void
-  if g_hl_gc_count == 0
+  if g_hl_gc_count == 0 and g_hl_gc_slabs_len == 0
     g_hl_gc_collections += 1
     return
   end
-  if !hl_gc__ensure_scratch(g_hl_gc_count)
-    return
+
+  # Count worst-case non-atomic live objects and clear slab mark bitmaps before STW.
+  mark_needed: Usize = g_hl_gc_count
+  slabs = g_hl_gc_slabs
+  if slabs != nil
+    si: Usize = 0
+    while si < g_hl_gc_slabs_len
+      s = slabs[si]
+      _ = c_memset(s.mark_bits.as_ptr[Void](), 0, s.word_count * 8)
+      if s.atomic == 0
+        mark_needed += s.live_count
+      end
+      si += 1
+    end
   end
-  ranges = g_hl_gc_ranges
-  if ranges == nil
+
+  if !hl_gc__ensure_scratch(g_hl_gc_count, mark_needed)
     return
   end
 
   flag_atomic: Usize = 2
-  idx: Usize = 0
-  cur = g_hl_gc_head
-  while cur != nil
-    cur.flags = cur.flags & flag_atomic
-    payload = cur.as_ptr[U8]().offset(32).as_ptr[Void]()
-    base = hl_gc__ptr_to_usize(payload)
-    r = ranges.offset(idx.to_i64)
-    r.base = base
-    r.end_addr = base + cur.size
-    r.hdr = cur
-    idx += 1
-    cur = cur.link
+  l_idx: Usize = 0
+  if g_hl_gc_count > 0
+    ranges = g_hl_gc_ranges
+    if ranges != nil
+      cur = g_hl_gc_head
+      while cur != nil
+        cur.flags = cur.flags & flag_atomic
+        payload = cur.as_ptr[U8]().offset(32).as_ptr[Void]()
+        base = hl_gc__ptr_to_usize(payload)
+        r = ranges.offset(l_idx.to_i64)
+        r.base = base
+        r.end_addr = base + cur.size
+        r.hdr = cur
+        l_idx += 1
+        cur = cur.link
+      end
+      hl_gc__sort_ranges(ranges, l_idx)
+    end
   end
-  g_hl_gc_ranges_len = idx
-  hl_gc__sort_ranges(ranges, idx)
+  g_hl_gc_ranges_len = l_idx
   g_hl_gc_mstack_len = 0
 
-  # Stop all other threads, scan thread stacks and registers, scan global roots,
-  # and trace the live object graph while mutators are paused.
+  # Stop all other threads, scan stacks/registers/roots, and trace live graph.
   hl_os_gc_stop_and_scan(&hl_gc__mark_range)
 
   roots = g_hl_gc_roots
@@ -294,16 +634,111 @@ def hl_gc__collect_locked() -> Void
 
   hl_gc__drain_mark_stack()
 
-  # Resume mutator threads before freeing unreachable blocks (avoids holding
-  # libc heap locks across paused threads).
+  # Resume mutator threads before sweeping and freeing unreachable memory.
   hl_os_gc_resume_world()
 
-  flag_marked: Usize = 1
-  new_head: Ptr[HlGcHdr]? = nil
-  new_count: Usize = 0
   new_bytes: Usize = 0
   new_min: Usize = 0
   new_max: Usize = 0
+
+  # Sweep small-object slabs using word-level bitmap operations.
+  heads = g_hl_gc_class_heads
+  curs = g_hl_gc_class_cur
+  if heads != nil and curs != nil
+    ci: Usize = 0
+    while ci < 16
+      heads[ci] = nil
+      curs[ci] = nil
+      ci += 1
+    end
+  end
+
+  if slabs != nil
+    one: U64 = 1
+    write_i: Usize = 0
+    si2: Usize = 0
+    while si2 < g_hl_gc_slabs_len
+      s = slabs[si2]
+      ab = s.alloc_bits
+      mb = s.mark_bits
+      wc = s.word_count
+      ssz = s.slot_size
+      dbase = s.data_base
+
+      # First pass over tiny bitmap: check if any slot survived in this slab.
+      surv_count: Usize = 0
+      wi: Usize = 0
+      while wi < wc
+        sv = ab[wi] & mb[wi]
+        while sv != 0
+          sv = sv & (sv - 1)
+          surv_count += 1
+        end
+        wi += 1
+      end
+
+      if surv_count == 0
+        c_free(s.mark_bits.as_ptr[Void]())
+        c_free(s.alloc_bits.as_ptr[Void]())
+        c_free(s.data_ptr)
+        c_free(s.as_ptr[Void]())
+      else
+        # Rebuild free-list from previously allocated, now-dead slots.
+        fhead = s.free_head
+        wi2: Usize = 0
+        while wi2 < wc
+          aw = ab[wi2]
+          mw = mb[wi2]
+          surv = aw & mw
+          dead = aw & (~mw)
+          ab[wi2] = surv
+          mb[wi2] = 0
+          if dead != 0
+            base_slot = wi2 << 6
+            b: Usize = 0
+            while dead != 0
+              if (dead & one) != 0
+                slot_ptr = hl_gc__usize_to_ptr(dbase + (base_slot + b) * ssz)
+                slot_ptr.as_ptr[Ptr[Void]?]().* = fhead
+                fhead = slot_ptr
+              end
+              dead = dead >> 1
+              b += 1
+            end
+          end
+          wi2 += 1
+        end
+        s.free_head = fhead
+        s.live_count = surv_count
+        new_bytes += surv_count * ssz
+        if new_min == 0 or dbase < new_min
+          new_min = dbase
+        end
+        if s.data_end > new_max
+          new_max = s.data_end
+        end
+        slabs[write_i] = s
+        write_i += 1
+        if heads != nil and curs != nil
+          cls = s.cls
+          s.next_in_class = heads[cls]
+          heads[cls] = s
+          if curs[cls] == nil
+            if s.bump_idx < s.slot_count or s.free_head != nil
+              curs[cls] = s
+            end
+          end
+        end
+      end
+      si2 += 1
+    end
+    g_hl_gc_slabs_len = write_i
+  end
+
+  # Sweep large-object linked list.
+  flag_marked: Usize = 1
+  new_head: Ptr[HlGcHdr]? = nil
+  new_count: Usize = 0
 
   cur2 = g_hl_gc_head
   while cur2 != nil
@@ -342,12 +777,80 @@ def hl_gc__collect_locked() -> Void
     next_thr = 8388608
   end
   g_hl_gc_threshold = next_thr
+end
 
-  next_cnt = new_count * 2
-  if next_cnt < 65536
-    next_cnt = 65536
+@[nogc]
+def hl_gc__alloc_small_locked(n: Usize, atomic: Bool) -> Ptr[Void]
+  cls = hl_gc__size_to_class(n, atomic)
+  slot_size = hl_gc__class_slot_size(cls)
+  curs = g_hl_gc_class_cur
+  heads = g_hl_gc_class_heads
+
+  # Fast path: active slab for this size class has a bump slot or free slot.
+  if curs != nil
+    cur = curs[cls]
+    if cur != nil
+      p = hl_gc__slab_take_slot(cur)
+      if p != nil
+        return p
+      end
+    end
   end
-  g_hl_gc_count_threshold = next_cnt
+
+  # Scan existing slabs in this class for free space before triggering GC or growing.
+  if heads != nil and curs != nil
+    s = heads[cls]
+    while s != nil
+      p2 = hl_gc__slab_take_slot(s)
+      if p2 != nil
+        curs[cls] = s
+        return p2
+      end
+      s = s.next_in_class
+    end
+  end
+
+  # Collect if live bytes reached threshold, then retry existing slabs.
+  if g_hl_gc_live_bytes + 65536 >= g_hl_gc_threshold
+    hl_gc__collect_locked()
+    if curs != nil
+      cur2 = curs[cls]
+      if cur2 != nil
+        p3 = hl_gc__slab_take_slot(cur2)
+        if p3 != nil
+          return p3
+        end
+      end
+    end
+    if heads != nil and curs != nil
+      s2 = heads[cls]
+      while s2 != nil
+        p4 = hl_gc__slab_take_slot(s2)
+        if p4 != nil
+          curs[cls] = s2
+          return p4
+        end
+        s2 = s2.next_in_class
+      end
+    end
+  end
+
+  # Allocate a fresh 64 KiB slab for this size class.
+  ns = hl_gc__new_slab(cls, slot_size, atomic)
+  if ns == nil
+    hl_gc__collect_locked()
+    ns = hl_gc__new_slab(cls, slot_size, atomic)
+  end
+  if ns != nil
+    p5 = hl_gc__slab_take_slot(ns)
+    if p5 != nil
+      return p5
+    end
+  end
+
+  hl_os_gc_unlock()
+  hl_panic("out of GC memory")
+  hl_gc__usize_to_ptr(0)
 end
 
 @[nogc]
@@ -361,15 +864,16 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
   end
 
   hl_os_gc_lock()
-  if g_hl_gc_inited == 0
-    g_hl_gc_inited = 1
-    hl_os_gc_init()
+  hl_gc__ensure_init_locked()
+
+  if n <= 256
+    p = hl_gc__alloc_small_locked(n, atomic)
+    hl_os_gc_unlock()
+    return p
   end
 
-  if g_hl_gc_count > 0
-    if g_hl_gc_live_bytes + n >= g_hl_gc_threshold or g_hl_gc_count >= g_hl_gc_count_threshold
-      hl_gc__collect_locked()
-    end
+  if g_hl_gc_live_bytes + n >= g_hl_gc_threshold
+    hl_gc__collect_locked()
   end
 
   raw = c_calloc(1, 32 + n)
@@ -398,9 +902,6 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
     if g_hl_gc_live_bytes >= g_hl_gc_threshold
       g_hl_gc_threshold = g_hl_gc_live_bytes * 2
     end
-    if g_hl_gc_count >= g_hl_gc_count_threshold
-      g_hl_gc_count_threshold = g_hl_gc_count * 2
-    end
 
     payload = raw.as_ptr[U8]().offset(32).as_ptr[Void]()
     base = hl_gc__ptr_to_usize(payload)
@@ -417,16 +918,13 @@ def hl_gc__alloc_impl(size: Usize, atomic: Bool) -> Ptr[Void]
 
   hl_os_gc_unlock()
   hl_panic("out of GC memory")
-  hl_gc__alloc_impl(1, false)
+  hl_gc__usize_to_ptr(0)
 end
 
 @[nogc]
 def hl_gc_init() -> Void
   hl_os_gc_lock()
-  if g_hl_gc_inited == 0
-    g_hl_gc_inited = 1
-    hl_os_gc_init()
-  end
+  hl_gc__ensure_init_locked()
   hl_os_gc_unlock()
 end
 
@@ -528,10 +1026,7 @@ end
 @[nogc]
 def hl_gc_collect() -> Void
   hl_os_gc_lock()
-  if g_hl_gc_inited == 0
-    g_hl_gc_inited = 1
-    hl_os_gc_init()
-  end
+  hl_gc__ensure_init_locked()
   hl_gc__collect_locked()
   hl_os_gc_unlock()
 end

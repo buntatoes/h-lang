@@ -763,6 +763,7 @@ class Expr
   cl_inferred_nogc: Bool
   inferred_ty: TypeRef?
   resolved_sym: String
+  resolved_fn_id: I32
   line: I64
 
   def initialize(
@@ -795,6 +796,7 @@ class Expr
     @cl_inferred_nogc = false
     @inferred_ty = nil
     @resolved_sym = ""
+    @resolved_fn_id = -1
   end
 end
 

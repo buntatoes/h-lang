@@ -144,6 +144,7 @@ class FnEntry
   uses_yield: Bool
   ast_decl: FnDecl?
   owner_agg: AggEntry?
+  fn_id: I32
 
   def initialize(
     @owner_mod: I32,
@@ -163,6 +164,7 @@ class FnEntry
   )
     @callconv_str = ""
     @callconv_id = 0
+    @fn_id = -1
   end
 end
 
@@ -1882,6 +1884,19 @@ class Codegen
     nil
   end
 
+  def find_fn_for_expr(e: Expr) -> FnEntry?
+    if e.resolved_fn_id >= 0
+      i: Usize = 0
+      while i < @fns.len
+        if @fns[i].fn_id == e.resolved_fn_id
+          return @fns[i]
+        end
+        i += 1
+      end
+    end
+    self.find_fn_by_llvm(e.resolved_sym)
+  end
+
   def find_local(name: String) -> LocalVar?
     i = @locals.len
     while i > 0
@@ -2434,6 +2449,7 @@ class Codegen
       entry = FnEntry.new(tf.owner_mod, tf.short_name, tf.sym_name, fval, ft, tf.param_tys, tf.ret_ty, tf.is_extern, tf.is_variadic, tf.is_mut, tf.is_nogc, tf.uses_yield, tf.ast_decl, cg_agg)
       entry.callconv_str = tf.callconv
       entry.callconv_id = cc_id
+      entry.fn_id = tf.fn_id
       @fns.push(entry)
       if tf.sym_name == "__hl_user_main" and !tf.uses_yield
         @has_user_main = true
@@ -2784,14 +2800,14 @@ class Codegen
         end
       end
       if iex.kind == ExprKind.fn_ref and ty.kind == TypeKind.fn_t and ty.fn_nogc
-        fe = self.find_fn_by_llvm(iex.resolved_sym)
+        fe = self.find_fn_for_expr(iex)
         if fe != nil
           return fe.ll_fn
         end
       end
       if iex.kind == ExprKind.unary and iex.uop == UnaryOp.addr_of
         if iex.aux == "fn" and ty.kind == TypeKind.fn_t and ty.fn_nogc
-          fe = self.find_fn_by_llvm(iex.resolved_sym)
+          fe = self.find_fn_for_expr(iex)
           if fe != nil
             return fe.ll_fn
           end
@@ -4371,7 +4387,7 @@ class Codegen
           return Val.new(llvm_c.build_not(@builder, opd.ll, "bnot"), opd.ty)
         when .addr_of
           if e.aux == "fn"
-            fe = self.find_fn_by_llvm(e.resolved_sym)
+            fe = self.find_fn_for_expr(e)
             if fe != nil
               if fe.is_nogc
                 cc_s = fe.callconv_str
@@ -4416,7 +4432,7 @@ class Codegen
   end
 
   def emit_fn_ref(e: Expr) -> Val
-    fe = self.find_fn_by_llvm(e.resolved_sym)
+    fe = self.find_fn_for_expr(e)
     if fe != nil
       if fe.is_nogc
         cc_s = fe.callconv_str
@@ -5622,7 +5638,7 @@ class Codegen
       return Val.new(rv_a, asm_ret)
     end
 
-    fe = self.find_fn_by_llvm(e.resolved_sym)
+    fe = self.find_fn_for_expr(e)
     if fe != nil
       return self.invoke_fn_entry(fe, e.args, e.block, e.line)
     end
@@ -6156,7 +6172,7 @@ class Codegen
     end
 
     if e.aux == "mod_call"
-      mfe = self.find_fn_by_llvm(e.resolved_sym)
+      mfe = self.find_fn_for_expr(e)
       if mfe != nil
         return self.invoke_fn_entry(mfe, e.args, e.block, e.line)
       end
@@ -6240,7 +6256,7 @@ class Codegen
         end
       end
       if e.aux == "method" and self.is_struct_type(pt_ch)
-        mfe = self.find_fn_by_llvm(e.resolved_sym)
+        mfe = self.find_fn_for_expr(e)
         if mfe != nil
           if mfe.is_mut
             p_addr = self.emit_place_addr(recv_ex)
@@ -6675,7 +6691,7 @@ class Codegen
           end
 
           if e.aux == "method"
-            mfe = self.find_fn_by_llvm(e.resolved_sym)
+            mfe = self.find_fn_for_expr(e)
             if mfe != nil
               self_val = recv.ll
               self_ty = recv.ty
@@ -6723,7 +6739,7 @@ class Codegen
 
     # 9. UFCS free function (concrete + monomorphized generic)
     if e.aux == "ufcs"
-      fe = self.find_fn_by_llvm(e.resolved_sym)
+      fe = self.find_fn_for_expr(e)
       if fe != nil
         if fe.param_tys.len >= 1
           recv_c = self.coerce_val(recv, fe.param_tys[0], e.line)

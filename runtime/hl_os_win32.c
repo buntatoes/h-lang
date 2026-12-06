@@ -1108,12 +1108,16 @@ void hl_os_gc_init(void) {
     (void)hl_register_current_thread_locked(lo, hi);
 }
 
+static volatile LONG g_gc_multithreaded = 0;
+
 void hl_os_gc_lock(void) {
+    if (g_gc_multithreaded == 0) return;
     InitOnceExecuteOnce(&g_gc_lock_once, hl_init_gc_lock_cb, NULL, NULL);
     EnterCriticalSection(&g_gc_lock);
 }
 
 void hl_os_gc_unlock(void) {
+    if (g_gc_multithreaded == 0) return;
     LeaveCriticalSection(&g_gc_lock);
 }
 
@@ -1148,7 +1152,11 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkFn mark_cb) {
-    CONTEXT ctx;
+#if defined(_MSC_VER)
+    __declspec(align(16)) CONTEXT ctx;
+#else
+    __attribute__((aligned(16))) CONTEXT ctx;
+#endif
     memset(&ctx, 0, sizeof(ctx));
     RtlCaptureContext(&ctx);
     hl_scan_context_gprs(&ctx, mark_cb);
@@ -1158,6 +1166,25 @@ static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkF
     if (sp < stack_lo) sp = stack_lo;
     if (sp < stack_hi) {
         mark_cb(sp, stack_hi);
+    }
+}
+
+static void hl_win_scan_committed_range(uintptr_t lo, uintptr_t hi, HlGcMarkFn mark_cb) {
+    uintptr_t cur = lo;
+    while (cur < hi) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+            break;
+        }
+        uintptr_t reg_end = (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
+        if (reg_end > hi) reg_end = hi;
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+            cur < reg_end) {
+            mark_cb(cur, reg_end);
+        }
+        if (reg_end <= cur) break;
+        cur = reg_end;
     }
 }
 
@@ -1183,9 +1210,13 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
         if (!t->suspended || t->hThread == NULL) continue;
-        CONTEXT ctx;
+#if defined(_MSC_VER)
+        __declspec(align(16)) CONTEXT ctx;
+#else
+        __attribute__((aligned(16))) CONTEXT ctx;
+#endif
         memset(&ctx, 0, sizeof(ctx));
-        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+        ctx.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(t->hThread, &ctx)) {
             hl_scan_context_gprs(&ctx, mark_cb);
 #if defined(_M_X64) || defined(__x86_64__)
@@ -1193,10 +1224,13 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
 #else
             uintptr_t sp = t->stack_lo;
 #endif
-            if (sp < t->stack_lo) sp = t->stack_lo;
-            if (sp < t->stack_hi) {
+            if (sp >= t->stack_lo && sp < t->stack_hi) {
                 mark_cb(sp, t->stack_hi);
+            } else {
+                hl_win_scan_committed_range(t->stack_lo, t->stack_hi, mark_cb);
             }
+        } else {
+            hl_win_scan_committed_range(t->stack_lo, t->stack_hi, mark_cb);
         }
     }
 
@@ -1250,6 +1284,7 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
 
     uintptr_t parent_lo = 0, parent_hi = 0;
     hl_query_current_stack(&parent_lo, &parent_hi);
+    InterlockedExchange(&g_gc_multithreaded, 1);
     hl_os_gc_lock();
     hl_os_gc_init();
     (void)hl_register_current_thread_locked(parent_lo, parent_hi);

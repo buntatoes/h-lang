@@ -1100,11 +1100,15 @@ void hl_os_gc_init(void) {
     hl_os_gc_init_locked();
 }
 
+static int g_gc_multithreaded = 0;
+
 void hl_os_gc_lock(void) {
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
     (void)pthread_mutex_lock(&g_gc_lock);
 }
 
 void hl_os_gc_unlock(void) {
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
     (void)pthread_mutex_unlock(&g_gc_lock);
 }
 
@@ -1244,6 +1248,7 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
     uintptr_t parent_lo = 0;
     uintptr_t parent_hi = 0;
     hl_query_current_stack(&parent_lo, &parent_hi);
+    __atomic_store_n(&g_gc_multithreaded, 1, __ATOMIC_RELEASE);
     hl_os_gc_lock();
     hl_os_gc_init_locked();
     (void)hl_register_thread_locked(pthread_self(), parent_lo, parent_hi);
