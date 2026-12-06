@@ -61,11 +61,64 @@ def has_suffix(s: String, suf: String) -> Bool
   s.slice(s.len - suf.len, s.len).to_string == suf
 end
 
+def is_sep(ch: U8) -> Bool
+  ch == '/' or ch == '\\'
+end
+
+def is_abs_path(path: String) -> Bool
+  if path.len > 0 and is_sep(path[0])
+    return true
+  end
+  if path.len >= 2 and path[1] == ':'
+    return true
+  end
+  false
+end
+
 def strip_trailing_slash(path: String) -> String
-  if path.len > 1 and path[path.len - 1] == '/'
+  if path.len == 3 and path[1] == ':' and is_sep(path[2])
+    return path
+  end
+  if path.len > 1 and is_sep(path[path.len - 1])
     return path.slice(0, path.len - 1).to_string
   end
   path
+end
+
+def normalize_slashes(path: String) -> String
+  out = ""
+  i: Usize = 0
+  while i < path.len
+    if path[i] == '\\'
+      out = out + "/"
+    else
+      out = out + path.slice(i, i + 1).to_string
+    end
+    i += 1
+  end
+  out
+end
+
+def win_slashes(path: String) -> String
+  out = ""
+  i: Usize = 0
+  while i < path.len
+    if path[i] == '/'
+      out = out + "\\"
+    else
+      out = out + path.slice(i, i + 1).to_string
+    end
+    i += 1
+  end
+  out
+end
+
+def join_temp(name: String) -> String
+  td = strip_trailing_slash(os.temp_dir())
+  if os.os_name() == "windows"
+    return "#{td}\\#{name}"
+  end
+  "#{td}/#{name}"
 end
 
 def strip_hl_ext(path: String) -> String
@@ -79,9 +132,12 @@ def path_dirname(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if is_sep(path[i])
       if i == 0
         return "/"
+      end
+      if i == 2 and path[1] == ':'
+        return path.slice(0, 3).to_string
       end
       return path.slice(0, i).to_string
     end
@@ -94,7 +150,7 @@ def path_stem(path: String) -> String
   i = path.len
   while i > 0
     i -= 1
-    if path[i] == '/'
+    if is_sep(path[i])
       start = i + 1
       break
     end
@@ -122,7 +178,7 @@ def detect_h_home() -> String
   env_home = os.getenv("H_HOME")
   if env_home != nil
     eh = strip_trailing_slash(env_home)
-    if os.file_exists("#{eh}/std/math.hl") or os.file_exists("#{eh}/libhl_runtime_h.o")
+    if os.file_exists("#{eh}/std/math.hl") or os.file_exists("#{eh}/libhl_runtime_h.o") or os.file_exists("#{eh}/libhl_runtime_win.lib") or os.file_exists("#{eh}/libhl_runtime_win.a")
       return eh
     end
   end
@@ -131,7 +187,7 @@ def detect_h_home() -> String
     exe_dir = path_dirname(ep)
     parent = path_dirname(exe_dir)
     share_h = "#{parent}/share/h"
-    if os.file_exists("#{share_h}/std/math.hl") or os.file_exists("#{share_h}/libhl_runtime_h.o")
+    if os.file_exists("#{share_h}/std/math.hl") or os.file_exists("#{share_h}/libhl_runtime_h.o") or os.file_exists("#{share_h}/libhl_runtime_win.lib") or os.file_exists("#{share_h}/libhl_runtime_win.a")
       return share_h
     end
     grandparent = path_dirname(parent)
@@ -145,7 +201,43 @@ def detect_h_home() -> String
   "."
 end
 
-def detect_runtime_path(h_home: String) -> String
+def detect_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
+  if is_windows_target(target_triple)
+    if is_msvc_target(target_triple, linker_opt)
+      wcands = [
+        "#{h_home}/libhl_runtime_win.lib",
+        "#{h_home}/lib/libhl_runtime_win.lib",
+        "#{h_home}/build-win/lib/libhl_runtime_win.lib",
+        "build-win/lib/libhl_runtime_win.lib",
+        "#{h_home}/libhl_runtime_win.a",
+        "build-win/lib/libhl_runtime_win.a"
+      ]
+      wi: Usize = 0
+      while wi < wcands.len
+        if os.file_exists(wcands[wi])
+          return wcands[wi]
+        end
+        wi += 1
+      end
+      return "build-win/lib/libhl_runtime_win.lib"
+    else
+      gcands = [
+        "#{h_home}/libhl_runtime_win.a",
+        "#{h_home}/lib/libhl_runtime_win.a",
+        "#{h_home}/build-win/lib/libhl_runtime_win.a",
+        "build-win/lib/libhl_runtime_win.a",
+        "#{h_home}/libhl_runtime_win.lib"
+      ]
+      gi: Usize = 0
+      while gi < gcands.len
+        if os.file_exists(gcands[gi])
+          return gcands[gi]
+        end
+        gi += 1
+      end
+      return "build-win/lib/libhl_runtime_win.a"
+    end
+  end
   cands = [
     "#{h_home}/libhl_runtime_h.o",
     "#{h_home}/lib/libhl_runtime_h.o",
@@ -442,8 +534,13 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   if debug_info
     args.push("/DEBUG")
   end
-  args.push(obj_path)
-  args.push(runtime_path)
+  if os.os_name() == "windows"
+    args.push(win_slashes(obj_path))
+    args.push(win_slashes(runtime_path))
+  else
+    args.push(obj_path)
+    args.push(runtime_path)
+  end
   i: Usize = 0
   while i < extra_link.len
     args.push(extra_link[i])
@@ -454,6 +551,14 @@ def link_windows_msvc(obj_path: String, runtime_path: String, extra_link: Array[
   args.push("kernel32.lib")
   args.push("legacy_stdio_definitions.lib")
   args.push("/SUBSYSTEM:CONSOLE")
+  if os.os_name() == "windows"
+    args.push("/OUT:#{win_slashes(out_path)}")
+    rc_w = os.run_argv("link.exe", args)
+    if rc_w < 0
+      return os.run_argv("lld-link", args)
+    end
+    return rc_w
+  end
   args.push("/OUT:#{out_path}")
   rc = os.run_argv("lld-link", args)
   if rc < 0
@@ -484,7 +589,7 @@ def run_executable(exe_path: String) -> I32
   has_slash = false
   i: Usize = 0
   while i < exe_path.len
-    if exe_path[i] == '/'
+    if is_sep(exe_path[i])
       has_slash = true
       break
     end
@@ -492,12 +597,24 @@ def run_executable(exe_path: String) -> I32
   end
   target = exe_path
   if !has_slash
-    target = "./#{exe_path}"
+    if os.os_name() == "windows"
+      target = ".\\#{exe_path}"
+    else
+      target = "./#{exe_path}"
+    end
   end
   os.run_argv(target, Array[String].new())
 end
 
-def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String], opt_level: I32, debug_info: Bool) -> Bool
+def run_test_file(
+  tfile: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  opt_level: I32,
+  debug_info: Bool,
+  target_triple: String,
+  linker_opt: String
+) -> Bool
   src = os.read_file(tfile)
   if src == nil
     os.eputs("hlc test: cannot read '#{tfile}'")
@@ -535,12 +652,18 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String]
   end
 
   pid = os.getpid()
-  harness_path = "/tmp/hl_test_runner_#{pid}.hl"
-  obj_path = "/tmp/hl_test_runner_#{pid}.o"
-  exe_path = "/tmp/hl_test_runner_#{pid}"
+  win_t = is_windows_target(target_triple)
+  harness_path = join_temp("hl_test_runner_#{pid}.hl")
+  obj_path = join_temp("hl_test_runner_#{pid}.o")
+  exe_path = join_temp("hl_test_runner_#{pid}")
+  if win_t
+    obj_path = join_temp("hl_test_runner_#{pid}.obj")
+    exe_path = join_temp("hl_test_runner_#{pid}.exe")
+  end
 
+  tfile_imp = normalize_slashes(tfile)
   hsrc = "import \"std/test\" as _hl_t\n"
-  hsrc = hsrc + "import \"#{tfile}\" as _hl_s\n\n"
+  hsrc = hsrc + "import \"#{tfile_imp}\" as _hl_s\n\n"
   hsrc = hsrc + "def main() -> I32\n"
   hsrc = hsrc + "  passed: I64 = 0\n"
   hsrc = hsrc + "  failed: I64 = 0\n"
@@ -558,7 +681,7 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String]
     hsrc = hsrc + "  end\n"
     ti += 1
   end
-  hsrc = hsrc + "  puts(\"#{tfile}: \#{passed} passed, \#{failed} failed (\#{_hl_t.check_count()} checks)\")\n"
+  hsrc = hsrc + "  puts(\"#{tfile_imp}: \#{passed} passed, \#{failed} failed (\#{_hl_t.check_count()} checks)\")\n"
   hsrc = hsrc + "  if failed > 0\n"
   hsrc = hsrc + "    return 1\n"
   hsrc = hsrc + "  end\n"
@@ -606,7 +729,7 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String]
     return false
   end
 
-  ok = cg.emit_object_file(obj_path, opt_level)
+  ok = cg.emit_object_file_for_target(obj_path, opt_level, target_triple)
   _ = os.remove_file(harness_path)
   if !ok
     oerr = cg.err_msg
@@ -616,7 +739,7 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String]
     return false
   end
 
-  link_rc = link_with_gcc(obj_path, runtime_path, extra_link, exe_path, debug_info)
+  link_rc = link_executable(obj_path, runtime_path, extra_link, exe_path, debug_info, target_triple, linker_opt)
   _ = os.remove_file(obj_path)
   if link_rc != 0
     os.eputs("hlc test: link failed for '#{tfile}'")
@@ -628,7 +751,15 @@ def run_test_file(tfile: String, runtime_path: String, extra_link: Array[String]
   run_rc == 0
 end
 
-def run_test_suite(target_path: String, runtime_path: String, extra_link: Array[String], opt_level: I32, debug_info: Bool) -> I32
+def run_test_suite(
+  target_path: String,
+  runtime_path: String,
+  extra_link: Array[String],
+  opt_level: I32,
+  debug_info: Bool,
+  target_triple: String,
+  linker_opt: String
+) -> I32
   files = Array[String].new()
   tpath = target_path
   if tpath.len == 0
@@ -660,7 +791,7 @@ def run_test_suite(target_path: String, runtime_path: String, extra_link: Array[
   failed_files: I64 = 0
   i: Usize = 0
   while i < files.len
-    if run_test_file(files[i], runtime_path, extra_link, opt_level, debug_info)
+    if run_test_file(files[i], runtime_path, extra_link, opt_level, debug_info, target_triple, linker_opt)
       passed_files += 1
     else
       failed_files += 1
@@ -757,7 +888,7 @@ def load_manifest(dir_path: String) -> ManifestConfig
         v = unquote_toml(ln.slice(eq_idx.to_usize + 1, ln.len).to_string)
         if section == "dependencies"
           dep_p = v
-          if dir_path.len > 0 and dir_path != "." and !(v.len > 0 and v[0] == '/')
+          if dir_path.len > 0 and dir_path != "." and !is_abs_path(v)
             dep_p = "#{strip_trailing_slash(dir_path)}/#{v}"
           end
           cfg.dep_names.push(k)
@@ -899,9 +1030,13 @@ def main() -> I32
     i += 1
   end
 
+  if target_triple.len == 0 and os.os_name() == "windows"
+    target_triple = "x86_64-pc-windows-msvc"
+  end
+
   h_home = detect_h_home()
   if !runtime_explicit
-    runtime_path = detect_runtime_path(h_home)
+    runtime_path = detect_runtime_path(h_home, target_triple, linker_opt)
   end
 
   if debug_info and !opt_explicit
@@ -909,7 +1044,7 @@ def main() -> I32
   end
 
   if test_mode
-    return run_test_suite(input_path, runtime_path, extra_link, opt_level, debug_info)
+    return run_test_suite(input_path, runtime_path, extra_link, opt_level, debug_info, target_triple, linker_opt)
   end
 
   if input_path.len == 0 or (!has_suffix(input_path, ".hl") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
@@ -1075,9 +1210,9 @@ def main() -> I32
     return 0
   end
 
-  obj_path = "/tmp/hl_self_#{pid}.o"
+  obj_path = join_temp("hl_self_#{pid}.o")
   if win_target
-    obj_path = "/tmp/hl_self_#{pid}.obj"
+    obj_path = join_temp("hl_self_#{pid}.obj")
   end
   ok = cg.emit_object_file_for_target(obj_path, opt_level, target_triple)
   if !ok
@@ -1093,9 +1228,9 @@ def main() -> I32
   if final_out.len == 0
     if run_after
       if win_target
-        final_out = "/tmp/hl_self_run_#{pid}.exe"
+        final_out = join_temp("hl_self_run_#{pid}.exe")
       else
-        final_out = "/tmp/hl_self_run_#{pid}"
+        final_out = join_temp("hl_self_run_#{pid}")
       end
       temp_exe = true
     else

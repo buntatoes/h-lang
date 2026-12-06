@@ -497,7 +497,7 @@ class Codegen
       si = fp.len
       while si > 0
         si -= 1
-        if fp[si] == '/'
+        if fp[si] == '/' or fp[si] == '\\'
           if si == 0
             dir = "/"
           else
