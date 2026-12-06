@@ -1827,42 +1827,7 @@ end
     render("c");
   }
 
-  /* ---------- 6. BENCHMARKS ---------- */
-  function initBenchmarks() {
-    const fills = Array.from(document.querySelectorAll(".bar-fill"));
-    if (!fills.length) return;
-
-    let sieveMode = "linear";
-
-    function applyBarWidths() {
-      fills.forEach(function (bar) {
-        const zoomWidth = bar.getAttribute("data-width-zoom");
-        const linearWidth = bar.getAttribute("data-width");
-        bar.style.width = (sieveMode === "zoom" && zoomWidth) ? zoomWidth : (linearWidth || "0%");
-      });
-
-      const rubyRow = document.getElementById("sieve-ruby-row");
-      const rubyVal = document.getElementById("sieve-ruby-val");
-      if (rubyRow && rubyVal) {
-        const isZoom = sieveMode === "zoom";
-        rubyRow.classList.toggle("is-hidden-zoom", isZoom);
-        rubyVal.textContent = isZoom ? "605.91 ms (off-scale)" : "605.91 ms";
-      }
-    }
-
-    const scaleBtns = Array.from(document.querySelectorAll("[data-bench-scale]"));
-    scaleBtns.forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        sieveMode = btn.getAttribute("data-bench-scale") || "linear";
-        scaleBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
-        applyBarWidths();
-      });
-    });
-
-    applyBarWidths();
-  }
-
-  /* ---------- 7. INSTALL SWITCHER ---------- */
+  /* ---------- 6. INSTALL SWITCHER ---------- */
   const INSTALL_TABS = {
     gcc: {
       code:
@@ -1954,7 +1919,6 @@ hlc build   |   hlc run   |   hlc test`,
       { label: "Lab: LLVM ABI & Memory Layout", hint: "#lab", run: function () { location.hash = "#lab"; if (window.__hSelectLab) window.__hSelectLab("abi"); } },
       { label: "Self-Hosted Compiler Pipeline", hint: "#pipeline", run: function () { location.hash = "#pipeline"; } },
       { label: "Foreign Interop (C / C++ / C# & F# / D / Obj-C)", hint: "#interop", run: function () { location.hash = "#interop"; } },
-      { label: "Status & Single-Sample Benchmarks", hint: "#today", run: function () { location.hash = "#today"; } },
       { label: "Built with H — Cinderboot & Toolchain", hint: "#built", run: function () { location.hash = "#built"; } },
       { label: "Build & Install from Source", hint: "#install", run: function () { location.hash = "#install"; } }
     ].concat(STDLIB_MODS.map(function (m) {
@@ -2109,7 +2073,6 @@ hlc build   |   hlc run   |   hlc test`,
     initPipeline();
     initStdlibExplorer();
     initInterop();
-    initBenchmarks();
     initInstallTabs();
     initQuickJump();
   });
