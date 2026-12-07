@@ -16,7 +16,7 @@ The full cross-language source code and harness live in [`buntatoes/hbench`](htt
   - **C# (.NET 10):** Process wall-clock time includes .NET host startup and tiered JIT compilation on every invocation; short-running benchmarks (`03_matmul`, `09_json_parse`, `12_raytrace`) are heavily affected by cold-process JIT/startup overhead compared to AOT binaries.
   - **Memory management (`08_binary_trees`):** C and C3 use manual `malloc`/`free`, Rust uses `Box<Node>` with deterministic drop, while H (`runtime/hl_gc.hln`), D, V, Go, and C# rely on garbage collection.
   - **Bounds checking & compiler flags:** Each compiler uses its standard release optimization flags (`gcc -O3 -std=c11 -lm`, `c3c compile -O3`, `rustc -C opt-level=3`, `ldc2 -O3 -release -boundscheck=off`, `v -prod`, `go build`, `dotnet csc.dll -optimize+`, `hlc -O3`). Rust, Go, and C# keep runtime bounds checks on slice/array indexing; D disables them via `-boundscheck=off`; H inserts `hl_bounds_check` on `Array`/`Slice`/`StaticArray` indexing and does not insert it on raw `Ptr` indexing.
-  - **Platform:** Recorded on Linux `x86_64` only.
+  - **Platform & Hardware:** Linux `x86_64` on an AMD Ryzen 9 7950X3D with a Gen5 NVMe SSD.
 
 ### Toolchain Versions
 
