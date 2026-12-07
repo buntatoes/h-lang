@@ -211,7 +211,7 @@ def ce_is_header_extern(sym: String) -> Bool
 end
 
 def ce_is_runtime_preamble_sym(sym: String) -> Bool
-  sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_add_root" or sym == "hl_array_new" or sym == "hl_array_push_slot" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len"
+  sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_alloc_typed" or sym == "hl_gc_add_root" or sym == "hl_array_new" or sym == "hl_array_new_atomic" or sym == "hl_array_push_slot" or sym == "hl_array_push_slot_atomic" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len"
 end
 
 def ce_is_plain_num_expr(e: Expr) -> Bool
@@ -682,6 +682,84 @@ class CEmitter
     else
       true
     end
+  end
+
+  def type_is_gc_scalar_only(ty: TypeRef, depth: I32) -> Bool
+    if depth > 8
+      return false
+    end
+    match ty.kind
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t
+      true
+    when .opt_t, .static_array_t
+      inn = ty.inner
+      if inn != nil
+        return self.type_is_gc_scalar_only(inn, depth + 1)
+      end
+      false
+    when .named_t
+      ae = self.find_agg_by_type(ty)
+      if ae != nil
+        if ae.decl.is_class
+          return false
+        end
+        saved_mod = @cur_mod_id
+        @cur_mod_id = ae.owner_mod
+        fi: Usize = 0
+        while fi < ae.decl.fields.len
+          if !self.type_is_gc_scalar_only(ae.decl.fields[fi].ty, depth + 1)
+            @cur_mod_id = saved_mod
+            return false
+          end
+          fi += 1
+        end
+        @cur_mod_id = saved_mod
+        return true
+      end
+      en = self.find_enum_by_type(ty)
+      if en != nil
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          if en.decl.variants[vi].payload.len > 0
+            return false
+          end
+          vi += 1
+        end
+        return true
+      end
+      false
+    else
+      false
+    end
+  end
+
+  def array_new_rt_name(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_new_atomic"
+    end
+    "hl_array_new"
+  end
+
+  def array_push_rt_name(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_push_slot_atomic"
+    end
+    "hl_array_push_slot"
+  end
+
+  def agg_is_gc_scalar_only(ae: CAgg) -> Bool
+    saved_mod = @cur_mod_id
+    @cur_mod_id = ae.owner_mod
+    fi: Usize = 0
+    while fi < ae.decl.fields.len
+      if !self.type_is_gc_scalar_only(ae.decl.fields[fi].ty, 0)
+        @cur_mod_id = saved_mod
+        return false
+      end
+      fi += 1
+    end
+    @cur_mod_id = saved_mod
+    true
   end
 
   def collect_narrowings(cond: Expr, out_then: Array[CLocal], out_else: Array[CLocal]) -> Void
@@ -1446,7 +1524,8 @@ class CEmitter
       arr_ty = ast.type_array(elem_ty)
       ct = self.c_type(elem_ty)
       atmp = self.fresh("_arr")
-      self.emit_line("HlArray *#{atmp} = hl_array_new(sizeof(#{ct}), #{e.args.len}ULL);")
+      anew = self.array_new_rt_name(elem_ty)
+      self.emit_line("HlArray *#{atmp} = #{anew}(sizeof(#{ct}), #{e.args.len}ULL);")
       i: Usize = 0
       while i < e.args.len
         ev = self.emit_expr_expected(e.args[i], elem_ty)
@@ -1931,7 +2010,8 @@ class CEmitter
         if inn != nil
           ct = self.c_type(inn)
           atmp = self.fresh("_arr")
-          self.emit_line("HlArray *#{atmp} = hl_array_new(sizeof(#{ct}), 0ULL);")
+          anew = self.array_new_rt_name(inn)
+          self.emit_line("HlArray *#{atmp} = #{anew}(sizeof(#{ct}), 0ULL);")
           return CVal.new(atmp, rty, false)
         end
       end
@@ -2041,7 +2121,11 @@ class CEmitter
         aty = ast.type_named_mod(ae.decl.name, ae.owner_mod)
         if ae.decl.is_class
           obj = self.fresh("_obj")
-          self.emit_line("#{ae.c_sym} *#{obj} = (#{ae.c_sym} *)hl_gc_alloc(sizeof(#{ae.c_sym}));")
+          afn = "hl_gc_alloc"
+          if self.agg_is_gc_scalar_only(ae)
+            afn = "hl_gc_alloc_atomic"
+          end
+          self.emit_line("#{ae.c_sym} *#{obj} = (#{ae.c_sym} *)#{afn}(sizeof(#{ae.c_sym}));")
           init_fn = self.find_method(ae, "initialize")
           if init_fn != nil
             _ = self.emit_fn_call(init_fn, obj, e.args, e.line)
@@ -2242,7 +2326,8 @@ class CEmitter
           av = self.emit_expr_expected(e.args[0], inn)
           ac = self.coerce_cval(av, inn, e.line)
           ct = self.c_type(inn)
-          self.emit_line("(*(#{ct} *)hl_array_push_slot(#{recv.expr}, sizeof(#{ct}))) = #{ac.expr};")
+          apush = self.array_push_rt_name(inn)
+          self.emit_line("(*(#{ct} *)#{apush}(#{recv.expr}, sizeof(#{ct}))) = #{ac.expr};")
           return self.dummy_val(ast.type_simple(TypeKind.void_t))
         end
         if e.text == "pop" and e.args.len == 0
@@ -2810,9 +2895,12 @@ class CEmitter
     hdr.push("extern void hl_init_args(int32_t argc, char **argv);\n")
     hdr.push("extern void *hl_gc_alloc(size_t size);\n")
     hdr.push("extern void *hl_gc_alloc_atomic(size_t size);\n")
+    hdr.push("extern void *hl_gc_alloc_typed(size_t size, uint64_t ptr_mask);\n")
     hdr.push("extern void hl_gc_add_root(void *ptr, size_t size);\n")
     hdr.push("extern HlArray *hl_array_new(size_t elem_size, size_t init_len);\n")
+    hdr.push("extern HlArray *hl_array_new_atomic(size_t elem_size, size_t init_len);\n")
     hdr.push("extern void *hl_array_push_slot(HlArray *arr, size_t elem_size);\n")
+    hdr.push("extern void *hl_array_push_slot_atomic(HlArray *arr, size_t elem_size);\n")
     hdr.push("extern void *hl_array_pop_slot(HlArray *arr, size_t elem_size);\n")
     hdr.push("extern void hl_bounds_check(size_t index, size_t len);\n")
     hdr.push("extern void hl_slice_check(size_t start, size_t stop, size_t len);\n")

@@ -2982,11 +2982,15 @@ class Codegen
 
     self.declare_rt("hl_init_args", [@i32_ty, @ptr_ty], @void_ty, v_t)
     self.declare_rt("hl_gc_alloc", [@usize_ll_ty], @ptr_ty, pv_t)
+    self.declare_rt("hl_gc_alloc_atomic", [@usize_ll_ty], @ptr_ty, pv_t)
+    self.declare_rt("hl_gc_alloc_typed", [@usize_ll_ty, @i64_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_gc_add_root", [@ptr_ty, @usize_ll_ty], @void_ty, v_t)
     self.declare_rt("hl_manual_alloc", [@usize_ll_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_manual_free", [@ptr_ty], @void_ty, v_t)
     self.declare_rt("hl_array_new", [@usize_ll_ty, @usize_ll_ty], @ptr_ty, pv_t)
+    self.declare_rt("hl_array_new_atomic", [@usize_ll_ty, @usize_ll_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_array_push_slot", [@ptr_ty, @usize_ll_ty], @ptr_ty, pv_t)
+    self.declare_rt("hl_array_push_slot_atomic", [@ptr_ty, @usize_ll_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_array_pop_slot", [@ptr_ty, @usize_ll_ty], @ptr_ty, pv_t)
     self.declare_rt("hl_arena_create", [@usize_ll_ty], @ptr_ty, ast.type_simple(TypeKind.arena_t))
     self.declare_rt("hl_arena_destroy", [@ptr_ty], @void_ty, v_t)
@@ -4092,7 +4096,7 @@ class Codegen
 
   def type_may_hold_gc_ptr(ty: TypeRef) -> Bool
     match ty.kind
-    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t, .ptr_t
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t, .ptr_t
       false
     when .fn_t
       !ty.fn_nogc
@@ -4108,13 +4112,17 @@ class Codegen
         if ae.decl.is_class
           return true
         end
+        saved_mod = @cur_mod_id
+        @cur_mod_id = ae.owner_mod
         fi: Usize = 0
         while fi < ae.decl.fields.len
           if self.type_may_hold_gc_ptr(ae.decl.fields[fi].ty)
+            @cur_mod_id = saved_mod
             return true
           end
           fi += 1
         end
+        @cur_mod_id = saved_mod
         return false
       end
       en = self.find_enum_by_type_cg(ty)
@@ -4125,6 +4133,152 @@ class Codegen
     else
       true
     end
+  end
+
+  # True only when values of `ty` can never contain any pointer (including Ptr[T],
+  # String, Slice, Array, class, Fn, or interface). Safe for atomic GC slabs.
+  def type_is_gc_scalar_only(ty: TypeRef, depth: I32) -> Bool
+    if depth > 8
+      return false
+    end
+    match ty.kind
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t
+      true
+    when .opt_t, .static_array_t
+      inner = ty.inner
+      if inner != nil
+        return self.type_is_gc_scalar_only(inner, depth + 1)
+      end
+      false
+    when .named_t
+      ae = self.find_agg_by_type_cg(ty)
+      if ae != nil
+        if ae.decl.is_class
+          return false
+        end
+        saved_mod = @cur_mod_id
+        @cur_mod_id = ae.owner_mod
+        fi: Usize = 0
+        while fi < ae.decl.fields.len
+          if !self.type_is_gc_scalar_only(ae.decl.fields[fi].ty, depth + 1)
+            @cur_mod_id = saved_mod
+            return false
+          end
+          fi += 1
+        end
+        @cur_mod_id = saved_mod
+        return true
+      end
+      en = self.find_enum_by_type_cg(ty)
+      if en != nil
+        return !en.has_payload
+      end
+      false
+    else
+      false
+    end
+  end
+
+  def array_new_rt_name_cg(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_new_atomic"
+    end
+    "hl_array_new"
+  end
+
+  def array_push_rt_name_cg(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_push_slot_atomic"
+    end
+    "hl_array_push_slot"
+  end
+
+  def compute_struct_ptr_mask_cg(st_ll: Ptr[Void], field_tys: Array[TypeRef], owner_mod: I32) -> U64
+    z64: U64 = 0
+    all1: U64 = ~z64
+    one: U64 = 1
+    td = @td_cached
+    if td == nil
+      return all1
+    end
+    ptr_sz = llvm_c.pointer_size(td).to_u64
+    if ptr_sz == 0
+      return all1
+    end
+    mask: U64 = 0
+    saved_mod = @cur_mod_id
+    @cur_mod_id = owner_mod
+    fi: Usize = 0
+    while fi < field_tys.len
+      fty = field_tys[fi]
+      if !self.type_is_gc_scalar_only(fty, 0)
+        off = llvm_c.offset_of_element(td, st_ll, fi.to_u32)
+        if (off % ptr_sz) != 0
+          @cur_mod_id = saved_mod
+          return all1
+        end
+        w0 = off / ptr_sz
+        if fty.kind == TypeKind.string_t or fty.kind == TypeKind.slice_t
+          if w0 >= 64
+            @cur_mod_id = saved_mod
+            return all1
+          end
+          mask = mask | (one << w0)
+        else
+          fll = self.ll_type(fty)
+          fsz = llvm_c.abi_size_of_type(td, fll)
+          if fsz > 0
+            w_end = (off + fsz + ptr_sz - 1) / ptr_sz
+            if w_end > 64
+              @cur_mod_id = saved_mod
+              return all1
+            end
+            w = w0
+            while w < w_end
+              mask = mask | (one << w)
+              w += 1
+            end
+          end
+        end
+      end
+      fi += 1
+    end
+    @cur_mod_id = saved_mod
+    if mask != 0
+      total_sz = llvm_c.abi_size_of_type(td, st_ll)
+      total_words = (total_sz + ptr_sz - 1) / ptr_sz
+      if total_words > 0 and total_words < 64
+        full_mask = (one << total_words) - 1
+        if (mask & full_mask) == full_mask
+          return all1
+        end
+      end
+    end
+    mask
+  end
+
+  def emit_gc_obj_alloc_cg(st_ll: Ptr[Void], field_tys: Array[TypeRef], owner_mod: I32, name: String) -> Ptr[Void]?
+    mask = self.compute_struct_ptr_mask_cg(st_ll, field_tys, owner_mod)
+    sz = self.ll_size_of_usize(st_ll)
+    z64: U64 = 0
+    all1: U64 = ~z64
+    if mask == 0
+      fa = self.find_rt_fn("hl_gc_alloc_atomic")
+      if fa != nil
+        return mk_call(@builder, fa.ll_ty, fa.ll_fn, [sz], name)
+      end
+    elsif mask != all1
+      ft = self.find_rt_fn("hl_gc_alloc_typed")
+      if ft != nil
+        m_ll = llvm_c.const_int(@i64_ty, mask, 0)
+        return mk_call(@builder, ft.ll_ty, ft.ll_fn, [sz, m_ll], name)
+      end
+    end
+    fgc = self.find_rt_fn("hl_gc_alloc")
+    if fgc != nil
+      return mk_call(@builder, fgc.ll_ty, fgc.ll_fn, [sz], name)
+    end
+    nil
   end
 
   def emit_lib_ctors() -> Void
@@ -5768,17 +5922,19 @@ class Codegen
 
     if cap_vars.len > 0
       env_field_lls = Array[Ptr[Void]].new()
+      env_field_tys = Array[TypeRef].new()
       ci = 0
       while ci < cap_vals.len
         env_field_lls.push(self.ll_type(cap_vals[ci].ty))
+        env_field_tys.push(cap_vals[ci].ty)
         ci += 1
       end
       env_st = llvm_c.struct_type(@ctx, env_field_lls.as_slice.ptr, env_field_lls.len.to_u32, 0)
 
-      fgc = self.find_rt_fn("hl_gc_alloc")
+      alloc_env = self.emit_gc_obj_alloc_cg(env_st, env_field_tys, @cur_mod_id, "env")
       env_ptr = llvm_c.const_null(@ptr_ty)
-      if fgc != nil
-        env_ptr = mk_call(@builder, fgc.ll_ty, fgc.ll_fn, [self.ll_size_of_usize(env_st)], "env")
+      if alloc_env != nil
+        env_ptr = alloc_env
         ci = 0
         while ci < cap_vals.len
           gep = llvm_c.build_struct_gep2(@builder, env_st, env_ptr, ci.to_u32, "capf")
@@ -5967,7 +6123,7 @@ class Codegen
     if e.args.len == 0
       if elem_ty_opt != nil
         arr_ty = ast.type_array(elem_ty_opt)
-        fnew = self.find_rt_fn("hl_array_new")
+        fnew = self.find_rt_fn(self.array_new_rt_name_cg(elem_ty_opt))
         if fnew != nil
           esz = self.ll_size_of_usize(self.ll_type(elem_ty_opt))
           ap = mk_call(@builder, fnew.ll_ty, fnew.ll_fn, [esz, llvm_c.const_int(@usize_ll_ty, 0, 0)], "arr")
@@ -5985,7 +6141,7 @@ class Codegen
     end
 
     elem_ll = self.ll_type(elem_ty)
-    fnew = self.find_rt_fn("hl_array_new")
+    fnew = self.find_rt_fn(self.array_new_rt_name_cg(elem_ty))
     if fnew != nil
       esz = self.ll_size_of_usize(elem_ll)
       ap = mk_call(@builder, fnew.ll_ty, fnew.ll_fn, [esz, llvm_c.const_int(@usize_ll_ty, e.args.len.to_u64, 0)], "arr")
@@ -6947,7 +7103,7 @@ class Codegen
       if rty.kind == TypeKind.array_t and e.aux == "new"
         elem_ty = rty.inner
         if elem_ty != nil
-          fnew = self.find_rt_fn("hl_array_new")
+          fnew = self.find_rt_fn(self.array_new_rt_name_cg(elem_ty))
           if fnew != nil
             esz = self.ll_size_of_usize(self.ll_type(elem_ty))
             ap = mk_call(@builder, fnew.ll_ty, fnew.ll_fn, [esz, llvm_c.const_int(@usize_ll_ty, 0, 0)], "arr")
@@ -7237,10 +7393,14 @@ class Codegen
           return Val.new(llvm_c.const_null(ae.ll_struct_ty), out_aty)
         end
         if ae.decl.is_class
-          fgc = self.find_rt_fn("hl_gc_alloc")
-          if fgc != nil
-            sz = self.ll_size_of_usize(ae.ll_struct_ty)
-            obj = mk_call(@builder, fgc.ll_ty, fgc.ll_fn, [sz], "obj")
+          cls_ftys = Array[TypeRef].new()
+          cfi: Usize = 0
+          while cfi < ae.decl.fields.len
+            cls_ftys.push(ae.decl.fields[cfi].ty)
+            cfi += 1
+          end
+          obj = self.emit_gc_obj_alloc_cg(ae.ll_struct_ty, cls_ftys, ae.owner_mod, "obj")
+          if obj != nil
             init_name = "#{ae.llvm_name}__initialize"
             init_fe = self.find_fn_by_llvm(init_name)
             if init_fe != nil
@@ -7966,7 +8126,7 @@ class Codegen
           end
         end
         if e.text == "push" and e.args.len == 1
-          fpush = self.find_rt_fn("hl_array_push_slot")
+          fpush = self.find_rt_fn(self.array_push_rt_name_cg(elem_ty))
           if fpush != nil
             av = self.emit_expr_expected(e.args[0], elem_ty)
             cv = self.coerce_val(av, elem_ty, e.line)

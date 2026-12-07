@@ -262,7 +262,7 @@ def ze_safe_ident(s: String) -> String
 end
 
 def ze_is_runtime_preamble_sym(sym: String) -> Bool
-  sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_add_root" or sym == "hl_manual_alloc" or sym == "hl_manual_free" or sym == "hl_array_new" or sym == "hl_array_push_slot" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len" or sym == "hl_nogc_set_args"
+  sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_alloc_typed" or sym == "hl_gc_add_root" or sym == "hl_manual_alloc" or sym == "hl_manual_free" or sym == "hl_array_new" or sym == "hl_array_new_atomic" or sym == "hl_array_push_slot" or sym == "hl_array_push_slot_atomic" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len" or sym == "hl_nogc_set_args"
 end
 
 def ze_utf8_to_utf16(text: String) -> Array[U16]
@@ -921,6 +921,80 @@ class ZigEmitter
     else
       true
     end
+  end
+
+  def type_is_gc_scalar_only(ty: TypeRef, depth: I32) -> Bool
+    if depth > 8
+      return false
+    end
+    match ty.kind
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t
+      true
+    when .opt_t, .static_array_t
+      inn = ty.inner
+      if inn != nil
+        return self.type_is_gc_scalar_only(inn, depth + 1)
+      end
+      false
+    when .named_t
+      if self.is_atomic_type(ty)
+        return true
+      end
+      ae = self.find_agg_by_type(ty)
+      if ae != nil
+        if ae.decl.is_class
+          return false
+        end
+        saved_mod = @cur_mod_id
+        @cur_mod_id = ae.owner_mod
+        fi: Usize = 0
+        while fi < ae.decl.fields.len
+          if !self.type_is_gc_scalar_only(ae.decl.fields[fi].ty, depth + 1)
+            @cur_mod_id = saved_mod
+            return false
+          end
+          fi += 1
+        end
+        @cur_mod_id = saved_mod
+        return true
+      end
+      en = self.find_enum_by_type(ty)
+      if en != nil
+        return !en.has_payload
+      end
+      false
+    else
+      false
+    end
+  end
+
+  def array_new_rt_name(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_new_atomic"
+    end
+    "hl_array_new"
+  end
+
+  def array_push_rt_name(elem_ty: TypeRef) -> String
+    if self.type_is_gc_scalar_only(elem_ty, 0)
+      return "hl_array_push_slot_atomic"
+    end
+    "hl_array_push_slot"
+  end
+
+  def agg_is_gc_scalar_only(ae: ZAgg) -> Bool
+    saved_mod = @cur_mod_id
+    @cur_mod_id = ae.owner_mod
+    fi: Usize = 0
+    while fi < ae.decl.fields.len
+      if !self.type_is_gc_scalar_only(ae.decl.fields[fi].ty, 0)
+        @cur_mod_id = saved_mod
+        return false
+      end
+      fi += 1
+    end
+    @cur_mod_id = saved_mod
+    true
   end
 
   def emit_int_cast_expr(expr: String, src_ty: TypeRef, dst_ty: TypeRef) -> String
@@ -2248,7 +2322,8 @@ class ZigEmitter
       end
       ap = self.fresh("_arr")
       dp = self.fresh("_adp")
-      self.emit_line("const #{ap} = hl_array_new(@sizeOf(#{self.zig_type(et)}), #{e.args.len});")
+      anew = self.array_new_rt_name(et)
+      self.emit_line("const #{ap} = #{anew}(@sizeOf(#{self.zig_type(et)}), #{e.args.len});")
       if e.args.len > 0
         self.emit_line("const #{dp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{ap}.?.data));")
         ai: Usize = 0
@@ -2725,7 +2800,8 @@ class ZigEmitter
       end
       if et != nil
         ap = self.fresh("_arr")
-        self.emit_line("const #{ap} = hl_array_new(@sizeOf(#{self.zig_type(et)}), 0);")
+        anew = self.array_new_rt_name(et)
+        self.emit_line("const #{ap} = #{anew}(@sizeOf(#{self.zig_type(et)}), 0);")
         return ZVal.new(ap, ast.type_array(et), false)
       end
     end
@@ -2849,7 +2925,11 @@ class ZigEmitter
       if e.aux == "new"
         if ae.decl.is_class
           obj = self.fresh("_obj")
-          self.emit_line("const #{obj}: ?*#{ae.z_sym} = @ptrCast(@alignCast(hl_gc_alloc(@sizeOf(#{ae.z_sym}))));")
+          afn = "hl_gc_alloc"
+          if self.agg_is_gc_scalar_only(ae)
+            afn = "hl_gc_alloc_atomic"
+          end
+          self.emit_line("const #{obj}: ?*#{ae.z_sym} = @ptrCast(@alignCast(#{afn}(@sizeOf(#{ae.z_sym}))));")
           self.emit_line("#{obj}.?.* = #{ae.z_sym}{};")
           init_fe = self.find_method(ae, "initialize")
           if init_fe != nil
@@ -3177,7 +3257,8 @@ class ZigEmitter
           vv = self.emit_expr_expected(e.args[0], et)
           vc = self.coerce_zval(vv, et, e.line)
           sp = self.fresh("_ps")
-          self.emit_line("const #{sp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(hl_array_push_slot(#{recv.expr}, @sizeOf(#{self.zig_type(et)}))));")
+          apush = self.array_push_rt_name(et)
+          self.emit_line("const #{sp}: [*c]#{self.zig_type(et)} = @ptrCast(@alignCast(#{apush}(#{recv.expr}, @sizeOf(#{self.zig_type(et)}))));")
           self.emit_line("#{sp}[0] = #{vc.expr};")
           return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
         elsif e.text == "pop" and e.args.len == 0
@@ -4350,6 +4431,9 @@ class ZigEmitter
       if !self.has_defined_fn("hl_gc_alloc_atomic")
         hdr.push("extern fn hl_gc_alloc_atomic(size: usize) callconv(.c) ?*anyopaque;\n")
       end
+      if !self.has_defined_fn("hl_gc_alloc_typed")
+        hdr.push("extern fn hl_gc_alloc_typed(size: usize, ptr_mask: u64) callconv(.c) ?*anyopaque;\n")
+      end
       if !self.has_defined_fn("hl_gc_add_root")
         hdr.push("extern fn hl_gc_add_root(ptr: ?*anyopaque, size: usize) callconv(.c) void;\n")
       end
@@ -4362,8 +4446,14 @@ class ZigEmitter
       if !self.has_defined_fn("hl_array_new")
         hdr.push("extern fn hl_array_new(elem_size: usize, init_len: usize) callconv(.c) ?*HlArray;\n")
       end
+      if !self.has_defined_fn("hl_array_new_atomic")
+        hdr.push("extern fn hl_array_new_atomic(elem_size: usize, init_len: usize) callconv(.c) ?*HlArray;\n")
+      end
       if !self.has_defined_fn("hl_array_push_slot")
         hdr.push("extern fn hl_array_push_slot(arr: ?*HlArray, elem_size: usize) callconv(.c) ?*anyopaque;\n")
+      end
+      if !self.has_defined_fn("hl_array_push_slot_atomic")
+        hdr.push("extern fn hl_array_push_slot_atomic(arr: ?*HlArray, elem_size: usize) callconv(.c) ?*anyopaque;\n")
       end
       if !self.has_defined_fn("hl_array_pop_slot")
         hdr.push("extern fn hl_array_pop_slot(arr: ?*HlArray, elem_size: usize) callconv(.c) ?*anyopaque;\n")

@@ -133,6 +133,16 @@ void *hl_gc_alloc_atomic(size_t size) {
     return ptr;
 }
 
+void *hl_gc_alloc_typed(size_t size, uint64_t ptr_mask) {
+    if (ptr_mask == 0) {
+        return hl_gc_alloc_atomic(size);
+    }
+    return hl_gc_alloc(size);
+}
+
+void hl_gc_notify_multithreaded(void) {
+}
+
 HlArray *hl_array_new(size_t elem_size, size_t init_len) {
     HlArray *arr = (HlArray *)hl_gc_alloc(sizeof(HlArray));
     arr->len = init_len;
@@ -145,12 +155,41 @@ HlArray *hl_array_new(size_t elem_size, size_t init_len) {
     return arr;
 }
 
+HlArray *hl_array_new_atomic(size_t elem_size, size_t init_len) {
+    HlArray *arr = (HlArray *)hl_gc_alloc(sizeof(HlArray));
+    arr->len = init_len;
+    arr->cap = init_len;
+    if (init_len > 0 && elem_size > 0) {
+        arr->data = hl_gc_alloc_atomic(init_len * elem_size);
+    } else {
+        arr->data = NULL;
+    }
+    return arr;
+}
+
 void *hl_array_push_slot(HlArray *arr, size_t elem_size) {
     if (!arr) hl_panic("null array in push");
     size_t esz = elem_size > 0 ? elem_size : 1;
     if (arr->len >= arr->cap) {
         size_t new_cap = arr->cap == 0 ? 4 : arr->cap * 2;
         void *new_data = hl_gc_alloc(new_cap * esz);
+        if (arr->len > 0 && arr->data != NULL) {
+            memcpy(new_data, arr->data, arr->len * esz);
+        }
+        arr->data = new_data;
+        arr->cap = new_cap;
+    }
+    size_t idx = arr->len;
+    arr->len = idx + 1;
+    return (uint8_t *)arr->data + idx * esz;
+}
+
+void *hl_array_push_slot_atomic(HlArray *arr, size_t elem_size) {
+    if (!arr) hl_panic("null array in push");
+    size_t esz = elem_size > 0 ? elem_size : 1;
+    if (arr->len >= arr->cap) {
+        size_t new_cap = arr->cap == 0 ? 4 : arr->cap * 2;
+        void *new_data = hl_gc_alloc_atomic(new_cap * esz);
         if (arr->len > 0 && arr->data != NULL) {
             memcpy(new_data, arr->data, arr->len * esz);
         }

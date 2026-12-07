@@ -89,8 +89,8 @@ case "$LLVM_LIBDIR" in
 esac
 
 echo "Building H GC + runtime + POSIX OS + TLS + FFI + hostfxr bridge with $SEED_HLC..."
-"$SEED_HLC" -c runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.o"
-"$SEED_HLC" -c runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.o"
+"$SEED_HLC" -O3 -c runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.o"
+"$SEED_HLC" -O3 -c runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls.o"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
