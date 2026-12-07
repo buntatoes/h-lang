@@ -8,23 +8,33 @@
 
 The language is **H**. `h-lang` is the name of this repository.
 
-A compiled systems and application language for Linux and Windows `x86_64` as well as ARM `AARCH64` The syntax is Ruby-inspired. It compiles ahead of time through  LLVM, *optionally* and checks `nil` before the program runs, and pairs an H-written garbage collector with compile-time `@[nogc]` verification and collector-free `--no-gc` builds. C is a direct call; C++, D, Objective-C, C#, and F# are reached through a C-shaped edge.
+H was originally built for use in my own projects as a **Hybrid** compiled language designed to scale up to high-level application programming and down to low-level systems programming. Its syntax is Ruby-inspired, `nil` is checked before the program runs, and an H-written garbage collector pairs with compile-time `@[nogc]` verification, collector-free `--no-gc` builds, and `--freestanding` zero-libc output.
 
 > [!NOTE]
 > **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed H and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in building this project.
 
-## Scope & Platforms
+## Key Features of H
 
-H targets **Linux x86_64** and **Windows x86_64**. Bootstrapping from source on a new machine requires only a C11 compiler (GCC or Clang), LLVM 19 or newer, and the checked-in C snapshot in `bootstrap/` (no Zig and no Boehm `libgc`). Release-by-release changes and current subsystem limits are tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/h-lang/releases). Note that the `.hln` file extension is also used by Haxe's HashLink for bytecode, which is an unrelated format.
-
-## Overview
-
+- **Hybrid high-level & low-level design:** Write readable application code with classes, dynamic arrays, closures, generics, and string interpolation, or drop down to value `struct`/`union` layouts, raw `Ptr[T]`/`Slice[T]`, `@[packed]`/`@[align(N)]`, inline assembly, atomics, and volatile loads/stores in the same language.
 - **Readable syntax:** Clean `def ... end` blocks, `for ... in` loops, string interpolation (`"hello #{name}"`), and UFCS dot-chaining (`value.step_one.step_two`) with uppercase-only type names so parsing stays unambiguous.
-- **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (like `User?`). The compiler enforces checks, supports flow narrowing, and provides `??`, `&.`, exhaustive `match`, and `Result[T, E]` with `?`.
-- **Ahead-of-time via LLVM:** Compiles `.hln` modules to native object files, executables, and shared or static libraries through LLVM-C (`-O0` through `-O3` via `LLVMRunPasses`) with no VM or interpreter at runtime.
-- **Hybrid memory control:** Classes, dynamic arrays, and interpolated strings use `runtime/hl_gc.hln`, a conservative mark-and-sweep collector written in H. Value `struct` and `union` layouts, inline `StaticArray[T, N]`, slab arenas (`with_arena`), manual `Heap` allocation, `@[nogc]` per-function verification, and `--no-gc` collector-free builds remain available for low-level code.
-- **C ABI and foreign interop:** Direct `extern "C"` calls, `@[export]` symbols, cross-ABI calling conventions, inline/external assembly, and runtime shared-library loading (`std/ffi`), alongside C-ABI bridges and binding generators for C++, D, Objective-C, C#, and F#.
-- **Self-hosted toolchain:** The compiler (`hlc`), standard library (`std/`), package manager (`hlpkg`), formatter (`hlfmt`), language server (`hl-lsp`), and test runner (`hlc test`) are written in H and verified via a two-stage bit-for-bit fixed-point bootstrap.
+- **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?` (such as `User?`), enforced with flow narrowing, `??`, `&.`, exhaustive `match`, and `Result[T, E]` with `?`.
+- **Flexible memory management:** H-written segregated slab mark-and-sweep GC (`runtime/hl_gc.hln`) by default, per-function `@[nogc]` compile-time verification, slab arenas (`with_arena`), manual `Heap` allocation, collector-free `--no-gc` builds, and zero-libc `--freestanding` builds.
+- **Multiple backends (optional LLVM):** Compiles ahead of time through LLVM-C (`-O0` through `-O3`, LLVM 19+; developed with LLVM 23) with no VM at runtime, plus optional `--backend c` (covers the compiler bootstrap subset; rejects unsupported features) and `--backend zig` / `--emit-zig` (standalone `.zig` output; closures and full stdlib GC apps are not yet supported).
+- **Direct native object FFI & ABI headers:** Compile freestanding H modules to native `.o`/`.obj` files with `--symbol-prefix` isolation, `--emit-zig-abi` zero-body Zig FFI declarations, and `--emit-c-header` C11 headers (payload enums and classes are omitted from C headers).
+- **Cross-compilation & native libraries:** Linux `x86_64` and Windows `x86_64` are verified in CI, Linux `AArch64` execution is verified under `qemu-aarch64`, and `hlc` emits objects for `armv7a`, `arm-none-eabi`, `i686`, and Windows `aarch64` (native ARM32 and Windows ARM64 execution are not run in CI). Supports executables, `--shared` libraries (`.so`/`.dll`, `--def`, freestanding `lld-link` `/NOENTRY` & `--entry`), and `--static-lib` archives (`.a`/`.lib`).
+- **C ABI & foreign interop:** Target-aware C ABI struct lowering (`SysV64`, `Win64`, `AAPCS64`, `AAPCS32`, `x86`, `thiscall`), direct `extern "C"` calls, `@[export]` / `@[callconv(...)]` / `@[cfg(...)]` / `@[repr(...)]` integer enums, `utf16("...")` literals, inline/external assembly, runtime dynamic loading (`std/ffi`), and C-ABI bridges/binding generators for C++, D, Objective-C, C#, and F#.
+- **Built-in standard library:** Filesystem, processes, threads, atomics/locks, JSON, hashing (`crc32`, `adler32`, `sha1`, `sha256`), compression/archives (`flate`, `gzip`, `bzip2`, `zip`, `tar`), DNS + dual-stack IPv4/IPv6 networking (`std/net`), outgoing OS-verified TLS 1.2/1.3 client (`std/tls`; server-side TLS is not included), and HTTP/1.1 client (`std/http`; no HTTP/2).
+- **Self-hosted toolchain:** The compiler (`hlc`), standard library (`std/`), decentralized SHA-256 package manager (`hlpkg` with `h.toml` + `h.lock`), formatter (`hlfmt`), language server (`hl-lsp`), and test runner (`hlc test`) are written in H and verified via a two-stage bit-for-bit fixed-point bootstrap (requiring only C11 and optionally LLVM 19+, with zero Boehm `libgc` dependency).
+
+**All features are subject to change depending on the needs and wants of myself and others.**
+
+## Roadmap & Release Cadence
+
+- **Path to 1.0:** H will be actively supported until a stable **1.0** release. What happens after **1.0** — including whether the language will enter a feature freeze like some other languages — is undetermined at this time.
+- **Release cadence:** Main updates to H will ship **weekly** unless something critical occurs or is found, with **occasional pre-releases** to test new features early and catch bugs before main updates.
+- **Upcoming platforms:** **macOS** and **BSD** support will come at some point alongside existing Linux and Windows targets.
+
+Release-by-release changes and current subsystem limits are tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
 ## Quick Taste
 
@@ -59,13 +69,16 @@ end
 
 ### Requirements
 
-- **GCC or Clang**, and **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`). The bootstrap script probes `llvm-config-23` down through `llvm-config-19`. This tree is developed with LLVM 23.
+- **GCC or Clang** (C11), and **optionally LLVM 19 or newer** (`llvm-config` and shared `libLLVM`). The bootstrap script probes `llvm-config-23` down through `llvm-config-19` and falls back to the zero-LLVM C backend when `llvm-config` is absent (or when `NO_LLVM=1` is set). This tree is developed with LLVM 23.
 
 ### Build & Install
 
 ```bash
 # Compile bootstrap/hlc_seed.c with C11, then build and fixed-point verify hlc and tools
 make bootstrap
+
+# Or bootstrap with zero LLVM dependency (C backend)
+NO_LLVM=1 ./scripts/bootstrap.sh
 
 # Install hlc, hlpkg, hlfmt, hl-lsp, hl-bindgen-cpp, hl-bindgen-dotnet, hlcheck, and hlrun to ~/.local
 ./scripts/install.sh
@@ -85,15 +98,15 @@ make test
 
 ## Microbenchmarks
 
-`benchmarks/run.sh` compiles three small programs at `-O3` with `runtime/hl_gc.hln` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median. Sieve and n-body check the same result as the C programs (664579 primes, energy `-0.169026286`). JSON allocates classes, arrays, and strings through `runtime/hl_gc.hln` and has no C or Ruby program.
+Three synthetic workloads sampled from [BENCHMARKS.md](BENCHMARKS.md) (15-sample wall-clock medians across 3 passes × 5 timed runs with 1 warmup and 8-way checksum parity on one Linux `x86_64` machine, using `hlc 0.3.2 -O3` and each compiler's standard release flags; source and harness live in [buntatoes/hbench](https://github.com/buntatoes/hbench)). Wall-clock times include process startup (affecting C# `.NET 10` JIT startup), `08_binary_trees` compares H's `runtime/hl_gc.hln` and other GCs against manual allocation in C/C3 and `Box<Node>` in Rust, and synthetic kernels do not predict real-world application performance.
 
-| Benchmark | H (`-O3`) | C (`gcc -O3`) | Ruby (MRI) |
-| :--- | :---: | :---: | :---: |
-| Prime Sieve (10M, `@[nogc]`, raw `Ptr[U8]`) | 14.74 ms | 11.63 ms | 605.91 ms |
-| N-Body (2M steps, `@[nogc]`, value structs) | 76.53 ms | 74.66 ms | — |
-| JSON parse + stringify (20k, `runtime/hl_gc.hln`) | 194.85 ms | — | — |
+| Benchmark | C (`gcc`) | C3 (`c3c`) | Rust (`rustc`) | D (`ldc2`) | V (`v -prod`) | Go (`go`) | C# (`.NET`) | **H (`hlc`)** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_sieve` (bit-packed primes to 100M) | 70.22 ms | 77.48 ms | 67.15 ms | 69.45 ms | 71.32 ms | 112.26 ms | 123.01 ms | **69.86 ms** |
+| `08_binary_trees` (heap tree churn, depth 16) | 181.67 ms | 257.12 ms | 260.21 ms | 303.90 ms | 117.95 ms | 209.07 ms | 172.37 ms | **164.23 ms** |
+| `13_lz77` (16 MiB LZ77 compress + round-trip) | 45.42 ms | 56.43 ms | 43.58 ms | 42.51 ms | 58.76 ms | 56.09 ms | 90.15 ms | **43.80 ms** |
 
-See [wiki/Benchmarks.md](wiki/Benchmarks.md) for what each program measures and its limits.
+See [BENCHMARKS.md](BENCHMARKS.md) for all 15 workloads, compiler versions, flags, min–max ranges, and caveats (and [wiki/Benchmarks.md](wiki/Benchmarks.md) for the smaller in-repository smoke scripts).
 
 ## Documentation
 
