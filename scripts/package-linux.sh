@@ -81,6 +81,7 @@ for bin in "$PKG_DIR/bin/"*; do
 done
 
 cp "$REPO_ROOT/LICENSE" "$PKG_DIR/LICENSE"
+cp "$REPO_ROOT/THIRD_PARTY_NOTICES.txt" "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
 cp "$REPO_ROOT/README.md" "$PKG_DIR/README.md"
 
 mkdir -p "$OUT_DIR"
