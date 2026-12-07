@@ -59,6 +59,33 @@ def scan_code_tokens_ml(line: String, start_in_str: Bool) -> ScanLineRes
         i += 2
         next
       end
+      if c == '#' and i + 1 < line.len and line[i + 1] == 123
+        i += 2
+        interp_d: I64 = 1
+        interp_str = false
+        while i < line.len and interp_d > 0
+          ic = line[i]
+          if interp_str
+            if ic == '\\' and i + 1 < line.len
+              i += 2
+              next
+            end
+            if ic == '"'
+              interp_str = false
+            end
+          else
+            if ic == '"'
+              interp_str = true
+            elsif ic == 123
+              interp_d += 1
+            elsif ic == 125
+              interp_d -= 1
+            end
+          end
+          i += 1
+        end
+        next
+      end
       if c == '"'
         in_str = false
       end
@@ -97,7 +124,7 @@ def scan_code_tokens_ml(line: String, start_in_str: Bool) -> ScanLineRes
       toks.push(line.slice(start, i).to_string)
       next
     end
-    if c == '(' or c == ')' or c == '[' or c == ']' or c == '|'
+    if c == '(' or c == ')' or c == '[' or c == ']' or c == '|' or c == '.'
       toks.push(line.slice(i, i + 1).to_string)
     end
     i += 1
@@ -192,6 +219,28 @@ def format_source(src: String) -> String
       raw = trim_left_ws(lines[li])
     end
     fw = first_word(raw)
+    if fw.len == 0 and str.starts_with(raw, "@[")
+      # Same-line attribute prefix (e.g. `@[nogc] def foo()`)
+      ap_i: Usize = 0
+      while ap_i < raw.len and raw[ap_i] == '@' and ap_i + 1 < raw.len and raw[ap_i + 1] == '['
+        ap_i += 2
+        ab_d: I64 = 1
+        while ap_i < raw.len and ab_d > 0
+          if raw[ap_i] == '['
+            ab_d += 1
+          elsif raw[ap_i] == ']'
+            ab_d -= 1
+          end
+          ap_i += 1
+        end
+        while ap_i < raw.len and (raw[ap_i] == ' ' or raw[ap_i] == '\t')
+          ap_i += 1
+        end
+      end
+      if ap_i < raw.len
+        fw = first_word(raw.slice(ap_i, raw.len).to_string)
+      end
+    end
 
     # Check whether this line closes a block
     is_dedent_end = (fw == "end")
@@ -274,11 +323,11 @@ def format_source(src: String) -> String
       opens_block = true
     end
 
-    # Check if `match` appears on RHS (e.g. `x = match y`)
+    # Check if `match` appears on RHS (e.g. `x = match y`), skipping `.match` member calls
     if !opens_match
       ti = 0
       while ti < toks.len
-        if toks[ti] == "match"
+        if toks[ti] == "match" and !(ti > 0 and toks[ti - 1] == ".")
           opens_match = true
           break
         end

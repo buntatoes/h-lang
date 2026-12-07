@@ -13,7 +13,7 @@ import http
 import thread
 ```
 
-For foreign runtime bridges (`std/interop/druntime`, `std/interop/objc`, `std/interop/dotnet`), see [Foreign Interop](Foreign-Interop.md).
+For foreign interop (`std/interop/v`, `hl-bindgen-cpp`, and `hl-bindgen-v`), see [Foreign Interop](Foreign-Interop.md).
 
 ---
 

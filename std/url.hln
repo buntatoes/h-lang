@@ -50,12 +50,19 @@ def parse_port_str(s: String) -> U16?
   if s.len == 0 or s.len > 5
     return nil
   end
-  v = str.parse_i64(s)
+  pi: Usize = 0
+  while pi < s.len
+    if s[pi] < '0' or s[pi] > '9'
+      return nil
+    end
+    pi += 1
+  end
+  v = str.parse_u64(s)
   if v == nil
     return nil
   end
   if v != nil
-    if v <= 0 or v > 65535
+    if v == 0 or v > 65535
       return nil
     end
     return v.to_u16
@@ -81,10 +88,11 @@ def parse(raw: String) -> Result[Url, String]
 
   scheme = ""
   rest = ""
-  if str.starts_with(s, "http://")
+  s_low = str.to_lower(s)
+  if str.starts_with(s_low, "http://")
     scheme = "http"
     rest = s.slice(7, s.len).to_string
-  elsif str.starts_with(s, "https://")
+  elsif str.starts_with(s_low, "https://")
     scheme = "https"
     rest = s.slice(8, s.len).to_string
   else
@@ -115,6 +123,14 @@ def parse(raw: String) -> Result[Url, String]
 
   if auth.len == 0
     return Result[Url, String].err("empty host in URL '#{raw}'")
+  end
+  # Strip optional userinfo (`user[:pass]@`)
+  at_idx = str.index_of(auth, "@")
+  if at_idx != nil
+    auth = auth.slice(at_idx + 1, auth.len).to_string
+    if auth.len == 0
+      return Result[Url, String].err("empty host in URL '#{raw}'")
+    end
   end
 
   def_port: U16 = 80
@@ -207,6 +223,9 @@ def resolve_redirect(base: Url, location: String) -> Result[Url, String]
   end
   if loc[0] == '/'
     return parse("#{base.origin()}#{loc}")
+  end
+  if loc[0] == '#'
+    return parse("#{base.origin()}#{base.request_target()}")
   end
   if loc[0] == '?'
     return parse("#{base.origin()}#{base.path}#{loc}")

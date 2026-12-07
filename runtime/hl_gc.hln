@@ -1271,18 +1271,19 @@ end
 
 @[nogc]
 def hl_gc__alloc_large(n: Usize, atomic: Bool, ptr_mask: U64) -> Ptr[Void]
-  if n.to_u64 > 1099511627776
+  usize_max: Usize = ~(0.to_usize)
+  hdr_sz = sizeof[HlGcHdr]()
+  if n > usize_max - hdr_sz or n.to_u64 > 1099511627776
     hl_panic("GC allocation size overflow")
   end
 
   hl_os_gc_lock()
   hl_gc__ensure_init_locked()
 
-  if g_hl_gc_live_bytes + n >= g_hl_gc_threshold
+  if n >= g_hl_gc_threshold or g_hl_gc_live_bytes >= g_hl_gc_threshold - n
     hl_gc__collect_locked()
   end
 
-  hdr_sz = sizeof[HlGcHdr]()
   raw = c_calloc(1, hdr_sz + n)
   if raw == nil
     hl_gc__collect_locked()
@@ -1306,14 +1307,27 @@ def hl_gc__alloc_large(n: Usize, atomic: Bool, ptr_mask: U64) -> Ptr[Void]
     end
     g_hl_gc_head = hdr
     g_hl_gc_count += 1
-    g_hl_gc_live_bytes += n
+    if g_hl_gc_live_bytes <= usize_max - n
+      g_hl_gc_live_bytes += n
+    else
+      g_hl_gc_live_bytes = usize_max
+    end
     if g_hl_gc_live_bytes >= g_hl_gc_threshold
-      g_hl_gc_threshold = g_hl_gc_live_bytes * 2
+      if g_hl_gc_live_bytes <= (usize_max >> 1)
+        g_hl_gc_threshold = g_hl_gc_live_bytes * 2
+      else
+        g_hl_gc_threshold = usize_max
+      end
     end
 
     payload = raw.as_ptr[U8]().offset(hdr_sz.to_i64).as_ptr[Void]()
     base = hl_gc__ptr_to_usize(payload)
-    end_a = base + n
+    end_a = base
+    if base <= usize_max - n
+      end_a = base + n
+    else
+      end_a = usize_max
+    end
     if g_hl_gc_min_addr == 0 or base < g_hl_gc_min_addr
       g_hl_gc_min_addr = base
     end

@@ -207,8 +207,8 @@ def main() -> I32
 end`
     },
     ffi: {
-      cmd: "$ hlc -c --no-gc --freestanding --symbol-prefix gfx__ --emit-zig-abi gfx.zig --emit-c-header gfx.h mod.hln -o mod.o",
-      out: "mod.o (544 B ELF)  |  gfx.zig  |  gfx.h",
+      cmd: "$ hlc -c --no-gc --freestanding --symbol-prefix gfx__ --emit-c-header gfx.h mod.hln -o mod.o",
+      out: "mod.o (544 B ELF)  |  gfx.h",
       code:
 `@[repr(C)]
 struct Rgb
@@ -240,7 +240,7 @@ hlc run examples/hello.hln`
       code:
 `NO_LLVM=1 ./scripts/bootstrap.sh
 ./build/bin/hlc --backend c examples/hello.hln -o hello
-./build/bin/hlc --no-gc --emit-zig mod.hln -o mod.zig`
+./build/bin/hlc --emit-c examples/hello.hln -o hello.c`
     },
     pkg: {
       note: "Local path deps stay lockfile-free; remote GitHub/URL archives are SHA-256 locked in h.lock.",

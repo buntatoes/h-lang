@@ -1262,6 +1262,24 @@ static void hl_scan_context_gprs(const CONTEXT *ctx, HlGcMarkFn mark_cb) {
     regs[14] = (uintptr_t)ctx->R14;
     regs[15] = (uintptr_t)ctx->R15;
     mark_cb((uintptr_t)&regs[0], (uintptr_t)&regs[16]);
+    M128A xmms[16];
+    xmms[0] = ctx->Xmm0;
+    xmms[1] = ctx->Xmm1;
+    xmms[2] = ctx->Xmm2;
+    xmms[3] = ctx->Xmm3;
+    xmms[4] = ctx->Xmm4;
+    xmms[5] = ctx->Xmm5;
+    xmms[6] = ctx->Xmm6;
+    xmms[7] = ctx->Xmm7;
+    xmms[8] = ctx->Xmm8;
+    xmms[9] = ctx->Xmm9;
+    xmms[10] = ctx->Xmm10;
+    xmms[11] = ctx->Xmm11;
+    xmms[12] = ctx->Xmm12;
+    xmms[13] = ctx->Xmm13;
+    xmms[14] = ctx->Xmm14;
+    xmms[15] = ctx->Xmm15;
+    mark_cb((uintptr_t)&xmms[0], (uintptr_t)&xmms[16]);
 #elif defined(_M_ARM64) || defined(__aarch64__)
     uintptr_t regs[32];
     for (int i = 0; i < 29; i++) {
@@ -1350,10 +1368,13 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
-        mark_cb(
-            (uintptr_t)&t->tlab_slots[0],
-            (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
-        );
+        if (t->tid == self_tid) {
+            mark_cb(
+                (uintptr_t)&t->tlab_slots[0],
+                (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
+            );
+            continue;
+        }
         if (!t->suspended || t->hThread == NULL) continue;
 #if defined(_MSC_VER)
         __declspec(align(16)) CONTEXT ctx;
@@ -1363,6 +1384,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(t->hThread, &ctx)) {
+            mark_cb(
+                (uintptr_t)&t->tlab_slots[0],
+                (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
+            );
             hl_scan_context_gprs(&ctx, mark_cb);
 #if defined(_M_X64) || defined(__x86_64__)
             uintptr_t sp = (uintptr_t)ctx.Rsp;
@@ -1584,16 +1609,18 @@ int64_t hl_file_open(const char *path, int32_t flags, int32_t mode) {
     if ((flags & 1) != 0) access |= GENERIC_READ;
     if ((flags & 2) != 0) access |= GENERIC_WRITE;
     if (access == 0) access = GENERIC_READ;
+    int create_f = (flags & 4) != 0;
+    int trunc_f = (flags & 8) != 0;
+    int excl_f = (flags & 32) != 0;
     if ((flags & 16) != 0) {
-        access &= ~GENERIC_WRITE;
-        access |= FILE_APPEND_DATA;
+        if (!trunc_f) {
+            access &= ~GENERIC_WRITE;
+        }
+        access |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES;
         if ((flags & 1) != 0) access |= GENERIC_READ;
     }
 
     DWORD disp = OPEN_EXISTING;
-    int create_f = (flags & 4) != 0;
-    int trunc_f = (flags & 8) != 0;
-    int excl_f = (flags & 32) != 0;
     if (create_f && excl_f) {
         disp = CREATE_NEW;
     } else if (create_f && trunc_f) {
@@ -1642,19 +1669,20 @@ int64_t hl_file_read_at(int64_t handle, uint8_t *buf, size_t len, int64_t offset
     if (handle < 0 || offset < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
     if (len == 0) return 0;
     HANDLE h = (HANDLE)(uintptr_t)handle;
-    LARGE_INTEGER zero;
-    LARGE_INTEGER orig;
-    LARGE_INTEGER pos;
-    zero.QuadPart = 0;
-    orig.QuadPart = 0;
-    pos.QuadPart = offset;
-    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) return hl_win_neg_err();
-    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) return hl_win_neg_err();
+    LARGE_INTEGER zero = {0};
+    LARGE_INTEGER saved = {0};
+    BOOL has_saved = SetFilePointerEx(h, zero, &saved, FILE_CURRENT);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(((uint64_t)offset >> 32) & 0xFFFFFFFFULL);
     DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
     DWORD got = 0;
-    BOOL ok = ReadFile(h, buf, cap, &got, NULL);
+    BOOL ok = ReadFile(h, buf, cap, &got, &ov);
     DWORD err = ok ? 0 : GetLastError();
-    (void)SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    if (has_saved) {
+        SetFilePointerEx(h, saved, NULL, FILE_BEGIN);
+    }
     if (!ok) {
         if (err == ERROR_HANDLE_EOF) return 0;
         return err > 0 ? -(int64_t)err : -1;
@@ -1676,19 +1704,20 @@ int64_t hl_file_write_at(int64_t handle, const uint8_t *buf, size_t len, int64_t
     if (handle < 0 || offset < 0 || (!buf && len > 0)) return -ERROR_INVALID_PARAMETER;
     if (len == 0) return 0;
     HANDLE h = (HANDLE)(uintptr_t)handle;
-    LARGE_INTEGER zero;
-    LARGE_INTEGER orig;
-    LARGE_INTEGER pos;
-    zero.QuadPart = 0;
-    orig.QuadPart = 0;
-    pos.QuadPart = offset;
-    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) return hl_win_neg_err();
-    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) return hl_win_neg_err();
+    LARGE_INTEGER zero = {0};
+    LARGE_INTEGER saved = {0};
+    BOOL has_saved = SetFilePointerEx(h, zero, &saved, FILE_CURRENT);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = (DWORD)(((uint64_t)offset >> 32) & 0xFFFFFFFFULL);
     DWORD cap = len > 0x40000000U ? 0x40000000U : (DWORD)len;
     DWORD wrote = 0;
-    BOOL ok = WriteFile(h, buf, cap, &wrote, NULL);
+    BOOL ok = WriteFile(h, buf, cap, &wrote, &ov);
     DWORD err = ok ? 0 : GetLastError();
-    (void)SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    if (has_saved) {
+        SetFilePointerEx(h, saved, NULL, FILE_BEGIN);
+    }
     if (!ok) return err > 0 ? -(int64_t)err : -1;
     return (int64_t)wrote;
 }
@@ -1860,27 +1889,42 @@ int64_t hl_fs_readlink(const char *path, char *buf, size_t cap) {
     );
     DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);
-    if (!ok || bytes_ret < 16) return err > 0 ? -(int64_t)err : -1;
+    if (!ok || bytes_ret < 20) return err > 0 ? -(int64_t)err : -1;
 
     const HlReparseDataBuffer *rdb = (const HlReparseDataBuffer *)raw;
     const WCHAR *target_w = NULL;
     size_t target_wchars = 0;
+    size_t hdr_bytes = 0;
+    size_t off_bytes = 0;
+    size_t len_bytes = 0;
     if (rdb->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+        hdr_bytes = (size_t)((const uint8_t *)rdb->u.Sym.PathBuffer - raw);
         if (rdb->u.Sym.PrintNameLength > 0) {
-            target_w = rdb->u.Sym.PathBuffer + (rdb->u.Sym.PrintNameOffset / sizeof(WCHAR));
-            target_wchars = rdb->u.Sym.PrintNameLength / sizeof(WCHAR);
+            off_bytes = rdb->u.Sym.PrintNameOffset;
+            len_bytes = rdb->u.Sym.PrintNameLength;
         } else {
-            target_w = rdb->u.Sym.PathBuffer + (rdb->u.Sym.SubstituteNameOffset / sizeof(WCHAR));
-            target_wchars = rdb->u.Sym.SubstituteNameLength / sizeof(WCHAR);
+            off_bytes = rdb->u.Sym.SubstituteNameOffset;
+            len_bytes = rdb->u.Sym.SubstituteNameLength;
         }
+        if (hdr_bytes > bytes_ret || off_bytes > bytes_ret - hdr_bytes || len_bytes > bytes_ret - hdr_bytes - off_bytes) {
+            return -ERROR_INVALID_DATA;
+        }
+        target_w = rdb->u.Sym.PathBuffer + (off_bytes / sizeof(WCHAR));
+        target_wchars = len_bytes / sizeof(WCHAR);
     } else if (rdb->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        hdr_bytes = (size_t)((const uint8_t *)rdb->u.Mnt.PathBuffer - raw);
         if (rdb->u.Mnt.PrintNameLength > 0) {
-            target_w = rdb->u.Mnt.PathBuffer + (rdb->u.Mnt.PrintNameOffset / sizeof(WCHAR));
-            target_wchars = rdb->u.Mnt.PrintNameLength / sizeof(WCHAR);
+            off_bytes = rdb->u.Mnt.PrintNameOffset;
+            len_bytes = rdb->u.Mnt.PrintNameLength;
         } else {
-            target_w = rdb->u.Mnt.PathBuffer + (rdb->u.Mnt.SubstituteNameOffset / sizeof(WCHAR));
-            target_wchars = rdb->u.Mnt.SubstituteNameLength / sizeof(WCHAR);
+            off_bytes = rdb->u.Mnt.SubstituteNameOffset;
+            len_bytes = rdb->u.Mnt.SubstituteNameLength;
         }
+        if (hdr_bytes > bytes_ret || off_bytes > bytes_ret - hdr_bytes || len_bytes > bytes_ret - hdr_bytes - off_bytes) {
+            return -ERROR_INVALID_DATA;
+        }
+        target_w = rdb->u.Mnt.PathBuffer + (off_bytes / sizeof(WCHAR));
+        target_wchars = len_bytes / sizeof(WCHAR);
     } else {
         return -ERROR_NOT_A_REPARSE_POINT;
     }

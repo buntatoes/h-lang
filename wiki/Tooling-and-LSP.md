@@ -1,6 +1,6 @@
 # Tooling and LSP
 
-The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner, DWARF debug support, Windows COFF targeting, and `--emit-c`), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a C++ binding generator (`hl-bindgen-cpp`), a JSON C# and F# generator (`hl-bindgen-dotnet`), two standalone H applications (`hlcheck` and `hlrun`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
+The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner, DWARF debug support, Windows COFF targeting, `--emit-c`, and `--emit-c-header`), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a package manager (`hlpkg`), a C++ binding generator (`hl-bindgen-cpp`), a V binding generator (`hl-bindgen-v`), two standalone H applications (`hlcheck` and `hlrun`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
 
 ---
 
@@ -140,7 +140,7 @@ Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`).
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
 ```
 
-Installs `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o`, `libhl_runtime_nogc.a`, and `std/` (all 30 modules plus `std/interop/`) to `$PREFIX/share/h/`.
+Installs `hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o`, `libhl_runtime_nogc.a`, and `std/` (including `std/interop/v.hln`) to `$PREFIX/share/h/`.
 
 ### VS Code (`editors/vscode/`)
 
@@ -175,15 +175,13 @@ hl-bindgen-cpp <header.hpp> \
   [--inst <fn>:<cpp_type>]
 ```
 
-### JSON C# & F# Binding Generator (`hl-bindgen-dotnet`)
+### V Binding Generator (`hl-bindgen-v`)
 
-`tools/hl_bindgen_dotnet.hln` (`hl-bindgen-dotnet`) reads a plain JSON spec naming C# methods and F# discriminated unions and emits matching C# exports, F# two-way union mappers, and H `DotNetHost` wrappers:
+`tools/hl_bindgen_v.hln` (`hl-bindgen-v`) generates bidirectional bindings between V and H (supporting single `.v` files or module directories, `--emit-v-shim` for regular `pub fn`/methods/`?T`/`!T`, and `--from-h` for generating V modules from freestanding H exports):
 
 ```bash
-hl-bindgen-dotnet <bindings.json> \
-  --out-cs <Exports.cs> \
-  --out-fs <Bridge.fs> \
-  --out-hl <bindings.hln>
+hl-bindgen-v <source.v|dir> --out-hl <bindings.hln> [--emit-v-shim <shim.v>] [--shim-prefix <pfx>]
+hl-bindgen-v --from-h <lib.hln> --out-v <bindings.v> [--module <name>] [--header <lib.h>] [--obj <lib.o>] [--lib <name>]
 ```
 
 See [Foreign Interop](Foreign-Interop.md) for details on both generators.

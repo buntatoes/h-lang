@@ -240,6 +240,7 @@ void hl_manual_free(void *ptr) {
 }
 
 static HlArenaBlock *arena_new_block(HlArenaBlock *prev, size_t cap) {
+    if (cap > SIZE_MAX - sizeof(HlArenaBlock)) hl_panic("arena allocation size overflow");
     HlArenaBlock *blk = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + cap);
     if (!blk) hl_panic("out of arena memory");
     blk->prev = prev;
@@ -307,6 +308,7 @@ const char *hl_str_concat_len(
     size_t b_len,
     size_t *out_len
 ) {
+    if (a_len > SIZE_MAX - b_len || a_len + b_len >= SIZE_MAX) hl_panic("string length overflow");
     size_t total = a_len + b_len;
     char *buf = (char *)hl_gc_alloc_atomic(total + 1);
     if (a_len > 0 && a_ptr) memcpy(buf, a_ptr, a_len);
@@ -359,6 +361,7 @@ const char *hl_bool_to_str_len(bool val, size_t *out_len) {
 }
 
 const char *hl_str_from_bytes(const char *ptr, size_t len) {
+    if (len >= SIZE_MAX) hl_panic("string length overflow");
     char *buf = (char *)hl_gc_alloc_atomic(len + 1);
     if (len > 0 && ptr) memcpy(buf, ptr, len);
     buf[len] = '\0';

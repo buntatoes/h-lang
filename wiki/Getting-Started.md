@@ -10,16 +10,14 @@ This guide covers building the **H** toolchain from source, installing it with `
 - **LLVM 19 or newer** (`llvm-config` and shared `libLLVM`) — `LLVMRunPasses`, object emission, and `-g`. `scripts/bootstrap.sh` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23.
 - **pthread** and **libm**, which a normal C toolchain already provides
 
-Zig is not used. Boehm GC is not used. The collector is `runtime/hl_gc.hln`.
+Boehm GC is not used. The collector is `runtime/hl_gc.hln`.
 
 ### Optional Foreign-Interop Toolchains
 
 Only required if you build and run the corresponding interop examples or projects:
 
 - **C++ (`g++` with C++17 & `libstdc++`, or MSVC `cl.exe` on Windows)** — for `hl-bindgen-cpp` shims (`examples/cpp_interop/`, `examples/cpp_real_header/`)
-- **LDC (`ldc2`, `libdruntime-ldc-shared`, `libphobos2-ldc-shared`)** — for GC-enabled D modules (`examples/d_interop/`)
-- **GCC / GNUstep Objective-C runtime (`libobjc` providing `objc_msg_lookup`)** — for `std/interop/objc` on Linux (`examples/objc_interop/`)
-- **.NET SDK + `libhostfxr` / `hostfxr.dll`** — for dynamic CoreCLR C# and F# hosting (`examples/dotnet_interop/`, `examples/dotnet_bindgen/`)
+- **V (`v` 0.5+)** — for bidirectional V interop (`std/interop/v`, `hl-bindgen-v`, `examples/v_interop/`)
 
 ## Building from Source
 
@@ -33,18 +31,18 @@ make test
 `make bootstrap` does five things:
 
 1. Compiles `bootstrap/hlc_seed.c` with the small C runtime into `build/seed/hlc-seed`.
-2. Uses that seed to compile `runtime/hl_gc.hln`, `runtime/hl_runtime.hln`, `runtime/hl_os.c`, `runtime/hl_ffi.c`, `runtime/hl_nogc_rt.c`, and `runtime/hl_hostfxr.c` into `build/lib/libhl_runtime_h.o` and `build/lib/libhl_runtime_nogc.a`.
+2. Uses that seed to compile `runtime/hl_gc.hln`, `runtime/hl_runtime.hln`, `runtime/hl_os.c`, `runtime/hl_tls.c`, `runtime/hl_ffi.c`, and `runtime/hl_nogc_rt.c` into `build/lib/libhl_runtime_h.o` and `build/lib/libhl_runtime_nogc.a`.
 3. Uses the seed to compile `compiler/` into `build/bin/hlc`.
 4. Compiles the compiler twice more and checks that the three binaries match, and that `hlc --emit-c` regenerates `bootstrap/hlc_seed.c`.
-5. Builds `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, `hl-bindgen-dotnet`, `hlcheck`, and `hlrun` in `build/bin/`.
+5. Builds `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` in `build/bin/`.
 
 `make test` runs the H test suites, the example programs, the negative spec checks, and the interop examples this machine can build.
 
-`make windows` cross-builds Windows executables and a `--no-gc` `.dll` with MinGW and runs them locally under Wine when installed. Wine is only a local smoke check; the `windows-x86_64` GitHub Actions job is the native Windows run using Microsoft `cl.exe`, `link.exe`, and Windows .NET.
+`make windows` cross-builds Windows executables and a `--no-gc` `.dll` with MinGW and runs them locally under Wine when installed. Wine is only a local smoke check; the `windows-x86_64` GitHub Actions job is the native Windows run using Microsoft `cl.exe` and `link.exe`.
 
 ## Standalone Installation
 
-Use `scripts/install.sh` to install the self-hosted H toolchain so `hlc`, `hlfmt`, `hl-lsp`, `hl-bindgen-cpp`, and `hl-bindgen-dotnet` work from any directory:
+Use `scripts/install.sh` to install the self-hosted H toolchain so `hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, and `hl-bindgen-v` work from any directory:
 
 ```bash
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
@@ -55,8 +53,9 @@ By default `PREFIX` is `$HOME/.local`. Unless `--no-build` is passed, the script
 - `$PREFIX/bin/hlc` (from `build/bin/hlc`)
 - `$PREFIX/bin/hlfmt`
 - `$PREFIX/bin/hl-lsp`
+- `$PREFIX/bin/hlpkg`
 - `$PREFIX/bin/hl-bindgen-cpp`
-- `$PREFIX/bin/hl-bindgen-dotnet`
+- `$PREFIX/bin/hl-bindgen-v`
 - `$PREFIX/bin/hlcheck`
 - `$PREFIX/bin/hlrun`
 - `$PREFIX/share/h/libhl_runtime_h.o`

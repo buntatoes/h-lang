@@ -1,0 +1,2152 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl-bindgen-v — Pure-H bidirectional binding generator for V (.v) and H (.hln).
+#
+# V -> H mode:
+#   hl-bindgen-v <input.v|dir> [--out-hl <bind.hln>]
+#                [--emit-v-shim <shim.v>] [--shim-prefix <prefix>]
+#   Parses single .v files or module directories for `pub struct`, `pub enum`
+#   (including `as <repr>`), `@[export: 'sym']` functions/methods, fixed arrays
+#   `[N]T`, function callbacks `fn (...) R`, `string`, `[]T`, and `map[K]V`.
+#   With `--emit-v-shim <shim.v>`, also wraps regular `pub fn`, struct methods,
+#   `?T` Options (mapped to H `T?`), and `!T` Results (mapped to H `Result[T, String]`).
+#
+# H -> V mode:
+#   hl-bindgen-v --from-h <input.hln> --out-v <bind.v>
+#                [--module <name>] [--header <file.h>] [--obj <file.o>] [--lib <name>]
+#   Parses `@[repr(C)] struct`, `@[repr(...)] enum`, scalar `const`, and
+#   `@[export]` / `@[export("sym")]` functions from an H source file and emits
+#   a ready-to-import V module with `#flag`, `#include`, `C.*` declarations,
+#   and idiomatic V `pub fn` wrappers.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/str" as str
+
+extern "C" def c_eputs(s: Ptr[U8]) -> Void = "hl_eputs"
+
+def eputs(msg: String) -> Void
+  c_eputs(msg.cstr)
+end
+
+# ============================================================================
+# Shared String & Parsing Helpers
+# ============================================================================
+
+def s_slice(s: String, start: Usize, stop: Usize) -> String
+  if start >= stop or start >= s.len
+    return ""
+  end
+  end_i = stop
+  if end_i > s.len
+    end_i = s.len
+  end
+  s.slice(start, end_i).to_string
+end
+
+def last_dot_index(s: String) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 46
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def is_ident_char(ch: U8) -> Bool
+  (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 95
+end
+
+def is_ws(ch: U8) -> Bool
+  ch == 32 or ch == 9 or ch == 13
+end
+
+def to_lower_ident(name: String) -> String
+  if name.len == 0
+    return "item"
+  end
+  first = name[0]
+  if first >= 65 and first <= 90
+    low = (first + 32).to_u8
+    rest = s_slice(name, 1, name.len)
+    return "#{String.from_bytes(&low, 1)}#{rest}"
+  end
+  name
+end
+
+def to_upper_ident(name: String) -> String
+  if name.len == 0
+    return "Type"
+  end
+  first = name[0]
+  if first >= 97 and first <= 122
+    up = (first - 32).to_u8
+    rest = s_slice(name, 1, name.len)
+    return "#{String.from_bytes(&up, 1)}#{rest}"
+  end
+  name
+end
+
+def to_snake_lower(name: String) -> String
+  out = Array[String].new()
+  i: Usize = 0
+  while i < name.len
+    ch = name[i]
+    if ch >= 65 and ch <= 90
+      if i > 0 and name[i - 1] != 95
+        prev = name[i - 1]
+        if prev >= 97 and prev <= 122
+          out.push("_")
+        end
+      end
+      low = (ch + 32).to_u8
+      out.push(String.from_bytes(&low, 1))
+    else
+      out.push(String.from_bytes(&ch, 1))
+    end
+    i += 1
+  end
+  if out.len == 0
+    return "item"
+  end
+  str.join(out, "")
+end
+
+def sanitize_h_ident(name: String) -> String
+  low = to_lower_ident(name)
+  if low == "end" or low == "def" or low == "mut" or low == "class" or low == "struct" or low == "enum" or low == "if" or low == "else" or low == "elsif" or low == "match" or low == "when" or low == "in" or low == "fn" or low == "next" or low == "yield" or low == "nil" or low == "and" or low == "or" or low == "not" or low == "do" or low == "import" or low == "extern" or low == "const" or low == "return" or low == "while" or low == "for" or low == "break" or low == "unless" or low == "defer" or low == "union" or low == "interface" or low == "true" or low == "false"
+    return "#{low}_val"
+  end
+  low
+end
+
+def sanitize_v_ident(name: String) -> String
+  low = to_lower_ident(name)
+  if low == "fn" or low == "mut" or low == "pub" or low == "module" or low == "import" or low == "struct" or low == "enum" or low == "type" or low == "const" or low == "return" or low == "if" or low == "else" or low == "for" or low == "in" or low == "match" or low == "or" or low == "as" or low == "is" or low == "none" or low == "nil" or low == "unsafe" or low == "defer" or low == "go" or low == "select" or low == "shared" or low == "lock" or low == "rlock" or low == "assert" or low == "interface" or low == "union" or low == "true" or low == "false"
+    return "#{low}_val"
+  end
+  low
+end
+
+def find_matching_delim(s: String, open_idx: Usize, open_ch: U8, close_ch: U8) -> Usize?
+  if open_idx >= s.len or s[open_idx] != open_ch
+    return nil
+  end
+  depth: I64 = 0
+  in_sq = false
+  in_dq = false
+  i = open_idx
+  while i < s.len
+    ch = s[i]
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq
+      if ch == open_ch
+        depth += 1
+      elsif ch == close_ch
+        depth -= 1
+        if depth == 0
+          return i
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def split_top_level_commas(s: String) -> Array[String]
+  out = Array[String].new()
+  trimmed = str.trim(s)
+  if trimmed.len == 0
+    return out
+  end
+  p_depth: I64 = 0
+  b_depth: I64 = 0
+  c_depth: I64 = 0
+  in_sq = false
+  in_dq = false
+  start: Usize = 0
+  i: Usize = 0
+  while i < trimmed.len
+    ch = trimmed[i]
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq
+      if ch == 40
+        p_depth += 1
+      elsif ch == 41 and p_depth > 0
+        p_depth -= 1
+      elsif ch == 91
+        b_depth += 1
+      elsif ch == 93 and b_depth > 0
+        b_depth -= 1
+      elsif ch == 123
+        c_depth += 1
+      elsif ch == 125 and c_depth > 0
+        c_depth -= 1
+      elsif ch == 44 and p_depth == 0 and b_depth == 0 and c_depth == 0
+        out.push(str.trim(s_slice(trimmed, start, i)))
+        start = i + 1
+      end
+    end
+    i += 1
+  end
+  if start <= trimmed.len
+    tail = str.trim(s_slice(trimmed, start, trimmed.len))
+    if tail.len > 0
+      out.push(tail)
+    end
+  end
+  out
+end
+
+def find_top_level_char(s: String, target: U8) -> Usize?
+  p_depth: I64 = 0
+  b_depth: I64 = 0
+  in_sq = false
+  in_dq = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq
+      if ch == 40
+        p_depth += 1
+      elsif ch == 41 and p_depth > 0
+        p_depth -= 1
+      elsif ch == 91
+        b_depth += 1
+      elsif ch == 93 and b_depth > 0
+        b_depth -= 1
+      elsif ch == target and p_depth == 0 and b_depth == 0
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def find_top_level_ws(s: String) -> Usize?
+  p_depth: I64 = 0
+  b_depth: I64 = 0
+  in_sq = false
+  in_dq = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq
+      if ch == 40
+        p_depth += 1
+      elsif ch == 41 and p_depth > 0
+        p_depth -= 1
+      elsif ch == 91
+        b_depth += 1
+      elsif ch == 93 and b_depth > 0
+        b_depth -= 1
+      elsif is_ws(ch) and p_depth == 0 and b_depth == 0
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+# ============================================================================
+# Part 1: V -> H Data Structures & Parser
+# ============================================================================
+
+class VField
+  name: String
+  v_type: String
+
+  def initialize(@name: String, @v_type: String)
+  end
+end
+
+class VStructDecl
+  name: String
+  fields: Array[VField]
+
+  def initialize(@name: String)
+    @fields = Array[VField].new()
+  end
+end
+
+class VEnumVariant
+  name: String
+  has_val: Bool
+  val_str: String
+
+  def initialize(@name: String, @has_val: Bool, @val_str: String)
+  end
+end
+
+class VEnumDecl
+  name: String
+  repr_h: String
+  variants: Array[VEnumVariant]
+
+  def initialize(@name: String, @repr_h: String)
+    @variants = Array[VEnumVariant].new()
+  end
+end
+
+class VParam
+  name: String
+  v_type: String
+  is_mut: Bool
+
+  def initialize(@name: String, @v_type: String, @is_mut: Bool)
+  end
+end
+
+class VFnDecl
+  export_sym: String
+  has_export: Bool
+  is_pub: Bool
+  v_name: String
+  has_recv: Bool
+  recv_name: String
+  recv_type: String
+  recv_is_mut: Bool
+  recv_is_ptr: Bool
+  params: Array[VParam]
+  ret_type: String
+  ret_kind: I32
+  ret_inner: String
+
+  def initialize(@export_sym: String, @has_export: Bool, @is_pub: Bool, @v_name: String, @ret_type: String)
+    @has_recv = false
+    @recv_name = ""
+    @recv_type = ""
+    @recv_is_mut = false
+    @recv_is_ptr = false
+    @params = Array[VParam].new()
+    @ret_kind = 0
+    @ret_inner = @ret_type
+  end
+end
+
+class VModuleInfo
+  mod_name: String
+  structs: Array[VStructDecl]
+  enums: Array[VEnumDecl]
+  fns: Array[VFnDecl]
+
+  def initialize()
+    @mod_name = "main"
+    @structs = Array[VStructDecl].new()
+    @enums = Array[VEnumDecl].new()
+    @fns = Array[VFnDecl].new()
+  end
+end
+
+def strip_v_line_comment(line: String) -> String
+  in_sq = false
+  in_dq = false
+  i: Usize = 0
+  while i < line.len
+    ch = line[i]
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq and ch == 47 and i + 1 < line.len and line[i + 1] == 47
+      return s_slice(line, 0, i)
+    end
+    i += 1
+  end
+  line
+end
+
+def extract_v_export_sym(line: String) -> String?
+  trimmed = str.trim(line)
+  if !str.starts_with(trimmed, "@[") and !str.starts_with(trimmed, "[")
+    return nil
+  end
+  idx_opt = str.index_of(trimmed, "export:")
+  if idx_opt == nil
+    return nil
+  end
+  pos: Usize = idx_opt + 7
+  while pos < trimmed.len and is_ws(trimmed[pos])
+    pos += 1
+  end
+  if pos >= trimmed.len
+    return nil
+  end
+  quote = trimmed[pos]
+  if quote != 39 and quote != 34
+    return nil
+  end
+  pos += 1
+  start = pos
+  while pos < trimmed.len and trimmed[pos] != quote
+    pos += 1
+  end
+  if pos <= start or pos >= trimmed.len
+    return nil
+  end
+  s_slice(trimmed, start, pos)
+end
+
+def map_v_enum_repr_to_h(repr_v: String) -> String
+  r = str.trim(repr_v)
+  if r == "u8" or r == "byte"
+    return "U8"
+  elsif r == "i8"
+    return "I8"
+  elsif r == "u16"
+    return "U16"
+  elsif r == "i16"
+    return "I16"
+  elsif r == "u32"
+    return "U32"
+  elsif r == "i32"
+    return "I32"
+  elsif r == "u64"
+    return "U64"
+  elsif r == "i64"
+    return "I64"
+  elsif r == "usize" or r == "uint"
+    return "Usize"
+  elsif r == "isize" or r == "int"
+    return "Isize"
+  end
+  "I32"
+end
+
+def map_v_fn_type_to_h(vt: String) -> String
+  lp_opt = str.index_of(vt, "(")
+  if lp_opt == nil
+    return "Ptr[Void]?"
+  end
+  rp_opt = find_matching_delim(vt, lp_opt, 40, 41)
+  if rp_opt == nil
+    return "Ptr[Void]?"
+  end
+  p_inner = str.trim(s_slice(vt, lp_opt + 1, rp_opt))
+  ret_part = str.trim(s_slice(vt, rp_opt + 1, vt.len))
+  p_segs = split_top_level_commas(p_inner)
+  h_params = Array[String].new()
+  i: Usize = 0
+  while i < p_segs.len
+    seg = str.trim(p_segs[i])
+    if str.starts_with(seg, "mut ")
+      seg = str.trim(s_slice(seg, 4, seg.len))
+    end
+    if seg.len > 0
+      if str.starts_with(seg, "fn(") or str.starts_with(seg, "fn (")
+        h_params.push(map_v_type_to_h(seg))
+      else
+        ws_opt = find_top_level_ws(seg)
+        if ws_opt != nil
+          pty = str.trim(s_slice(seg, ws_opt + 1, seg.len))
+          h_params.push(map_v_type_to_h(pty))
+        else
+          h_params.push(map_v_type_to_h(seg))
+        end
+      end
+    end
+    i += 1
+  end
+  ret_h = map_v_type_to_h(ret_part)
+  "@[nogc] Fn(#{str.join(h_params, ", ")}) -> #{ret_h}"
+end
+
+def map_v_type_to_h(vt_raw: String) -> String
+  vt = str.trim(vt_raw)
+  if vt.len == 0 or vt == "void"
+    return "Void"
+  elsif vt == "i8"
+    return "I8"
+  elsif vt == "i16"
+    return "I16"
+  elsif vt == "i32" or vt == "rune"
+    return "I32"
+  elsif vt == "i64"
+    return "I64"
+  elsif vt == "int" or vt == "isize"
+    return "Isize"
+  elsif vt == "u8" or vt == "byte"
+    return "U8"
+  elsif vt == "u16"
+    return "U16"
+  elsif vt == "u32"
+    return "U32"
+  elsif vt == "u64"
+    return "U64"
+  elsif vt == "uint" or vt == "usize"
+    return "Usize"
+  elsif vt == "f32"
+    return "F32"
+  elsif vt == "f64"
+    return "F64"
+  elsif vt == "bool"
+    return "Bool"
+  elsif vt == "char"
+    return "I8"
+  elsif vt == "voidptr"
+    return "Ptr[Void]?"
+  elsif vt == "byteptr" or vt == "charptr"
+    return "Ptr[U8]?"
+  elsif vt == "string"
+    return "VString"
+  elsif str.starts_with(vt, "[]")
+    return "VArray"
+  elsif str.starts_with(vt, "map[")
+    return "VMap"
+  elsif str.starts_with(vt, "[")
+    cb_opt = find_matching_delim(vt, 0, 91, 93)
+    if cb_opt != nil and cb_opt > 1
+      n_str = str.trim(s_slice(vt, 1, cb_opt))
+      elem_v = str.trim(s_slice(vt, cb_opt + 1, vt.len))
+      if n_str.len > 0 and elem_v.len > 0
+        return "StaticArray[#{map_v_type_to_h(elem_v)}, #{n_str}]"
+      end
+    end
+    return "VArray"
+  elsif str.starts_with(vt, "fn(") or str.starts_with(vt, "fn (")
+    return map_v_fn_type_to_h(vt)
+  elsif str.starts_with(vt, "&")
+    inner = map_v_type_to_h(s_slice(vt, 1, vt.len))
+    return "Ptr[#{inner}]"
+  end
+  dot_opt = last_dot_index(vt)
+  if dot_opt != nil
+    vt = s_slice(vt, dot_opt + 1, vt.len)
+  end
+  to_upper_ident(vt)
+end
+
+def type_uses_v_runtime(ht: String) -> Bool
+  str.contains(ht, "VString") or str.contains(ht, "VArray") or str.contains(ht, "VMap")
+end
+
+def parse_v_params(param_str: String) -> Array[VParam]
+  out = Array[VParam].new()
+  parts = split_top_level_commas(param_str)
+  pending_names = Array[String].new()
+  pending_muts = Array[Bool].new()
+  i: Usize = 0
+  while i < parts.len
+    seg = str.trim(parts[i])
+    is_m = false
+    if str.starts_with(seg, "mut ")
+      is_m = true
+      seg = str.trim(s_slice(seg, 4, seg.len))
+    end
+    ws_opt = find_top_level_ws(seg)
+    if ws_opt == nil
+      if seg.len > 0
+        pending_names.push(seg)
+        pending_muts.push(is_m)
+      end
+    else
+      pname = str.trim(s_slice(seg, 0, ws_opt))
+      ptype = str.trim(s_slice(seg, ws_opt + 1, seg.len))
+      j: Usize = 0
+      while j < pending_names.len
+        out.push(VParam.new(pending_names[j], ptype, pending_muts[j]))
+        j += 1
+      end
+      pending_names = Array[String].new()
+      pending_muts = Array[Bool].new()
+      out.push(VParam.new(pname, ptype, is_m))
+    end
+    i += 1
+  end
+  out
+end
+
+def has_variadic_or_generic_param(params: Array[VParam]) -> Bool
+  i: Usize = 0
+  while i < params.len
+    vt = str.trim(params[i].v_type)
+    if str.starts_with(vt, "...")
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def strip_v_field_attrs_and_default(line: String) -> String
+  out = line
+  eq_opt = find_top_level_char(out, 61)
+  if eq_opt != nil
+    out = str.trim(s_slice(out, 0, eq_opt))
+  end
+  at_opt = str.index_of(out, "@[")
+  if at_opt != nil
+    out = str.trim(s_slice(out, 0, at_opt))
+  end
+  out
+end
+
+def strip_v_comments_and_quotes(src: String) -> String
+  # Replace /* ... */ block comments (nested in V) with spaces while preserving newlines
+  out = Array[U8].new()
+  in_sq = false
+  in_dq = false
+  block_depth: I64 = 0
+  i: Usize = 0
+  while i < src.len
+    ch = src[i]
+    if block_depth > 0
+      if ch == 47 and i + 1 < src.len and src[i + 1] == 42
+        block_depth += 1
+        i += 2
+        next
+      elsif ch == 42 and i + 1 < src.len and src[i + 1] == 47
+        block_depth -= 1
+        out.push(32)
+        i += 2
+        next
+      elsif ch == 10
+        out.push(10)
+      end
+      i += 1
+      next
+    end
+    if (in_sq or in_dq) and ch == 92 and i + 1 < src.len
+      out.push(ch)
+      out.push(src[i + 1])
+      i += 2
+      next
+    end
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+      out.push(ch)
+      i += 1
+      next
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+      out.push(ch)
+      i += 1
+      next
+    elsif !in_sq and !in_dq and ch == 47 and i + 1 < src.len and src[i + 1] == 42
+      block_depth = 1
+      i += 2
+      next
+    end
+    out.push(ch)
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def count_v_brace_delta(line: String) -> I64
+  delta: I64 = 0
+  in_sq = false
+  in_dq = false
+  i: Usize = 0
+  while i < line.len
+    ch = line[i]
+    if (in_sq or in_dq) and ch == 92 and i + 1 < line.len
+      i += 2
+      next
+    end
+    if ch == 39 and !in_dq
+      in_sq = !in_sq
+    elsif ch == 34 and !in_sq
+      in_dq = !in_dq
+    elsif !in_sq and !in_dq
+      if ch == 123
+        delta += 1
+      elsif ch == 125
+        delta -= 1
+      end
+    end
+    i += 1
+  end
+  delta
+end
+
+def parse_v_source(src: String, info: VModuleInfo) -> Void
+  cleaned = strip_v_comments_and_quotes(src)
+  lines = str.split(cleaned, 10)
+  has_export = false
+  pending_export = ""
+  in_struct = false
+  cur_struct_idx: Usize = 0
+  in_enum = false
+  cur_enum_idx: Usize = 0
+  brace_depth: I64 = 0
+
+  li: Usize = 0
+  while li < lines.len
+    raw = strip_v_line_comment(lines[li])
+    line = str.trim(raw)
+    li += 1
+    if line.len == 0
+      next
+    end
+
+    if in_struct
+      if line == "}" or str.starts_with(line, "}")
+        in_struct = false
+        next
+      end
+      if line == "pub:" or line == "mut:" or line == "pub mut:" or line == "__global:"
+        next
+      end
+      fline = strip_v_field_attrs_and_default(line)
+      ws_opt = find_top_level_ws(fline)
+      if ws_opt != nil and ws_opt > 0
+        fname = str.trim(s_slice(fline, 0, ws_opt))
+        ftype = str.trim(s_slice(fline, ws_opt + 1, fline.len))
+        if fname.len > 0 and ftype.len > 0
+          sd_cur = info.structs[cur_struct_idx]
+          sd_cur.fields.push(VField.new(fname, ftype))
+        end
+      end
+      next
+    end
+
+    if in_enum
+      if line == "}" or str.starts_with(line, "}")
+        in_enum = false
+        next
+      end
+      vclean = line
+      if str.ends_with(vclean, ",")
+        vclean = str.trim(s_slice(vclean, 0, vclean.len - 1))
+      end
+      eq_opt = find_top_level_char(vclean, 61)
+      ed_cur = info.enums[cur_enum_idx]
+      if eq_opt != nil
+        vname = str.trim(s_slice(vclean, 0, eq_opt))
+        vval = str.trim(s_slice(vclean, eq_opt + 1, vclean.len))
+        if vname.len > 0
+          ed_cur.variants.push(VEnumVariant.new(vname, true, vval))
+        end
+      elsif vclean.len > 0
+        ed_cur.variants.push(VEnumVariant.new(vclean, false, ""))
+      end
+      next
+    end
+
+    if brace_depth > 0
+      brace_depth += count_v_brace_delta(line)
+      if brace_depth < 0
+        brace_depth = 0
+      end
+      next
+    end
+
+    if str.starts_with(line, "module ")
+      mname = str.trim(s_slice(line, 7, line.len))
+      if mname.len > 0
+        info.mod_name = mname
+      end
+      next
+    end
+
+    exp_opt = extract_v_export_sym(line)
+    if exp_opt != nil
+      exp_s: String = exp_opt
+      has_export = true
+      pending_export = exp_s
+      next
+    end
+
+    if str.starts_with(line, "pub struct ")
+      rest = str.trim(s_slice(line, 11, line.len))
+      bi: Usize = 0
+      while bi < rest.len and is_ident_char(rest[bi])
+        bi += 1
+      end
+      sname = s_slice(rest, 0, bi)
+      after_name = str.trim(s_slice(rest, bi, rest.len))
+      # Skip generic structs (`pub struct Box[T]`)
+      if sname.len > 0 and !str.starts_with(after_name, "[")
+        sd = VStructDecl.new(sname)
+        cur_struct_idx = info.structs.len
+        info.structs.push(sd)
+        if !str.contains(line, "}")
+          in_struct = true
+        end
+      end
+      has_export = false
+      pending_export = ""
+      next
+    end
+
+    if str.starts_with(line, "pub enum ")
+      rest = str.trim(s_slice(line, 9, line.len))
+      bi: Usize = 0
+      while bi < rest.len and is_ident_char(rest[bi])
+        bi += 1
+      end
+      ename = s_slice(rest, 0, bi)
+      after_name = str.trim(s_slice(rest, bi, rest.len))
+      repr_h = "I32"
+      if str.starts_with(after_name, "as ")
+        ra = str.trim(s_slice(after_name, 3, after_name.len))
+        ri: Usize = 0
+        while ri < ra.len and is_ident_char(ra[ri])
+          ri += 1
+        end
+        repr_h = map_v_enum_repr_to_h(s_slice(ra, 0, ri))
+      end
+      if ename.len > 0
+        ed = VEnumDecl.new(ename, repr_h)
+        cur_enum_idx = info.enums.len
+        info.enums.push(ed)
+        if !str.contains(line, "}")
+          in_enum = true
+        end
+      end
+      has_export = false
+      pending_export = ""
+      next
+    end
+
+    is_pub_fn = str.starts_with(line, "pub fn ")
+    is_priv_fn = str.starts_with(line, "fn ")
+    if is_pub_fn or is_priv_fn
+      prefix_len: Usize = 3
+      if is_pub_fn
+        prefix_len = 7
+      end
+      rest = str.trim(s_slice(line, prefix_len, line.len))
+
+      # Update brace depth for the function body
+      brace_depth += count_v_brace_delta(line)
+      if brace_depth < 0
+        brace_depth = 0
+      end
+
+      if !has_export and !is_pub_fn
+        has_export = false
+        pending_export = ""
+        next
+      end
+
+      has_recv = false
+      recv_name = ""
+      recv_type = ""
+      recv_is_mut = false
+      recv_is_ptr = false
+
+      if str.starts_with(rest, "(")
+        rrp_opt = find_matching_delim(rest, 0, 40, 41)
+        if rrp_opt == nil
+          has_export = false
+          pending_export = ""
+          next
+        end
+        r_inner = str.trim(s_slice(rest, 1, rrp_opt))
+        if str.starts_with(r_inner, "mut ")
+          recv_is_mut = true
+          r_inner = str.trim(s_slice(r_inner, 4, r_inner.len))
+        end
+        rws_opt = find_top_level_ws(r_inner)
+        if rws_opt == nil
+          has_export = false
+          pending_export = ""
+          next
+        end
+        recv_name = str.trim(s_slice(r_inner, 0, rws_opt))
+        rty = str.trim(s_slice(r_inner, rws_opt + 1, r_inner.len))
+        if str.starts_with(rty, "&")
+          recv_is_ptr = true
+          rty = str.trim(s_slice(rty, 1, rty.len))
+        end
+        recv_type = rty
+        has_recv = true
+        rest = str.trim(s_slice(rest, rrp_opt + 1, rest.len))
+      end
+
+      lp_opt = str.index_of(rest, "(")
+      if lp_opt != nil
+        rp_opt = find_matching_delim(rest, lp_opt, 40, 41)
+        if rp_opt != nil and rp_opt > lp_opt
+          fname = str.trim(s_slice(rest, 0, lp_opt))
+          # Skip generic functions, operator overloads, and C.* extern decls
+          if fname.len > 0 and !str.contains(fname, "[") and !str.starts_with(fname, "C.") and !str.starts_with(fname, "JS.") and is_ident_char(fname[0])
+            pstr = s_slice(rest, lp_opt + 1, rp_opt)
+            after = str.trim(s_slice(rest, rp_opt + 1, rest.len))
+            brace_opt = find_top_level_char(after, 123)
+            if brace_opt != nil
+              after = str.trim(s_slice(after, 0, brace_opt))
+            end
+            parsed_params = parse_v_params(pstr)
+            if !has_variadic_or_generic_param(parsed_params)
+              fd = VFnDecl.new(pending_export, has_export, is_pub_fn, fname, after)
+              fd.has_recv = has_recv
+              fd.recv_name = recv_name
+              fd.recv_type = recv_type
+              fd.recv_is_mut = recv_is_mut
+              fd.recv_is_ptr = recv_is_ptr
+              fd.params = parsed_params
+              if after == "?"
+                fd.ret_kind = 1
+                fd.ret_inner = ""
+              elsif str.starts_with(after, "?")
+                fd.ret_kind = 1
+                fd.ret_inner = str.trim(s_slice(after, 1, after.len))
+              elsif after == "!"
+                fd.ret_kind = 2
+                fd.ret_inner = ""
+              elsif str.starts_with(after, "!")
+                fd.ret_kind = 2
+                fd.ret_inner = str.trim(s_slice(after, 1, after.len))
+              else
+                fd.ret_kind = 0
+                fd.ret_inner = after
+              end
+              info.fns.push(fd)
+            end
+          end
+        end
+      end
+      has_export = false
+      pending_export = ""
+      next
+    end
+
+    if !str.starts_with(line, "@[") and !str.starts_with(line, "[")
+      has_export = false
+      pending_export = ""
+    end
+  end
+end
+
+def shim_export_name(f: VFnDecl, prefix: String) -> String
+  if f.has_recv
+    return "#{prefix}#{to_snake_lower(f.recv_type)}_#{f.v_name}"
+  end
+  "#{prefix}#{f.v_name}"
+end
+
+def shim_h_fn_name(f: VFnDecl) -> String
+  if f.has_recv
+    return sanitize_h_ident("#{to_snake_lower(f.recv_type)}_#{f.v_name}")
+  end
+  sanitize_h_ident(f.v_name)
+end
+
+def emit_v_shim_source(input_path: String, info: VModuleInfo, shim_prefix: String) -> String
+  out = Array[String].new()
+  out.push("// Generated by hl-bindgen-v from #{input_path}\n")
+  out.push("module #{info.mod_name}\n\n")
+
+  fi: Usize = 0
+  while fi < info.fns.len
+    f = info.fns[fi]
+    fi += 1
+    if f.has_export or !f.is_pub
+      next
+    end
+    if !f.has_recv and (f.v_name == "main" or f.v_name == "init")
+      next
+    end
+
+    sym = shim_export_name(f, shim_prefix)
+    vp_parts = Array[String].new()
+    vc_args = Array[String].new()
+
+    if f.has_recv
+      if f.recv_is_mut
+        vp_parts.push("mut hlv_self #{f.recv_type}")
+      else
+        vp_parts.push("hlv_self &#{f.recv_type}")
+      end
+    end
+
+    pi: Usize = 0
+    while pi < f.params.len
+      p = f.params[pi]
+      pname = "hlv_p#{pi}"
+      if p.is_mut
+        vp_parts.push("mut #{pname} #{p.v_type}")
+        vc_args.push("mut #{pname}")
+      else
+        vp_parts.push("#{pname} #{p.v_type}")
+        vc_args.push(pname)
+      end
+      pi += 1
+    end
+
+    call_expr = ""
+    if f.has_recv
+      call_expr = "hlv_self.#{f.v_name}(#{str.join(vc_args, ", ")})"
+    else
+      call_expr = "#{f.v_name}(#{str.join(vc_args, ", ")})"
+    end
+
+    out.push("@[export: '#{sym}']\n")
+    if f.ret_kind == 0
+      p_joined = str.join(vp_parts, ", ")
+      if f.ret_inner.len == 0 or f.ret_inner == "void"
+        out.push("pub fn #{sym}(#{p_joined}) {\n")
+        out.push("\t#{call_expr}\n")
+        out.push("}\n\n")
+      else
+        out.push("pub fn #{sym}(#{p_joined}) #{f.ret_inner} {\n")
+        out.push("\treturn #{call_expr}\n")
+        out.push("}\n\n")
+      end
+    elsif f.ret_kind == 1
+      # Option ?T or bare ?
+      if f.ret_inner.len == 0 or f.ret_inner == "void"
+        p_joined = str.join(vp_parts, ", ")
+        out.push("pub fn #{sym}(#{p_joined}) bool {\n")
+        out.push("\t#{call_expr} or { return false }\n")
+        out.push("\treturn true\n")
+        out.push("}\n\n")
+      else
+        vp_parts.push("hlv_out_val &#{f.ret_inner}")
+        p_joined = str.join(vp_parts, ", ")
+        out.push("pub fn #{sym}(#{p_joined}) bool {\n")
+        out.push("\thlv_val := #{call_expr} or { return false }\n")
+        out.push("\tunsafe {\n")
+        out.push("\t\t*hlv_out_val = hlv_val\n")
+        out.push("\t}\n")
+        out.push("\treturn true\n")
+        out.push("}\n\n")
+      end
+    elsif f.ret_kind == 2
+      # Result !T or bare !
+      if f.ret_inner.len == 0 or f.ret_inner == "void"
+        vp_parts.push("hlv_out_err &string")
+        p_joined = str.join(vp_parts, ", ")
+        out.push("pub fn #{sym}(#{p_joined}) bool {\n")
+        out.push("\t#{call_expr} or {\n")
+        out.push("\t\tunsafe {\n")
+        out.push("\t\t\t*hlv_out_err = err.msg()\n")
+        out.push("\t\t}\n")
+        out.push("\t\treturn false\n")
+        out.push("\t}\n")
+        out.push("\treturn true\n")
+        out.push("}\n\n")
+      else
+        vp_parts.push("hlv_out_val &#{f.ret_inner}")
+        vp_parts.push("hlv_out_err &string")
+        p_joined = str.join(vp_parts, ", ")
+        out.push("pub fn #{sym}(#{p_joined}) bool {\n")
+        out.push("\thlv_val := #{call_expr} or {\n")
+        out.push("\t\tunsafe {\n")
+        out.push("\t\t\t*hlv_out_err = err.msg()\n")
+        out.push("\t\t}\n")
+        out.push("\t\treturn false\n")
+        out.push("\t}\n")
+        out.push("\tunsafe {\n")
+        out.push("\t\t*hlv_out_val = hlv_val\n")
+        out.push("\t}\n")
+        out.push("\treturn true\n")
+        out.push("}\n\n")
+      end
+    end
+  end
+
+  str.join(out, "")
+end
+
+def emit_h_bindings(
+  input_path: String,
+  info: VModuleInfo,
+  with_shim: Bool,
+  shim_prefix: String
+) -> String
+  out = Array[String].new()
+  out.push("# Generated by hl-bindgen-v from #{input_path}\n\n")
+
+  needs_v_mod = false
+  needs_result_mod = false
+
+  si: Usize = 0
+  while si < info.structs.len
+    sd = info.structs[si]
+    fli: Usize = 0
+    while fli < sd.fields.len
+      if type_uses_v_runtime(map_v_type_to_h(sd.fields[fli].v_type))
+        needs_v_mod = true
+      end
+      fli += 1
+    end
+    si += 1
+  end
+
+  fi: Usize = 0
+  while fi < info.fns.len
+    f = info.fns[fi]
+    fi += 1
+    if !f.has_export and (!with_shim or !f.is_pub)
+      next
+    end
+    if !f.has_export and !f.has_recv and (f.v_name == "main" or f.v_name == "init")
+      next
+    end
+    if f.ret_kind == 2
+      needs_result_mod = true
+      needs_v_mod = true
+    end
+    rt = map_v_type_to_h(f.ret_inner)
+    if type_uses_v_runtime(rt)
+      needs_v_mod = true
+    end
+    pi: Usize = 0
+    while pi < f.params.len
+      pt = map_v_type_to_h(f.params[pi].v_type)
+      if type_uses_v_runtime(pt)
+        needs_v_mod = true
+      end
+      pi += 1
+    end
+  end
+
+  if needs_result_mod
+    out.push("import \"std/result\"\n")
+  end
+  if needs_v_mod
+    out.push("import \"std/interop/v\" as v_rt\n")
+  end
+  if needs_result_mod or needs_v_mod
+    out.push("\n")
+  end
+
+  ei: Usize = 0
+  while ei < info.enums.len
+    en = info.enums[ei]
+    out.push("@[repr(#{en.repr_h})]\n")
+    out.push("enum #{to_upper_ident(en.name)}\n")
+    vi: Usize = 0
+    while vi < en.variants.len
+      vr = en.variants[vi]
+      if vr.has_val
+        out.push("  #{sanitize_h_ident(vr.name)} = #{vr.val_str}\n")
+      else
+        out.push("  #{sanitize_h_ident(vr.name)}\n")
+      end
+      vi += 1
+    end
+    out.push("end\n\n")
+    ei += 1
+  end
+
+  si = 0
+  while si < info.structs.len
+    sd = info.structs[si]
+    out.push("@[repr(C)]\n")
+    out.push("struct #{to_upper_ident(sd.name)}\n")
+    fli: Usize = 0
+    while fli < sd.fields.len
+      fl = sd.fields[fli]
+      out.push("  #{sanitize_h_ident(fl.name)}: #{map_v_type_to_h(fl.v_type)}\n")
+      fli += 1
+    end
+    out.push("end\n\n")
+    si += 1
+  end
+
+  fi = 0
+  while fi < info.fns.len
+    f = info.fns[fi]
+    fi += 1
+    if !f.has_export and (!with_shim or !f.is_pub)
+      next
+    end
+    if !f.has_export and !f.has_recv and (f.v_name == "main" or f.v_name == "init")
+      next
+    end
+
+    p_parts = Array[String].new()
+    call_args = Array[String].new()
+
+    if f.has_recv
+      r_h = to_upper_ident(f.recv_type)
+      if f.has_export and !f.recv_is_mut and !f.recv_is_ptr
+        p_parts.push("self_val: #{r_h}")
+        call_args.push("self_val")
+      else
+        p_parts.push("self_ptr: Ptr[#{r_h}]")
+        call_args.push("self_ptr")
+      end
+    end
+
+    pi: Usize = 0
+    while pi < f.params.len
+      p = f.params[pi]
+      pn = sanitize_h_ident(p.name)
+      pt_h = map_v_type_to_h(p.v_type)
+      if p.is_mut
+        pt_h = "Ptr[#{pt_h}]"
+      end
+      p_parts.push("#{pn}: #{pt_h}")
+      call_args.push(pn)
+      pi += 1
+    end
+
+    if f.has_export
+      if f.ret_kind != 0
+        out.push("# Skipped @[export: '#{f.export_sym}'] returning V Option/Result (use --emit-v-shim on a non-exported pub fn)\n")
+        next
+      end
+      p_joined = str.join(p_parts, ", ")
+      ret_h = map_v_type_to_h(f.ret_inner)
+      h_name = sanitize_h_ident(f.export_sym)
+      out.push("extern \"C\" def #{h_name}(#{p_joined}) -> #{ret_h} = \"#{f.export_sym}\"\n")
+      next
+    end
+
+    # Shim-backed pub fn / method / Option / Result
+    sym = shim_export_name(f, shim_prefix)
+    h_name = shim_h_fn_name(f)
+    ret_h = map_v_type_to_h(f.ret_inner)
+
+    if f.ret_kind == 0
+      p_joined = str.join(p_parts, ", ")
+      out.push("extern \"C\" def #{h_name}(#{p_joined}) -> #{ret_h} = \"#{sym}\"\n")
+    elsif f.ret_kind == 1
+      # Option ?T or bare ?
+      if ret_h == "Void"
+        p_joined = str.join(p_parts, ", ")
+        out.push("extern \"C\" def #{h_name}(#{p_joined}) -> Bool = \"#{sym}\"\n")
+      else
+        c_parts = Array[String].new()
+        ci: Usize = 0
+        while ci < p_parts.len
+          c_parts.push(p_parts[ci])
+          ci += 1
+        end
+        c_parts.push("out_val: Ptr[#{ret_h}]")
+        c_call_args = Array[String].new()
+        ci = 0
+        while ci < call_args.len
+          c_call_args.push(call_args[ci])
+          ci += 1
+        end
+        c_call_args.push("_hl_val")
+        out.push("extern \"C\" def c_#{sym}(#{str.join(c_parts, ", ")}) -> Bool = \"#{sym}\"\n")
+        out.push("def #{h_name}(#{str.join(p_parts, ", ")}) -> #{ret_h}?\n")
+        out.push("  with_arena(sizeof[#{ret_h}]() + 64) do |_hl_arena|\n")
+        out.push("    _hl_val = _hl_arena.alloc[#{ret_h}]()\n")
+        out.push("    if c_#{sym}(#{str.join(c_call_args, ", ")})\n")
+        out.push("      return _hl_val.*\n")
+        out.push("    end\n")
+        out.push("  end\n")
+        out.push("  nil\n")
+        out.push("end\n\n")
+      end
+    elsif f.ret_kind == 2
+      # Result !T or bare !
+      if ret_h == "Void"
+        c_parts = Array[String].new()
+        ci: Usize = 0
+        while ci < p_parts.len
+          c_parts.push(p_parts[ci])
+          ci += 1
+        end
+        c_parts.push("out_err: Ptr[VString]")
+        c_call_args = Array[String].new()
+        ci = 0
+        while ci < call_args.len
+          c_call_args.push(call_args[ci])
+          ci += 1
+        end
+        c_call_args.push("_hl_err")
+        out.push("extern \"C\" def c_#{sym}(#{str.join(c_parts, ", ")}) -> Bool = \"#{sym}\"\n")
+        out.push("def #{h_name}(#{str.join(p_parts, ", ")}) -> Result[Bool, String]\n")
+        out.push("  with_arena(128) do |_hl_arena|\n")
+        out.push("    _hl_err = _hl_arena.alloc[VString]()\n")
+        out.push("    if c_#{sym}(#{str.join(c_call_args, ", ")})\n")
+        out.push("      return Result[Bool, String].ok(true)\n")
+        out.push("    end\n")
+        out.push("    return Result[Bool, String].err(v_rt.string_to_h(_hl_err.*))\n")
+        out.push("  end\n")
+        out.push("  Result[Bool, String].err(\"v call failed\")\n")
+        out.push("end\n\n")
+      else
+        c_parts = Array[String].new()
+        ci: Usize = 0
+        while ci < p_parts.len
+          c_parts.push(p_parts[ci])
+          ci += 1
+        end
+        c_parts.push("out_val: Ptr[#{ret_h}]")
+        c_parts.push("out_err: Ptr[VString]")
+        c_call_args = Array[String].new()
+        ci = 0
+        while ci < call_args.len
+          c_call_args.push(call_args[ci])
+          ci += 1
+        end
+        c_call_args.push("_hl_val")
+        c_call_args.push("_hl_err")
+        out.push("extern \"C\" def c_#{sym}(#{str.join(c_parts, ", ")}) -> Bool = \"#{sym}\"\n")
+        out.push("def #{h_name}(#{str.join(p_parts, ", ")}) -> Result[#{ret_h}, String]\n")
+        out.push("  with_arena(sizeof[#{ret_h}]() + 128) do |_hl_arena|\n")
+        out.push("    _hl_val = _hl_arena.alloc[#{ret_h}]()\n")
+        out.push("    _hl_err = _hl_arena.alloc[VString]()\n")
+        out.push("    if c_#{sym}(#{str.join(c_call_args, ", ")})\n")
+        out.push("      return Result[#{ret_h}, String].ok(_hl_val.*)\n")
+        out.push("    end\n")
+        out.push("    return Result[#{ret_h}, String].err(v_rt.string_to_h(_hl_err.*))\n")
+        out.push("  end\n")
+        out.push("  Result[#{ret_h}, String].err(\"v call failed\")\n")
+        out.push("end\n\n")
+      end
+    end
+  end
+
+  str.join(out, "")
+end
+
+# ============================================================================
+# Part 2: H -> V Data Structures, Parser & Emitter (--from-h)
+# ============================================================================
+
+class HField
+  name: String
+  h_type: String
+
+  def initialize(@name: String, @h_type: String)
+  end
+end
+
+class HStructDecl
+  name: String
+  fields: Array[HField]
+
+  def initialize(@name: String)
+    @fields = Array[HField].new()
+  end
+end
+
+class HEnumVariant
+  name: String
+  has_val: Bool
+  val_str: String
+
+  def initialize(@name: String, @has_val: Bool, @val_str: String)
+  end
+end
+
+class HEnumDecl
+  name: String
+  repr_v: String
+  variants: Array[HEnumVariant]
+
+  def initialize(@name: String, @repr_v: String)
+    @variants = Array[HEnumVariant].new()
+  end
+end
+
+class HConstDecl
+  name: String
+  h_type: String
+  val_str: String
+
+  def initialize(@name: String, @h_type: String, @val_str: String)
+  end
+end
+
+class HParam
+  name: String
+  h_type: String
+
+  def initialize(@name: String, @h_type: String)
+  end
+end
+
+class HFnDecl
+  h_name: String
+  export_sym: String
+  params: Array[HParam]
+  ret_type: String
+
+  def initialize(@h_name: String, @export_sym: String, @ret_type: String)
+    @params = Array[HParam].new()
+  end
+end
+
+class HModuleInfo
+  structs: Array[HStructDecl]
+  enums: Array[HEnumDecl]
+  consts: Array[HConstDecl]
+  fns: Array[HFnDecl]
+
+  def initialize()
+    @structs = Array[HStructDecl].new()
+    @enums = Array[HEnumDecl].new()
+    @consts = Array[HConstDecl].new()
+    @fns = Array[HFnDecl].new()
+  end
+end
+
+def strip_h_comment(line: String) -> String
+  in_dq = false
+  i: Usize = 0
+  while i < line.len
+    ch = line[i]
+    if ch == 34
+      in_dq = !in_dq
+    elsif ch == 35 and !in_dq
+      return s_slice(line, 0, i)
+    end
+    i += 1
+  end
+  line
+end
+
+def has_h_struct(info: HModuleInfo, name: String) -> Bool
+  i: Usize = 0
+  while i < info.structs.len
+    if info.structs[i].name == name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def find_h_enum_repr(info: HModuleInfo, name: String) -> String?
+  i: Usize = 0
+  while i < info.enums.len
+    if info.enums[i].name == name
+      return info.enums[i].repr_v
+    end
+    i += 1
+  end
+  nil
+end
+
+def map_h_repr_to_v(r_raw: String) -> String
+  r = str.trim(r_raw)
+  if r == "U8"
+    return "u8"
+  elsif r == "I8"
+    return "i8"
+  elsif r == "U16"
+    return "u16"
+  elsif r == "I16"
+    return "i16"
+  elsif r == "U32"
+    return "u32"
+  elsif r == "I32"
+    return "i32"
+  elsif r == "U64"
+    return "u64"
+  elsif r == "I64"
+    return "i64"
+  elsif r == "Usize"
+    return "usize"
+  elsif r == "Isize"
+    return "isize"
+  end
+  "u8"
+end
+
+def map_h_type_to_v(ht_raw: String, info: HModuleInfo, for_c_decl: Bool) -> String
+  ht = str.trim(ht_raw)
+  if str.starts_with(ht, "@[nogc] ")
+    ht = str.trim(s_slice(ht, 8, ht.len))
+  end
+  if ht.len == 0 or ht == "Void"
+    return ""
+  elsif ht == "I8"
+    return "i8"
+  elsif ht == "I16"
+    return "i16"
+  elsif ht == "I32"
+    return "i32"
+  elsif ht == "I64"
+    return "i64"
+  elsif ht == "Isize"
+    return "isize"
+  elsif ht == "U8"
+    return "u8"
+  elsif ht == "U16"
+    return "u16"
+  elsif ht == "U32"
+    return "u32"
+  elsif ht == "U64"
+    return "u64"
+  elsif ht == "Usize"
+    return "usize"
+  elsif ht == "F32"
+    return "f32"
+  elsif ht == "F64"
+    return "f64"
+  elsif ht == "Bool"
+    return "bool"
+  elsif ht == "VString"
+    return "string"
+  elsif ht == "VArray"
+    return "[]u8"
+  elsif ht == "VMap"
+    return "voidptr"
+  elsif ht == "Ptr[Void]" or ht == "Ptr[Void]?"
+    return "voidptr"
+  elsif str.starts_with(ht, "Ptr[")
+    inner_ht = ht
+    if str.ends_with(inner_ht, "?")
+      inner_ht = s_slice(inner_ht, 0, inner_ht.len - 1)
+    end
+    if str.ends_with(inner_ht, "]")
+      inner = str.trim(s_slice(inner_ht, 4, inner_ht.len - 1))
+      if inner == "Void"
+        return "voidptr"
+      end
+      return "&#{map_h_type_to_v(inner, info, for_c_decl)}"
+    end
+    return "voidptr"
+  elsif str.starts_with(ht, "StaticArray[") and str.ends_with(ht, "]")
+    inner = s_slice(ht, 12, ht.len - 1)
+    parts = split_top_level_commas(inner)
+    if parts.len == 2
+      elem_v = map_h_type_to_v(parts[0], info, for_c_decl)
+      return "[#{str.trim(parts[1])}]#{elem_v}"
+    end
+    return "voidptr"
+  elsif str.starts_with(ht, "Fn(")
+    rp_opt = find_matching_delim(ht, 2, 40, 41)
+    if rp_opt != nil
+      p_inner = s_slice(ht, 3, rp_opt)
+      p_segs = split_top_level_commas(p_inner)
+      vp = Array[String].new()
+      pi: Usize = 0
+      while pi < p_segs.len
+        vp.push(map_h_type_to_v(p_segs[pi], info, for_c_decl))
+        pi += 1
+      end
+      after = str.trim(s_slice(ht, rp_opt + 1, ht.len))
+      ret_v = ""
+      if str.starts_with(after, "->")
+        ret_v = map_h_type_to_v(str.trim(s_slice(after, 2, after.len)), info, for_c_decl)
+      end
+      if ret_v.len > 0
+        return "fn (#{str.join(vp, ", ")}) #{ret_v}"
+      end
+      return "fn (#{str.join(vp, ", ")})"
+    end
+    return "voidptr"
+  end
+
+  if has_h_struct(info, ht)
+    if for_c_decl
+      return "C.#{ht}"
+    end
+    return ht
+  end
+
+  en_repr_opt = find_h_enum_repr(info, ht)
+  if en_repr_opt != nil
+    if for_c_decl
+      return en_repr_opt
+    end
+    return ht
+  end
+
+  ht
+end
+
+def parse_h_params(pstr: String) -> Array[HParam]
+  out = Array[HParam].new()
+  parts = split_top_level_commas(pstr)
+  i: Usize = 0
+  while i < parts.len
+    seg = str.trim(parts[i])
+    col_opt = find_top_level_char(seg, 58)
+    if col_opt != nil
+      pname = str.trim(s_slice(seg, 0, col_opt))
+      ptype = str.trim(s_slice(seg, col_opt + 1, seg.len))
+      if pname.len > 0 and ptype.len > 0
+        out.push(HParam.new(pname, ptype))
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def extract_h_export_attr(line: String) -> String?
+  trimmed = str.trim(line)
+  if trimmed == "@[export]"
+    return ""
+  end
+  if str.starts_with(trimmed, "@[export(") and str.ends_with(trimmed, ")]")
+    inner = str.trim(s_slice(trimmed, 9, trimmed.len - 2))
+    if inner.len >= 2 and inner[0] == 34 and inner[inner.len - 1] == 34
+      return s_slice(inner, 1, inner.len - 1)
+    end
+  end
+  nil
+end
+
+def extract_h_repr_attr(line: String) -> String?
+  trimmed = str.trim(line)
+  if str.starts_with(trimmed, "@[repr(") and str.ends_with(trimmed, ")]")
+    return str.trim(s_slice(trimmed, 7, trimmed.len - 2))
+  end
+  nil
+end
+
+def parse_h_source(src: String, info: HModuleInfo) -> Void
+  lines = str.split(src, 10)
+  in_struct = false
+  cur_struct_idx: Usize = 0
+  in_enum = false
+  cur_enum_idx: Usize = 0
+  in_block_depth: I64 = 0
+
+  pending_repr = ""
+  pending_export = false
+  pending_export_sym = ""
+
+  li: Usize = 0
+  while li < lines.len
+    raw = strip_h_comment(lines[li])
+    line = str.trim(raw)
+    li += 1
+    if line.len == 0
+      next
+    end
+
+    if in_struct
+      if in_block_depth > 0
+        if line == "end"
+          in_block_depth -= 1
+        elsif str.starts_with(line, "if ") or str.starts_with(line, "unless ") or str.starts_with(line, "while ") or str.starts_with(line, "for ") or str.starts_with(line, "match ") or str.starts_with(line, "def ") or str.starts_with(line, "mut def ") or str.contains(line, " do |") or str.ends_with(line, " do")
+          in_block_depth += 1
+        end
+        next
+      end
+      if line == "end"
+        in_struct = false
+        next
+      end
+      if str.starts_with(line, "def ") or str.starts_with(line, "mut def ")
+        in_block_depth += 1
+        next
+      end
+      col_opt = find_top_level_char(line, 58)
+      if col_opt != nil
+        fname = str.trim(s_slice(line, 0, col_opt))
+        ftype = str.trim(s_slice(line, col_opt + 1, line.len))
+        if fname.len > 0 and ftype.len > 0 and !str.contains(fname, " ")
+          info.structs[cur_struct_idx].fields.push(HField.new(fname, ftype))
+        end
+      end
+      next
+    end
+
+    if in_enum
+      if line == "end"
+        in_enum = false
+        next
+      end
+      # Skip payloaded enum variants
+      if str.contains(line, "(")
+        next
+      end
+      eq_opt = find_top_level_char(line, 61)
+      ed_cur = info.enums[cur_enum_idx]
+      if eq_opt != nil
+        vname = str.trim(s_slice(line, 0, eq_opt))
+        vval = str.trim(s_slice(line, eq_opt + 1, line.len))
+        if vname.len > 0
+          ed_cur.variants.push(HEnumVariant.new(vname, true, vval))
+        end
+      else
+        ed_cur.variants.push(HEnumVariant.new(line, false, ""))
+      end
+      next
+    end
+
+    if in_block_depth > 0
+      if line == "end"
+        in_block_depth -= 1
+      elsif str.starts_with(line, "if ") or str.starts_with(line, "unless ") or str.starts_with(line, "while ") or str.starts_with(line, "for ") or str.starts_with(line, "match ") or str.starts_with(line, "def ") or str.starts_with(line, "mut def ") or str.starts_with(line, "struct ") or str.starts_with(line, "class ") or str.starts_with(line, "enum ") or str.starts_with(line, "union ") or str.starts_with(line, "interface ") or str.contains(line, " do |") or str.ends_with(line, " do")
+        in_block_depth += 1
+      end
+      next
+    end
+
+    if str.starts_with(line, "@[")
+      repr_opt = extract_h_repr_attr(line)
+      if repr_opt != nil
+        pending_repr = repr_opt
+      end
+      exp_opt = extract_h_export_attr(line)
+      if exp_opt != nil
+        pending_export = true
+        pending_export_sym = exp_opt
+      end
+      next
+    end
+
+    if str.starts_with(line, "struct ")
+      rest = str.trim(s_slice(line, 7, line.len))
+      bi: Usize = 0
+      while bi < rest.len and is_ident_char(rest[bi])
+        bi += 1
+      end
+      sname = s_slice(rest, 0, bi)
+      after_s = str.trim(s_slice(rest, bi, rest.len))
+      if pending_repr == "C" and sname.len > 0 and !str.starts_with(after_s, "[")
+        cur_struct_idx = info.structs.len
+        info.structs.push(HStructDecl.new(sname))
+        in_struct = true
+      else
+        in_block_depth = 1
+      end
+      pending_repr = ""
+      pending_export = false
+      pending_export_sym = ""
+      next
+    end
+
+    if str.starts_with(line, "enum ")
+      rest = str.trim(s_slice(line, 5, line.len))
+      bi: Usize = 0
+      while bi < rest.len and is_ident_char(rest[bi])
+        bi += 1
+      end
+      ename = s_slice(rest, 0, bi)
+      after_e = str.trim(s_slice(rest, bi, rest.len))
+      if ename.len > 0 and !str.starts_with(after_e, "[")
+        repr_v = map_h_repr_to_v(pending_repr)
+        cur_enum_idx = info.enums.len
+        info.enums.push(HEnumDecl.new(ename, repr_v))
+        in_enum = true
+      else
+        in_block_depth = 1
+      end
+      pending_repr = ""
+      pending_export = false
+      pending_export_sym = ""
+      next
+    end
+
+    if str.starts_with(line, "const ")
+      rest = str.trim(s_slice(line, 6, line.len))
+      col_opt = find_top_level_char(rest, 58)
+      eq_opt = find_top_level_char(rest, 61)
+      if col_opt != nil and eq_opt != nil and eq_opt > col_opt
+        cname = str.trim(s_slice(rest, 0, col_opt))
+        ctype = str.trim(s_slice(rest, col_opt + 1, eq_opt))
+        cval = str.trim(s_slice(rest, eq_opt + 1, rest.len))
+        if cname.len > 0 and cval.len > 0 and !str.contains(cval, "(") and !str.contains(cval, ".")
+          info.consts.push(HConstDecl.new(cname, ctype, cval))
+        end
+      end
+      pending_repr = ""
+      pending_export = false
+      pending_export_sym = ""
+      next
+    end
+
+    if str.starts_with(line, "def ")
+      rest = str.trim(s_slice(line, 4, line.len))
+      in_block_depth = 1
+      if pending_export
+        lp_opt = str.index_of(rest, "(")
+        if lp_opt != nil
+          rp_opt = find_matching_delim(rest, lp_opt, 40, 41)
+          if rp_opt != nil
+            fname = str.trim(s_slice(rest, 0, lp_opt))
+            if fname.len > 0 and !str.contains(fname, "[")
+              pstr = s_slice(rest, lp_opt + 1, rp_opt)
+              after = str.trim(s_slice(rest, rp_opt + 1, rest.len))
+              ret_h = "Void"
+              if str.starts_with(after, "->")
+                ret_h = str.trim(s_slice(after, 2, after.len))
+              end
+              sym = pending_export_sym
+              if sym.len == 0
+                sym = fname
+              end
+              fd = HFnDecl.new(fname, sym, ret_h)
+              fd.params = parse_h_params(pstr)
+              info.fns.push(fd)
+            end
+          end
+        end
+      end
+      pending_repr = ""
+      pending_export = false
+      pending_export_sym = ""
+      next
+    end
+
+    if str.starts_with(line, "class ") or str.starts_with(line, "union ") or str.starts_with(line, "interface ")
+      in_block_depth = 1
+      pending_repr = ""
+      pending_export = false
+      pending_export_sym = ""
+      next
+    end
+
+    pending_repr = ""
+    pending_export = false
+    pending_export_sym = ""
+  end
+end
+
+def emit_v_bindings_from_h(
+  input_path: String,
+  info: HModuleInfo,
+  mod_name: String,
+  header_path: String,
+  obj_path: String,
+  lib_name: String
+) -> String
+  out = Array[String].new()
+  out.push("// Generated by hl-bindgen-v --from-h from #{input_path}\n")
+  out.push("module #{mod_name}\n\n")
+
+  if header_path.len > 0 or obj_path.len > 0 or lib_name.len > 0
+    if header_path.len > 0
+      out.push("#flag -I @VMODROOT\n")
+    end
+    if obj_path.len > 0
+      if str.starts_with(obj_path, "/") or str.starts_with(obj_path, "@")
+        out.push("#flag #{obj_path}\n")
+      else
+        out.push("#flag @VMODROOT/#{obj_path}\n")
+      end
+    end
+    if lib_name.len > 0
+      out.push("#flag -l#{lib_name}\n")
+    end
+    if header_path.len > 0
+      out.push("#include \"#{header_path}\"\n")
+    end
+    out.push("\n")
+  end
+
+  ci: Usize = 0
+  while ci < info.consts.len
+    cd = info.consts[ci]
+    vt = map_h_type_to_v(cd.h_type, info, false)
+    if vt == "bool" or vt == "string"
+      out.push("pub const #{sanitize_v_ident(cd.name)} = #{cd.val_str}\n")
+    elsif vt.len > 0
+      out.push("pub const #{sanitize_v_ident(cd.name)} = #{vt}(#{cd.val_str})\n")
+    else
+      out.push("pub const #{sanitize_v_ident(cd.name)} = #{cd.val_str}\n")
+    end
+    ci += 1
+  end
+  if info.consts.len > 0
+    out.push("\n")
+  end
+
+  ei: Usize = 0
+  while ei < info.enums.len
+    en = info.enums[ei]
+    out.push("pub enum #{en.name} as #{en.repr_v} {\n")
+    vi: Usize = 0
+    while vi < en.variants.len
+      vr = en.variants[vi]
+      if vr.has_val
+        out.push("\t#{sanitize_v_ident(vr.name)} = #{vr.val_str}\n")
+      else
+        out.push("\t#{sanitize_v_ident(vr.name)}\n")
+      end
+      vi += 1
+    end
+    out.push("}\n\n")
+    ei += 1
+  end
+
+  si: Usize = 0
+  while si < info.structs.len
+    sd = info.structs[si]
+    out.push("@[typedef]\n")
+    out.push("pub struct C.#{sd.name} {\n")
+    out.push("pub mut:\n")
+    fli: Usize = 0
+    while fli < sd.fields.len
+      fl = sd.fields[fli]
+      out.push("\t#{sanitize_v_ident(fl.name)} #{map_h_type_to_v(fl.h_type, info, true)}\n")
+      fli += 1
+    end
+    out.push("}\n")
+    out.push("pub type #{sd.name} = C.#{sd.name}\n\n")
+    si += 1
+  end
+
+  fi: Usize = 0
+  while fi < info.fns.len
+    f = info.fns[fi]
+    c_params = Array[String].new()
+    v_params = Array[String].new()
+    c_args = Array[String].new()
+    pi: Usize = 0
+    while pi < f.params.len
+      p = f.params[pi]
+      pn = sanitize_v_ident(p.name)
+      ct = map_h_type_to_v(p.h_type, info, true)
+      vt = map_h_type_to_v(p.h_type, info, false)
+      c_params.push("#{pn} #{ct}")
+      v_params.push("#{pn} #{vt}")
+      en_repr_opt = find_h_enum_repr(info, str.trim(p.h_type))
+      if en_repr_opt != nil
+        c_args.push("#{en_repr_opt}(#{pn})")
+      elsif str.starts_with(ct, "&") and ct != vt
+        c_args.push("unsafe { #{ct}(voidptr(#{pn})) }")
+      else
+        c_args.push(pn)
+      end
+      pi += 1
+    end
+    c_ret = map_h_type_to_v(f.ret_type, info, true)
+    v_ret = map_h_type_to_v(f.ret_type, info, false)
+    if c_ret.len > 0
+      out.push("fn C.#{f.export_sym}(#{str.join(c_params, ", ")}) #{c_ret}\n")
+    else
+      out.push("fn C.#{f.export_sym}(#{str.join(c_params, ", ")})\n")
+    end
+
+    w_name = sanitize_v_ident(f.h_name)
+    if v_ret.len > 0
+      out.push("pub fn #{w_name}(#{str.join(v_params, ", ")}) #{v_ret} {\n")
+      ret_en_opt = find_h_enum_repr(info, str.trim(f.ret_type))
+      if ret_en_opt != nil
+        out.push("\treturn unsafe { #{v_ret}(C.#{f.export_sym}(#{str.join(c_args, ", ")})) }\n")
+      else
+        out.push("\treturn C.#{f.export_sym}(#{str.join(c_args, ", ")})\n")
+      end
+      out.push("}\n\n")
+    else
+      out.push("pub fn #{w_name}(#{str.join(v_params, ", ")}) {\n")
+      out.push("\tC.#{f.export_sym}(#{str.join(c_args, ", ")})\n")
+      out.push("}\n\n")
+    end
+    fi += 1
+  end
+
+  str.join(out, "")
+end
+
+# ============================================================================
+# CLI Driver
+# ============================================================================
+
+def path_basename(p: String) -> String
+  i: Usize = p.len
+  while i > 0
+    i -= 1
+    if p[i] == 47
+      return s_slice(p, i + 1, p.len)
+    end
+  end
+  p
+end
+
+def print_usage() -> Void
+  eputs("Usage:")
+  eputs("  hl-bindgen-v <input.v|dir> [--out-hl <bind.hln>] [--emit-v-shim <shim.v>] [--shim-prefix <pfx>]")
+  eputs("  hl-bindgen-v --from-h <input.hln> [--out-v <bind.v>] [--module <name>] [--header <h.h>] [--obj <h.o>] [--lib <name>]")
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len < 2
+    print_usage()
+    return 1
+  end
+
+  input_path = ""
+  from_h_path = ""
+  out_hl = ""
+  emit_v_shim = ""
+  shim_prefix = "hlv_"
+  out_v = ""
+  mod_name = "main"
+  header_path = ""
+  obj_path = ""
+  lib_name = ""
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if a == "-h" or a == "--help"
+      print_usage()
+      return 0
+    elsif a == "--out-hl" or a == "-o"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      out_hl = argv[i]
+    elsif a == "--emit-v-shim"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      emit_v_shim = argv[i]
+    elsif a == "--shim-prefix"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing prefix after #{a}")
+        return 1
+      end
+      i += 1
+      shim_prefix = argv[i]
+    elsif a == "--from-h"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      from_h_path = argv[i]
+    elsif a == "--out-v"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      out_v = argv[i]
+    elsif a == "--module"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing name after #{a}")
+        return 1
+      end
+      i += 1
+      mod_name = argv[i]
+    elsif a == "--header"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      header_path = argv[i]
+    elsif a == "--obj"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing path after #{a}")
+        return 1
+      end
+      i += 1
+      obj_path = argv[i]
+    elsif a == "--lib"
+      if i + 1 >= argv.len
+        eputs("hl-bindgen-v: missing name after #{a}")
+        return 1
+      end
+      i += 1
+      lib_name = argv[i]
+    elsif input_path.len == 0
+      input_path = a
+    else
+      eputs("hl-bindgen-v: unexpected argument '#{a}'")
+      return 1
+    end
+    i += 1
+  end
+
+  if from_h_path.len > 0
+    h_src_opt = fs.read_file(from_h_path)
+    if h_src_opt == nil
+      eputs("hl-bindgen-v: cannot read '#{from_h_path}'")
+      return 1
+    end
+    h_info = HModuleInfo.new()
+    parse_h_source(h_src_opt, h_info)
+    v_code = emit_v_bindings_from_h(from_h_path, h_info, mod_name, header_path, obj_path, lib_name)
+    if out_v.len > 0
+      if !fs.write_file(out_v, v_code)
+        eputs("hl-bindgen-v: failed to write '#{out_v}'")
+        return 1
+      end
+    else
+      puts(v_code)
+    end
+    return 0
+  end
+
+  if input_path.len == 0
+    print_usage()
+    return 1
+  end
+
+  v_files = Array[String].new()
+  shim_base = ""
+  if emit_v_shim.len > 0
+    shim_base = path_basename(emit_v_shim)
+  end
+
+  if fs.is_dir(input_path)
+    dir_res = fs.list_dir(input_path)
+    match dir_res
+    when .ok(entries)
+      ei: Usize = 0
+      while ei < entries.len
+        ent = entries[ei]
+        if ent.kind == DirEntryKind.file and str.ends_with(ent.name, ".v") and !str.ends_with(ent.name, "_test.v") and (shim_base.len == 0 or ent.name != shim_base)
+          if str.ends_with(input_path, "/")
+            v_files.push("#{input_path}#{ent.name}")
+          else
+            v_files.push("#{input_path}/#{ent.name}")
+          end
+        end
+        ei += 1
+      end
+    when .err(msg)
+      eputs("hl-bindgen-v: #{msg}")
+      return 1
+    end
+    if v_files.len == 0
+      eputs("hl-bindgen-v: no .v files found in '#{input_path}'")
+      return 1
+    end
+  else
+    v_files.push(input_path)
+  end
+
+  info = VModuleInfo.new()
+  fi: Usize = 0
+  while fi < v_files.len
+    src_opt = fs.read_file(v_files[fi])
+    if src_opt == nil
+      eputs("hl-bindgen-v: cannot read '#{v_files[fi]}'")
+      return 1
+    end
+    parse_v_source(src_opt, info)
+    fi += 1
+  end
+
+  with_shim = emit_v_shim.len > 0
+  if with_shim
+    shim_code = emit_v_shim_source(input_path, info, shim_prefix)
+    if !fs.write_file(emit_v_shim, shim_code)
+      eputs("hl-bindgen-v: failed to write '#{emit_v_shim}'")
+      return 1
+    end
+  end
+
+  h_code = emit_h_bindings(input_path, info, with_shim, shim_prefix)
+  if out_hl.len > 0
+    if !fs.write_file(out_hl, h_code)
+      eputs("hl-bindgen-v: failed to write '#{out_hl}'")
+      return 1
+    end
+  else
+    puts(h_code)
+  end
+  0
+end

@@ -395,7 +395,7 @@ end
 
 def is_cpp_string_type(raw: String) -> Bool
   t = normalize_cpp_type(raw)
-  t == "std::string" or t == "const std::string&" or t == "std::string&" or t == "std::string_view" or t == "const std::string_view&"
+  t == "std::string" or t == "const std::string&" or t == "std::string_view" or t == "const std::string_view&"
 end
 
 def is_cpp_string_view_type(raw: String) -> Bool
@@ -455,7 +455,7 @@ def cpp_prim_to_h(raw: String, is_msvc: Bool) -> String
     return "Void"
   elsif t == "bool"
     return "Bool"
-  elsif t == "int8_t" or t == "std::int8_t" or t == "signed char" or t == "__int8"
+  elsif t == "int8_t" or t == "std::int8_t" or t == "signed char" or t == "char" or t == "__int8"
     return "I8"
   elsif t == "uint8_t" or t == "std::uint8_t" or t == "unsigned char" or t == "unsigned __int8"
     return "U8"
@@ -578,10 +578,36 @@ def cpp_zero_ret(raw: String, enums: Array[CppEnum], cur_ns: String) -> String
 end
 
 def subst_type(ty: String, tparam: String, concrete: String) -> String
-  if str.trim(ty) == tparam
+  s = str.trim(ty)
+  if s == tparam
     return concrete
   end
-  ty
+  # Replace standalone identifier occurrences of `tparam` (e.g. `const T&`, `T*`)
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or ch == '_'
+      st = i
+      while i < s.len and ((s[i] >= 'A' and s[i] <= 'Z') or (s[i] >= 'a' and s[i] <= 'z') or (s[i] >= '0' and s[i] <= '9') or s[i] == '_')
+        i += 1
+      end
+      tok = s.slice(st, i).to_string
+      rep = tok
+      if tok == tparam
+        rep = concrete
+      end
+      ri: Usize = 0
+      while ri < rep.len
+        out.push(rep[ri])
+        ri += 1
+      end
+    else
+      out.push(s[i])
+      i += 1
+    end
+  end
+  out.as_slice.to_string
 end
 
 def find_char(s: String, ch: U8) -> I64
@@ -758,7 +784,7 @@ def parse_sig(raw_stmt: String, cls_name: String) -> CppMethod?
   if head.len > 0 and head[0] == '~'
     return nil
   end
-  if str.contains(head, "operator")
+  if has_keyword_token(head, "operator")
     return nil
   end
 
@@ -2049,7 +2075,20 @@ def main() -> I32
     elsif arg == "--inst" and i + 1 < n
       i += 1
       sp = process.argv(i)
-      colon = find_char(sp, ':')
+      # Split at the last single ':' so qualified names like `ns::fn:int` work
+      colon: I64 = -1
+      ci_sp: Usize = sp.len
+      while ci_sp > 0
+        ci_sp -= 1
+        if sp[ci_sp] == ':'
+          prev_c = (ci_sp > 0 and sp[ci_sp - 1] == ':')
+          next_c = (ci_sp + 1 < sp.len and sp[ci_sp + 1] == ':')
+          if !prev_c and !next_c
+            colon = ci_sp.to_i64
+            break
+          end
+        end
+      end
       if colon > 0
         fn_nm = sp.slice(0, colon.to_usize).to_string
         ty_nm = sp.slice(colon.to_usize + 1, sp.len).to_string

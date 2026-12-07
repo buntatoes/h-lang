@@ -430,7 +430,12 @@ end
 
 @[nogc]
 def arena_new_block(prev: Ptr[HlArenaBlock]?, cap: Usize) -> Ptr[HlArenaBlock]
-  raw = c_malloc(sizeof[HlArenaBlock]() + cap)
+  usize_max: Usize = ~(0.to_usize)
+  hdr_sz = sizeof[HlArenaBlock]()
+  if cap > usize_max - hdr_sz
+    hl_panic("arena allocation size overflow")
+  end
+  raw = c_malloc(hdr_sz + cap)
   if raw != nil
     blk = raw.as_ptr[HlArenaBlock]()
     blk.prev = prev
@@ -462,9 +467,17 @@ end
 @[nogc]
 def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
   if arena != nil
+    usize_max: Usize = ~(0.to_usize)
     a = align
     if a == 0
       a = 8
+    end
+    if (a & (a - 1)) != 0
+      p2: Usize = 8
+      while p2 < a and p2 <= (usize_max >> 1)
+        p2 = p2 << 1
+      end
+      a = p2
     end
     sz = size
     if sz == 0
@@ -477,8 +490,11 @@ def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
       base_i = blk.to_usize + hdr_sz
       cur_i = base_i + blk.used
       aligned_i = (cur_i + mask) & (~mask)
-      new_used = (aligned_i - base_i) + sz
-      if new_used > blk.cap
+      aligned_off = aligned_i - base_i
+      if aligned_off > blk.cap or sz > blk.cap - aligned_off
+        if sz > usize_max - a
+          hl_panic("arena allocation size overflow")
+        end
         next_cap = arena.default_block_size
         if sz + a > next_cap
           next_cap = sz + a
@@ -492,7 +508,7 @@ def hl_arena_alloc(arena: Ptr[HlArena]?, size: Usize, align: Usize) -> Ptr[Void]
         _ = c_memset(out_p, 0, sz)
         return out_p
       end
-      blk.used = new_used
+      blk.used = aligned_off + sz
       out_p = aligned_i.as_ptr[Void]()
       _ = c_memset(out_p, 0, sz)
       return out_p
@@ -523,6 +539,10 @@ def hl_str_concat_len(
   b_len: Usize,
   out_len: Ptr[Usize]?
 ) -> Ptr[U8]
+  usize_max: Usize = ~(0.to_usize)
+  if a_len > usize_max - b_len or a_len + b_len >= usize_max
+    hl_panic("string length overflow")
+  end
   total = a_len + b_len
   raw = hl_gc_alloc_atomic(total + 1)
   buf = raw.as_ptr[U8]()
@@ -612,6 +632,10 @@ end
 
 @[nogc]
 def hl_str_from_bytes(ptr: Ptr[U8]?, len: Usize) -> Ptr[U8]
+  usize_max: Usize = ~(0.to_usize)
+  if len >= usize_max
+    hl_panic("string length overflow")
+  end
   raw = hl_gc_alloc_atomic(len + 1)
   buf = raw.as_ptr[U8]()
   if len > 0

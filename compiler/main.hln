@@ -8,13 +8,12 @@ import typecheck
 @[cfg(not(no_llvm))]
 import codegen
 import c_emit
-import zig_emit
 import manifest
 import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c|zig>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-zig] [--emit-zig-abi <path>] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
 end
 
 @[cfg(not(no_llvm))]
@@ -922,18 +921,15 @@ def link_windows_msvc(
     el = extra_link[i]
     if (el == "-e" or el == "--entry") and i + 1 < extra_link.len
       i += 1
-      args.push("-Wl,-e,#{extra_link[i]}")
+      args.push("/ENTRY:#{extra_link[i]}")
       has_entry = true
     else
-      if has_prefix(el, "-Wl,-e,") or has_prefix(el, "-Wl,--entry=")
+      if has_prefix(el, "/ENTRY:") or has_prefix(el, "/entry:")
         has_entry = true
       end
       args.push(el)
     end
     i += 1
-  end
-  if is_shared and freestanding_mode
-    args.push("-nostdlib")
   end
   if !freestanding_mode
     args.push("ws2_32.lib")
@@ -1138,31 +1134,6 @@ def run_executable(exe_path: String) -> I32
   os.run_argv(target, Array[String].new())
 end
 
-def zig_target_from_triple(triple: String) -> String
-  if triple.len == 0
-    return ""
-  end
-  ti = ast.parse_target_triple(triple, os.os_name(), os.arch_name())
-  z_arch = ti.arch
-  z_os = ti.os
-  if z_os == "none"
-    z_os = "freestanding"
-  end
-  z_abi = ti.abi
-  if z_os == "freestanding"
-    if z_arch == "arm"
-      if str_contains(triple, "eabihf")
-        z_abi = "eabihf"
-      else
-        z_abi = "eabi"
-      end
-    else
-      z_abi = "none"
-    end
-  end
-  "#{z_arch}-#{z_os}-#{z_abi}"
-end
-
 def compile_c_to_obj(
   c_src: String,
   obj_out: String,
@@ -1282,60 +1253,6 @@ def compile_c_to_obj(
   true
 end
 
-def compile_zig_to_obj(
-  zig_src: String,
-  obj_out: String,
-  opt_level: I32,
-  target_triple: String,
-  cpu_name: String,
-  reloc_mode: I32
-) -> Bool
-  pid = os.getpid()
-  z_dir = join_temp("hl_zback_#{pid}")
-  _ = os.mkdir_all(z_dir)
-  z_path = "#{z_dir}/hl_unit.zig"
-  if os.os_name() == "windows"
-    z_path = "#{z_dir}\\hl_unit.zig"
-  end
-  if os.write_file(z_path, zig_src) != 0
-    _ = os.remove_all(z_dir)
-    os.eputs("hlc: failed to write temporary Zig file '#{z_path}'")
-    return false
-  end
-  args = Array[String].new()
-  args.push("build-obj")
-  args.push(z_path)
-  if opt_level == 0
-    args.push("-ODebug")
-  elsif opt_level == 1
-    args.push("-OReleaseSafe")
-  else
-    args.push("-OReleaseFast")
-  end
-  zt = zig_target_from_triple(target_triple)
-  if zt.len > 0
-    args.push("-target")
-    args.push(zt)
-  end
-  if cpu_name.len > 0 and cpu_name != "generic"
-    args.push("-mcpu")
-    args.push(cpu_name)
-  end
-  if reloc_mode == 1
-    args.push("-fno-PIC")
-  elsif reloc_mode == 2 or !is_windows_target(target_triple)
-    args.push("-fPIC")
-  end
-  args.push("-femit-bin=#{obj_out}")
-  rc = os.run_argv("zig", args)
-  _ = os.remove_all(z_dir)
-  if rc != 0
-    os.eputs("hlc: Zig backend compilation failed for '#{obj_out}'")
-    return false
-  end
-  true
-end
-
 @[cfg(not(no_llvm))]
 def emit_llvm_or_obj(
   entry_path: String,
@@ -1441,7 +1358,7 @@ def emit_llvm_or_obj(
   obj_out: String,
   opt_level: I32
 ) -> Bool
-  os.eputs("hlc: this binary was built without LLVM; use '--backend c' or '--backend zig' (or '--emit-c' / '--emit-zig')")
+  os.eputs("hlc: this binary was built without LLVM; use '--backend c' or '--emit-c'")
   false
 end
 
@@ -1488,33 +1405,6 @@ def compile_checked_to_obj(
     end
     if c_src != nil
       return compile_c_to_obj(c_src, obj_out, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, freestanding_mode, cc_opt, sysroot_opt)
-    end
-    return false
-  end
-
-  if backend == "zig"
-    ze = ZigEmitter.new()
-    ze.set_target_info(tc.target_info)
-    if freestanding_mode
-      ze.enable_freestanding()
-    elsif no_gc_mode
-      ze.enable_no_gc()
-    end
-    if lib_mode
-      ze.enable_lib_mode()
-    end
-    z_src = ze.emit_checked(tc, mods)
-    ze_err = ze.err_msg
-    if z_src == nil or ze_err != nil
-      if ze_err != nil
-        os.eputs(ze_err)
-      else
-        os.eputs("hlc: Zig emission failed")
-      end
-      return false
-    end
-    if z_src != nil
-      return compile_zig_to_obj(z_src, obj_out, opt_level, target_triple, cpu_name, reloc_mode)
     end
     return false
   end
@@ -1798,8 +1688,6 @@ def main() -> I32
   debug_info = false
   emit_llvm = false
   emit_c = false
-  emit_zig = false
-  emit_zig_abi_path = ""
   emit_c_header_path = ""
   emit_obj_only = false
   emit_shared = false
@@ -1832,15 +1720,6 @@ def main() -> I32
       emit_llvm = true
     elsif arg == "--emit-c"
       emit_c = true
-    elsif arg == "--emit-zig"
-      emit_zig = true
-    elsif arg == "--emit-zig-abi"
-      if i + 1 >= n
-        os.eputs("hlc: expected output path after '--emit-zig-abi'")
-        return 1
-      end
-      i += 1
-      emit_zig_abi_path = os.argv(i)
     elsif arg == "--emit-c-header"
       if i + 1 >= n
         os.eputs("hlc: expected output path after '--emit-c-header'")
@@ -1857,13 +1736,13 @@ def main() -> I32
       symbol_prefix = os.argv(i)
     elsif arg == "--backend"
       if i + 1 >= n
-        os.eputs("hlc: expected backend (llvm|c|zig) after '--backend'")
+        os.eputs("hlc: expected backend (llvm|c) after '--backend'")
         return 1
       end
       i += 1
       backend = os.argv(i)
-      if backend != "llvm" and backend != "c" and backend != "zig"
-        os.eputs("hlc: unsupported backend '#{backend}'; expected llvm, c, or zig")
+      if backend != "llvm" and backend != "c"
+        os.eputs("hlc: unsupported backend '#{backend}'; expected llvm or c")
         return 1
       end
     elsif arg == "--cfg"
@@ -2244,67 +2123,6 @@ def main() -> I32
         return 0
       end
       _ = os.c_printf("%s", c_src.cstr)
-      return 0
-    end
-  end
-
-  if emit_zig
-    ze = ZigEmitter.new()
-    ze.set_target_info(tc.target_info)
-    if freestanding_mode
-      ze.enable_freestanding()
-    elsif no_gc_mode
-      ze.enable_no_gc()
-    end
-    if emit_shared or emit_static_lib
-      ze.enable_lib_mode()
-    end
-    z_src = ze.emit_checked(tc, loader.mods)
-    ze_err = ze.err_msg
-    if z_src == nil or ze_err != nil
-      if ze_err != nil
-        os.eputs(ze_err)
-      else
-        os.eputs("hlc: Zig emission failed")
-      end
-      return 1
-    end
-    if z_src != nil
-      if output_path.len > 0
-        if os.write_file(output_path, z_src) != 0
-          os.eputs("hlc: failed to write '#{output_path}'")
-          return 1
-        end
-        return 0
-      end
-      _ = os.c_printf("%s", z_src.cstr)
-      return 0
-    end
-  end
-
-  if emit_zig_abi_path.len > 0
-    ze_abi = ZigEmitter.new()
-    ze_abi.set_target_info(tc.target_info)
-    if freestanding_mode
-      ze_abi.enable_freestanding()
-    elsif no_gc_mode
-      ze_abi.enable_no_gc()
-    end
-    if emit_shared or emit_static_lib
-      ze_abi.enable_lib_mode()
-    end
-    z_abi_src = ze_abi.emit_zig_abi(tc, loader.mods, symbol_prefix)
-    if z_abi_src == nil
-      os.eputs("hlc: Zig ABI header emission failed")
-      return 1
-    end
-    if z_abi_src != nil
-      if os.write_file(emit_zig_abi_path, z_abi_src) != 0
-        os.eputs("hlc: failed to write '#{emit_zig_abi_path}'")
-        return 1
-      end
-    end
-    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and emit_c_header_path.len == 0 and output_path.len == 0
       return 0
     end
   end

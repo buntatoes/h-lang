@@ -71,6 +71,7 @@ extern "C" def set_instruction_call_conv(instr: Ptr[Void], cc: U32) -> Void = "L
 extern "C" def get_enum_attr_kind(name: Ptr[U8], slen: Usize) -> U32 = "LLVMGetEnumAttributeKindForName"
 extern "C" def create_enum_attr(c: Ptr[Void], kind_id: U32, val: U64) -> Ptr[Void] = "LLVMCreateEnumAttribute"
 extern "C" def create_type_attr(c: Ptr[Void], kind_id: U32, ty: Ptr[Void]) -> Ptr[Void] = "LLVMCreateTypeAttribute"
+extern "C" def create_string_attr(c: Ptr[Void], k: Ptr[U8], klen: U32, v: Ptr[U8], vlen: U32) -> Ptr[Void] = "LLVMCreateStringAttribute"
 extern "C" def add_attr_at_index(f: Ptr[Void], idx: U32, attr: Ptr[Void]) -> Void = "LLVMAddAttributeAtIndex"
 extern "C" def add_call_site_attr(c: Ptr[Void], idx: U32, attr: Ptr[Void]) -> Void = "LLVMAddCallSiteAttribute"
 extern "C" def append_module_inline_asm(m: Ptr[Void], asm_str: Ptr[U8], len: Usize) -> Void = "LLVMAppendModuleInlineAsm"
@@ -95,6 +96,7 @@ extern "C" def build_load2(b: Ptr[Void], ty: Ptr[Void], ptr: Ptr[Void], name: Pt
 extern "C" def build_store(b: Ptr[Void], val: Ptr[Void], ptr: Ptr[Void]) -> Ptr[Void] = "LLVMBuildStore"
 extern "C" def build_struct_gep2(b: Ptr[Void], ty: Ptr[Void], ptr: Ptr[Void], idx: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildStructGEP2"
 extern "C" def build_gep2(b: Ptr[Void], ty: Ptr[Void], ptr: Ptr[Void], indices: Ptr[Ptr[Void]], num_indices: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildGEP2"
+extern "C" def build_inbounds_gep2(b: Ptr[Void], ty: Ptr[Void], ptr: Ptr[Void], indices: Ptr[Ptr[Void]], num_indices: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildInBoundsGEP2"
 extern "C" def build_is_null(b: Ptr[Void], v: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildIsNull"
 extern "C" def build_is_not_null(b: Ptr[Void], v: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildIsNotNull"
 extern "C" def build_extract_value(b: Ptr[Void], agg: Ptr[Void], idx: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildExtractValue"
@@ -144,6 +146,7 @@ extern "C" def build_fcmp(b: Ptr[Void], pred: I32, lhs: Ptr[Void], rhs: Ptr[Void
 extern "C" def build_select(b: Ptr[Void], cond: Ptr[Void], then_v: Ptr[Void], else_v: Ptr[Void], name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildSelect"
 extern "C" def build_call2(b: Ptr[Void], fn_ty: Ptr[Void], fn_val: Ptr[Void], args: Ptr[Ptr[Void]]?, num: U32, name: Ptr[U8]) -> Ptr[Void] = "LLVMBuildCall2"
 extern "C" def build_memcpy(b: Ptr[Void], dst: Ptr[Void], dst_align: U32, src: Ptr[Void], src_align: U32, sz: Ptr[Void]) -> Ptr[Void] = "LLVMBuildMemCpy"
+extern "C" def build_memset(b: Ptr[Void], ptr: Ptr[Void], val: Ptr[Void], len: Ptr[Void], align: U32) -> Ptr[Void] = "LLVMBuildMemSet"
 
 extern "C" def verify_module(m: Ptr[Void], action: I32, out_msg: Ptr[Ptr[U8]?]) -> I32 = "LLVMVerifyModule"
 extern "C" def get_default_triple() -> Ptr[U8] = "LLVMGetDefaultTargetTriple"

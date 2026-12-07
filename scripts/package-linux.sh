@@ -68,7 +68,7 @@ if command -v strip >/dev/null 2>&1; then
     "$PKG_DIR/bin/hl-lsp" \
     "$PKG_DIR/bin/hlpkg" \
     "$PKG_DIR/bin/hl-bindgen-cpp" \
-    "$PKG_DIR/bin/hl-bindgen-dotnet" \
+    "$PKG_DIR/bin/hl-bindgen-v" \
     "$PKG_DIR/bin/hlcheck" \
     "$PKG_DIR/bin/hlrun"
 fi

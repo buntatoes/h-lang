@@ -1,0 +1,45 @@
+# Freestanding H library called natively from V via `hlc -c --no-gc --freestanding --emit-c-header`
+# and `hl-bindgen-v --from-h`
+
+const h_magic: U32 = 42
+
+@[repr(U8)]
+enum HOp
+  add = 0
+  mul = 1
+end
+
+@[repr(C)]
+struct PairSum
+  sum: I64
+  prod: I64
+end
+
+@[repr(C)]
+struct Vec4Sum
+  vals: StaticArray[I64, 4]
+  total: I64
+end
+
+@[nogc]
+@[export("h_compute_pair")]
+def h_compute_pair(a: I64, b: I64) -> PairSum
+  PairSum.new(a + b, a * b)
+end
+
+@[nogc]
+@[export("h_apply_op")]
+def h_apply_op(a: I64, b: I64, op: HOp) -> I64
+  if op == HOp.mul
+    return a * b
+  end
+  a + b
+end
+
+@[nogc]
+@[export("h_sum_vec4")]
+def h_sum_vec4(v: Ptr[Vec4Sum]) -> I64
+  t = v.vals[0] + v.vals[1] + v.vals[2] + v.vals[3]
+  v.total = t
+  t
+end

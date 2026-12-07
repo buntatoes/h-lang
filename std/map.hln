@@ -56,7 +56,11 @@ class StrIntMap
 
   def set(key: String, val: I64) -> Void
     if (@used + 1) * 10 >= @states.len * 7
-      self.rehash(@states.len * 2)
+      if (@count + 1) * 10 >= @states.len * 5
+        self.rehash(@states.len * 2)
+      else
+        self.rehash(@states.len)
+      end
     end
     mask = @states.len.to_u64 - 1
     idx = (fnv1a(key) & mask).to_usize
@@ -191,7 +195,11 @@ class StrMap
 
   def set(key: String, val: String) -> Void
     if (@used + 1) * 10 >= @states.len * 7
-      self.rehash(@states.len * 2)
+      if (@count + 1) * 10 >= @states.len * 5
+        self.rehash(@states.len * 2)
+      else
+        self.rehash(@states.len)
+      end
     end
     mask = @states.len.to_u64 - 1
     idx = (fnv1a(key) & mask).to_usize
@@ -403,7 +411,11 @@ class StrKeyMap[V]
 
   def set(key: String, val: V) -> Void
     if (@used + 1) * 10 >= @states.len * 7
-      self.rehash(@states.len * 2)
+      if (@count + 1) * 10 >= @states.len * 5
+        self.rehash(@states.len * 2)
+      else
+        self.rehash(@states.len)
+      end
     end
     mask = @states.len.to_u64 - 1
     idx = (fnv1a(key) & mask).to_usize

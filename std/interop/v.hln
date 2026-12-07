@@ -1,0 +1,671 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# V (vlang 0.5+) C-ABI interop bridge for H.
+# Matches V's exact `string`, `array`, `DenseArray`, `VMapData`, and `map`
+# C-ABI layouts for bidirectional calls between H and V (both `-gc none` and
+# default GC-enabled V shared/static libraries).
+
+import "std/ffi" as ffi
+
+# V ArrayFlags bitmask constants (from vlib/builtin/array.v)
+const v_flag_noslices: U32 = 0x01
+const v_flag_noshrink: U32 = 0x02
+const v_flag_nogrow: U32 = 0x04
+const v_flag_nofree: U32 = 0x08
+const v_flag_managed: U32 = 0x10
+const v_flag_noscan_data: U32 = 0x20
+const v_flag_is_slice: U32 = 0x40
+const v_flag_borrowed: U32 = 0x0C
+
+# V `string` ABI layout (`struct string { u8* str; isize len; isize is_lit; }`)
+# is_lit == 1 marks borrowed/literal memory so V's autofree/GC never frees it.
+@[repr(C)]
+struct VString
+  str: Ptr[U8]?
+  len: Isize
+  is_lit: Isize
+end
+
+# V `array` ABI layout (`struct array { void* data; isize offset; isize len; isize cap; u32 flags; isize element_size; }`)
+@[repr(C)]
+struct VArray
+  data: Ptr[Void]?
+  offset: Isize
+  len: Isize
+  cap: Isize
+  flags: U32
+  element_size: Isize
+end
+
+# V `DenseArray` ABI layout (vlib/builtin/map.v, V 0.5+)
+@[repr(C)]
+struct VDenseArray
+  key_bytes: Isize
+  value_bytes: Isize
+  cap: Isize
+  len: Isize
+  deletes: U32
+  key_alignment: U8
+  value_alignment: U8
+  all_deleted: Ptr[U8]?
+  keys: Ptr[U8]?
+  values: Ptr[U8]?
+end
+
+# V `VMapData` ABI layout (vlib/builtin/map.v, V 0.5+)
+@[repr(C)]
+struct VMapData
+  key_bytes: Isize
+  value_bytes: Isize
+  even_index: U32
+  cached_hashbits: U8
+  shift: U8
+  hash_kind: U8
+  eq_kind: U8
+  key_values: VDenseArray
+  metas: Ptr[U32]?
+  extra_metas: U32
+  hash_fn: Ptr[Void]?
+  key_eq_fn: Ptr[Void]?
+  clone_fn: Ptr[Void]?
+  free_fn: Ptr[Void]?
+  count: Isize
+  string_length_bits: U64
+  string_first_bits: U64
+end
+
+# V `map` ABI layout (`struct map { VMapData* data; }`)
+@[repr(C)]
+struct VMap
+  data: Ptr[VMapData]?
+end
+
+static_assert(sizeof[VString]() == sizeof[Ptr[U8]]() + sizeof[Isize]() * 2, "VString ABI size mismatch")
+static_assert(sizeof[VMap]() == sizeof[Ptr[Void]](), "VMap ABI size mismatch")
+
+# ============================================================================
+# VString helpers (zero-copy borrow into V, safe conversion back to H)
+# ============================================================================
+
+# Wraps a NUL-terminated C byte pointer + length as a borrowed V `string` (is_lit = 1).
+@[nogc]
+def string_from_cstr(ptr: Ptr[U8], len: Usize) -> VString
+  VString.new(ptr, len.to_isize, 1)
+end
+
+# Borrows an H String as a V `string` (zero-copy; V will not free is_lit == 1 strings).
+def string_from_h(s: String) -> VString
+  VString.new(s.cstr, s.len.to_isize, 1)
+end
+
+# Returns the byte length of a V `string`.
+@[nogc]
+def string_len(vs: VString) -> Usize
+  if vs.str == nil or vs.len <= 0
+    return 0
+  end
+  vs.len.to_usize
+end
+
+# Returns true if the V `string` is empty or null.
+@[nogc]
+def string_is_empty(vs: VString) -> Bool
+  vs.str == nil or vs.len <= 0
+end
+
+# Returns true if V marked the string as a literal / borrowed buffer.
+@[nogc]
+def string_is_literal(vs: VString) -> Bool
+  vs.is_lit == 1
+end
+
+# Zero-copy raw byte pointer view over a V `string` (usable in @[nogc] code).
+@[nogc]
+def string_ptr(vs: VString) -> Ptr[U8]?
+  if vs.len <= 0
+    return nil
+  end
+  vs.str
+end
+
+# Byte-wise equality check between two V `string` values (zero allocations).
+@[nogc]
+def string_eq(a: VString, b: VString) -> Bool
+  al = string_len(a)
+  bl = string_len(b)
+  if al != bl
+    return false
+  end
+  if al == 0
+    return true
+  end
+  ap_opt = a.str
+  bp_opt = b.str
+  if ap_opt == nil or bp_opt == nil
+    return false
+  end
+  ap: Ptr[U8] = ap_opt
+  bp: Ptr[U8] = bp_opt
+  i: Usize = 0
+  while i < al
+    if ap[i] != bp[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Byte-wise equality check between a V `string` and an H `String` (zero allocations).
+def string_eq_h(vs: VString, s: String) -> Bool
+  string_eq(vs, string_from_h(s))
+end
+
+# Copies a V `string` into a managed H String.
+def string_to_h(vs: VString) -> String
+  p_opt: Ptr[U8]? = vs.str
+  if p_opt == nil or vs.len <= 0
+    return ""
+  end
+  p: Ptr[U8] = p_opt
+  String.from_bytes(p, vs.len.to_usize)
+end
+
+# ============================================================================
+# VArray helpers (zero-copy borrowed views into V, bounds-checked reads/writes)
+# ============================================================================
+
+# Wraps a raw element pointer + count + element byte size as a borrowed V `array`.
+@[nogc]
+def array_from_raw(ptr: Ptr[Void]?, count: Usize, elem_size: Usize) -> VArray
+  VArray.new(ptr, 0, count.to_isize, count.to_isize, v_flag_borrowed, elem_size.to_isize)
+end
+
+# Wraps a typed pointer + count as a borrowed V `[]T` view.
+@[nogc]
+def array_from_ptr[T](ptr: Ptr[T], count: Usize) -> VArray
+  VArray.new(bitcast[Ptr[Void]?](ptr), 0, count.to_isize, count.to_isize, v_flag_borrowed, sizeof[T]().to_isize)
+end
+
+# Wraps an H `Slice[T]` as a borrowed V `[]T` view.
+@[nogc]
+def array_from_slice[T](sl: Slice[T]) -> VArray
+  VArray.new(bitcast[Ptr[Void]?](sl.ptr), 0, sl.len.to_isize, sl.len.to_isize, v_flag_borrowed, sizeof[T]().to_isize)
+end
+
+# Returns the element count of a V `array`.
+@[nogc]
+def array_len(a: VArray) -> Usize
+  if a.data == nil or a.len <= 0
+    return 0
+  end
+  a.len.to_usize
+end
+
+# Returns a bounds-checked pointer to element `index` of a V `array`.
+# In V's `array` ABI, `a.data` is already shifted by `a.offset` for slices.
+@[nogc]
+def array_elem_ptr(a: VArray, index: Usize) -> Ptr[Void]?
+  d_opt: Ptr[Void]? = a.data
+  if d_opt == nil or a.len <= 0 or a.element_size <= 0
+    return nil
+  end
+  if index >= a.len.to_usize
+    return nil
+  end
+  base: Ptr[U8] = bitcast[Ptr[U8]](d_opt)
+  byte_off: Isize = index.to_isize * a.element_size
+  bitcast[Ptr[Void]?](base.offset(byte_off))
+end
+
+# Bounds-checked typed reads from V `[]T` arrays.
+@[nogc]
+def array_get_i64(a: VArray, index: Usize) -> I64?
+  if a.element_size != 8
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[I64] = bitcast[Ptr[I64]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_i32(a: VArray, index: Usize) -> I32?
+  if a.element_size != 4
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[I32] = bitcast[Ptr[I32]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_u64(a: VArray, index: Usize) -> U64?
+  if a.element_size != 8
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[U64] = bitcast[Ptr[U64]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_u32(a: VArray, index: Usize) -> U32?
+  if a.element_size != 4
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[U32] = bitcast[Ptr[U32]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_f64(a: VArray, index: Usize) -> F64?
+  if a.element_size != 8
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[F64] = bitcast[Ptr[F64]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_f32(a: VArray, index: Usize) -> F32?
+  if a.element_size != 4
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[F32] = bitcast[Ptr[F32]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_u8(a: VArray, index: Usize) -> U8?
+  if a.element_size != 1
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[U8] = bitcast[Ptr[U8]](p_opt)
+  p.*
+end
+
+@[nogc]
+def array_get_bool(a: VArray, index: Usize) -> Bool?
+  if a.element_size != 1
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[U8] = bitcast[Ptr[U8]](p_opt)
+  p.* != 0
+end
+
+@[nogc]
+def array_get_string(a: VArray, index: Usize) -> VString?
+  if a.element_size != sizeof[VString]().to_isize
+    return nil
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return nil
+  end
+  p: Ptr[VString] = bitcast[Ptr[VString]](p_opt)
+  p.*
+end
+
+# Bounds-checked typed writes into mutable V `[]T` arrays.
+@[nogc]
+def array_set_i64(a: VArray, index: Usize, val: I64) -> Bool
+  if a.element_size != 8
+    return false
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return false
+  end
+  p: Ptr[I64] = bitcast[Ptr[I64]](p_opt)
+  p.* = val
+  true
+end
+
+@[nogc]
+def array_set_f64(a: VArray, index: Usize, val: F64) -> Bool
+  if a.element_size != 8
+    return false
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return false
+  end
+  p: Ptr[F64] = bitcast[Ptr[F64]](p_opt)
+  p.* = val
+  true
+end
+
+@[nogc]
+def array_set_u8(a: VArray, index: Usize, val: U8) -> Bool
+  if a.element_size != 1
+    return false
+  end
+  p_opt: Ptr[Void]? = array_elem_ptr(a, index)
+  if p_opt == nil
+    return false
+  end
+  p: Ptr[U8] = bitcast[Ptr[U8]](p_opt)
+  p.* = val
+  true
+end
+
+# Copies a V `[]i64` into a GC-managed H `Array[I64]`.
+def array_to_h_i64(a: VArray) -> Array[I64]
+  out = Array[I64].new()
+  n = array_len(a)
+  i: Usize = 0
+  while i < n
+    v_opt = array_get_i64(a, i)
+    if v_opt != nil
+      out.push(v_opt)
+    end
+    i += 1
+  end
+  out
+end
+
+# Copies a V `[]f64` into a GC-managed H `Array[F64]`.
+def array_to_h_f64(a: VArray) -> Array[F64]
+  out = Array[F64].new()
+  n = array_len(a)
+  i: Usize = 0
+  while i < n
+    v_opt = array_get_f64(a, i)
+    if v_opt != nil
+      out.push(v_opt)
+    end
+    i += 1
+  end
+  out
+end
+
+# Copies a V `[]string` into a GC-managed H `Array[String]`.
+def array_to_h_strings(a: VArray) -> Array[String]
+  out = Array[String].new()
+  n = array_len(a)
+  i: Usize = 0
+  while i < n
+    v_opt = array_get_string(a, i)
+    if v_opt != nil
+      out.push(string_to_h(v_opt))
+    end
+    i += 1
+  end
+  out
+end
+
+# ============================================================================
+# VMap helpers (direct V 0.5+ DenseArray inspection & typed lookups)
+# ============================================================================
+
+# Returns the live entry count of a V `map[K]V`.
+@[nogc]
+def map_len(m: VMap) -> Usize
+  d_opt = m.data
+  if d_opt == nil
+    return 0
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.count <= 0
+    return 0
+  end
+  d.count.to_usize
+end
+
+# Returns the DenseArray slot count (including tombstones; filter with map_slot_alive).
+@[nogc]
+def map_slot_count(m: VMap) -> Usize
+  d_opt = m.data
+  if d_opt == nil
+    return 0
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.len <= 0
+    return 0
+  end
+  d.key_values.len.to_usize
+end
+
+# Returns true if DenseArray slot `slot` holds a live (non-deleted) key-value pair.
+@[nogc]
+def map_slot_alive(m: VMap, slot: Usize) -> Bool
+  d_opt = m.data
+  if d_opt == nil
+    return false
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.len <= 0 or slot >= d.key_values.len.to_usize
+    return false
+  end
+  if d.key_values.deletes == 0
+    return true
+  end
+  ad_opt = d.key_values.all_deleted
+  if ad_opt == nil
+    return true
+  end
+  ad: Ptr[U8] = ad_opt
+  ad[slot] == 0
+end
+
+# Returns a raw pointer to the key stored in live DenseArray slot `slot`.
+@[nogc]
+def map_slot_key_ptr(m: VMap, slot: Usize) -> Ptr[Void]?
+  if !map_slot_alive(m, slot)
+    return nil
+  end
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  kp_opt = d.key_values.keys
+  if kp_opt == nil or d.key_values.key_bytes <= 0
+    return nil
+  end
+  kp: Ptr[U8] = kp_opt
+  bitcast[Ptr[Void]?](kp.offset(slot.to_isize * d.key_values.key_bytes))
+end
+
+# Returns a raw pointer to the value stored in live DenseArray slot `slot`.
+@[nogc]
+def map_slot_val_ptr(m: VMap, slot: Usize) -> Ptr[Void]?
+  if !map_slot_alive(m, slot)
+    return nil
+  end
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  vp_opt = d.key_values.values
+  if vp_opt == nil or d.key_values.value_bytes <= 0
+    return nil
+  end
+  vp: Ptr[U8] = vp_opt
+  bitcast[Ptr[Void]?](vp.offset(slot.to_isize * d.key_values.value_bytes))
+end
+
+# Finds the DenseArray slot matching a VString key in a `map[string]V`.
+@[nogc]
+def map_find_string_slot(m: VMap, key: VString) -> Usize?
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.key_bytes != sizeof[VString]().to_isize
+    return nil
+  end
+  n = map_slot_count(m)
+  i: Usize = 0
+  while i < n
+    kp_opt = map_slot_key_ptr(m, i)
+    if kp_opt != nil
+      kp: Ptr[VString] = bitcast[Ptr[VString]](kp_opt)
+      if string_eq(kp.*, key)
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+# Returns true if a V `map[string]V` contains `key`.
+def map_has_string(m: VMap, key: String) -> Bool
+  map_find_string_slot(m, string_from_h(key)) != nil
+end
+
+# Looks up an `i64` value in a V `map[string]i64`.
+def map_get_string_i64(m: VMap, key: String) -> I64?
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.value_bytes != 8
+    return nil
+  end
+  slot_opt = map_find_string_slot(m, string_from_h(key))
+  if slot_opt == nil
+    return nil
+  end
+  vp_opt = map_slot_val_ptr(m, slot_opt)
+  if vp_opt == nil
+    return nil
+  end
+  vp: Ptr[I64] = bitcast[Ptr[I64]](vp_opt)
+  vp.*
+end
+
+# Looks up an `f64` value in a V `map[string]f64`.
+def map_get_string_f64(m: VMap, key: String) -> F64?
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.value_bytes != 8
+    return nil
+  end
+  slot_opt = map_find_string_slot(m, string_from_h(key))
+  if slot_opt == nil
+    return nil
+  end
+  vp_opt = map_slot_val_ptr(m, slot_opt)
+  if vp_opt == nil
+    return nil
+  end
+  vp: Ptr[F64] = bitcast[Ptr[F64]](vp_opt)
+  vp.*
+end
+
+# Looks up a `string` value in a V `map[string]string`.
+def map_get_string_string(m: VMap, key: String) -> String?
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.value_bytes != sizeof[VString]().to_isize
+    return nil
+  end
+  slot_opt = map_find_string_slot(m, string_from_h(key))
+  if slot_opt == nil
+    return nil
+  end
+  vp_opt = map_slot_val_ptr(m, slot_opt)
+  if vp_opt == nil
+    return nil
+  end
+  vp: Ptr[VString] = bitcast[Ptr[VString]](vp_opt)
+  string_to_h(vp.*)
+end
+
+# Looks up an `i64` value in a V `map[i64]i64`.
+@[nogc]
+def map_get_i64_i64(m: VMap, key: I64) -> I64?
+  d_opt = m.data
+  if d_opt == nil
+    return nil
+  end
+  d: Ptr[VMapData] = d_opt
+  if d.key_values.key_bytes != 8 or d.key_values.value_bytes != 8
+    return nil
+  end
+  n = map_slot_count(m)
+  i: Usize = 0
+  while i < n
+    kp_opt = map_slot_key_ptr(m, i)
+    if kp_opt != nil
+      kp: Ptr[I64] = bitcast[Ptr[I64]](kp_opt)
+      if kp.* == key
+        vp_opt = map_slot_val_ptr(m, i)
+        if vp_opt != nil
+          vp: Ptr[I64] = bitcast[Ptr[I64]](vp_opt)
+          return vp.*
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+# ============================================================================
+# Dynamic Library & V Runtime Helpers (`v -shared` with or without GC)
+# ============================================================================
+
+# Loads a compiled V shared library (`v -shared -o libfoo foo.v`) via `std/ffi`.
+def open_lib(path: String) -> DynLib?
+  ffi.open(path, ffi.rtld_now)
+end
+
+@[nogc]
+def open_lib_cstr(path: Ptr[U8]) -> DynLib?
+  ffi.open_cstr(path, ffi.rtld_now)
+end
+
+# Initializes V's GC runtime inside a loaded V shared library if `GC_init` is exported.
+@[nogc]
+def init_v_gc(lib: DynLib) -> Bool
+  p_opt = lib.sym_cstr("GC_init")
+  if p_opt == nil
+    return false
+  end
+  f = p_opt.as_fn[@[nogc] Fn() -> Void]()
+  f()
+  true
+end

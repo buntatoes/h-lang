@@ -21,9 +21,9 @@ Depends:
 Description: H programming language compiler, standard library, and tools
  H is a statically typed, ahead-of-time compiled programming language with
  indentation-free block syntax, explicit mutability, arena allocation,
- optional nogc and freestanding modes, and C/C++/.NET interoperability.
+ optional nogc and freestanding modes, and C/C++/V interoperability.
  .
  This package provides the self-hosted H compiler (hlc), standard library,
  standalone runtime objects, formatter (hlfmt), language server (hl-lsp),
  package manager (hlpkg), binding generators (hl-bindgen-cpp,
- hl-bindgen-dotnet), and companion utilities (hlcheck, hlrun).
+ hl-bindgen-v), and companion utilities (hlcheck, hlrun).

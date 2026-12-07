@@ -163,7 +163,7 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
 
     data_off = off + 512
     eff_sz = sz
-    if tflag != 'L' and tflag != 'x' and tflag != 'g' and has_next_size
+    if tflag != 'L' and tflag != 'K' and tflag != 'x' and tflag != 'g' and has_next_size
       eff_sz = next_size_override
     end
     if eff_sz > max_u64 - 511
@@ -198,6 +198,8 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
         pax_global_path = gpax.path
         has_global_path = true
       end
+    elsif tflag == 'K'
+      # GNU LongLink symlink target metadata; do not consume pending 'L'/'x' path/size overrides
     else
       eff_name = name
       if has_next_path
@@ -210,9 +212,7 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
       has_next_size = false
       next_size_override = 0
 
-      if tflag != 'K'
-        entries.push(TarEntry.new(eff_name, eff_sz, tflag, mode, data_off))
-      end
+      entries.push(TarEntry.new(eff_name, eff_sz, tflag, mode, data_off))
     end
 
     off = data_off + padded

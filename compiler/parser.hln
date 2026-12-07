@@ -1,7 +1,8 @@
 import token
 import ast
 
-def parse_int_lexeme(s: String) -> I64
+def parse_int_lexeme_opt(s: String) -> I64?
+  u64_max: U64 = 0xFFFFFFFFFFFFFFFF
   if s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
     acc: U64 = 0
     i: Usize = 2
@@ -16,6 +17,9 @@ def parse_int_lexeme(s: String) -> I64
         elsif c >= 'A' and c <= 'F'
           d = (c - 'A').to_u64 + 10
         end
+        if acc > (u64_max - d) / 16
+          return nil
+        end
         acc = acc * 16 + d
       end
       i += 1
@@ -28,11 +32,19 @@ def parse_int_lexeme(s: String) -> I64
   while i2 < s.len
     c = s[i2]
     if c != '_'
-      acc2 = acc2 * 10 + (c - '0').to_u64
+      d2 = (c - '0').to_u64
+      if acc2 > (u64_max - d2) / 10
+        return nil
+      end
+      acc2 = acc2 * 10 + d2
     end
     i2 += 1
   end
   acc2.to_i64
+end
+
+def parse_int_lexeme(s: String) -> I64
+  parse_int_lexeme_opt(s) ?? 0
 end
 
 def parse_float_lexeme(s: String) -> F64
@@ -780,7 +792,11 @@ class Parser
       inner = self.parse_type()
       _ = self.expect(TokenKind.comma, "expected ',' in StaticArray[T, N]")
       ntok = self.expect(TokenKind.int_lit, "expected compile-time integer size N in StaticArray[T, N]")
-      nval = parse_int_lexeme(ntok.lexeme)
+      nval_opt = parse_int_lexeme_opt(ntok.lexeme)
+      if nval_opt == nil
+        self.set_err("integer literal '#{ntok.lexeme}' overflows 64-bit range")
+      end
+      nval = nval_opt ?? 0
       if nval <= 0
         self.set_err("StaticArray size N must be positive")
       end
@@ -1235,10 +1251,33 @@ class Parser
     if t.kind == TokenKind.kw_yield
       _ = self.advance()
       args = Array[Expr].new()
-      if self.cur().kind == TokenKind.lparen
+      nk = self.cur().kind
+      use_paren_args = false
+      if nk == TokenKind.lparen
+        # Only treat `yield(...)` as a parenthesized arg list if the matching `)`
+        # ends the yield statement (so `yield (1 + 2) * 3` parses as an expression).
+        depth_y: I64 = 0
+        off_y: Usize = 0
+        while @pos + off_y < @tokens.len
+          tk_y = @tokens[@pos + off_y].kind
+          if tk_y == TokenKind.lparen
+            depth_y += 1
+          elsif tk_y == TokenKind.rparen
+            depth_y -= 1
+            if depth_y == 0
+              after_k = self.peek(off_y + 1).kind
+              if after_k == TokenKind.newline or after_k == TokenKind.semicolon or self.is_block_stop(after_k)
+                use_paren_args = true
+              end
+              break
+            end
+          end
+          off_y += 1
+        end
+      end
+      if use_paren_args
         args = self.parse_arg_list()
       else
-        nk = self.cur().kind
         if nk != TokenKind.newline and nk != TokenKind.semicolon and !self.is_block_stop(nk)
           args.push(self.parse_expr())
           while self.cur().kind == TokenKind.comma
@@ -1775,7 +1814,11 @@ class Parser
 
     if t.kind == TokenKind.int_lit
       _ = self.advance()
-      return ast.expr_int(parse_int_lexeme(t.lexeme), ln)
+      iv_opt = parse_int_lexeme_opt(t.lexeme)
+      if iv_opt == nil
+        self.set_err("integer literal '#{t.lexeme}' overflows 64-bit unsigned range")
+      end
+      return ast.expr_int(iv_opt ?? 0, ln)
     end
 
     if t.kind == TokenKind.char_lit

@@ -87,6 +87,7 @@ class CFn
   is_mut: Bool
   is_export: Bool
   export_aliases: Array[String]
+  callconv: String
   ast_decl: FnDecl?
   owner_agg: CAgg?
 
@@ -105,6 +106,7 @@ class CFn
   )
     @is_export = false
     @export_aliases = Array[String].new()
+    @callconv = ""
   end
 end
 
@@ -114,8 +116,10 @@ class CGlobal
   c_sym: String
   ty: TypeRef
   init_expr: Expr?
+  is_thread_local: Bool
 
   def initialize(@owner_mod: I32, @name: String, @c_sym: String, @ty: TypeRef, @init_expr: Expr?)
+    @is_thread_local = false
   end
 end
 
@@ -206,6 +210,14 @@ def ce_escape_cstr(s: String) -> String
   end
   parts.push("\"")
   ce_join_chunks(parts)
+end
+
+def ce_i64_lit(v: I64) -> String
+  i64_min: I64 = -9223372036854775807 - 1
+  if v == i64_min
+    return "(-9223372036854775807LL - 1LL)"
+  end
+  "#{v}LL"
 end
 
 def ce_is_header_extern(sym: String) -> Bool
@@ -602,8 +614,17 @@ class CEmitter
         if inn.kind == TypeKind.void_t
           return "void *"
         end
+        if inn.kind == TypeKind.static_array_t
+          el = inn.inner
+          if el != nil
+            return "#{self.c_type(el)} *"
+          end
+          return "void *"
+        end
         return "#{self.c_type(inn)} *"
       end
+      "void *"
+    when .fn_t
       "void *"
     when .opt_t
       inn = ty.inner
@@ -1189,43 +1210,59 @@ class CEmitter
         if ex != nil
           pl = self.emit_place_lvalue(tgt)
           if pl != nil
-            sae = self.find_agg_by_type(pl.ty)
+            pl_ty = pl.ty
+            if pl_ty.kind == TypeKind.opt_t
+              pi_opt = pl_ty.inner
+              if pi_opt != nil and self.opt_uses_npo(pi_opt)
+                pl_ty = pi_opt
+              end
+            end
+            sae = self.find_agg_by_type(pl_ty)
+            if sae == nil and pl_ty.kind == TypeKind.ptr_t
+              pi_p = pl_ty.inner
+              if pi_p != nil
+                sae = self.find_agg_by_type(pi_p)
+              end
+            end
             if sae != nil
-              if !sae.decl.is_class
-                fi: Usize = 0
-                while fi < sae.decl.fields.len
-                  fld = sae.decl.fields[fi]
-                  if fld.name == st.name
-                    rv = self.emit_expr_expected(ex, fld.ty)
-                    cv = self.coerce_cval(rv, fld.ty, st.line)
+              is_arrow = sae.decl.is_class or pl_ty.kind == TypeKind.ptr_t
+              fi: Usize = 0
+              while fi < sae.decl.fields.len
+                fld = sae.decl.fields[fi]
+                if fld.name == st.name
+                  rv = self.emit_expr_expected(ex, fld.ty)
+                  cv = self.coerce_cval(rv, fld.ty, st.line)
+                  if is_arrow
+                    self.emit_line("(#{pl.expr})->f_#{fld.name} = #{cv.expr};")
+                  else
                     self.emit_line("(#{pl.expr}).f_#{fld.name} = #{cv.expr};")
-                    return
                   end
-                  fi += 1
+                  return
                 end
+                fi += 1
               end
             end
-          end
-
-          recv = self.emit_expr_expected(tgt, nil)
-          ae = self.find_agg_by_type(recv.ty)
-          if ae == nil and recv.ty.kind == TypeKind.ptr_t
-            pi = recv.ty.inner
-            if pi != nil
-              ae = self.find_agg_by_type(pi)
-            end
-          end
-          if ae != nil
-            fi2: Usize = 0
-            while fi2 < ae.decl.fields.len
-              fld2 = ae.decl.fields[fi2]
-              if fld2.name == st.name
-                rv2 = self.emit_expr_expected(ex, fld2.ty)
-                cv2 = self.coerce_cval(rv2, fld2.ty, st.line)
-                self.emit_line("(#{recv.expr})->f_#{fld2.name} = #{cv2.expr};")
-                return
+          else
+            recv = self.emit_expr_expected(tgt, nil)
+            ae = self.find_agg_by_type(recv.ty)
+            if ae == nil and recv.ty.kind == TypeKind.ptr_t
+              pi = recv.ty.inner
+              if pi != nil
+                ae = self.find_agg_by_type(pi)
               end
-              fi2 += 1
+            end
+            if ae != nil
+              fi2: Usize = 0
+              while fi2 < ae.decl.fields.len
+                fld2 = ae.decl.fields[fi2]
+                if fld2.name == st.name
+                  rv2 = self.emit_expr_expected(ex, fld2.ty)
+                  cv2 = self.coerce_cval(rv2, fld2.ty, st.line)
+                  self.emit_line("(#{recv.expr})->f_#{fld2.name} = #{cv2.expr};")
+                  return
+                end
+                fi2 += 1
+              end
             end
           end
           self.set_err(st.line, "failed to resolve field assignment target '.#{st.name}'")
@@ -1989,6 +2026,21 @@ class CEmitter
       return self.dummy_val(ast.type_simple(TypeKind.void_t))
     end
 
+    if e.aux == "bitcast" and e.args.len == 1
+      targ = e.type_arg
+      if targ != nil
+        av = self.emit_expr_expected(e.args[0], nil)
+        dt = self.c_type(targ)
+        st = self.c_type(av.ty)
+        src_tmp = self.fresh("_bcs")
+        dst_tmp = self.fresh("_bcd")
+        self.emit_line("#{st} #{src_tmp} = #{av.expr};")
+        self.emit_line("#{dt} #{dst_tmp};")
+        self.emit_line("memcpy(&#{dst_tmp}, &#{src_tmp}, sizeof(#{dst_tmp}));")
+        return CVal.new(dst_tmp, targ, false)
+      end
+    end
+
     fe: CFn? = nil
     if e.resolved_sym.len > 0
       fe = self.find_fn_by_sym(e.resolved_sym)
@@ -2201,6 +2253,28 @@ class CEmitter
       end
     end
 
+    # Avoid double evaluation for `mut def` struct methods on addressable places
+    if e.aux == "method" and e.resolved_sym.len > 0
+      mfe_pre = self.find_fn_by_sym(e.resolved_sym)
+      if mfe_pre != nil and mfe_pre.is_mut
+        pl_pre = self.emit_place_lvalue(lhs)
+        if pl_pre != nil
+          ae_pre = self.find_agg_by_type(pl_pre.ty)
+          if ae_pre != nil and !ae_pre.decl.is_class
+            return self.emit_fn_call(mfe_pre, "&#{pl_pre.expr}", e.args, e.line)
+          elsif pl_pre.ty.kind == TypeKind.ptr_t
+            pi_pre = pl_pre.ty.inner
+            if pi_pre != nil
+              ae_p2 = self.find_agg_by_type(pi_pre)
+              if ae_p2 != nil and !ae_p2.decl.is_class
+                return self.emit_fn_call(mfe_pre, pl_pre.expr, e.args, e.line)
+              end
+            end
+          end
+        end
+      end
+    end
+
     recv = self.emit_expr_expected(lhs, nil)
 
     # Arena methods (`a.alloc[T]()`, `a.alloc_slice[T](n)`)
@@ -2384,15 +2458,25 @@ class CEmitter
       end
     end
 
-    # Struct/Class fields and methods
+    # Struct/Class fields and methods (with Ptr[Struct] auto-deref)
     ae = self.find_agg_by_type(recv.ty)
+    is_ptr_agg = false
+    if ae == nil and recv.ty.kind == TypeKind.ptr_t
+      pi_agg = recv.ty.inner
+      if pi_agg != nil
+        ae = self.find_agg_by_type(pi_agg)
+        if ae != nil
+          is_ptr_agg = true
+        end
+      end
+    end
     if ae != nil
       if !e.has_parens and e.args.len == 0
         fi: Usize = 0
         while fi < ae.decl.fields.len
           fld = ae.decl.fields[fi]
           if fld.name == e.text
-            if ae.decl.is_class
+            if ae.decl.is_class or is_ptr_agg
               return CVal.new("((#{recv.expr})->f_#{fld.name})", fld.ty, false)
             end
             return CVal.new("((#{recv.expr}).f_#{fld.name})", fld.ty, false)
@@ -2402,15 +2486,9 @@ class CEmitter
       end
       mfn = self.find_method(ae, e.text)
       if mfn != nil
-        if ae.decl.is_class
+        if ae.decl.is_class or is_ptr_agg
           return self.emit_fn_call(mfn, recv.expr, e.args, e.line)
         else
-          if mfn.is_mut
-            pl = self.emit_place_lvalue(lhs)
-            if pl != nil
-              return self.emit_fn_call(mfn, "&#{pl.expr}", e.args, e.line)
-            end
-          end
           stmp = self.fresh("_sv")
           self.emit_line("#{ae.c_sym} #{stmp} = #{recv.expr};")
           return self.emit_fn_call(mfn, "&#{stmp}", e.args, e.line)
@@ -2454,6 +2532,11 @@ class CEmitter
     if pex != nil
       if pex.kind == ExprKind.int_lit or pex.kind == ExprKind.char_lit
         return pex.int_val
+      elsif pex.kind == ExprKind.bool_lit
+        if pex.bool_val
+          return 1
+        end
+        return 0
       elsif pex.kind == ExprKind.unary and pex.uop == UnaryOp.neg
         nl = pex.lhs
         if nl != nil
@@ -2641,7 +2724,7 @@ class CEmitter
           return self.dummy_val(res_ty)
         end
         pv = self.resolve_pat_int(pat, sv.ty)
-        self.emit_line("case #{pv}LL:")
+        self.emit_line("case #{ce_i64_lit(pv)}:")
         pi += 1
       end
       self.emit_line("{")
@@ -2848,7 +2931,9 @@ class CEmitter
       tg = tc.globals[gi]
       m = @mods[tg.owner_mod.to_usize]
       csym = "hlg_#{m.name}__#{tg.name}"
-      @globals.push(CGlobal.new(tg.owner_mod, tg.name, csym, tg.ty, tg.init_expr))
+      cg_g = CGlobal.new(tg.owner_mod, tg.name, csym, tg.ty, tg.init_expr)
+      cg_g.is_thread_local = tg.is_thread_local
+      @globals.push(cg_g)
       gi += 1
     end
 
@@ -3047,52 +3132,32 @@ class CEmitter
     end
     hdr.push("\n")
 
-    # Emit non-NPO optional structs that don't depend on value structs first,
-    # then structs, then remaining optional structs (e.g. Opt_struct)
-    oi: Usize = 0
-    while oi < @opt_types.len
-      ot = @opt_types[oi]
-      if ot.inner.kind != TypeKind.named_t or self.find_enum_by_type(ot.inner) != nil or self.is_class_type(ot.inner)
-        @cur_mod_id = 0
-        hdr.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_type(ot.inner)} val; } HlOpt_#{ot.mangled};\n")
-      end
-      oi += 1
-    end
-    hdr.push("\n")
-
-    # Full struct/union definitions (value structs/unions first, then classes)
+    # Emit value structs/unions and non-NPO HlOpt_* definitions in topological order
+    emitted_aggs = Array[Bool].new()
     ai = 0
     while ai < @aggs.len
-      a = @aggs[ai]
-      if !a.decl.is_class
-        @cur_mod_id = a.owner_mod
-        kw_ag = "struct"
-        if a.decl.is_union
-          kw_ag = "union"
-        end
-        hdr.push("#{kw_ag} #{a.c_sym} {\n")
-        if a.decl.fields.len == 0
-          hdr.push("  uint8_t _empty;\n")
-        else
-          fi2: Usize = 0
-          while fi2 < a.decl.fields.len
-            fld = a.decl.fields[fi2]
-            hdr.push("  #{self.c_type(fld.ty)} f_#{fld.name};\n")
-            fi2 += 1
-          end
-        end
-        hdr.push("};\n")
+      emitted_aggs.push(false)
+      ai += 1
+    end
+    emitted_opts = Array[Bool].new()
+    oi: Usize = 0
+    while oi < @opt_types.len
+      emitted_opts.push(false)
+      oi += 1
+    end
+
+    ai = 0
+    while ai < @aggs.len
+      if !@aggs[ai].decl.is_class
+        self.emit_value_agg_topo(ai, emitted_aggs, emitted_opts, hdr, false)
       end
       ai += 1
     end
 
-    # Optional wrappers for value structs
     oi = 0
     while oi < @opt_types.len
-      ot = @opt_types[oi]
-      if ot.inner.kind == TypeKind.named_t and self.find_enum_by_type(ot.inner) == nil and !self.is_class_type(ot.inner)
-        @cur_mod_id = 0
-        hdr.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_type(ot.inner)} val; } HlOpt_#{ot.mangled};\n")
+      if !emitted_opts[oi]
+        self.emit_opt_topo(oi, emitted_aggs, emitted_opts, hdr, false)
       end
       oi += 1
     end
@@ -3154,7 +3219,11 @@ class CEmitter
     while gi < @globals.len
       g = @globals[gi]
       @cur_mod_id = g.owner_mod
-      hdr.push("static #{self.c_type(g.ty)} #{g.c_sym};\n")
+      tl_pfx = ""
+      if g.is_thread_local
+        tl_pfx = "_Thread_local "
+      end
+      hdr.push("static #{tl_pfx}#{self.c_type(g.ty)} #{g.c_sym};\n")
       gi += 1
     end
     if @globals.len > 0
@@ -3183,7 +3252,211 @@ class CEmitter
     ce_join_chunks(hdr)
   end
 
-  # Emits a C11 header (.h) declaring structs, enums, and extern function prototypes
+  def c_callconv_attr(cc: String) -> String
+    if cc == "win64"
+      return "__attribute__((ms_abi)) "
+    elsif cc == "sysv64"
+      return "__attribute__((sysv_abi)) "
+    elsif cc == "stdcall"
+      return "__attribute__((stdcall)) "
+    elsif cc == "cdecl"
+      return "__attribute__((cdecl)) "
+    elsif cc == "fastcall"
+      return "__attribute__((fastcall)) "
+    end
+    ""
+  end
+
+  def c_hdr_decl(ty: TypeRef, name: String) -> String
+    if ty.kind == TypeKind.static_array_t
+      el = ty.inner
+      if el != nil
+        return self.c_hdr_decl(el, "#{name}[#{ty.arr_len}]")
+      end
+      return "uint8_t #{name}[#{ty.arr_len}]"
+    end
+    fn_ty: TypeRef? = nil
+    if ty.kind == TypeKind.fn_t
+      fn_ty = ty
+    elsif ty.kind == TypeKind.opt_t
+      inn = ty.inner
+      if inn != nil and inn.kind == TypeKind.fn_t and inn.fn_nogc
+        fn_ty = inn
+      end
+    end
+    if fn_ty != nil
+      ft: TypeRef = fn_ty
+      ret_s = "void"
+      fr = ft.fn_ret
+      if fr != nil
+        ret_s = self.c_type(fr)
+      end
+      pp = Array[String].new()
+      if ft.fn_params.len == 0
+        pp.push("void")
+      else
+        pi: Usize = 0
+        while pi < ft.fn_params.len
+          if pi > 0
+            pp.push(", ")
+          end
+          pp.push(self.c_hdr_decl(ft.fn_params[pi], ""))
+          pi += 1
+        end
+      end
+      cc_a = self.c_callconv_attr(ft.fn_callconv)
+      return "#{ret_s} (#{cc_a}*#{name})(#{ce_join_chunks(pp)})"
+    end
+    if name.len == 0
+      return self.c_type(ty)
+    end
+    "#{self.c_type(ty)} #{name}"
+  end
+
+  def c_hdr_const_expr(e: Expr, mod_id: I32) -> String?
+    match e.kind
+    when .int_lit, .char_lit
+      if e.int_val < 0
+        return "(#{ce_i64_lit(e.int_val)})"
+      end
+      return "#{e.int_val}ULL"
+    when .float_lit
+      if e.text.len > 0
+        return e.text
+      end
+      return "#{e.float_val}"
+    when .bool_lit
+      if e.bool_val
+        return "true"
+      end
+      return "false"
+    when .ident
+      gi: Usize = 0
+      while gi < @globals.len
+        g = @globals[gi]
+        if g.owner_mod == mod_id and g.name == e.text
+          return g.c_sym
+        end
+        gi += 1
+      end
+      return nil
+    when .unary
+      lo = e.lhs
+      if lo == nil
+        return nil
+      end
+      sub = self.c_hdr_const_expr(lo, mod_id)
+      if sub == nil
+        return nil
+      end
+      ss: String = sub
+      match e.uop
+      when .neg
+        return "(-(#{ss}))"
+      when .not_op
+        return "(!(#{ss}))"
+      when .bit_not
+        return "(~(#{ss}))"
+      else
+        return nil
+      end
+    when .binary
+      lo = e.lhs
+      ro = e.rhs
+      if lo == nil or ro == nil
+        return nil
+      end
+      ls = self.c_hdr_const_expr(lo, mod_id)
+      rs = self.c_hdr_const_expr(ro, mod_id)
+      if ls == nil or rs == nil
+        return nil
+      end
+      lstr: String = ls
+      rstr: String = rs
+      op_s = ""
+      match e.bop
+      when .add
+        op_s = "+"
+      when .sub
+        op_s = "-"
+      when .mul
+        op_s = "*"
+      when .div
+        op_s = "/"
+      when .mod
+        op_s = "%"
+      when .shl
+        op_s = "<<"
+      when .shr
+        op_s = ">>"
+      when .bit_and
+        op_s = "&"
+      when .bit_xor
+        op_s = "^"
+      when .bit_or
+        op_s = "|"
+      when .eq
+        op_s = "=="
+      when .neq
+        op_s = "!="
+      when .lt
+        op_s = "<"
+      when .lte
+        op_s = "<="
+      when .gt
+        op_s = ">"
+      when .gte
+        op_s = ">="
+      when .and_op
+        op_s = "&&"
+      when .or_op
+        op_s = "||"
+      else
+        return nil
+      end
+      return "((#{lstr}) #{op_s} (#{rstr}))"
+    when .chain
+      lo = e.lhs
+      if lo == nil
+        return nil
+      end
+      sub = self.c_hdr_const_expr(lo, mod_id)
+      if sub == nil
+        return nil
+      end
+      ss: String = sub
+      if e.text == "to_i8"
+        return "((int8_t)(#{ss}))"
+      elsif e.text == "to_i16"
+        return "((int16_t)(#{ss}))"
+      elsif e.text == "to_i32"
+        return "((int32_t)(#{ss}))"
+      elsif e.text == "to_i64"
+        return "((int64_t)(#{ss}))"
+      elsif e.text == "to_isize"
+        return "((intptr_t)(#{ss}))"
+      elsif e.text == "to_u8"
+        return "((uint8_t)(#{ss}))"
+      elsif e.text == "to_u16"
+        return "((uint16_t)(#{ss}))"
+      elsif e.text == "to_u32"
+        return "((uint32_t)(#{ss}))"
+      elsif e.text == "to_u64"
+        return "((uint64_t)(#{ss}))"
+      elsif e.text == "to_usize"
+        return "((size_t)(#{ss}))"
+      elsif e.text == "to_f32"
+        return "((float)(#{ss}))"
+      elsif e.text == "to_f64"
+        return "((double)(#{ss}))"
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  # Emits a C11 header (.h) declaring structs, enums, scalar constants, and extern function prototypes
   # matching native LLVM-compiled H object symbols.
   def emit_c_header(tc: TypeChecker, mods: Array[ModuleAst], sym_prefix: String) -> String?
     @mods = mods
@@ -3210,6 +3483,17 @@ class CEmitter
       ai += 1
     end
 
+    gi_c: Usize = 0
+    while gi_c < tc.globals.len
+      tg = tc.globals[gi_c]
+      if tg.is_const and tg.init_expr != nil
+        m = @mods[tg.owner_mod.to_usize]
+        gsym = "G_#{m.name}__#{tg.name}"
+        @globals.push(CGlobal.new(tg.owner_mod, tg.name, gsym, tg.ty, tg.init_expr))
+      end
+      gi_c += 1
+    end
+
     fi: Usize = 0
     while fi < tc.fns.len
       tf = tc.fns[fi]
@@ -3233,6 +3517,7 @@ class CEmitter
       )
       cfn.is_export = tf.is_export
       cfn.export_aliases = tf.export_aliases
+      cfn.callconv = tf.callconv
       @fns.push(cfn)
       fi += 1
     end
@@ -3267,43 +3552,30 @@ class CEmitter
       ei += 1
     end
 
+    # Forward declarations for all structs, unions, and classes
     ai = 0
     while ai < @aggs.len
       a = @aggs[ai]
-      if !a.decl.is_class
-        @cur_mod_id = a.owner_mod
-        kw_a = "struct"
-        if a.decl.is_union
-          kw_a = "union"
-        end
-        attr_pre = ""
-        if a.decl.is_packed
-          attr_pre = "__attribute__((packed)) "
-        elsif a.decl.align_bytes > 0
-          attr_pre = "__attribute__((aligned(#{a.decl.align_bytes}))) "
-        end
-        body_h.push("typedef #{kw_a} #{attr_pre}#{a.c_sym} {\n")
-        if a.decl.fields.len == 0
-          body_h.push("  uint8_t _empty;\n")
-        else
-          fi2: Usize = 0
-          while fi2 < a.decl.fields.len
-            fld = a.decl.fields[fi2]
-            body_h.push("  #{self.c_type(fld.ty)} #{fld.name};\n")
-            fi2 += 1
-          end
-        end
-        body_h.push("} #{a.c_sym};\n\n")
+      kw_a = "struct"
+      if !a.decl.is_class and a.decl.is_union
+        kw_a = "union"
       end
+      body_h.push("typedef #{kw_a} #{a.c_sym} #{a.c_sym};\n")
       ai += 1
     end
+    if @aggs.len > 0
+      body_h.push("\n")
+    end
 
+    # Pre-scan function signatures so any HlOpt_* types used in prototypes are registered
+    fn_decls_h = Array[String].new()
     fi = 0
     while fi < @fns.len
       fe = @fns[fi]
       if !fe.is_extern and fe.sym_name != "__hl_user_main" and fe.sym_name != "main"
         @cur_mod_id = fe.owner_mod
         ret_s = self.c_type(fe.ret_ty)
+        cc_a = self.c_callconv_attr(fe.callconv)
         p_parts = Array[String].new()
         if fe.param_tys.len == 0 and !fe.is_variadic
           p_parts.push("void")
@@ -3313,7 +3585,7 @@ class CEmitter
             if pi > 0
               p_parts.push(", ")
             end
-            p_parts.push(self.c_type(fe.param_tys[pi]))
+            p_parts.push(self.c_hdr_decl(fe.param_tys[pi], ""))
             pi += 1
           end
           if fe.is_variadic
@@ -3324,12 +3596,12 @@ class CEmitter
           end
         end
         sig_args = ce_join_chunks(p_parts)
-        body_h.push("extern #{ret_s} #{fe.c_sym}(#{sig_args});\n")
+        fn_decls_h.push("extern #{cc_a}#{ret_s} #{fe.c_sym}(#{sig_args});\n")
         eai: Usize = 0
         while eai < fe.export_aliases.len
           al_s = fe.export_aliases[eai]
           if al_s.len > 0 and al_s != fe.c_sym
-            body_h.push("extern #{ret_s} #{al_s}(#{sig_args});\n")
+            fn_decls_h.push("extern #{cc_a}#{ret_s} #{al_s}(#{sig_args});\n")
           end
           eai += 1
         end
@@ -3337,15 +3609,78 @@ class CEmitter
       fi += 1
     end
 
+    # Also register any HlOpt_* types appearing inside value struct fields
+    ai = 0
+    while ai < @aggs.len
+      a = @aggs[ai]
+      if !a.decl.is_class
+        @cur_mod_id = a.owner_mod
+        fi_r: Usize = 0
+        while fi_r < a.decl.fields.len
+          _ = self.c_hdr_decl(a.decl.fields[fi_r].ty, a.decl.fields[fi_r].name)
+          fi_r += 1
+        end
+      end
+      ai += 1
+    end
+
+    # Emit value structs/unions and HlOpt_* in topological dependency order
+    em_agg_h = Array[Bool].new()
+    ai = 0
+    while ai < @aggs.len
+      em_agg_h.push(false)
+      ai += 1
+    end
+    em_opt_h = Array[Bool].new()
     oi_h: Usize = 0
     while oi_h < @opt_types.len
-      ot_h = @opt_types[oi_h]
-      @cur_mod_id = 0
-      hdr.push("typedef struct HlOpt_#{ot_h.mangled} { bool has; #{self.c_type(ot_h.inner)} val; } HlOpt_#{ot_h.mangled};\n")
+      em_opt_h.push(false)
+      oi_h += 1
+    end
+
+    ai = 0
+    while ai < @aggs.len
+      if !@aggs[ai].decl.is_class
+        self.emit_value_agg_topo(ai, em_agg_h, em_opt_h, body_h, true)
+      end
+      ai += 1
+    end
+
+    oi_h = 0
+    while oi_h < @opt_types.len
+      if !em_opt_h[oi_h]
+        self.emit_opt_topo(oi_h, em_agg_h, em_opt_h, body_h, true)
+      end
       oi_h += 1
     end
     if @opt_types.len > 0
-      hdr.push("\n")
+      body_h.push("\n")
+    end
+
+    # Compile-time scalar constants
+    gi_c = 0
+    while gi_c < @globals.len
+      g = @globals[gi_c]
+      @cur_mod_id = g.owner_mod
+      ie = g.init_expr
+      if ie != nil
+        ce = self.c_hdr_const_expr(ie, g.owner_mod)
+        if ce != nil
+          c_ty = self.c_type(g.ty)
+          ce_s: String = ce
+          body_h.push("#ifndef #{g.c_sym}\n#define #{g.c_sym} ((#{c_ty})(#{ce_s}))\n#endif\n")
+        end
+      end
+      gi_c += 1
+    end
+    if @globals.len > 0
+      body_h.push("\n")
+    end
+
+    fdi: Usize = 0
+    while fdi < fn_decls_h.len
+      body_h.push(fn_decls_h[fdi])
+      fdi += 1
     end
 
     if self.has_err()
@@ -3360,5 +3695,104 @@ class CEmitter
 
     hdr.push("\n#ifdef __cplusplus\n}\n#endif\n")
     ce_join_chunks(hdr)
+  end
+
+  def emit_type_deps_topo(ty: TypeRef, em_aggs: Array[Bool], em_opts: Array[Bool], out: Array[String], for_header: Bool) -> Void
+    cur = ty
+    while cur.kind == TypeKind.static_array_t
+      inn_sa = cur.inner
+      if inn_sa == nil
+        return
+      end
+      cur = inn_sa
+    end
+    if cur.kind == TypeKind.opt_t
+      inn_o = cur.inner
+      if inn_o != nil and !self.opt_uses_npo(inn_o)
+        m_o = ast.type_mangle(inn_o)
+        oi: Usize = 0
+        while oi < @opt_types.len
+          if @opt_types[oi].mangled == m_o
+            self.emit_opt_topo(oi, em_aggs, em_opts, out, for_header)
+            return
+          end
+          oi += 1
+        end
+      end
+      return
+    end
+    if cur.kind == TypeKind.named_t
+      ae_d = self.find_agg_by_type(cur)
+      if ae_d != nil and !ae_d.decl.is_class
+        ai: Usize = 0
+        while ai < @aggs.len
+          if @aggs[ai].c_sym == ae_d.c_sym
+            self.emit_value_agg_topo(ai, em_aggs, em_opts, out, for_header)
+            return
+          end
+          ai += 1
+        end
+      end
+    end
+  end
+
+  def emit_opt_topo(oi: Usize, em_aggs: Array[Bool], em_opts: Array[Bool], out: Array[String], for_header: Bool) -> Void
+    if oi >= @opt_types.len or em_opts[oi]
+      return
+    end
+    em_opts[oi] = true
+    ot = @opt_types[oi]
+    self.emit_type_deps_topo(ot.inner, em_aggs, em_opts, out, for_header)
+    @cur_mod_id = 0
+    out.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_type(ot.inner)} val; } HlOpt_#{ot.mangled};\n")
+  end
+
+  def emit_value_agg_topo(ai: Usize, em_aggs: Array[Bool], em_opts: Array[Bool], out: Array[String], for_header: Bool) -> Void
+    if ai >= @aggs.len or em_aggs[ai]
+      return
+    end
+    em_aggs[ai] = true
+    a = @aggs[ai]
+    if a.decl.is_class
+      return
+    end
+    saved_m = @cur_mod_id
+    @cur_mod_id = a.owner_mod
+    fi_d: Usize = 0
+    while fi_d < a.decl.fields.len
+      self.emit_type_deps_topo(a.decl.fields[fi_d].ty, em_aggs, em_opts, out, for_header)
+      fi_d += 1
+    end
+    @cur_mod_id = a.owner_mod
+    kw_a = "struct"
+    if a.decl.is_union
+      kw_a = "union"
+    end
+    attr_pre = ""
+    if a.decl.is_packed
+      attr_pre = "__attribute__((packed)) "
+    elsif a.decl.align_bytes > 0
+      attr_pre = "__attribute__((aligned(#{a.decl.align_bytes}))) "
+    end
+    out.push("#{kw_a} #{attr_pre}#{a.c_sym} {\n")
+    if a.decl.fields.len == 0
+      out.push("  uint8_t _empty;\n")
+    else
+      fi2: Usize = 0
+      while fi2 < a.decl.fields.len
+        fld = a.decl.fields[fi2]
+        if for_header
+          out.push("  #{self.c_hdr_decl(fld.ty, fld.name)};\n")
+        else
+          out.push("  #{self.c_type(fld.ty)} f_#{fld.name};\n")
+        end
+        fi2 += 1
+      end
+    end
+    out.push("};\n")
+    if for_header
+      out.push("\n")
+    end
+    @cur_mod_id = saved_m
   end
 end

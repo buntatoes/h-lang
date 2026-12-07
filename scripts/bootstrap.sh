@@ -2,7 +2,7 @@
 # Cold-start build of the H compiler, standalone H runtime, and pure-H tools
 # from bootstrap/hlc_seed.c (with LLVM 19+) or bootstrap/hlc_seed_nollvm.c
 # (NO_LLVM=1 or when llvm-config is absent, using only a C11 compiler).
-# Zero Zig and zero Boehm libgc required.
+# Zero Boehm libgc required.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -26,7 +26,7 @@ if [ "$NO_LLVM" != "1" ]; then
     fi
   done
   if [ -z "$LLVM_CFG" ]; then
-    echo "note: llvm-config not found; falling back to NO_LLVM=1 (C/Zig backends)" >&2
+    echo "note: llvm-config not found; falling back to NO_LLVM=1 (C backend)" >&2
     NO_LLVM=1
   fi
 fi
@@ -56,29 +56,20 @@ if [ "$NO_LLVM" = "1" ]; then
     -lm -lpthread -ldl \
     -o "$OUT_DIR/seed/hlc-seed"
 
-  echo "=== 2. Building standalone runtime (no-LLVM mode) ==="
-  if command -v zig >/dev/null 2>&1; then
-    "$OUT_DIR/seed/hlc-seed" --backend zig -c runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.o"
-    "$OUT_DIR/seed/hlc-seed" --backend zig -c runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.o"
-    RT_CORE_OBJS="$OUT_DIR/lib/hl_gc.o $OUT_DIR/lib/hl_runtime_core.o"
-  else
-    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_runtime.c -o "$OUT_DIR/lib/hl_runtime_core.o"
-    RT_CORE_OBJS="$OUT_DIR/lib/hl_runtime_core.o"
-  fi
+  echo "=== 2. Building standalone runtime (no-LLVM C11 mode) ==="
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_runtime.c -o "$OUT_DIR/lib/hl_runtime_core.o"
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls.o"
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt.o"
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
-  # shellcheck disable=SC2086
   "$CC" -r -nostdlib \
-    $RT_CORE_OBJS "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" \
+    "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" \
     -o "$OUT_DIR/lib/libhl_runtime_h.o"
   rm -f "$OUT_DIR/lib/libhl_runtime_nogc.a"
   ar rcs "$OUT_DIR/lib/libhl_runtime_nogc.a" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
-  rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
+  rm -f "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
 
-  echo "=== 3. Building self-hosted zero-LLVM compiler (C/Zig backends) ==="
+  echo "=== 3. Building self-hosted zero-LLVM compiler (C backend) ==="
   "$OUT_DIR/seed/hlc-seed" --cfg no_llvm --backend c compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlc"
 
   echo "=== 4. Verifying zero-LLVM self-hosting and C snapshot reproducibility ==="
@@ -109,20 +100,19 @@ echo "=== 1. Compiling C cold-start seed ($CC) ==="
   $LLVM_FLAGS -lm -lpthread -ldl \
   -o "$OUT_DIR/seed/hlc-seed"
 
-echo "=== 2. Building standalone H GC + H runtime + POSIX OS + TLS + FFI + hostfxr bridge ==="
+echo "=== 2. Building standalone H GC + H runtime + POSIX OS + TLS + FFI ==="
 "$OUT_DIR/seed/hlc-seed" -O3 -c runtime/hl_gc.hln -o "$OUT_DIR/lib/hl_gc.o"
 "$OUT_DIR/seed/hlc-seed" -O3 -c runtime/hl_runtime.hln -o "$OUT_DIR/lib/hl_runtime_core.o"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$OUT_DIR/lib/hl_os.o"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls.o"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi.o"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt.o"
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr.o"
 "$CC" -r -nostdlib \
-  "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_hostfxr.o" \
+  "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" \
   -o "$OUT_DIR/lib/libhl_runtime_h.o"
 rm -f "$OUT_DIR/lib/libhl_runtime_nogc.a"
 ar rcs "$OUT_DIR/lib/libhl_runtime_nogc.a" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
-rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o" "$OUT_DIR/lib/hl_hostfxr.o"
+rm -f "$OUT_DIR/lib/hl_gc.o" "$OUT_DIR/lib/hl_runtime_core.o" "$OUT_DIR/lib/hl_os.o" "$OUT_DIR/lib/hl_tls.o" "$OUT_DIR/lib/hl_ffi.o" "$OUT_DIR/lib/hl_nogc_rt.o"
 
 echo "=== 3. Building self-hosted compiler ($LLVM_FLAGS) ==="
 # shellcheck disable=SC2086
@@ -146,21 +136,21 @@ echo "=== 5. Building pure-H developer tools and apps ==="
 "$OUT_DIR/bin/hlc" tools/hl_lsp.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-lsp"
 "$OUT_DIR/bin/hlc" tools/hlpkg.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlpkg"
 "$OUT_DIR/bin/hlc" tools/hl_bindgen_cpp.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-cpp"
-"$OUT_DIR/bin/hlc" tools/hl_bindgen_dotnet.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-dotnet"
+"$OUT_DIR/bin/hlc" tools/hl_bindgen_v.hln --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hl-bindgen-v"
 "$OUT_DIR/bin/hlc" build apps/hlcheck --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlcheck"
 "$OUT_DIR/bin/hlc" build apps/hlrun --runtime "$OUT_DIR/lib/libhl_runtime_h.o" -o "$OUT_DIR/bin/hlrun"
 
-for bin in "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hlpkg" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-dotnet" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
+for bin in "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hlpkg" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-v" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -q 'libgc\.so'; then
     echo "error: $bin unexpectedly links libgc.so" >&2
     exit 1
   fi
 done
-for bin in "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hlpkg" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-dotnet" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
+for bin in "$OUT_DIR/bin/hlfmt" "$OUT_DIR/bin/hl-lsp" "$OUT_DIR/bin/hlpkg" "$OUT_DIR/bin/hl-bindgen-cpp" "$OUT_DIR/bin/hl-bindgen-v" "$OUT_DIR/bin/hlcheck" "$OUT_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -qi 'libLLVM'; then
     echo "error: $bin unexpectedly links libLLVM" >&2
     exit 1
   fi
 done
 
-echo "Cold-start C bootstrap complete (zero Zig, zero libgc): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hlpkg,hl-bindgen-cpp,hl-bindgen-dotnet,hlcheck,hlrun}"
+echo "Cold-start C bootstrap complete (zero libgc): $OUT_DIR/bin/{hlc,hlfmt,hl-lsp,hlpkg,hl-bindgen-cpp,hl-bindgen-v,hlcheck,hlrun}"

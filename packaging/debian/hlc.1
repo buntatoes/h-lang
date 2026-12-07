@@ -17,7 +17,7 @@ hlc \- H programming language compiler and toolchain
 .B hlc
 is the ahead-of-time compiler for the H programming language. It compiles
 .I .hln
-source files to native executables, object files, shared libraries, or C/Zig/LLVM IR output.
+source files to native executables, object files, shared libraries, or C/LLVM IR output.
 .PP
 This package also installs the companion H developer tools:
 .TP
@@ -33,8 +33,8 @@ Package and dependency manager for H projects.
 .B hl-bindgen-cpp
 C++ header binding generator for H.
 .TP
-.B hl-bindgen-dotnet
-\&.NET assembly binding generator for H.
+.B hl-bindgen-v
+V source binding generator for H.
 .TP
 .B hlcheck
 Static checker and linter for H source files.
@@ -61,8 +61,8 @@ Compile without host libc or startup code.
 .BR \-\-shared
 Emit a shared library.
 .TP
-.BR \-\-emit\-c ", " \-\-emit\-zig ", " \-\-emit\-llvm
-Emit C, Zig, or LLVM IR source instead of a binary.
+.BR \-\-emit\-c ", " \-\-emit\-c\-header ", " \-\-emit\-llvm
+Emit C, C11 headers, or LLVM IR source instead of a binary.
 .TP
 .BR \-\-target " " \fItriple\fR
 Cross-compile for the given LLVM target triple.

@@ -236,15 +236,4 @@ int32_t hl_dlclose(void *handle);
 const char *hl_dlerror(void);
 void hl_nogc_set_args(int32_t argc, char **argv);
 
-/* Cross-platform .NET CoreCLR hostfxr bridge (UTF-8 POSIX, UTF-16LE Win32) */
-void *hl_dotnet_open(const char *runtime_config_path, const char *dotnet_root);
-void *hl_dotnet_get_fn(
-    void *host_handle,
-    const char *assembly_path,
-    const char *type_name,
-    const char *method_name,
-    const char *delegate_type_name
-);
-void hl_dotnet_close(void *host_handle);
-
 #endif

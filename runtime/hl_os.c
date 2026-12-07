@@ -224,6 +224,17 @@ int32_t hl_kill_pid(int32_t pid, int32_t sig) {
     return kill((pid_t)pid, sig) == 0 ? 0 : -1;
 }
 
+static int hl_pipe_cloexec(int p[2]) {
+#if defined(__linux__)
+    return pipe2(p, O_CLOEXEC);
+#else
+    if (pipe(p) != 0) return -1;
+    (void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+
 int32_t hl_spawn_argv(const char *prog, const char *const *args, size_t argc) {
     if (!prog || prog[0] == '\0') return -EINVAL;
 
@@ -231,12 +242,11 @@ int32_t hl_spawn_argv(const char *prog, const char *const *args, size_t argc) {
     if (!exec_argv) return -ENOMEM;
 
     int err_pipe[2];
-    if (pipe(err_pipe) != 0) {
+    if (hl_pipe_cloexec(err_pipe) != 0) {
         int e = errno;
         free(exec_argv);
         return -(e > 0 ? e : EIO);
     }
-    (void)fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
 
     fflush(NULL);
     pid_t pid = fork();
@@ -278,9 +288,15 @@ typedef struct HlByteBuf {
 
 static int buf_append(HlByteBuf *b, const uint8_t *src, size_t n) {
     if (n == 0) return 0;
-    if (b->len + n > b->cap) {
-        size_t new_cap = b->cap == 0 ? 4096 : b->cap * 2;
-        while (new_cap < b->len + n) {
+    if (n > SIZE_MAX - b->len) return -1;
+    size_t need = b->len + n;
+    if (need > b->cap) {
+        size_t new_cap = b->cap == 0 ? 4096 : b->cap;
+        while (new_cap < need) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = need;
+                break;
+            }
             new_cap *= 2;
         }
         uint8_t *nd = (uint8_t *)realloc(b->data, new_cap);
@@ -318,7 +334,7 @@ int32_t hl_capture_argv(
     int err_pipe[2] = { -1, -1 };
     int exec_pipe[2] = { -1, -1 };
 
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+    if (hl_pipe_cloexec(out_pipe) != 0 || hl_pipe_cloexec(err_pipe) != 0 || hl_pipe_cloexec(exec_pipe) != 0) {
         int e = errno;
         if (out_pipe[0] >= 0) close(out_pipe[0]);
         if (out_pipe[1] >= 0) close(out_pipe[1]);
@@ -329,7 +345,6 @@ int32_t hl_capture_argv(
         free(exec_argv);
         return -(e > 0 ? e : EIO);
     }
-    (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
 
     fflush(NULL);
     pid_t pid = fork();
@@ -505,9 +520,9 @@ int32_t hl_os_format_f64(double val, char *buf, size_t cap) {
 }
 
 int64_t hl_exe_path(char *buf, size_t cap) {
-    if (!buf || cap == 0) return -1;
+    if (!buf || cap < 2) return -1;
     ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
-    if (n < 0) return -1;
+    if (n < 0 || (size_t)n >= cap - 1) return -1;
     buf[n] = '\0';
     return (int64_t)n;
 }
@@ -698,13 +713,26 @@ int64_t hl_net_tcp_connect_ex(const char *host, uint16_t port, int64_t timeout_m
         saw_sock = 1;
 
         if (timeout_ms <= 0) {
-            int rc;
-            do {
-                rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-            } while (rc < 0 && errno == EINTR);
+            int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
             if (rc == 0) {
                 freeaddrinfo(res);
                 return (int64_t)fd;
+            }
+            if (errno == EINTR) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int prc;
+                do {
+                    prc = poll(&pfd, 1, -1);
+                } while (prc < 0 && errno == EINTR);
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (prc > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    freeaddrinfo(res);
+                    return (int64_t)fd;
+                }
             }
             close(fd);
             continue;
@@ -717,7 +745,7 @@ int64_t hl_net_tcp_connect_ex(const char *host, uint16_t port, int64_t timeout_m
         }
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc != 0) {
-            if (errno != EINPROGRESS) {
+            if (errno != EINPROGRESS && errno != EINTR) {
                 close(fd);
                 continue;
             }
@@ -725,11 +753,25 @@ int64_t hl_net_tcp_connect_ex(const char *host, uint16_t port, int64_t timeout_m
             pfd.fd = fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int wait_ms = (timeout_ms > 2147483647LL) ? 2147483647 : (int)timeout_ms;
-            int prc;
-            do {
+            struct timespec ts_start;
+            clock_gettime(CLOCK_MONOTONIC, &ts_start);
+            int64_t start_ms = (int64_t)ts_start.tv_sec * 1000LL + (int64_t)(ts_start.tv_nsec / 1000000L);
+            int64_t deadline_ms = start_ms + timeout_ms;
+            int prc = 0;
+            for (;;) {
+                struct timespec ts_now;
+                clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                int64_t now_ms = (int64_t)ts_now.tv_sec * 1000LL + (int64_t)(ts_now.tv_nsec / 1000000L);
+                int64_t rem_ms = deadline_ms - now_ms;
+                if (rem_ms <= 0) {
+                    prc = 0;
+                    break;
+                }
+                int wait_ms = (rem_ms > 2147483647LL) ? 2147483647 : (int)rem_ms;
                 prc = poll(&pfd, 1, wait_ms);
-            } while (prc < 0 && errno == EINTR);
+                if (prc < 0 && errno == EINTR) continue;
+                break;
+            }
             if (prc == 0) {
                 saw_timeout = 1;
                 close(fd);
@@ -917,6 +959,7 @@ typedef struct HlGcThread {
     uintptr_t stack_hi;
     uintptr_t saved_sp;
     uintptr_t saved_regs[32];
+    uintptr_t saved_xmm[32];
     size_t tlab_counts[HL_GC_TLAB_CLASSES];
     void *tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP];
     HlGcTlabView tlab_view;
@@ -1128,6 +1171,9 @@ static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
             me->saved_regs[13] = (uintptr_t)uc->uc_mcontext.gregs[REG_R13];
             me->saved_regs[14] = (uintptr_t)uc->uc_mcontext.gregs[REG_R14];
             me->saved_regs[15] = (uintptr_t)uc->uc_mcontext.gregs[REG_R15];
+            if (uc->uc_mcontext.fpregs != NULL) {
+                memcpy(me->saved_xmm, uc->uc_mcontext.fpregs->_xmm, sizeof(me->saved_xmm));
+            }
             uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
             if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
                 sp = uc_sp;
@@ -1326,6 +1372,7 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
         );
         if (!t->signaled) continue;
         mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[32]);
+        mark_cb((uintptr_t)&t->saved_xmm[0], (uintptr_t)&t->saved_xmm[32]);
         uintptr_t sp = __atomic_load_n(&t->saved_sp, __ATOMIC_ACQUIRE);
         if (sp > t->stack_lo + 128) {
             sp -= 128;
@@ -1576,10 +1623,8 @@ int64_t hl_file_open(const char *path, int32_t flags, int32_t mode) {
 
 int32_t hl_file_close(int64_t handle) {
     if (handle < 0) return -EBADF;
-    int rc;
-    do {
-        rc = close((int)handle);
-    } while (rc < 0 && errno == EINTR);
+    int rc = close((int)handle);
+    if (rc != 0 && errno == EINTR) return 0;
     return rc == 0 ? 0 : (int32_t)hl_neg_errno();
 }
 
@@ -1699,6 +1744,7 @@ int64_t hl_fs_readlink(const char *path, char *buf, size_t cap) {
     if (!path || !buf || cap < 2) return -EINVAL;
     ssize_t n = readlink(path, buf, cap - 1);
     if (n < 0) return hl_neg_errno();
+    if ((size_t)n >= cap - 1) return -ENAMETOOLONG;
     buf[n] = '\0';
     return (int64_t)n;
 }
@@ -1807,7 +1853,7 @@ int32_t hl_spawn_piped(
     int out_p[2] = {-1, -1};
     int err_p[2] = {-1, -1};
     int exec_p[2] = {-1, -1};
-    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0 || pipe(exec_p) != 0) {
+    if (hl_pipe_cloexec(in_p) != 0 || hl_pipe_cloexec(out_p) != 0 || hl_pipe_cloexec(err_p) != 0 || hl_pipe_cloexec(exec_p) != 0) {
         int e = errno;
         if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
         if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
@@ -1815,11 +1861,6 @@ int32_t hl_spawn_piped(
         if (exec_p[0] >= 0) { close(exec_p[0]); close(exec_p[1]); }
         return e > 0 ? -e : -1;
     }
-    (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(err_p[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(exec_p[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(exec_p[1], F_SETFD, FD_CLOEXEC);
 
     char **argv = (char **)calloc(argc + 2, sizeof(char *));
     if (!argv) {
@@ -1831,7 +1872,7 @@ int32_t hl_spawn_piped(
     }
     argv[0] = (char *)prog;
     for (size_t i = 0; i < argc; i++) {
-        argv[i + 1] = (char *)(args[i] ? args[i] : "");
+        argv[i + 1] = (char *)((args && args[i]) ? args[i] : "");
     }
     argv[argc + 1] = NULL;
 
