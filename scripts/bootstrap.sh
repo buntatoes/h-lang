@@ -36,10 +36,14 @@ if [ "$NO_LLVM" != "1" ]; then
   LLVM_VER="$("$LLVM_CFG" --version | cut -d. -f1)"
   LLVM_LIBDIR="$("$LLVM_CFG" --libdir)"
   LLVM_FLAGS="-lLLVM-$LLVM_VER"
-  case "$LLVM_LIBDIR" in
-    /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
-    *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
-  esac
+  if [ -e "/usr/lib/x86_64-linux-gnu/libLLVM-$LLVM_VER.so" ] || [ -e "/usr/lib/aarch64-linux-gnu/libLLVM-$LLVM_VER.so" ]; then
+    :
+  else
+    case "$LLVM_LIBDIR" in
+      /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
+      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+    esac
+  fi
 fi
 
 mkdir -p "$OUT_DIR/seed" "$OUT_DIR/bin" "$OUT_DIR/lib"

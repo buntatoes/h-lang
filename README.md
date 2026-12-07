@@ -67,6 +67,22 @@ end
 
 ## Getting Started
 
+### Install
+
+**Ubuntu 24.04+ (PPA):**
+```bash
+sudo add-apt-repository ppa:hlanguage/ppa
+sudo apt update
+sudo apt install h-lang
+```
+
+**Homebrew (Linux `x86_64`):**
+```bash
+brew install buntatoes/tap/h-lang
+```
+
+**Prebuilt archives:** Linux `x86_64` and Windows `x86_64` tarballs/zips are available on [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
+
 ### Requirements
 
 - **GCC or Clang** (C11), and **optionally LLVM 19 or newer** (`llvm-config` and shared `libLLVM`). The bootstrap script probes `llvm-config-23` down through `llvm-config-19` and falls back to the zero-LLVM C backend when `llvm-config` is absent (or when `NO_LLVM=1` is set). This tree is developed with LLVM 23.

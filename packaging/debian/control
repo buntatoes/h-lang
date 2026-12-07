@@ -1,0 +1,29 @@
+Source: h-lang
+Section: devel
+Priority: optional
+Maintainer: @MAINTAINER@
+Build-Depends:
+ debhelper-compat (= 13),
+ llvm-22-dev | llvm-21-dev | llvm-20-dev | llvm-19-dev | llvm-dev
+Standards-Version: 4.6.2
+Homepage: https://h-lang.dev
+Vcs-Browser: https://github.com/buntatoes/h-lang
+Vcs-Git: https://github.com/buntatoes/h-lang.git
+Rules-Requires-Root: no
+
+Package: h-lang
+Architecture: amd64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ gcc,
+ libc6-dev
+Description: H programming language compiler, standard library, and tools
+ H is a statically typed, ahead-of-time compiled programming language with
+ indentation-free block syntax, explicit mutability, arena allocation,
+ optional nogc and freestanding modes, and C/C++/.NET interoperability.
+ .
+ This package provides the self-hosted H compiler (hlc), standard library,
+ standalone runtime objects, formatter (hlfmt), language server (hl-lsp),
+ package manager (hlpkg), binding generators (hl-bindgen-cpp,
+ hl-bindgen-dotnet), and companion utilities (hlcheck, hlrun).
