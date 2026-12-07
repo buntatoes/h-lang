@@ -226,7 +226,7 @@ end`
 
   const INSTALL = {
     source: {
-      note: "Bootstraps from bootstrap/hlc_seed.c, runs make test, and installs hlc & tools to ~/.local.",
+      note: "Bootstraps from C11, runs make test, and installs hlc and tools to ~/.local.",
       code:
 `git clone https://github.com/buntatoes/h-lang.git
 cd h-lang
@@ -236,7 +236,7 @@ make test
 hlc run examples/hello.hln`
     },
     nollvm: {
-      note: "Zero libLLVM and zero libgc via bootstrap/hlc_seed_nollvm.c.",
+      note: "Builds with zero libLLVM and zero libgc.",
       code:
 `NO_LLVM=1 ./scripts/bootstrap.sh
 ./build/bin/hlc --backend c examples/hello.hln -o hello
