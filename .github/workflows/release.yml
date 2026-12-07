@@ -51,7 +51,7 @@ jobs:
           "$HLC" -c -O2 --target "$TGT" tools/hl_lsp.hln -o win-rel-objs/hl-lsp.obj
           "$HLC" -c -O2 --target "$TGT" tools/hlpkg.hln -o win-rel-objs/hlpkg.obj
           "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_cpp.hln -o win-rel-objs/hl-bindgen-cpp.obj
-          "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_dotnet.hln -o win-rel-objs/hl-bindgen-dotnet.obj
+          "$HLC" -c -O2 --target "$TGT" tools/hl_bindgen_v.hln -o win-rel-objs/hl-bindgen-v.obj
           "$HLC" -c -O2 --target "$TGT" apps/hlcheck/main.hln -o win-rel-objs/hlcheck.obj
           "$HLC" -c -O2 --target "$TGT" apps/hlrun/main.hln -o win-rel-objs/hlrun.obj
 
@@ -164,8 +164,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_nogc_rt.c /Fo:win-rel-objs\hl_nogc_rt.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & cl.exe /nologo /std:c11 /O2 /MT /W3 /Iruntime /c runtime\hl_hostfxr.c /Fo:win-rel-objs\hl_hostfxr.obj
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $rtLib = Join-Path $pkgDir 'share\h\libhl_runtime_win.lib'
           & lib.exe /NOLOGO "/OUT:$rtLib" `
@@ -173,8 +171,7 @@ jobs:
             win-rel-objs\hl_runtime_core.obj `
             win-rel-objs\hl_os_win32.obj `
             win-rel-objs\hl_tls.obj `
-            win-rel-objs\hl_ffi.obj `
-            win-rel-objs\hl_hostfxr.obj
+            win-rel-objs\hl_ffi.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $nogcLib = Join-Path $pkgDir 'share\h\libhl_runtime_nogc_win.lib'
@@ -191,7 +188,7 @@ jobs:
           Copy-Item 'C:\Program Files\LLVM\bin\LLVM-C.dll' (Join-Path $pkgDir 'bin\LLVM-C.dll')
 
           # Link zero-LLVM pure-H tools and apps
-          foreach ($tool in @('hlfmt', 'hl-lsp', 'hlpkg', 'hl-bindgen-cpp', 'hl-bindgen-dotnet', 'hlcheck', 'hlrun')) {
+          foreach ($tool in @('hlfmt', 'hl-lsp', 'hlpkg', 'hl-bindgen-cpp', 'hl-bindgen-v', 'hlcheck', 'hlrun')) {
             & link.exe /NOLOGO /SUBSYSTEM:CONSOLE "win-rel-objs\$tool.obj" $rtLib @sysLibs "/OUT:$pkgDir\bin\$tool.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

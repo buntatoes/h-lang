@@ -2,8 +2,36 @@ def is_sep(ch: U8) -> Bool
   ch == '/' or ch == '\\'
 end
 
+def strip_trailing_seps(path: String) -> Usize
+  n = path.len
+  while n > 1 and is_sep(path[n - 1])
+    if n == 3 and path[1] == ':'
+      break
+    end
+    n -= 1
+  end
+  n
+end
+
+def is_abs_path(p: String) -> Bool
+  if p.len == 0
+    return false
+  end
+  if is_sep(p[0])
+    return true
+  end
+  p.len >= 3 and p[1] == ':' and is_sep(p[2])
+end
+
 def dirname(path: String) -> String
-  i = path.len
+  end_n = strip_trailing_seps(path)
+  if end_n == 1 and is_sep(path[0])
+    return path.slice(0, 1).to_string
+  end
+  if end_n == 3 and path[1] == ':' and is_sep(path[2])
+    return path.slice(0, 3).to_string
+  end
+  i = end_n
   while i > 0
     i -= 1
     if is_sep(path[i])
@@ -13,21 +41,32 @@ def dirname(path: String) -> String
       if i == 2 and path[1] == ':'
         return path.slice(0, 3).to_string
       end
-      return path.slice(0, i).to_string
+      j = i
+      while j > 1 and is_sep(path[j - 1])
+        j -= 1
+      end
+      return path.slice(0, j).to_string
     end
   end
   "."
 end
 
 def basename(path: String) -> String
-  i = path.len
+  end_n = strip_trailing_seps(path)
+  if end_n == 0
+    return ""
+  end
+  if end_n == 1 and is_sep(path[0])
+    return path.slice(0, 1).to_string
+  end
+  i = end_n
   while i > 0
     i -= 1
     if is_sep(path[i])
-      return path.slice(i + 1, path.len).to_string
+      return path.slice(i + 1, end_n).to_string
     end
   end
-  path
+  path.slice(0, end_n).to_string
 end
 
 def extension(path: String) -> String
@@ -61,7 +100,7 @@ def stem(path: String) -> String
 end
 
 def join(a: String, b: String) -> String
-  if a.len == 0 or a == "."
+  if a.len == 0 or a == "." or is_abs_path(b)
     return b
   end
   if b.len == 0

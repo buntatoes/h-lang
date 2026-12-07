@@ -1,0 +1,137 @@
+# Full H <-> V interop demo using hl-bindgen-v --emit-v-shim and GC-enabled V shared library
+import "std/interop/v" as v
+import "std/result"
+import "ledger_bind" as lb
+
+@[nogc]
+def mul_plus_one(a: I64, b: I64) -> I64
+  a * b + 1
+end
+
+def main() -> I32
+  # 1. Fixed arrays [4]f64 + u8 enum + struct methods (mut and read-only)
+  coeffs: StaticArray[F64, 4] = [1.0, 2.0, 3.0, 4.0]
+  pkt = Packet.new(Status.ok, coeffs, v.string_from_h("pkt"))
+  scaled = lb.packet_scale(&pkt, 2.5)
+  summed = lb.packet_sum_coeffs(&pkt)
+  if pkt.tag != Status.ok or scaled != 25.0 or summed != 25.0
+    puts("fail_packet")
+    return 1
+  end
+
+  # 2. H @[nogc] function pointer callback called from V
+  cb_res = lb.apply_callback(6, 7, &mul_plus_one)
+  if cb_res != 43
+    puts("fail_callback")
+    return 2
+  end
+
+  # 3. V Option ?i64 mapped to H I64?
+  ok_opt = lb.maybe_div(42, 6)
+  none_opt = lb.maybe_div(42, 0)
+  if ok_opt == nil or ok_opt != 7 or none_opt != nil
+    puts("fail_option")
+    return 3
+  end
+
+  # 4. V Result !f64 mapped to H Result[F64, String]
+  r_ok = lb.checked_div(9, 2)
+  r_ok_val: F64 = 0.0
+  match r_ok
+  when .ok(val)
+    r_ok_val = val
+  when .err(_)
+    puts("fail_result_ok")
+    return 4
+  end
+  if r_ok_val != 4.5
+    puts("fail_result_val")
+    return 5
+  end
+
+  r_err = lb.checked_div(9, 0)
+  r_err_msg = ""
+  match r_err
+  when .ok(_)
+    puts("fail_result_err")
+    return 6
+  when .err(msg)
+    r_err_msg = msg
+  end
+  if r_err_msg != "divide by zero"
+    puts("fail_result_msg=#{r_err_msg}")
+    return 7
+  end
+
+  # 5. V void Result ! mapped to H Result[Bool, String]
+  v_ok = lb.validate_pos(5)
+  if !is_ok(v_ok)
+    puts("fail_validate_ok")
+    return 8
+  end
+  v_err = lb.validate_pos(-3)
+  v_err_msg = ""
+  match v_err
+  when .ok(_)
+    puts("fail_validate_err")
+    return 9
+  when .err(msg)
+    v_err_msg = msg
+  end
+  if v_err_msg != "negative value"
+    puts("fail_validate_msg=#{v_err_msg}")
+    return 10
+  end
+
+  # 6. GC-allocated V map[string]i64 (including deleted tombstone slot) & map[string]string
+  scores = lb.make_scores()
+  if v.map_len(scores) != 2 or !v.map_has_string(scores, "alpha") or v.map_has_string(scores, "gamma")
+    puts("fail_map_meta")
+    return 11
+  end
+  s_alpha = v.map_get_string_i64(scores, "alpha") ?? 0
+  s_beta = v.map_get_string_i64(scores, "beta") ?? 0
+  if s_alpha != 10 or s_beta != 25
+    puts("fail_map_vals")
+    return 12
+  end
+
+  labels = lb.make_labels()
+  l_lang = v.map_get_string_string(labels, "lang") ?? ""
+  l_mode = v.map_get_string_string(labels, "mode") ?? ""
+  if l_lang != "H+V" or l_mode != "gc"
+    puts("fail_map_str")
+    return 13
+  end
+
+  # 7. GC-allocated V string interpolation + zero-copy borrowed H->V string args
+  tag = v.string_to_h(lb.format_tag(v.string_from_h("v"), v.string_from_h("ok")))
+  if tag != "v:ok"
+    puts("fail_tag=#{tag}")
+    return 14
+  end
+
+  # 8. Mutable V []i64 mutating H buffer in-place
+  buf: StaticArray[I64, 4] = [2, 4, 6, 8]
+  va = v.array_from_slice[I64](buf.as_slice)
+  dsum = lb.double_in_place(&va)
+  if dsum != 40 or buf[0] != 4 or buf[3] != 16
+    puts("fail_mut_arr")
+    return 15
+  end
+
+  # 9. Sliced V array (non-zero offset) + shim param named `val`
+  tsl = lb.tail_slice()
+  if v.array_len(tsl) != 2 or (v.array_get_i64(tsl, 0) ?? -1) != 30 or (v.array_get_i64(tsl, 1) ?? -1) != 40
+    puts("fail_tail_slice")
+    return 16
+  end
+  ov_ok = lb.opt_param_val(41)
+  if ov_ok == nil or ov_ok != 42
+    puts("fail_opt_param_val")
+    return 17
+  end
+
+  puts("rich_v_ok scaled=#{scaled} cb=#{cb_res} div=#{r_ok_val} map=#{s_alpha + s_beta} tag=#{tag} dsum=#{dsum}")
+  0
+end

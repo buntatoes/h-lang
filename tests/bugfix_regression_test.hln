@@ -14,6 +14,9 @@ import "std/json" as json
 import "std/str" as str
 import "std/math" as math
 import "std/utf16" as utf16
+import "std/path" as path
+import "std/interop/v" as v_rt
+import "std/result"
 
 # --- Nested payload enum declared before inner enum ---
 
@@ -628,4 +631,289 @@ def test_stdlib_medium_edge_cases() -> Void
   when .err(_)
     t.assert(true, "zip.open_file rejects truncated central directory")
   end
+end
+
+const g_const_bitcast_hr: I32 = bitcast[I32](0x80004002.to_u32)
+const g_const_f32_cast: F32 = 1.5.to_f32
+
+struct OptPtrTarget
+  tag: U32
+end
+
+struct OptPtrHolder
+  target: Ptr[OptPtrTarget]?
+  id: U32
+end
+
+const g_opt_target: OptPtrTarget = OptPtrTarget.new(99)
+const g_opt_holder: OptPtrHolder = OptPtrHolder.new(&g_opt_target, 7)
+
+struct BigStaticHolder
+  header: U32
+  buf: StaticArray[U32, 2048]
+end
+
+def test_const_global_folding_inplace_static_array_and_usize_lit() -> Void
+  t.assert_eq_i64(g_const_bitcast_hr.to_i64, -2147467262, "const bitcast I32 folds at compile time")
+  t.assert(g_const_f32_cast > 1.49 and g_const_f32_cast < 1.51, "const F32 cast folds at compile time")
+  tp_opt = g_opt_holder.target
+  t.assert(tp_opt != nil, "const struct NPO Ptr? field folds non-nil")
+  if tp_opt != nil
+    tp: Ptr[OptPtrTarget] = tp_opt
+    t.assert_eq_i64(tp.tag.to_i64, 99, "const struct NPO Ptr? derefs target")
+  end
+
+  h = BigStaticHolder.zero()
+  t.assert_eq_i64(h.buf.len.to_i64, 2048, "in-place StaticArray.len")
+  t.assert_eq_i64(h.buf[0].to_i64, 0, "large .zero() element 0")
+  t.assert_eq_i64(h.buf[2047].to_i64, 0, "large .zero() last element")
+  c: Usize = 5
+  idx: Usize = 1 * 8 + c
+  h.buf[idx] = 4242
+  t.assert_eq_i64(h.buf[13].to_i64, 4242, "in-place StaticArray field read/write and literal*literal + Usize")
+end
+
+@[align(64)]
+struct AuditAligned64
+  x: U64
+end
+
+struct AuditAlignedOuter
+  tag: U8
+  a: AuditAligned64
+end
+
+enum AuditAlignedWrap
+  empty
+  val(AuditAlignedOuter)
+end
+
+struct AuditFwdOptOuter
+  item: AuditFwdOptInner?
+end
+
+struct AuditFwdOptInner
+  a: I64
+  b: I64
+end
+
+enum AuditTree[T]
+  leaf(T)
+  node(Ptr[AuditTree[T]], Ptr[AuditTree[T]])
+end
+
+const g_audit_wide: Slice[U16] = utf16("hi")
+const g_audit_u64_div: U64 = 0x8000000000000000 / 2
+const g_audit_u64_shr: U64 = 0xFFFFFFFFFFFFFFFF >> 4
+
+def audit_mark_ptr(p: Ptr[I64]) -> Void
+  p.* = 99
+end
+
+def audit_with_ptr(p: Ptr[I64]) -> Void
+  defer audit_mark_ptr(p)
+  yield p.*
+end
+
+def audit_run_yield_defer(q: Ptr[I64]) -> I64
+  audit_with_ptr(q) do |v|
+    return v
+  end
+  0
+end
+
+def audit_maybe_yield(v: I64?) -> I64?
+  x = v?
+  yield x
+  x
+end
+
+def audit_yield_nested_times() -> Void
+  3.times do |i|
+    yield (i + 1) * 10
+  end
+end
+
+struct AuditOffsetRec
+  pad: U64
+  val: U64
+end
+
+def audit_diverge_nested_match(a: I64, b: I64) -> I64
+  x = match a
+  when 1
+    match b
+    when 1
+      return 10
+    else
+      return 20
+    end
+  else
+    30
+  end
+  x
+end
+
+def test_compiler_backend_and_frontend_audit_fixes() -> Void
+  # 1. Mixed-width int and float binary ops
+  a64: U64 = 10
+  b8: U8 = 3
+  t.assert_eq_i64((a64 + b8).to_i64, 13, "U64 + U8 widens cleanly")
+  t.assert_eq_i64((a64 / b8).to_i64, 3, "U64 / U8 divides cleanly")
+  t.assert_eq_i64((a64 << b8).to_i64, 80, "U64 << U8 shifts cleanly")
+  t.assert(a64 != b8, "U64 != U8 compares cleanly")
+  f1: F64 = 1.5
+  f2: F32 = 2.25.to_f32
+  fsum = f1 + f2
+  t.assert(fsum > 3.74 and fsum < 3.76, "F64 + F32 promotes to F64")
+
+  # 2. Aligned struct payload enum (no stack overflow)
+  w = AuditAlignedWrap.val(AuditAlignedOuter.new(7, AuditAligned64.new(12345)))
+  match w
+  when .val(o)
+    t.assert_eq_i64(o.tag.to_i64, 7, "aligned payload enum tag")
+    t.assert_eq_i64(o.a.x.to_i64, 12345, "aligned payload enum inner field")
+  else
+    t.assert(false, "aligned payload enum matched")
+  end
+
+  # 3. Forward-referenced non-NPO Opt[Struct]
+  fo = AuditFwdOptOuter.new(AuditFwdOptInner.new(11, 22))
+  fi_opt = fo.item
+  t.assert(fi_opt != nil, "forward Opt[Struct] non-nil")
+  if fi_opt != nil
+    t.assert_eq_i64(fi_opt.a + fi_opt.b, 33, "forward Opt[Struct] value")
+  end
+
+  # 4. Global utf16 Slice[U16] & unsigned const folding
+  t.assert_eq_i64(g_audit_wide.len.to_i64, 2, "global utf16 Slice len")
+  t.assert_eq_i64(g_audit_wide[0].to_i64, 104, "global utf16 Slice[0] == 'h'")
+  t.assert_eq_i64(g_audit_wide[1].to_i64, 105, "global utf16 Slice[1] == 'i'")
+  t.assert(g_audit_u64_div == 0x4000000000000000, "unsigned const U64 div")
+  t.assert(g_audit_u64_shr == 0x0FFFFFFFFFFFFFFF, "unsigned const U64 shr")
+
+  # 5. IEEE-754 NaN != NaN
+  z0: F64 = 0.0
+  nan_v: F64 = z0 / z0
+  t.assert(nan_v != nan_v, "NaN != NaN is true (LLVMRealUNE)")
+  t.assert(nan_v != 0.0, "NaN != 0.0 is true")
+  t.assert(!(1.5 != 1.5), "1.5 != 1.5 is false")
+  t.assert(1.5 != 2.5, "1.5 != 2.5 is true")
+
+  # 6. Embedded NUL in string literal
+  snul = "ab\0cd"
+  t.assert_eq_i64(snul.len.to_i64, 5, "embedded NUL string length")
+  t.assert_eq_i64(snul[2].to_i64, 0, "embedded NUL byte 2")
+  t.assert_eq_i64(snul[3].to_i64, 'c'.to_i64, "embedded NUL byte 3")
+  t.assert_eq_i64(snul[4].to_i64, 'd'.to_i64, "embedded NUL byte 4")
+
+  # 7. Recursive generic enum + qualified generic enum pattern
+  tr = AuditTree[I64].leaf(77)
+  tval: I64 = 0
+  match tr
+  when AuditTree.leaf(v)
+    tval = v
+  when AuditTree.node(_, _)
+    tval = -1
+  end
+  t.assert_eq_i64(tval, 77, "recursive generic enum and qualified match pattern")
+
+  # 8. Yield + defer with caller early return & yield + ? preserving caller arena
+  slot: I64 = 55
+  r_yd = audit_run_yield_defer(&slot)
+  t.assert_eq_i64(r_yd, 55, "yield+defer returned yielded value")
+  t.assert_eq_i64(slot, 99, "yield+defer evaluated callee defer with callee locals")
+
+  with_arena(256) do |ar|
+    _ = audit_maybe_yield(nil) do |xv|
+      _ = xv
+    end
+    ap = ar.alloc[I64]()
+    ap.* = 88
+    t.assert_eq_i64(ap.*, 88, "caller arena stays alive after yield ? early exit")
+  end
+
+  ysum: I64 = 0
+  audit_yield_nested_times() do |v|
+    ysum += v
+  end
+  t.assert_eq_i64(ysum, 60, "yield inside times block with parenthesized expression")
+
+  # 9. Nullable literal arithmetic, offsetof in @[nogc] closure, diverging nested match
+  opt_u32: U32? = 1 + 2
+  t.assert_eq_i64((opt_u32 ?? 0).to_i64, 3, "U32? = 1 + 2 propagates inner expected type")
+
+  val: I64 = 123
+  off_cb = @[nogc] fn() -> Usize do
+    offsetof[AuditOffsetRec](val)
+  end
+  _ = val
+  t.assert_eq_i64(off_cb().to_i64, 8, "offsetof field ident does not capture outer local in @[nogc] closure")
+  t.assert_eq_i64(audit_diverge_nested_match(1, 1), 10, "diverging nested match arm 1")
+  t.assert_eq_i64(audit_diverge_nested_match(2, 0), 30, "diverging nested match else")
+end
+
+def test_stdlib_audit_fixes() -> Void
+  # 1. std/json RFC 8259 & depth limit & safe large-float stringify
+  deep = ""
+  di: I64 = 0
+  while di < 600
+    deep = deep + "["
+    di += 1
+  end
+  t.assert(is_err(json.parse(deep)), "json.parse rejects nesting depth > 512")
+  t.assert(is_err(json.parse("01")), "json.parse rejects leading zero")
+  t.assert(is_err(json.parse("\"a\nb\"")), "json.parse rejects unescaped control char")
+  t.assert(is_err(json.parse("1e309")), "json.parse rejects F64 overflow")
+  big_s = json.stringify(JsonValue.jnum(1000000000000000000000000000000.0))
+  t.assert(big_s.len > 0 and big_s != "null", "json.stringify formats large finite F64 safely")
+
+  # 2. std/path trailing separators & absolute join
+  t.assert_eq_str(path.basename("/foo/bar/"), "bar", "path.basename strips trailing /")
+  t.assert_eq_str(path.dirname("/foo/bar/"), "/foo", "path.dirname strips trailing /")
+  t.assert_eq_str(path.dirname("///"), "/", "path.dirname on ///")
+  t.assert_eq_str(path.join("/a", "/b"), "/b", "path.join with absolute rhs")
+
+  # 3. std/url case-insensitive scheme, userinfo, port sign rejection, #fragment redirect
+  t.assert(is_ok(url.parse("HTTP://example.com/")), "url.parse accepts uppercase scheme")
+  u_ui = url.parse("http://user:pass@example.com:8080/p")
+  match u_ui
+  when .ok(u)
+    t.assert_eq_str(u.host, "example.com", "url.parse strips userinfo")
+    t.assert_eq_i64(u.port.to_i64, 8080, "url.parse port after userinfo")
+  when .err(_)
+    t.assert(false, "url.parse userinfo failed")
+  end
+  t.assert(is_err(url.parse("http://example.com:+80/")), "url.parse rejects + in port")
+  u_base_r = url.parse("http://example.com/docs/api?q=1")
+  match u_base_r
+  when .ok(ub)
+    u_frag = url.resolve_redirect(ub, "#sec")
+    match u_frag
+    when .ok(uf)
+      t.assert_eq_str(uf.path, "/docs/api", "url.resolve_redirect preserves path on #fragment")
+    when .err(_)
+      t.assert(false, "url.resolve_redirect #fragment failed")
+    end
+  when .err(_)
+    t.assert(false, "url.parse base failed")
+  end
+
+  # 4. std/map tombstone churn does not grow capacity unboundedly
+  cm = StrIntMap.new()
+  ci: I64 = 0
+  while ci < 500
+    k = "k#{ci}"
+    cm.set(k, ci)
+    _ = cm.remove(k)
+    ci += 1
+  end
+  t.assert_eq_i64(cm.len().to_i64, 0, "StrIntMap len 0 after churn")
+  t.assert(cm.states.len <= 32, "StrIntMap capacity stays bounded under tombstone churn")
+
+  # 5. std/interop/v sliced VArray does not double-apply a.offset
+  sbuf: StaticArray[I64, 4] = [10, 20, 30, 40]
+  sliced_va = VArray.new(bitcast[Ptr[Void]?](&sbuf[2]), 16, 2, 2, v_rt.v_flag_borrowed, 8)
+  t.assert_eq_i64(v_rt.array_get_i64(sliced_va, 0) ?? -1, 30, "sliced VArray[0] reads 30 without double offset")
+  t.assert_eq_i64(v_rt.array_get_i64(sliced_va, 1) ?? -1, 40, "sliced VArray[1] reads 40 without double offset")
 end

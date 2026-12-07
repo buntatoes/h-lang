@@ -14,7 +14,7 @@ third-party software:
      in full below.
 
 Note: Optional runtime integrations (such as POSIX OpenSSL `libssl`/`libcrypto`
-for `std/tls`, `.NET` `hostfxr` for `std/dotnet`, and OS system libraries) are
+for `std/tls`, and OS system libraries) are
 loaded dynamically from the host system at runtime and are not bundled in H
 release archives.
 

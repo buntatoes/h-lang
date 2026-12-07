@@ -1,12 +1,12 @@
 # Foreign Interop
 
-**H** calls C directly with `extern "C"` (functions and globals), exports unmangled C/Win32/COM symbols with `@[export]` and cross-ABI `@[callconv("...")]`, builds constant vtables in read-only memory without runtime constructors, and loads `.so`/`.dll` plugins at runtime through `std/ffi`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper (supporting both Itanium and MSVC ABIs, with C++ exceptions trapped at the wrapper). The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, overloads, an `enum class`, `std::string`, and exceptions, built with `g++`, MinGW `g++`, and MSVC `cl.exe /W3 /WX`. That is one header in this repo, not every C++ header on the system. `hl-bindgen-dotnet` reads a JSON file (`examples/dotnet_bindgen/bindings.json`) and writes the C# exports, the two-way F# discriminated union mapping, and the matching H declarations. The call is still a native function pointer loaded dynamically from `libhostfxr.so` or `hostfxr.dll`. D and Objective-C are unchanged: D can start its runtime and pin a pointer, and Objective-C can send a message on Linux. Both `linux-x86_64` and `windows-x86_64` CI jobs build and run `ledger.hpp`, the MSVC `--no-gc` DLL/vtable test, and the JSON `.NET` generator end to end.
+**H** calls C directly with `extern "C"` (functions and globals), exports unmangled C/Win32/COM symbols with `@[export]` and cross-ABI `@[callconv("...")]`, builds constant vtables in read-only memory without runtime constructors, and loads `.so`/`.dll` plugins at runtime through `std/ffi`. `hl-bindgen-cpp` reads a C++ header and writes a C wrapper (supporting both Itanium and MSVC ABIs, with C++ exceptions trapped at the wrapper). The header it is tested on is `examples/cpp_real_header/ledger.hpp`: a namespace, a class, overloads, an `enum class`, `std::string`, and exceptions, built with `g++`, MinGW `g++`, and MSVC `cl.exe /W3 /WX`. That is one header in this repo, not every C++ header on the system. For **V**, `std/interop/v` models V 0.5+ C-ABI values (`VString`, `VArray`, `VMap`) with zero-copy borrowed views, `hl-bindgen-v` generates H declarations directly from `.v` sources, and `hlc --emit-c-header` lets V code link and call freestanding H objects natively.
 
 ---
 
 ## 1. Direct `extern "C"` ABI
 
-`extern "C"` declarations bind directly to C symbols exported by C, Zig, Rust (`extern "C"`), V (`@[export]`), D (`-betterC`), or NativeAOT libraries.
+`extern "C"` declarations bind directly to C symbols exported by C, C++ wrappers, V (`@[export: '...']`), or other C-ABI native libraries.
 
 ### Syntax
 
@@ -142,139 +142,63 @@ Every generated `extern "C"` C++ wrapper clears a `thread_local std::string g_hl
 
 ---
 
-## 3. Full D Runtime Bridge (`std/interop/druntime`)
+## 3. Bidirectional V Interop (`std/interop/v` & `hl-bindgen-v`)
 
-D code compiled with `-betterC` links directly via `extern "C"`. When linking **GC-enabled D modules**, H and D each have a collector. `std/interop/druntime` starts the D runtime and can pin a pointer so the D collector leaves it alone.
+H supports bidirectional native interop with **V** (`v` 0.5+) over the C ABI, tested against V 0.5.3 with both `-gc none` and default GC-enabled V shared libraries:
 
-### API (`std/interop/druntime.hln`)
+1. **H calling V (`std/interop/v` + `hl-bindgen-v`):** Bind either `@[export: '...']` V functions directly or whole V modules via `--emit-v-shim`, mapping `VString`, `VArray`, `VMap`, fixed arrays `[N]T`, enum backing reprs, `mut` parameters (`Ptr[T]`), struct methods, function-pointer callbacks, `?T` Options (`T?`), and `!T` Results (`Result[T, String]`).
+2. **V calling H (`hlc -c --no-gc --freestanding --emit-c-header` + `hl-bindgen-v --from-h`):** Compile a freestanding H module to a native `.o` and C11 header (`.h`), and generate a ready-to-import V module with `#flag`, `#include`, `C.*` declarations, and `pub fn` wrappers.
 
-- `@[nogc] init() -> Bool` — initializes `druntime` (`rt_init() != 0`)
-- `@[nogc] term() -> Bool` — shuts down `druntime` (`rt_term() != 0`)
-- `@[nogc] gc_add_root(ptr: Ptr[Void]) -> Void` — pins a D heap object in D's GC root set (`gc_addRoot`)
-- `@[nogc] gc_remove_root(ptr: Ptr[Void]) -> Void` — unpins a D heap object (`gc_removeRoot`)
-- `@[nogc] gc_collect() -> Void` — triggers a D garbage collection (`gc_collect`)
-- `class DRootPin` — RAII-style wrapper calling `gc_addRoot` in `initialize(@ptr)` and exposing `unpin()` (pair with `defer pin.unpin()`)
+### V ABI Module (`std/interop/v.hln`)
 
-### Example Workflow
+`std/interop/v` defines V 0.5.3 C-ABI structs and conversion helpers (layouts match V 0.5.3 on 64-bit Linux; generic V containers or future V runtime layout changes are outside what is checked):
 
-```ruby
-import "std/interop/druntime" as druntime
+- `VString` (`{ str: Ptr[U8]?, len: Isize, is_lit: Isize }`, 24 bytes on 64-bit)
+  - `string_from_h(s: String) -> VString` / `string_from_cstr(p: Ptr[U8], len: Usize) -> VString` — creates a borrowed `VString` with `is_lit = 1` so V will not free the pointer
+  - `string_to_h(vs: VString) -> String` — copies bytes into a GC-managed H `String`
+  - `string_ptr`, `string_len`, `string_is_empty`, `string_is_literal`, `string_eq`, `string_eq_h`
+- `VArray` (`{ data: Ptr[Void]?, offset: Isize, len: Isize, cap: Isize, flags: U32, element_size: Isize }`, 48 bytes on 64-bit)
+  - `array_from_ptr[T](ptr: Ptr[T], len: Usize) -> VArray` / `array_from_slice[T](s: Slice[T]) -> VArray` — zero-copy borrowed view marked `nogrow | nofree`
+  - Bounds-checked getters (`array_get_i64`, `array_get_i32`, `array_get_u64`, `array_get_u32`, `array_get_f64`, `array_get_f32`, `array_get_u8`, `array_get_bool`, `array_get_string`), mutators (`array_set_i64`, `array_set_f64`, `array_set_u8`), and converters (`array_to_h_i64`, `array_to_h_f64`, `array_to_h_strings`)
+- `VMap` / `VMapData` / `VDenseArray` (8 / 160 / 64 bytes on 64-bit)
+  - `map_len`, `map_slot_count`, `map_slot_alive`, `map_slot_key_ptr`, `map_slot_val_ptr` — live DenseArray slot inspection skipping tombstones
+  - Typed lookups: `map_has_string`, `map_get_string_i64`, `map_get_string_f64`, `map_get_string_string`, `map_get_i64_i64` (linear scan over `DenseArray` slots)
+- `open_lib` / `open_lib_cstr` / `init_v_gc` — dynamic loading of V shared libraries via `std/ffi`
 
-extern "C" def d_account_new(name: Ptr[U8], initial: I64) -> Ptr[Void]
-extern "C" def d_account_deposit(acct: Ptr[Void], amount: I64) -> I64
-extern "C" def d_account_summary(acct: Ptr[Void]) -> Ptr[U8]
+### V Binding Generator (`hl-bindgen-v`)
 
-def main() -> I32
-  if !druntime.init()
-    return 1
-  end
-  defer druntime.term()
+`tools/hl_bindgen_v.hln` (`hl-bindgen-v`) scans a `.v` file or module directory (skipping `*_test.v`, generic declarations, and variadic functions).
 
-  acct = d_account_new("Ada", 100)
-  pin = DRootPin.new(acct)
-  defer pin.unpin()
-
-  _ = d_account_deposit(acct, 45)
-  druntime.gc_collect()
-  bal = d_account_deposit(acct, 55)
-  puts("#{String.from_cstr(d_account_summary(acct))} bal=#{bal}")
-  0
-end
-```
-
-Compile and link with LDC (`ldc2`):
+Direct `@[export: '...']` bindings (`-gc none` or default GC):
 
 ```bash
-ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of=greeter.o
-./build/bin/hlc run examples/d_interop/main.hln greeter.o \
-  -lphobos2-ldc-shared -ldruntime-ldc-shared
+./build/bin/hl-bindgen-v examples/v_interop/vmath.v --out-hl examples/v_interop/vmath_bind.hln
+v -shared -gc none -o libvmath examples/v_interop/vmath.v
+./build/bin/hlc examples/v_interop/main.hln -L. -lvmath -Wl,-rpath,. -o h_calls_v
+./h_calls_v
 ```
 
----
-
-## 4. Objective-C Runtime Bridge (`std/interop/objc`)
-
-`std/interop/objc` binds to the **GCC / GNUstep Objective-C runtime (`libobjc`)** on Linux using `objc_msg_lookup`. (Note: Apple's macOS `libobjc` dispatches with `objc_msgSend` rather than `objc_msg_lookup`, so this module currently targets Linux GCC/GNUstep `libobjc` only.) It supports sending messages to existing classes and registering new Objective-C classes whose method implementations (`IMP`) are `@[nogc]` H functions.
-
-### API (`std/interop/objc.hln`)
-
-All functions except `class_name` are `@[nogc]`:
-
-- **Class & selector lookup:** `get_class(name)`, `lookup_class(name)`, `sel(name)` (`sel_registerName`), `class_name(obj) -> String`
-- **Dynamic class construction:**
-  - `allocate_class_pair(super_cls: Ptr[Void]?, name: Ptr[U8], extra: Usize) -> Ptr[Void]?`
-  - `add_method(cls: Ptr[Void], selector: Ptr[Void], imp: Ptr[Void], types: Ptr[U8]) -> Bool`
-  - `register_class_pair(cls: Ptr[Void]) -> Void`
-- **Instance lifecycle & ivars:**
-  - `create_instance(cls: Ptr[Void], extra_bytes: Usize) -> Ptr[Void]?`
-  - `indexed_ivars(obj: Ptr[Void]) -> Ptr[Void]`
-  - `dispose(obj: Ptr[Void]) -> Void`
-- **Dynamic message dispatch:**
-  - `msg_lookup(obj: Ptr[Void], selector: Ptr[Void]) -> Ptr[Void]` (`objc_msg_lookup`)
-  - Typed helpers resolving selector + `objc_msg_lookup` + `.as_fn[@[nogc] Fn(...)]()` dispatch:
-    - `send_void(obj, sel_name)`
-    - `send_void_i64(obj, sel_name, a0)`
-    - `send_i64(obj, sel_name) -> I64`
-    - `send_i64_1(obj, sel_name, a0) -> I64`
-    - `send_i64_2(obj, sel_name, a0, a1) -> I64`
-    - `send_cstr(obj, sel_name) -> Ptr[U8]`
-
-Registering a `@[nogc]` H function as an Objective-C `IMP` uses `(&imp_fn).as_ptr[Void]()` with the Objective-C type encoding string (e.g. `"q@:q"` for `I64 (id, SEL, I64)`).
-
-Build and run:
+Idiomatic V module bindings with `--emit-v-shim` (regular `pub fn`, struct methods, callbacks, `?T` Options -> `T?`, `!T` Results -> `Result[T, String]`, and GC-enabled V shared libraries):
 
 ```bash
-./build/bin/hlc run examples/objc_interop/main.hln -lobjc
+./build/bin/hl-bindgen-v examples/v_interop/vpkg \
+  --emit-v-shim examples/v_interop/vpkg/ledger_shim.v \
+  --out-hl ledger_bind.hln
+v -shared -o libvpkg examples/v_interop/vpkg
+./build/bin/hlc examples/v_interop/rich_main.hln -L. -lvpkg -Wl,-rpath,. -o rich_main
+./rich_main
 ```
 
----
+### Calling H from V (`--from-h`)
 
-## 5. .NET Interop — C# & F# (`std/interop/dotnet`)
-
-H supports two C-ABI integration models for .NET assemblies (passing C-ABI primitive types and sequential structs, not arbitrary managed object graphs):
-
-1. **NativeAOT (`[UnmanagedCallersOnly]`):** Compile a C# or F# library with .NET NativeAOT into a native shared/static library and call its exported symbols directly via `extern "C"`.
-2. **Dynamic CoreCLR Hosting (`std/interop/dotnet` + `runtime/hl_hostfxr.c`):** Host the CoreCLR runtime inside an H process by dynamically loading `libhostfxr.so` (`dlopen` on Linux) or `hostfxr.dll` (`LoadLibraryW` with UTF-16LE paths on Windows — zero `-lhostfxr` link dependency), load `.dll` assemblies at runtime, and invoke both `[UnmanagedCallersOnly]` methods and managed delegate methods.
-
-### CoreCLR Hosting API (`std/interop/dotnet.hln`)
-
-- `open(runtime_config_path: String) -> DotNetHost?` — initializes CoreCLR from a `.runtimeconfig.json` file (discovering `hostfxr` under `DOTNET_ROOT` or standard system paths) and acquires the `hdt_load_assembly_and_get_function_pointer` loader.
-- `open_with_root(runtime_config_path: String, dotnet_root: String?) -> DotNetHost?` — explicit `dotnet_root` override.
-- `class DotNetHost`:
-  - `get_unmanaged_fn(assembly_path, type_name, method_name) -> Ptr[Void]?` — resolves a C# `[UnmanagedCallersOnly]` method.
-  - `get_delegate_fn(assembly_path, type_name, method_name, delegate_type_name) -> Ptr[Void]?` — resolves a managed method matching a named .NET delegate type (used for F# modules).
-  - `close() -> Void` — shuts down the hostfxr context via `hostfxr_close` (pair with `defer host.close()`).
-
-Cast returned pointers into callable H raw function pointers with `.as_fn[@[nogc] Fn(...) -> R]()`:
-
-```ruby
-add_mul_p = host.get_unmanaged_fn(cs_dll, "HlDotNet.MathOps, CSharpLib", "AddMul")
-if add_mul_p != nil
-  add_mul = add_mul_p.as_fn[@[nogc] Fn(I64, I64, I64) -> I64]()
-  result = add_mul(3, 4, 6)
-end
-```
-
-### JSON-Driven C# & F# Generator (`hl-bindgen-dotnet`)
-
-Instead of hand-writing boilerplate wrappers and F# discriminated union structs, `tools/hl_bindgen_dotnet.hln` (`hl-bindgen-dotnet`) reads a plain JSON specification (`examples/dotnet_bindgen/bindings.json`) naming the C# methods and F# discriminated unions and emits:
-
-- `--out-cs`: C# `[UnmanagedCallersOnly]` export shims (mapping primitives, `Bool` via `byte`, and UTF-8 `String` via pointer+length, zero `-unsafe`)
-- `--out-fs`: F# `[<Struct; StructLayout(LayoutKind.Sequential)>]` flat C-ABI structs, **two-way** `ToC_<Union>` / `FromC_<Union>` discriminated union mappers, delegate types, and bridge methods
-- `--out-hl`: matching `@[repr(C)]` structs, H payload `enum`s, **two-way** `to_c_*` / `from_c_*` mappers, and `DotNetHost` wrapper functions calling the native function pointers
+Emit a freestanding object and C11 header from H, then generate V bindings with `--from-h` (covers `@[repr(C)] struct`, `@[repr(...)] enum`, scalar `const`, and `@[export]` functions; skips generic declarations and payloaded enums):
 
 ```bash
-./build/bin/hl-bindgen-dotnet examples/dotnet_bindgen/bindings.json \
-  --out-cs GeneratedExports.cs \
-  --out-fs GeneratedBridge.fs \
-  --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
-```
-
-The H program loads `hostfxr` when it runs (Linux `libhostfxr.so` or Windows `hostfxr.dll`). It does not link `-lhostfxr`:
-
-```bash
-./build/bin/hlc examples/dotnet_bindgen/main.hln -o dotnet_bindgen_demo
-./dotnet_bindgen_demo examples/dotnet_interop/hl_dotnet.runtimeconfig.json CSharpGen.dll FSharpGen.dll
+./build/bin/hlc -c --no-gc --freestanding --emit-c-header hlib.h examples/v_interop/hlib.hln -o hlib.o
+./build/bin/hl-bindgen-v --from-h examples/v_interop/hlib.hln \
+  --out-v hlib_bind.v --module main --header hlib.h --obj hlib.o
+v -o v_calls_h .
+./v_calls_h
 ```
 
 ---

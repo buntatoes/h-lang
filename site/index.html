@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>H — a hybrid compiled language</title>
-  <meta name="description" content="H is a hybrid high-level and low-level compiled language for x86_64 and ARM. Ruby-inspired syntax, compile-time nil safety, @[nogc], and optional LLVM, C, or Zig backends.">
+  <meta name="description" content="H is a hybrid high-level and low-level compiled language for x86_64 and ARM. Ruby-inspired syntax, compile-time nil safety, @[nogc], and LLVM or C backends.">
   <meta name="theme-color" content="#d11b48">
   <link rel="canonical" href="https://h-lang.dev/">
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -128,12 +128,12 @@
             <p>Garbage-collected by default, with hard <code>@[nogc]</code> checks when you want to avoid allocations. Scoped arenas, manual heap allocation, <code>--no-gc</code>, and zero-libc <code>--freestanding</code> builds are built in.</p>
           </div>
           <div class="feature-item">
-            <h3>LLVM, C &amp; Zig backends</h3>
-            <p>Compiles ahead of time to native binaries through LLVM with no runtime VM. Optional C (bootstrap subset) and standalone Zig backends also work without LLVM.</p>
+            <h3>LLVM &amp; C backends</h3>
+            <p>Compiles ahead of time to native binaries through LLVM with no runtime VM. An optional C backend also builds and runs the bootstrap subset without LLVM.</p>
           </div>
           <div class="feature-item">
-            <h3>Native objects &amp; C ABI interop</h3>
-            <p>Emit standard <code>.o</code> and <code>.obj</code> files alongside generated C headers and Zig bindings. Includes <code>extern "C"</code>, <code>@[export]</code>, inline assembly, and interop bridges for C++, C#, D, and Objective-C.</p>
+            <h3>Native objects &amp; C/C++/V interop</h3>
+            <p>Emit standard <code>.o</code> and <code>.obj</code> files alongside generated C headers. Includes <code>extern "C"</code>, <code>@[export]</code>, inline assembly, C++ shim generation, and bidirectional V interop.</p>
           </div>
           <div class="feature-item">
             <h3>Self-hosted toolchain &amp; <code>std/</code></h3>

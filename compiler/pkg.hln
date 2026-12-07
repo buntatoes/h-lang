@@ -77,7 +77,7 @@ def pk_infer_name_from_url(u: String) -> String
   i: Usize = 0
   while i < base.len
     if base[i] == '-'
-      if i + 1 < base.len and (base[i + 1] == 'v' or (base[i + 1] >= '0' and base[i + 1] <= '9'))
+      if i + 1 < base.len and ((base[i + 1] == 'v' and i + 2 < base.len and base[i + 2] >= '0' and base[i + 2] <= '9') or (base[i + 1] >= '0' and base[i + 1] <= '9'))
         dash = i.to_i64
         break
       end

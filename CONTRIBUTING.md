@@ -6,7 +6,7 @@ The language is **H**. This repository is `h-lang`.
 
 ## Build
 
-H is developed on Linux x86_64. You need GCC or Clang, and LLVM 19 or newer. Zig and Boehm GC are not required.
+H is developed on Linux x86_64. You need GCC or Clang, and optionally LLVM 19 or newer. Boehm GC is not required.
 
 ```bash
 make bootstrap

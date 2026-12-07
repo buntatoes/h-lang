@@ -223,9 +223,11 @@ def stringify(v: JsonValue) -> String
     if ((bitcast[U64](n) >> 52) & 0x7FF) == 0x7FF
       return "null"
     end
-    ni = n.to_i64
-    if n > -9007199254740992.0 and n < 9007199254740992.0 and ni.to_f64 == n
-      return "#{ni}"
+    if n > -9007199254740992.0 and n < 9007199254740992.0
+      ni = n.to_i64
+      if ni.to_f64 == n
+        return "#{ni}"
+      end
     end
     "#{n}"
   when .jstr(s)
@@ -258,9 +260,11 @@ end
 class JsonParser
   src: String
   pos: Usize
+  depth: I32
 
   def initialize(@src: String)
     @pos = 0
+    @depth = 0
   end
 
   def skip_ws() -> Void
@@ -388,6 +392,8 @@ class JsonParser
         else
           return Result[String, String].err("invalid escape in JSON string")
         end
+      elsif c < 0x20
+        return Result[String, String].err("unescaped control character in JSON string")
       else
         bytes.push(c)
       end
@@ -406,9 +412,16 @@ class JsonParser
       return Result[F64, String].err("invalid number at offset #{start}")
     end
     val: F64 = 0.0
-    while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
-      val = val * 10.0 + (@src[@pos] - '0').to_f64
+    if @src[@pos] == '0'
       @pos += 1
+      if @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        return Result[F64, String].err("leading zero in JSON number at offset #{start}")
+      end
+    else
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        val = val * 10.0 + (@src[@pos] - '0').to_f64
+        @pos += 1
+      end
     end
     if self.peek() == '.'
       @pos += 1
@@ -460,6 +473,9 @@ class JsonParser
         ei += 1
       end
     end
+    if ((bitcast[U64](val) >> 52) & 0x7FF) == 0x7FF
+      return Result[F64, String].err("JSON number out of F64 range at offset #{start}")
+    end
     if neg
       val = -val
     end
@@ -467,6 +483,9 @@ class JsonParser
   end
 
   def parse_value() -> Result[JsonValue, String]
+    if @depth >= 512
+      return Result[JsonValue, String].err("JSON nesting depth exceeded maximum (512)")
+    end
     self.skip_ws()
     if @pos >= @src.len
       return Result[JsonValue, String].err("unexpected end of JSON input")
@@ -478,10 +497,12 @@ class JsonParser
     end
     if c == '['
       @pos += 1
+      @depth += 1
       items = Array[JsonValue].new()
       self.skip_ws()
       if self.peek() == ']'
         @pos += 1
+        @depth -= 1
         return Result[JsonValue, String].ok(JsonValue.jarr(items))
       end
       while true
@@ -492,18 +513,22 @@ class JsonParser
           @pos += 1
         elsif self.peek() == ']'
           @pos += 1
+          @depth -= 1
           return Result[JsonValue, String].ok(JsonValue.jarr(items))
         else
+          @depth -= 1
           return Result[JsonValue, String].err("expected ',' or ']' at offset #{@pos}")
         end
       end
     end
     if c == 123
       @pos += 1
+      @depth += 1
       fields = Array[JsonField].new()
       self.skip_ws()
       if self.peek() == 125
         @pos += 1
+        @depth -= 1
         return Result[JsonValue, String].ok(JsonValue.jobj(fields))
       end
       while true
@@ -511,6 +536,7 @@ class JsonParser
         k = self.parse_string()?
         self.skip_ws()
         if self.peek() != ':'
+          @depth -= 1
           return Result[JsonValue, String].err("expected ':' after object key at offset #{@pos}")
         end
         @pos += 1
@@ -521,8 +547,10 @@ class JsonParser
           @pos += 1
         elsif self.peek() == 125
           @pos += 1
+          @depth -= 1
           return Result[JsonValue, String].ok(JsonValue.jobj(fields))
         else
+          @depth -= 1
           return Result[JsonValue, String].err("expected ',' or '}' at offset #{@pos}")
         end
       end

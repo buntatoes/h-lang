@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
-# Comprehensive Zig-free verification suite for H:
+# Comprehensive verification suite for H:
 # fixed-point C snapshot reproducibility, zero-libgc/zero-libLLVM checks,
 # all pure-H test suites, all examples, hlcheck/hlrun, negative SPEC checks,
-# multi-module visibility/ambiguity checks, and C++/D/ObjC/.NET interop.
+# multi-module visibility/ambiguity checks, and C/C++/V interop.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -41,7 +41,7 @@ esac
 
 TMP_DIR="$(mktemp -d /tmp/hl_test_all.XXXXXX)"
 HTTPS_PID=""
-trap '[ -n "$HTTPS_PID" ] && kill "$HTTPS_PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hln"' EXIT
+trap '[ -n "$HTTPS_PID" ] && kill "$HTTPS_PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln" "$REPO_ROOT/examples/v_interop/vmath_bind.hln"' EXIT
 
 cd "$REPO_ROOT"
 
@@ -68,13 +68,13 @@ if ! grep -q -- "--emit-c does not support" "$TMP_DIR/unsupported.err"; then
 fi
 
 echo "=== 2. Shared library audit (zero libgc.so, zero libLLVM on tools/apps) ==="
-for bin in "$BUILD_DIR/bin/hlc" "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hlpkg" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-dotnet" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
+for bin in "$BUILD_DIR/bin/hlc" "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hlpkg" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-v" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -q 'libgc\.so'; then
     echo "FAIL: $bin links libgc.so" >&2
     exit 1
   fi
 done
-for bin in "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hlpkg" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-dotnet" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
+for bin in "$BUILD_DIR/bin/hlfmt" "$BUILD_DIR/bin/hl-lsp" "$BUILD_DIR/bin/hlpkg" "$BUILD_DIR/bin/hl-bindgen-cpp" "$BUILD_DIR/bin/hl-bindgen-v" "$BUILD_DIR/bin/hlcheck" "$BUILD_DIR/bin/hlrun"; do
   if ldd "$bin" | grep -qi 'libLLVM'; then
     echo "FAIL: $bin links libLLVM" >&2
     exit 1
@@ -297,6 +297,69 @@ check_reject "missing return" "def main() -> I32
     end
   end
   _ = cb(1)
+  0
+end"
+check_reject "mut def" "struct S
+  x: I64
+  def bad(@x: I64) -> Void
+  end
+end
+def main() -> I32
+  0
+end"
+check_reject "unwrap first" "struct Counter
+  n: I64
+  mut def inc() -> I64
+    @n += 1
+    @n
+  end
+end
+def main() -> I32
+  c: Counter? = Counter.new(0)
+  _ = c&.inc()
+  0
+end"
+check_reject "index expression" "def main() -> I32
+  a: Array[I64] = [1, 2, 3]
+  _ = a[\"bad\"]
+  0
+end"
+check_reject "def ==" "struct Pt
+  x: I64
+end
+def main() -> I32
+  _ = (Pt.new(1) == Pt.new(1))
+  0
+end"
+check_reject "non-scalar" "def main() -> I32
+  x: I64? = 1
+  match x
+  when 1
+  else
+  end
+  0
+end"
+check_reject "infinite size" "struct BadRec
+  link: BadRec
+end
+def main() -> I32
+  _ = sizeof[BadRec]()
+  0
+end"
+check_reject "too few arguments" "extern \"C\" def printf(fmt: Ptr[U8], ...) -> I32
+def main() -> I32
+  _ = printf()
+  0
+end"
+check_reject "overflows 64-bit" "def main() -> I32
+  x: U64 = 18446744073709551616
+  _ = x
+  0
+end"
+check_reject "Ptr[Void]" "def bump(p: Ptr[Void]) -> Ptr[Void]
+  p.offset(4)
+end
+def main() -> I32
   0
 end"
 check_reject "non-exhaustive" "def pick(x: I64) -> String
@@ -566,11 +629,14 @@ def main() -> I32
 end"
 echo "  47 negative SPEC & soundness cases passed"
 
-# CLI flag & tool regression checks (--emit-llvm -o, --emit-zig-abi + --emit-c-header, hlcheck/hlrun strict flags)
+# CLI flag & tool regression checks (--emit-llvm -o, --emit-c-header, hlcheck/hlrun strict flags)
 cat << 'EOF' > "$TMP_DIR/cli_emit_test.hln"
+const cli_magic: U32 = 0x1234
+
 @[align(16)]
 struct Aligned16
   a: U64
+  buf: StaticArray[U8, 8]
 end
 @[export]
 def add_cli(x: I32, y: I32) -> I32
@@ -579,10 +645,9 @@ end
 EOF
 "$HLC" --emit-llvm "$TMP_DIR/cli_emit_test.hln" -o "$TMP_DIR/cli_out.ll"
 grep -Fq "define" "$TMP_DIR/cli_out.ll"
-"$HLC" --emit-zig-abi "$TMP_DIR/cli_out.zig" --emit-c-header "$TMP_DIR/cli_out.h" "$TMP_DIR/cli_emit_test.hln"
-test -s "$TMP_DIR/cli_out.zig"
+"$HLC" --emit-c-header "$TMP_DIR/cli_out.h" "$TMP_DIR/cli_emit_test.hln"
 test -s "$TMP_DIR/cli_out.h"
-printf '#include "%s"\nint dummy(void) { return add_cli(1, 2); }\n' "$TMP_DIR/cli_out.h" > "$TMP_DIR/cli_hdr_chk.c"
+printf '#include "%s"\nint dummy(void) { return add_cli(1, (int32_t)G_main__cli_magic); }\n' "$TMP_DIR/cli_out.h" > "$TMP_DIR/cli_hdr_chk.c"
 gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only "$TMP_DIR/cli_hdr_chk.c"
 if "$BUILD_DIR/bin/hlcheck" --unknown-flag apps/hlcheck >/dev/null 2>&1; then
   echo "FAIL: hlcheck accepted unknown flag" >&2
@@ -729,7 +794,7 @@ check_reject "Embed.bytes: file not found" "def main() -> I32
 end"
 echo "  binary Embed.bytes checks passed"
 
-echo "=== 8. Native & managed interop bridges ==="
+echo "=== 8. Native interop bridges (C, C++, V) ==="
 "$BUILD_DIR/bin/hl-bindgen-cpp" examples/cpp_interop/counter.hpp \
   --out-cpp "$TMP_DIR/counter_shim.cpp" \
   --out-hl examples/cpp_interop/counter_bind.hln
@@ -780,61 +845,156 @@ grep -Fq 'def c_WinCalc_total(self_ptr: Ptr[Void]) -> U64' "$TMP_DIR/msvc_bind.h
 grep -Fq 'def win_id_i32(x: I32) -> I32 = "win_id_i32"' "$TMP_DIR/msvc_bind.hln"
 echo "  MSVC hl-bindgen-cpp (--abi msvc --dll) check passed"
 
-if command -v ldc2 >/dev/null 2>&1; then
-  ldc2 -c -O2 -relocation-model=pic examples/d_interop/greeter.d -of="$TMP_DIR/d_greeter.o"
-  d_out="$("$HLC" run --runtime "$RT" examples/d_interop/main.hln "$TMP_DIR/d_greeter.o" -lphobos2-ldc-shared -ldruntime-ldc-shared)"
-  if [ "$d_out" != "d_interop bal=200 summary=Ada:200" ]; then
-    echo "FAIL: D interop got '$d_out'" >&2
-    exit 1
-  fi
-  echo "  D interop passed"
+# V interop: std/interop/v ABI + hl-bindgen-v (direct, --emit-v-shim, --from-h) + live bidirectional V <-> H tests when `v` is installed
+"$BUILD_DIR/bin/hl-bindgen-v" examples/v_interop/vmath.v --out-hl examples/v_interop/vmath_bind.hln
+grep -Fq 'enum OpKind' examples/v_interop/vmath_bind.hln
+grep -Fq 'struct Vec2' examples/v_interop/vmath_bind.hln
+grep -Fq 'def vmath_apply(a: I64, b: I64, op: OpKind) -> I64 = "vmath_apply"' examples/v_interop/vmath_bind.hln
+grep -Fq 'def vmath_greeting() -> VString = "vmath_greeting"' examples/v_interop/vmath_bind.hln
+
+# Verify directory scan + --emit-v-shim + --from-h codegen even without `v` installed
+"$BUILD_DIR/bin/hl-bindgen-v" examples/v_interop/vpkg \
+  --emit-v-shim "$TMP_DIR/check_ledger_shim.v" \
+  --out-hl "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq '@[repr(U8)]' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'coeffs: StaticArray[F64, 4]' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'cb: @[nogc] Fn(I64, I64) -> I64' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'def maybe_div(a: I64, b: I64) -> I64?' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'def checked_div(a: I64, b: I64) -> Result[F64, String]' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'def make_scores() -> VMap = "hlv_make_scores"' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq 'def double_in_place(xs: Ptr[VArray]) -> I64 = "hlv_double_in_place"' "$TMP_DIR/check_ledger_bind.hln"
+grep -Fq "pub fn hlv_packet_scale(mut hlv_self Packet, hlv_p0 f64) f64" "$TMP_DIR/check_ledger_shim.v"
+
+"$BUILD_DIR/bin/hl-bindgen-v" --from-h examples/v_interop/hlib.hln \
+  --out-v "$TMP_DIR/check_hlib_bind.v" --module main --header hlib.h --obj hlib.o
+grep -Fq 'pub const h_magic = u32(42)' "$TMP_DIR/check_hlib_bind.v"
+grep -Fq 'pub enum HOp as u8' "$TMP_DIR/check_hlib_bind.v"
+grep -Fq 'vals [4]i64' "$TMP_DIR/check_hlib_bind.v"
+grep -Fq 'pub fn h_sum_vec4(v &Vec4Sum) i64' "$TMP_DIR/check_hlib_bind.v"
+
+cat << 'EOF' > "$TMP_DIR/v_abi_unit.hln"
+import "std/interop/v" as v
+
+def main() -> I32
+  if sizeof[VString]() != 24 or sizeof[VArray]() != 48 or sizeof[VDenseArray]() != 64 or sizeof[VMapData]() != 160 or sizeof[VMap]() != 8
+    puts("bad_v_abi_sizes")
+    return 1
+  end
+  vs = v.string_from_h("hello-v")
+  if vs.len != 7 or vs.is_lit != 1 or !v.string_eq_h(vs, "hello-v") or v.string_eq_h(vs, "other")
+    puts("bad_vstring")
+    return 2
+  end
+  back = v.string_to_h(vs)
+  if back != "hello-v"
+    puts("bad_vstring_roundtrip")
+    return 3
+  end
+  buf = StaticArray[I64, 3].zero()
+  buf[0] = 10
+  buf[1] = 20
+  buf[2] = 30
+  va = v.array_from_slice[I64](buf.as_slice)
+  if va.len != 3 or va.element_size != 8 or (v.array_get_i64(va, 1) ?? 0) != 20
+    puts("bad_varray")
+    return 4
+  end
+  if !v.array_set_i64(va, 1, 99) or buf[1] != 99
+    puts("bad_varray_set")
+    return 5
+  end
+  arr_h = v.array_to_h_i64(va)
+  if arr_h.len != 3 or arr_h[0] != 10 or arr_h[1] != 99 or arr_h[2] != 30
+    puts("bad_varray_to_h")
+    return 6
+  end
+  empty_m = VMap.zero()
+  if v.map_len(empty_m) != 0 or v.map_has_string(empty_m, "x")
+    puts("bad_vmap_empty")
+    return 7
+  end
+  puts("v_abi_ok")
+  0
+end
+EOF
+vabi_out="$("$HLC" run --runtime "$RT" "$TMP_DIR/v_abi_unit.hln")"
+if [ "$vabi_out" != "v_abi_ok" ]; then
+  echo "FAIL: std/interop/v ABI test got '$vabi_out'" >&2
+  exit 1
 fi
+echo "  V bindgen (hl-bindgen-v) & std/interop/v ABI check passed"
 
-if printf 'int main(void){return 0;}\n' | gcc -x c - -lobjc -o "$TMP_DIR/probe_objc" >/dev/null 2>&1; then
-  objc_out="$("$HLC" run --runtime "$RT" examples/objc_interop/main.hln -lobjc)"
-  if [ "$objc_out" != "objc class=HlObjcCounter v1=42 v2=42" ]; then
-    echo "FAIL: Objective-C interop got '$objc_out'" >&2
+if command -v v >/dev/null 2>&1; then
+  mkdir -p "$TMP_DIR/v_interop"
+  # 1. Direct @[export] H -> V (-gc none)
+  v -shared -gc none -o "$TMP_DIR/v_interop/libvmath" examples/v_interop/vmath.v
+  "$HLC" examples/v_interop/main.hln --runtime "$RT" \
+    -L"$TMP_DIR/v_interop" -lvmath -Wl,-rpath,"$TMP_DIR/v_interop" \
+    -o "$TMP_DIR/v_interop/h_calls_v"
+  hv_out="$("$TMP_DIR/v_interop/h_calls_v")"
+  if [ "$hv_out" != "apply=52 dot=26 slen=7 sum=100 greet=hello from V" ]; then
+    echo "FAIL: H calling V got '$hv_out'" >&2
     exit 1
   fi
-  echo "  Objective-C interop passed"
-fi
 
-if command -v dotnet >/dev/null 2>&1 \
-  && ls -d /usr/share/dotnet/packs/Microsoft.NETCore.App.Ref/10.*/ref/net10.0 >/dev/null 2>&1 \
-  && ls -d /usr/share/dotnet/sdk/10.*/Roslyn/bincore/csc.dll >/dev/null 2>&1; then
-  mkdir -p "$TMP_DIR/dotnet"
-  REF="$(ls -d /usr/share/dotnet/packs/Microsoft.NETCore.App.Ref/10.*/ref/net10.0 | head -n 1)"
-  SDK="$(ls -d /usr/share/dotnet/sdk/10.* | head -n 1)"
-  for d in "$REF"/*.dll; do echo "-r:$d"; done > "$TMP_DIR/dotnet/refs.rsp"
-  dotnet "$SDK/Roslyn/bincore/csc.dll" -nologo -target:library -out:"$TMP_DIR/dotnet/CSharpLib.dll" "@$TMP_DIR/dotnet/refs.rsp" examples/dotnet_interop/CSharpLib.cs
-  dotnet "$SDK/FSharp/fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:"$TMP_DIR/dotnet/FSharpBridge.dll" "@$TMP_DIR/dotnet/refs.rsp" -r:"$SDK/FSharp/FSharp.Core.dll" examples/dotnet_interop/FSharpBridge.fs
-  cp "$SDK/FSharp/FSharp.Core.dll" "$TMP_DIR/dotnet/"
-  "$HLC" examples/dotnet_interop/main.hln --runtime "$RT" -o "$TMP_DIR/dotnet/dotnet_demo"
-  dn_out="$("$TMP_DIR/dotnet/dotnet_demo" examples/dotnet_interop/hl_dotnet.runtimeconfig.json "$TMP_DIR/dotnet/CSharpLib.dll" "$TMP_DIR/dotnet/FSharpBridge.dll")"
-  if [ "$dn_out" != "dotnet cs=42,fib=55 fs=Rect(5x8):40,Circle(4):48" ]; then
-    echo "FAIL: .NET interop got '$dn_out'" >&2
+  # 2. Full V module + --emit-v-shim + GC-enabled v -shared (methods, callbacks, Option, Result, Map, mutable array)
+  mkdir -p "$TMP_DIR/v_interop/vpkg"
+  cp examples/v_interop/vpkg/ledger.v "$TMP_DIR/v_interop/vpkg/"
+  "$BUILD_DIR/bin/hl-bindgen-v" "$TMP_DIR/v_interop/vpkg" \
+    --emit-v-shim "$TMP_DIR/v_interop/vpkg/ledger_shim.v" \
+    --out-hl "$TMP_DIR/v_interop/ledger_bind.hln"
+  v -shared -o "$TMP_DIR/v_interop/libvpkg" "$TMP_DIR/v_interop/vpkg"
+  cp examples/v_interop/rich_main.hln "$TMP_DIR/v_interop/rich_main.hln"
+  "$HLC" "$TMP_DIR/v_interop/rich_main.hln" --runtime "$RT" \
+    -L"$TMP_DIR/v_interop" -lvpkg -Wl,-rpath,"$TMP_DIR/v_interop" \
+    -o "$TMP_DIR/v_interop/h_calls_v_rich"
+  hvr_out="$("$TMP_DIR/v_interop/h_calls_v_rich")"
+  if [ "$hvr_out" != "rich_v_ok scaled=25 cb=43 div=4.5 map=35 tag=v:ok dsum=40" ]; then
+    echo "FAIL: H calling V (rich GC + shim) got '$hvr_out'" >&2
     exit 1
   fi
-  echo "  .NET C#/F# interop passed (dynamic hostfxr, zero -lhostfxr)"
 
-  # Generated C# & F# bindings from JSON spec (including two-way F# union mapping)
-  mkdir -p "$TMP_DIR/dotnet_gen"
-  "$BUILD_DIR/bin/hl-bindgen-dotnet" examples/dotnet_bindgen/bindings.json \
-    --out-cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs" \
-    --out-fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs" \
-    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
-  dotnet "$SDK/Roslyn/bincore/csc.dll" -nologo -target:library -out:"$TMP_DIR/dotnet_gen/CSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
-    examples/dotnet_bindgen/CSharpDomain.cs "$TMP_DIR/dotnet_gen/GeneratedExports.cs"
-  dotnet "$SDK/FSharp/fsc.dll" --nologo --target:library --targetprofile:netcore --noframework -o:"$TMP_DIR/dotnet_gen/FSharpDomain.dll" "@$TMP_DIR/dotnet/refs.rsp" \
-    -r:"$SDK/FSharp/FSharp.Core.dll" examples/dotnet_bindgen/FSharpDomain.fs "$TMP_DIR/dotnet_gen/GeneratedBridge.fs"
-  cp "$SDK/FSharp/FSharp.Core.dll" "$TMP_DIR/dotnet_gen/"
-  "$HLC" examples/dotnet_bindgen/main.hln --runtime "$RT" -o "$TMP_DIR/dotnet_gen/dotnet_bindgen_demo"
-  dng_out="$("$TMP_DIR/dotnet_gen/dotnet_bindgen_demo" examples/dotnet_interop/hl_dotnet.runtimeconfig.json "$TMP_DIR/dotnet_gen/CSharpDomain.dll" "$TMP_DIR/dotnet_gen/FSharpDomain.dll")"
-  if [ "$dng_out" != "gen_dotnet cs=42,fib=55,even=true,chk=105 fs=Rect(10x16):160,Circle(4):48,Point:0" ]; then
-    echo "FAIL: generated .NET C#/F# bindgen got '$dng_out'" >&2
+  # 3. V -> H manual C.* binding
+  "$HLC" -c --no-gc --freestanding --emit-c-header "$TMP_DIR/v_interop/hlib.h" \
+    examples/v_interop/hlib.hln -o "$TMP_DIR/v_interop/hlib.o"
+  cp examples/v_interop/call_h.v "$TMP_DIR/v_interop/call_h.v"
+  (cd "$TMP_DIR/v_interop" && v -o v_calls_h call_h.v)
+  vh_out="$("$TMP_DIR/v_interop/v_calls_h")"
+  if [ "$vh_out" != "from H: sum=13 prod=42" ]; then
+    echo "FAIL: V calling H got '$vh_out'" >&2
     exit 1
   fi
-  echo "  .NET C#/F# JSON bindgen passed (generated C# exports + two-way F# union)"
+
+  # 4. V -> H auto-generated via hl-bindgen-v --from-h
+  mkdir -p "$TMP_DIR/v_interop/hv_gen"
+  cp "$TMP_DIR/v_interop/hlib.h" "$TMP_DIR/v_interop/hlib.o" "$TMP_DIR/v_interop/hv_gen/"
+  "$BUILD_DIR/bin/hl-bindgen-v" --from-h examples/v_interop/hlib.hln \
+    --out-v "$TMP_DIR/v_interop/hv_gen/hlib_bind.v" --module main --header hlib.h --obj hlib.o
+  cat << 'EOF' > "$TMP_DIR/v_interop/hv_gen/main.v"
+module main
+
+fn main() {
+	p := h_compute_pair(6, 7)
+	m := h_apply_op(6, 7, .mul)
+	a := h_apply_op(6, 7, .add)
+	mut v4 := Vec4Sum{
+		vals: [i64(10), 20, 30, 40]!
+		total: 0
+	}
+	s := h_sum_vec4(&v4)
+	println('h_from_v magic=${h_magic} pair=${p.sum}/${p.prod} mul=${m} add=${a} v4=${s}/${v4.total}')
+	if h_magic != 42 || p.sum != 13 || p.prod != 42 || m != 42 || a != 13 || s != 100 || v4.total != 100 {
+		exit(1)
+	}
+}
+EOF
+  (cd "$TMP_DIR/v_interop/hv_gen" && v -o v_calls_h_gen .)
+  vhg_out="$("$TMP_DIR/v_interop/hv_gen/v_calls_h_gen")"
+  if [ "$vhg_out" != "h_from_v magic=42 pair=13/42 mul=42 add=13 v4=100/100" ]; then
+    echo "FAIL: V calling H (--from-h) got '$vhg_out'" >&2
+    exit 1
+  fi
+  echo "  Bidirectional V <-> H interop passed (direct -gc none, GC + --emit-v-shim, V -> H manual & --from-h)"
 fi
 
 echo "=== 9. Systems ABI, --no-gc libraries, inline/external asm, and negative typecheck gates ==="
@@ -1717,8 +1877,7 @@ EOF
   aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_os.c -o "$TMP_DIR/a64_os.o"
   aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_tls.c -o "$TMP_DIR/a64_tls.o"
   aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_ffi.c -o "$TMP_DIR/a64_ffi.o"
-  aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -Iruntime -c runtime/hl_hostfxr.c -o "$TMP_DIR/a64_fxr.o"
-  aarch64-linux-gnu-gcc -r -nostdlib "$TMP_DIR/a64_gc.o" "$TMP_DIR/a64_rt.o" "$TMP_DIR/a64_os.o" "$TMP_DIR/a64_tls.o" "$TMP_DIR/a64_ffi.o" "$TMP_DIR/a64_fxr.o" -o "$TMP_DIR/libhl_runtime_a64.o"
+  aarch64-linux-gnu-gcc -r -nostdlib "$TMP_DIR/a64_gc.o" "$TMP_DIR/a64_rt.o" "$TMP_DIR/a64_os.o" "$TMP_DIR/a64_tls.o" "$TMP_DIR/a64_ffi.o" -o "$TMP_DIR/libhl_runtime_a64.o"
 
   cat << 'EOF' > "$TMP_DIR/arm64_gc_app.hln"
 import "std/env" as env
@@ -1817,95 +1976,9 @@ grep -Fq 'dllexport' "$TMP_DIR/cross_arm64_win.ll"
 
 echo "  ARM64/ARM32/i686/WinARM64 cross-compile, AAPCS64+SysV64 C<->H ABI interop, AArch64 GC runtime, and --freestanding passed"
 
-echo "=== 12. Zig emitter (--emit-zig, --backend zig, @import interop) & Optional LLVM (NO_LLVM=1) ==="
+echo "=== 12. Optional LLVM (NO_LLVM=1) & C backend ==="
 
-# 12a. Emit standalone Zig source (always tested) and verify direct Zig @import interop when zig is installed
-cat << 'EOF' > "$TMP_DIR/vodka_h_mod.hln"
-@[packed]
-struct VdkHdr
-  tag: U8
-  magic: U32
-  flags: U16
-end
-
-@[repr(U32)]
-enum VdkStatus
-  ok = 0
-  pending = 0x103
-  denied = 0xC0000022
-end
-
-static_assert(sizeof[VdkHdr]() == 7, "VdkHdr packed size")
-static_assert(alignof[VdkHdr]() == 1, "VdkHdr packed align")
-static_assert(offsetof[VdkHdr, magic]() == 1, "VdkHdr magic offset")
-
-@[export("vdk_mix")]
-@[export("vdk_mix_alias")]
-@[nogc]
-def vdk_mix(a: I64, b: I64) -> I64
-  v: U64 = a.to_u64
-  v ^= 0x55
-  v <<= 1
-  st = VdkStatus.from_raw(0x103)
-  w: Slice[U16] = utf16("VDK")
-  s: Isize = -2
-  v.to_i64 + b + st.to_u32.to_i64 + w[0].to_i64 + w.len.to_i64 + s.to_i64
-end
-EOF
-
-"$HLC" --no-gc --shared --emit-zig "$TMP_DIR/vodka_h_mod.hln" -o "$TMP_DIR/vodka_h_mod.zig"
-grep -Fq '@export(&vdk_mix, .{ .name = "vdk_mix_alias"' "$TMP_DIR/vodka_h_mod.zig"
-if grep -Fq '@import("std")' "$TMP_DIR/vodka_h_mod.zig"; then
-  echo "FAIL: emitted .zig should not require @import(\"std\")" >&2
-  exit 1
-fi
-
-if command -v zig >/dev/null 2>&1; then
-  cat << 'EOF' > "$TMP_DIR/vodka_zig_host.zig"
-const vm = @import("vodka_h_mod.zig");
-const std = @import("std");
-
-pub fn main() !void {
-    const r1 = vm.vdk_mix(0x50, 10);
-    // (0x50 ^ 0x55) << 1 = 0x05 << 1 = 10; 10 + 10 + 0x103(259) + 'V'(86) + 3 - 2 = 366
-    const h = vm.T_VdkHdr{ .tag = 7, .magic = 0x12345678, .flags = 3 };
-    if (r1 != 366 or h.tag != 7 or @sizeOf(vm.T_VdkHdr) != 7) {
-        std.process.exit(1);
-    }
-}
-EOF
-
-  zig build-exe "$TMP_DIR/vodka_zig_host.zig" -OReleaseFast -femit-bin="$TMP_DIR/vodka_zig_host"
-  "$TMP_DIR/vodka_zig_host"
-
-  # 12b. Full pure-H test file via --backend zig
-  "$HLC" --backend zig test tests/vodka_abi_cfg_test.hln --runtime "$RT" >/dev/null
-
-  # 12c. Freestanding & AArch64 cross-compile via --backend zig (zero LLVM used for codegen)
-  "$HLC" --backend zig --freestanding --target armv7a-linux-gnueabihf -c "$TMP_DIR/cross_targets_check.hln" -o "$TMP_DIR/zig_cross_armv7.o"
-  readelf -h "$TMP_DIR/zig_cross_armv7.o" | grep -Fq 'ARM'
-  if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
-    "$HLC" --backend zig --target aarch64-linux-gnu --no-gc -c "$TMP_DIR/vodka_h_mod.hln" -o "$TMP_DIR/zig_a64_mod.o"
-    readelf -h "$TMP_DIR/zig_a64_mod.o" | grep -Fq 'AArch64'
-    cat << 'EOF' > "$TMP_DIR/zig_a64_host.c"
-#include <stdint.h>
-#include <stdio.h>
-extern int64_t vdk_mix_alias(int64_t a, int64_t b);
-int main(void) {
-    printf("%lld\n", (long long)vdk_mix_alias(0x50, 10));
-    return 0;
-}
-EOF
-    aarch64-linux-gnu-gcc -std=c11 -O2 -static "$TMP_DIR/zig_a64_host.c" "$TMP_DIR/zig_a64_mod.o" -o "$TMP_DIR/zig_a64_host"
-    za64_out="$(qemu-aarch64 "$TMP_DIR/zig_a64_host")"
-    if [ "$za64_out" != "366" ]; then
-      echo "FAIL: Zig-backend AArch64 cross-compile got '$za64_out'" >&2
-      exit 1
-    fi
-  fi
-fi
-
-# 12d. Full cold-start zero-LLVM bootstrap (NO_LLVM=1) & self-hosting verification
+# Full cold-start zero-LLVM bootstrap (NO_LLVM=1) & self-hosting verification
 NO_LLVM=1 OUT_DIR="$TMP_DIR/nollvm" ./scripts/bootstrap.sh >/dev/null
 NOLLVM_HLC="$TMP_DIR/nollvm/bin/hlc"
 NOLLVM_RT="$TMP_DIR/nollvm/lib/libhl_runtime_h.o"
@@ -1914,25 +1987,22 @@ if ldd "$NOLLVM_HLC" | grep -qiE 'libLLVM|libgc\.so'; then
   ldd "$NOLLVM_HLC" >&2
   exit 1
 fi
-if "$NOLLVM_HLC" --emit-llvm "$TMP_DIR/vodka_h_mod.hln" >/dev/null 2>"$TMP_DIR/nollvm_ll.err"; then
-  echo "FAIL: zero-LLVM hlc unexpectedly succeeded with --emit-llvm" >&2
-  exit 1
-fi
-grep -Fq "built without LLVM" "$TMP_DIR/nollvm_ll.err"
 cat << 'EOF' > "$TMP_DIR/nollvm_hello.hln"
 def main() -> I32
   puts("nollvm_ok:#{Target.arch}")
   0
 end
 EOF
+if "$NOLLVM_HLC" --emit-llvm "$TMP_DIR/nollvm_hello.hln" >/dev/null 2>"$TMP_DIR/nollvm_ll.err"; then
+  echo "FAIL: zero-LLVM hlc unexpectedly succeeded with --emit-llvm" >&2
+  exit 1
+fi
+grep -Fq "built without LLVM" "$TMP_DIR/nollvm_ll.err"
 nollvm_c_out="$("$NOLLVM_HLC" --backend c --run "$TMP_DIR/nollvm_hello.hln" --runtime "$NOLLVM_RT")"
 if [ "$nollvm_c_out" != "nollvm_ok:x86_64" ] && [ "$nollvm_c_out" != "nollvm_ok:aarch64" ]; then
   echo "FAIL: zero-LLVM hlc --backend c got '$nollvm_c_out'" >&2
   exit 1
 fi
-if command -v zig >/dev/null 2>&1; then
-  "$NOLLVM_HLC" --backend zig test tests/vodka_abi_cfg_test.hln --runtime "$NOLLVM_RT" >/dev/null
-fi
-echo "  Zig emitter (--emit-zig, --backend zig, @import interop, AArch64 cross-compile) & NO_LLVM=1 cold-start bootstrap passed"
+echo "  NO_LLVM=1 cold-start C-backend bootstrap & --backend c execution passed"
 
-echo "All verification suites passed (zero Zig, zero libgc)."
+echo "All verification suites passed (zero libgc)."

@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <time.h>
+#include <errno.h>
 #include <unistd.h>
 #endif
 
@@ -100,6 +101,7 @@ void hl_time_sleep_ms(int64_t ms) {
     req.tv_sec = (time_t)(ms / 1000);
     req.tv_nsec = (long)((ms % 1000) * 1000000L);
     while (nanosleep(&req, &req) != 0) {
+        if (errno == EINTR) continue;
         break;
     }
 #endif

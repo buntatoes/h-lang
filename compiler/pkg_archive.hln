@@ -1410,7 +1410,11 @@ def pa_parse_url(raw: String, err: PkgErrBox) -> PaUrl?
     end
     host = auth.slice(1, cb.to_usize).to_string
     aft = auth.slice(cb.to_usize + 1, auth.len).to_string
-    if aft.len > 1 and aft[0] == ':'
+    if aft.len > 0
+      if aft[0] != ':' or aft.len < 2
+        err.fail("invalid authority in URL '#{raw}'")
+        return nil
+      end
       pv: I64 = 0
       pi: Usize = 1
       while pi < aft.len
@@ -1419,9 +1423,13 @@ def pa_parse_url(raw: String, err: PkgErrBox) -> PaUrl?
           return nil
         end
         pv = pv * 10 + (aft[pi] - '0').to_i64
+        if pv > 65535
+          err.fail("port out of range in URL '#{raw}'")
+          return nil
+        end
         pi += 1
       end
-      if pv <= 0 or pv > 65535
+      if pv <= 0
         err.fail("port out of range in URL '#{raw}'")
         return nil
       end
@@ -1444,9 +1452,13 @@ def pa_parse_url(raw: String, err: PkgErrBox) -> PaUrl?
           return nil
         end
         pv = pv * 10 + (ps[pi] - '0').to_i64
+        if pv > 65535
+          err.fail("port out of range in URL '#{raw}'")
+          return nil
+        end
         pi += 1
       end
-      if pv <= 0 or pv > 65535
+      if pv <= 0
         err.fail("port out of range in URL '#{raw}'")
         return nil
       end
@@ -1476,7 +1488,33 @@ def pa_resolve_redirect(base: PaUrl, loc_raw: String, err: PkgErrBox) -> PaUrl?
   if loc[0] == '/'
     return pa_parse_url("#{base.scheme}://#{base.host_hdr()}#{loc}", err)
   end
-  pa_parse_url("#{base.scheme}://#{base.host_hdr()}/#{loc}", err)
+  if loc[0] == '?'
+    bpath = base.target
+    bq = pa_str_index_of(bpath, '?')
+    if bq >= 0
+      bpath = bpath.slice(0, bq.to_usize).to_string
+    end
+    return pa_parse_url("#{base.scheme}://#{base.host_hdr()}#{bpath}#{loc}", err)
+  end
+  bpath2 = base.target
+  bq2 = pa_str_index_of(bpath2, '?')
+  if bq2 >= 0
+    bpath2 = bpath2.slice(0, bq2.to_usize).to_string
+  end
+  last_sl: I64 = -1
+  bsi: Usize = bpath2.len
+  while bsi > 0
+    bsi -= 1
+    if bpath2[bsi] == '/'
+      last_sl = bsi.to_i64
+      break
+    end
+  end
+  bdir = "/"
+  if last_sl >= 0
+    bdir = bpath2.slice(0, last_sl.to_usize + 1).to_string
+  end
+  pa_parse_url("#{base.scheme}://#{base.host_hdr()}#{bdir}#{loc}", err)
 end
 
 def pa_find_crlfcrlf(b: Slice[U8]) -> I64
@@ -1798,6 +1836,10 @@ def pa_decode_http_resp(acc: Slice[U8], err: PkgErrBox) -> PaHttpResp?
         decoded = ch_opt
       end
     else
+      if has_clen and body_sl.len < clen
+        err.fail("truncated package HTTP response (expected #{clen} bytes, got #{body_sl.len})")
+        return nil
+      end
       take = body_sl.len
       if has_clen and clen < take
         take = clen
@@ -1855,11 +1897,15 @@ def pa_fetch_once(u: PaUrl, err: PkgErrBox) -> PaHttpResp?
       return nil
     end
     if tls_c != nil
-      wn = os.c_tls_write(tls_c, req.cstr, req.len)
-      if wn < 0
-        os.c_tls_close(tls_c)
-        err.fail("TLS write failed to #{u.host}")
-        return nil
+      wsent: Usize = 0
+      while wsent < req.len
+        wn = os.c_tls_write(tls_c, req.cstr.offset(wsent.to_i64), req.len - wsent)
+        if wn <= 0
+          os.c_tls_close(tls_c)
+          err.fail("TLS write failed to #{u.host}")
+          return nil
+        end
+        wsent += wn.to_usize
       end
       while true
         rn = os.c_tls_read(tls_c, scratch.ptr, scratch.len)

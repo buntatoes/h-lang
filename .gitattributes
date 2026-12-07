@@ -1,1 +1,3 @@
 bootstrap/*.c linguist-generated=true
+*.hln linguist-language=Ruby
+

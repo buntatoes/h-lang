@@ -54,7 +54,7 @@ flowchart LR
 
 ## 4. Runtime (`runtime/hl_runtime.hln`, `runtime/hl_gc.hln` & OS Layer)
 
-`runtime/hl_runtime.hln` and `runtime/hl_gc.hln` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32), dynamic shared-library bridge (`runtime/hl_ffi.c`), and dynamic CoreCLR loader (`runtime/hl_hostfxr.c`). Allocation in normal builds goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Normal programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`; `--no-gc` targets omit `libhl_runtime_h.o` and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_ffi` + `hl_nogc_rt`, zero `hl_gc_*` symbols).
+`runtime/hl_runtime.hln` and `runtime/hl_gc.hln` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32), TLS client (`runtime/hl_tls.c`), and dynamic shared-library bridge (`runtime/hl_ffi.c`). Allocation in normal builds goes through `hl_gc_alloc` and `hl_gc_alloc_atomic` in the H collector. `runtime/hl_runtime.c` remains only so `gcc`/`clang` can build the first seed before the H runtime exists. Normal programs built by `hlc` link `libhl_runtime_h.o` (Linux) or `libhl_runtime_win.a`/`libhl_runtime_win.lib` (Windows) and do not link `libgc`; `--no-gc` targets omit `libhl_runtime_h.o` and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_ffi` + `hl_nogc_rt`, zero `hl_gc_*` symbols).
 
 Exported symbol groups:
 
@@ -63,7 +63,7 @@ Exported symbol groups:
 - **Growable `Array[T]`:** `hl_array_new`, `hl_array_push_slot` (2x geometric growth starting at capacity 4), `hl_array_pop_slot`, plus `hl_bounds_check` and `hl_slice_check`.
 - **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`, backing `Heap.alloc` and `Heap.alloc_slice`), `hl_manual_free` (`free`).
 - **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_os_write_stdout`, `hl_os_flush_stdout`, `hl_panic`.
-- **64-bit File I/O, FS, Networking, Signals, CSPRNG & Processes:** `hl_file_*` (`open`/`close`/`read`/`read_at`/`write`/`write_at`/`seek`/`sync`/`handle_size`/`truncate`/`std_handle`/`is_pipe`), `hl_fs_*` (`rename`/`chmod`/`symlink`/`readlink`/`realpath`/`rmdir`/`temp_dir`), `hl_list_dir`, `hl_net_*` (POSIX sockets with `MSG_NOSIGNAL` / Win32 Winsock2), `hl_os_random_bytes`, `hl_signal_*`, `hl_spawn_argv`, `hl_capture_argv`, `hl_spawn_piped`, and `hl_dotnet_*` (`runtime/hl_hostfxr.c`).
+- **64-bit File I/O, FS, Networking, Signals, CSPRNG & Processes:** `hl_file_*` (`open`/`close`/`read`/`read_at`/`write`/`write_at`/`seek`/`sync`/`handle_size`/`truncate`/`std_handle`/`is_pipe`), `hl_fs_*` (`rename`/`chmod`/`symlink`/`readlink`/`realpath`/`rmdir`/`temp_dir`), `hl_list_dir`, `hl_net_*` (POSIX sockets with `MSG_NOSIGNAL` / Win32 Winsock2), `hl_os_random_bytes`, `hl_signal_*`, `hl_spawn_argv`, `hl_capture_argv`, and `hl_spawn_piped`.
 
 ---
 

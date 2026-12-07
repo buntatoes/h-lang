@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Cross-build the H Windows x86_64 runtime and Windows .exe verification suite
-# using an existing `hlc` binary and MinGW-w64 GCC (zero Zig, zero libgc).
+# using an existing `hlc` binary and MinGW-w64 GCC (zero libgc).
 # Executes all built .exe binaries locally under Wine when `wine` is installed.
 set -eu
 
@@ -13,7 +13,7 @@ MINGW_CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 MINGW_AR="${MINGW_AR:-x86_64-w64-mingw32-ar}"
 MINGW_OBJDUMP="${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}"
 
-trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln" "$REPO_ROOT/examples/dotnet_bindgen/dotnet_gen_bind.hln"' EXIT
+trap 'rm -f "$REPO_ROOT/examples/cpp_interop/counter_bind.hln" "$REPO_ROOT/examples/cpp_real_header/ledger_bind.hln"' EXIT
 
 if [ -n "${HLC:-}" ]; then
   SEED_HLC="$HLC"
@@ -41,20 +41,18 @@ echo "=== Building Windows x86_64 runtime ($TARGET) with $SEED_HLC + $MINGW_CC =
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_tls.c -o "$OUT_DIR/lib/hl_tls_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_ffi.c -o "$OUT_DIR/lib/hl_ffi_win32.obj"
 "$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_nogc_rt.c -o "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
-"$MINGW_CC" -std=c11 -O2 -Wall -Wextra -Werror -Iruntime -c runtime/hl_hostfxr.c -o "$OUT_DIR/lib/hl_hostfxr_win32.obj"
 rm -f "$OUT_DIR/lib/libhl_runtime_win.a" "$OUT_DIR/lib/libhl_runtime_nogc_win.a"
 "$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_win.a" \
   "$OUT_DIR/lib/hl_gc.obj" \
   "$OUT_DIR/lib/hl_runtime_core.obj" \
   "$OUT_DIR/lib/hl_os_win32.obj" \
   "$OUT_DIR/lib/hl_tls_win32.obj" \
-  "$OUT_DIR/lib/hl_ffi_win32.obj" \
-  "$OUT_DIR/lib/hl_hostfxr_win32.obj"
+  "$OUT_DIR/lib/hl_ffi_win32.obj"
 "$MINGW_AR" rcs "$OUT_DIR/lib/libhl_runtime_nogc_win.a" \
   "$OUT_DIR/lib/hl_ffi_win32.obj" \
   "$OUT_DIR/lib/hl_nogc_rt_win32.obj"
 
-for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_tls_win32.obj" "$OUT_DIR/lib/hl_ffi_win32.obj" "$OUT_DIR/lib/hl_nogc_rt_win32.obj" "$OUT_DIR/lib/hl_hostfxr_win32.obj"; do
+for obj in "$OUT_DIR/lib/hl_gc.obj" "$OUT_DIR/lib/hl_runtime_core.obj" "$OUT_DIR/lib/hl_os_win32.obj" "$OUT_DIR/lib/hl_tls_win32.obj" "$OUT_DIR/lib/hl_ffi_win32.obj" "$OUT_DIR/lib/hl_nogc_rt_win32.obj"; do
   if ! file "$obj" | grep -qi "COFF"; then
     echo "error: expected COFF object for $obj, got: $(file "$obj")" >&2
     exit 1
@@ -64,7 +62,7 @@ echo "Verified x86_64 COFF objects and archived $OUT_DIR/lib/libhl_runtime_win.a
 
 RT_WIN="$OUT_DIR/lib/libhl_runtime_win.a"
 
-echo "=== Compiling Windows x86_64 .exe binaries (zero Zig, zero libgc) ==="
+echo "=== Compiling Windows x86_64 .exe binaries (zero libgc) ==="
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/hello.hln -o "$OUT_DIR/bin/hello.exe"
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/arena_printf.hln -o "$OUT_DIR/bin/arena_printf.exe"
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/collections.hln -o "$OUT_DIR/bin/collections.exe"
@@ -72,7 +70,6 @@ echo "=== Compiling Windows x86_64 .exe binaries (zero Zig, zero libgc) ==="
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hln -o "$OUT_DIR/bin/http_json_api.exe"
 "$SEED_HLC" build apps/hlcheck --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlcheck.exe"
 "$SEED_HLC" build apps/hlrun --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlrun.exe"
-"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_interop/main.hln -o "$OUT_DIR/bin/dotnet_interop.exe"
 
 # Cross-compile C++ interop shim + H caller for Windows (static libstdc++ for standalone Wine run)
 BINDGEN="${BINDGEN:-$REPO_ROOT/build/bin/hl-bindgen-cpp}"
@@ -94,15 +91,6 @@ if [ -x "$BINDGEN" ] && command -v "$MINGW_CXX" >/dev/null 2>&1; then
   "$MINGW_CXX" "$OUT_DIR/tmp/cpp_real_header.obj" "$OUT_DIR/tmp/ledger_win_shim.obj" "$RT_WIN" \
     -static -lws2_32 -lsecur32 -lcrypt32 -lm \
     -o "$OUT_DIR/bin/cpp_real_header.exe"
-fi
-
-BINDGEN_DN="${BINDGEN_DN:-$REPO_ROOT/build/bin/hl-bindgen-dotnet}"
-if [ -x "$BINDGEN_DN" ]; then
-  "$BINDGEN_DN" examples/dotnet_bindgen/bindings.json \
-    --out-cs "$OUT_DIR/tmp/GeneratedExports.cs" \
-    --out-fs "$OUT_DIR/tmp/GeneratedBridge.fs" \
-    --out-hl examples/dotnet_bindgen/dotnet_gen_bind.hln
-  "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/dotnet_bindgen/main.hln -o "$OUT_DIR/bin/dotnet_bindgen.exe"
 fi
 
 # Compile C extern "C" interop helper + H caller for Windows

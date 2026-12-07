@@ -20,7 +20,9 @@
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #endif
 
 #include "hl_runtime.h"
@@ -247,6 +249,7 @@ void *hl_tls_connect(
     }
 
     if (hl_schannel_handshake_loop(c, 1, err_buf, err_cap) != 0) {
+        c->sock = -1;
         hl_tls_close(c);
         return NULL;
     }
@@ -254,6 +257,7 @@ void *hl_tls_connect(
     sc = QueryContextAttributesA(&c->ctx, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
     if (sc != SEC_E_OK) {
         hl_tls_set_err(err_buf, err_cap, "QueryContextAttributes(STREAM_SIZES) failed");
+        c->sock = -1;
         hl_tls_close(c);
         return NULL;
     }
@@ -264,6 +268,7 @@ void *hl_tls_connect(
     c->send_buf = (uint8_t *)malloc(c->send_cap);
     if (!c->dec_buf || !c->send_buf) {
         hl_tls_set_err(err_buf, err_cap, "out of memory allocating TLS stream buffers");
+        c->sock = -1;
         hl_tls_close(c);
         return NULL;
     }
@@ -446,6 +451,12 @@ void hl_tls_close(void *tls_conn) {
 #define HL_SSL_CTRL_SET_MIN_PROTO_VERSION 123
 #define HL_TLSEXT_NAMETYPE_host_name      0
 
+#define HL_SSL_ERROR_NONE        0
+#define HL_SSL_ERROR_WANT_READ   2
+#define HL_SSL_ERROR_WANT_WRITE  3
+#define HL_SSL_ERROR_SYSCALL     5
+#define HL_SSL_ERROR_ZERO_RETURN 6
+
 typedef const void *(*fn_TLS_client_method_t)(void);
 typedef void *(*fn_SSL_CTX_new_t)(const void *);
 typedef void (*fn_SSL_CTX_free_t)(void *);
@@ -463,6 +474,7 @@ typedef int (*fn_SSL_connect_t)(void *);
 typedef int (*fn_SSL_read_t)(void *, void *, int);
 typedef int (*fn_SSL_write_t)(void *, const void *, int);
 typedef int (*fn_SSL_shutdown_t)(void *);
+typedef int (*fn_SSL_get_error_t)(const void *, int);
 typedef long (*fn_SSL_get_verify_result_t)(const void *);
 typedef unsigned long (*fn_ERR_get_error_t)(void);
 typedef void (*fn_ERR_error_string_n_t)(unsigned long, char *, size_t);
@@ -486,6 +498,7 @@ typedef struct HlOpenSslApi {
     fn_SSL_read_t p_SSL_read;
     fn_SSL_write_t p_SSL_write;
     fn_SSL_shutdown_t p_SSL_shutdown;
+    fn_SSL_get_error_t p_SSL_get_error;
     fn_SSL_get_verify_result_t p_SSL_get_verify_result;
     fn_ERR_get_error_t p_ERR_get_error;
     fn_ERR_error_string_n_t p_ERR_error_string_n;
@@ -503,17 +516,22 @@ static int hl_load_sym(void *h, const char *name, void *out_fn) {
 
 static void hl_init_openssl_once(void) {
     memset(&g_ssl, 0, sizeof(g_ssl));
-    const char *ssl_names[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so", NULL};
+    /* Ignore SIGPIPE so OpenSSL write/shutdown on peer-closed sockets returns an error instead of killing the process. */
+    (void)signal(SIGPIPE, SIG_IGN);
     const char *crypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", NULL};
+    const char *ssl_names[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so", NULL};
     void *h_crypto = NULL;
-    for (int i = 0; crypto_names[i]; i++) {
-        h_crypto = dlopen(crypto_names[i], RTLD_NOW | RTLD_LOCAL);
-        if (h_crypto) break;
-    }
     void *h_ssl = NULL;
-    for (int i = 0; ssl_names[i]; i++) {
-        h_ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_LOCAL);
-        if (h_ssl) break;
+    for (int i = 0; crypto_names[i] && ssl_names[i]; i++) {
+        void *hc = dlopen(crypto_names[i], RTLD_NOW | RTLD_LOCAL);
+        if (!hc) continue;
+        void *hs = dlopen(ssl_names[i], RTLD_NOW | RTLD_LOCAL);
+        if (hs) {
+            h_crypto = hc;
+            h_ssl = hs;
+            break;
+        }
+        dlclose(hc);
     }
     if (!h_ssl || !h_crypto) return;
 
@@ -534,6 +552,7 @@ static void hl_init_openssl_once(void) {
     if (hl_load_sym(h_ssl, "SSL_read", &g_ssl.p_SSL_read) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_write", &g_ssl.p_SSL_write) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_shutdown", &g_ssl.p_SSL_shutdown) != 0) return;
+    if (hl_load_sym(h_ssl, "SSL_get_error", &g_ssl.p_SSL_get_error) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_get_verify_result", &g_ssl.p_SSL_get_verify_result) != 0) return;
     if (hl_load_sym(h_crypto, "ERR_get_error", &g_ssl.p_ERR_get_error) != 0) return;
     if (hl_load_sym(h_crypto, "ERR_error_string_n", &g_ssl.p_ERR_error_string_n) != 0) return;
@@ -644,7 +663,19 @@ void *hl_tls_connect(
         }
     }
 
-    if (g_ssl.p_SSL_connect(ssl) != 1) {
+    int crc = 0;
+    for (;;) {
+        errno = 0;
+        crc = g_ssl.p_SSL_connect(ssl);
+        if (crc == 1) break;
+        int serr = g_ssl.p_SSL_get_error(ssl, crc);
+        if (serr == HL_SSL_ERROR_WANT_READ || serr == HL_SSL_ERROR_WANT_WRITE ||
+            (serr == HL_SSL_ERROR_SYSCALL && errno == EINTR)) {
+            continue;
+        }
+        break;
+    }
+    if (crc != 1) {
         unsigned long ecode = g_ssl.p_ERR_get_error();
         long vres = g_ssl.p_SSL_get_verify_result(ssl);
         if (!insecure_skip_verify && vres != 0) {
@@ -684,9 +715,18 @@ int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len) {
     while (sent < len) {
         size_t rem = len - sent;
         int chunk = rem > 1073741824U ? 1073741824 : (int)rem;
+        errno = 0;
         int n = g_ssl.p_SSL_write(c->ssl, buf + sent, chunk);
-        if (n <= 0) return -1;
-        sent += (size_t)n;
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        int serr = g_ssl.p_SSL_get_error(c->ssl, n);
+        if (serr == HL_SSL_ERROR_WANT_READ || serr == HL_SSL_ERROR_WANT_WRITE ||
+            (serr == HL_SSL_ERROR_SYSCALL && errno == EINTR)) {
+            continue;
+        }
+        return -1;
     }
     return (int64_t)sent;
 }
@@ -696,9 +736,19 @@ int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len) {
     if (!c || !c->ssl || (!buf && len > 0)) return -1;
     if (len == 0) return 0;
     int chunk = len > 1073741824U ? 1073741824 : (int)len;
-    int n = g_ssl.p_SSL_read(c->ssl, buf, chunk);
-    if (n == 0) return 0;
-    return n > 0 ? (int64_t)n : -1;
+    for (;;) {
+        errno = 0;
+        int n = g_ssl.p_SSL_read(c->ssl, buf, chunk);
+        if (n > 0) return (int64_t)n;
+        int serr = g_ssl.p_SSL_get_error(c->ssl, n);
+        if (serr == HL_SSL_ERROR_ZERO_RETURN) return 0;
+        if (serr == HL_SSL_ERROR_WANT_READ || serr == HL_SSL_ERROR_WANT_WRITE ||
+            (serr == HL_SSL_ERROR_SYSCALL && errno == EINTR)) {
+            continue;
+        }
+        if (n == 0 && serr == HL_SSL_ERROR_SYSCALL && errno == 0) return 0;
+        return -1;
+    }
 }
 
 void hl_tls_close(void *tls_conn) {
