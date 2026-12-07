@@ -1,6 +1,7 @@
 build/
 build-self/
 build-win/
+dist-deb/
 *.o
 *.obj
 *.a
