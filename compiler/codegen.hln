@@ -427,6 +427,7 @@ class Codegen
   cpu_name: String
   reloc_override: I32
   default_visibility: String
+  symbol_prefix: String
   no_gc_mode: Bool
   freestanding_mode: Bool
   lib_mode: Bool
@@ -508,6 +509,7 @@ class Codegen
     @cpu_name = "generic"
     @reloc_override = -1
     @default_visibility = ""
+    @symbol_prefix = ""
     @no_gc_mode = false
     @freestanding_mode = false
     @lib_mode = false
@@ -566,6 +568,10 @@ class Codegen
 
   def set_default_visibility(viz: String) -> Void
     @default_visibility = viz
+  end
+
+  def set_symbol_prefix(pfx: String) -> Void
+    @symbol_prefix = pfx
   end
 
   def enable_lib_mode() -> Void
@@ -1026,6 +1032,12 @@ class Codegen
         aa = llvm_c.create_enum_attr(@ctx, ak, plan.ret_arg.align_bytes.to_u64)
         llvm_c.add_attr_at_index(fn_v, plan.ret_arg.ll_idx, aa)
       end
+    elsif plan.ret_arg.mode == 0 and plan.ret_arg.orig_ll == @i1_ty
+      zk = llvm_c.get_enum_attr_kind("zeroext", 7)
+      if zk != 0
+        za = llvm_c.create_enum_attr(@ctx, zk, 0)
+        llvm_c.add_attr_at_index(fn_v, 0, za)
+      end
     end
     pi: Usize = 0
     while pi < plan.params.len
@@ -1040,6 +1052,12 @@ class Codegen
         if ak != 0 and pa.align_bytes > 0
           aa = llvm_c.create_enum_attr(@ctx, ak, pa.align_bytes.to_u64)
           llvm_c.add_attr_at_index(fn_v, pa.ll_idx, aa)
+        end
+      elsif pa.mode == 0 and pa.orig_ll == @i1_ty
+        zk = llvm_c.get_enum_attr_kind("zeroext", 7)
+        if zk != 0
+          za = llvm_c.create_enum_attr(@ctx, zk, 0)
+          llvm_c.add_attr_at_index(fn_v, pa.ll_idx, za)
         end
       end
       pi += 1
@@ -1058,6 +1076,12 @@ class Codegen
         aa = llvm_c.create_enum_attr(@ctx, ak, plan.ret_arg.align_bytes.to_u64)
         llvm_c.add_call_site_attr(call_v, plan.ret_arg.ll_idx, aa)
       end
+    elsif plan.ret_arg.mode == 0 and plan.ret_arg.orig_ll == @i1_ty
+      zk = llvm_c.get_enum_attr_kind("zeroext", 7)
+      if zk != 0
+        za = llvm_c.create_enum_attr(@ctx, zk, 0)
+        llvm_c.add_call_site_attr(call_v, 0, za)
+      end
     end
     pi: Usize = 0
     while pi < plan.params.len
@@ -1072,6 +1096,12 @@ class Codegen
         if ak != 0 and pa.align_bytes > 0
           aa = llvm_c.create_enum_attr(@ctx, ak, pa.align_bytes.to_u64)
           llvm_c.add_call_site_attr(call_v, pa.ll_idx, aa)
+        end
+      elsif pa.mode == 0 and pa.orig_ll == @i1_ty
+        zk = llvm_c.get_enum_attr_kind("zeroext", 7)
+        if zk != 0
+          za = llvm_c.create_enum_attr(@ctx, zk, 0)
+          llvm_c.add_call_site_attr(call_v, pa.ll_idx, za)
         end
       end
       pi += 1
@@ -3275,11 +3305,15 @@ class Codegen
       fval = @void_ty
       cc_id = self.resolve_llvm_callconv(tf.callconv)
       if !tf.uses_yield
-        ex_fn = llvm_c.get_named_function(@mod, tf.sym_name.cstr)
+        emit_sym = tf.sym_name
+        if @symbol_prefix.len > 0 and !tf.is_extern and !tf.is_export and tf.sym_name != "__hl_user_main" and tf.sym_name != "main"
+          emit_sym = "#{@symbol_prefix}#{tf.sym_name}"
+        end
+        ex_fn = llvm_c.get_named_function(@mod, emit_sym.cstr)
         if ex_fn != nil
           fval = ex_fn
         else
-          fval = llvm_c.add_function(@mod, tf.sym_name.cstr, ft)
+          fval = llvm_c.add_function(@mod, emit_sym.cstr, ft)
         end
         if cc_id != 0
           llvm_c.set_function_call_conv(fval, cc_id)
@@ -3291,7 +3325,7 @@ class Codegen
           self.add_fn_attr(fval, "noredzone")
         end
         if !tf.is_extern
-          self.apply_symbol_visibility(fval, tf.visibility, tf.is_export, false, tf.sym_name)
+          self.apply_symbol_visibility(fval, tf.visibility, tf.is_export, false, emit_sym)
           if tf.section.len > 0
             llvm_c.set_section(fval, tf.section.cstr)
           end
@@ -3350,6 +3384,9 @@ class Codegen
         end
       elsif !m.is_entry
         gsym = "#{m.name}__#{tg.name}"
+      end
+      if @symbol_prefix.len > 0 and !tg.is_extern and !tg.is_export
+        gsym = "#{@symbol_prefix}#{gsym}"
       end
       gv = llvm_c.add_global(@mod, gll, gsym.cstr)
       eff_al = tg.align_bytes

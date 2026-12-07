@@ -14,7 +14,7 @@ import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c|zig>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-zig] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c|zig>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-zig] [--emit-zig-abi <path>] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
 end
 
 @[cfg(not(no_llvm))]
@@ -758,10 +758,24 @@ def link_windows_gnu(
   if runtime_path.len > 0
     args.push(runtime_path)
   end
+  has_entry = false
   i: Usize = 0
   while i < extra_link.len
-    args.push(extra_link[i])
+    el = extra_link[i]
+    if (el == "-e" or el == "--entry") and i + 1 < extra_link.len
+      i += 1
+      args.push("/ENTRY:#{extra_link[i]}")
+      has_entry = true
+    else
+      if has_prefix(el, "/ENTRY:") or has_prefix(el, "/entry:") or el == "/NOENTRY" or el == "/noentry"
+        has_entry = true
+      end
+      args.push(el)
+    end
     i += 1
+  end
+  if is_shared and freestanding_mode and !has_entry
+    args.push("/NOENTRY")
   end
   if !freestanding_mode
     args.push("-lws2_32")
@@ -846,10 +860,24 @@ def link_windows_msvc(
       args.push("/DEF:#{def_file}")
     end
   end
+  has_entry = false
   i: Usize = 0
   while i < extra_link.len
-    args.push(extra_link[i])
+    el = extra_link[i]
+    if (el == "-e" or el == "--entry") and i + 1 < extra_link.len
+      i += 1
+      args.push("/ENTRY:#{extra_link[i]}")
+      has_entry = true
+    else
+      if has_prefix(el, "/ENTRY:") or has_prefix(el, "/entry:") or el == "/NOENTRY" or el == "/noentry"
+        has_entry = true
+      end
+      args.push(el)
+    end
     i += 1
+  end
+  if is_shared and freestanding_mode and !has_entry
+    args.push("/NOENTRY")
   end
   if !freestanding_mode
     args.push("ws2_32.lib")
@@ -1261,6 +1289,7 @@ def emit_llvm_or_obj(
   cpu_name: String,
   reloc_mode: I32,
   default_visibility: String,
+  symbol_prefix: String,
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
@@ -1286,6 +1315,9 @@ def emit_llvm_or_obj(
   end
   if default_visibility.len > 0
     cg.set_default_visibility(default_visibility)
+  end
+  if symbol_prefix.len > 0
+    cg.set_symbol_prefix(symbol_prefix)
   end
   if freestanding_mode
     cg.enable_freestanding()
@@ -1336,6 +1368,7 @@ def emit_llvm_or_obj(
   cpu_name: String,
   reloc_mode: I32,
   default_visibility: String,
+  symbol_prefix: String,
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
@@ -1358,6 +1391,7 @@ def compile_checked_to_obj(
   cpu_name: String,
   reloc_mode: I32,
   default_visibility: String,
+  symbol_prefix: String,
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
@@ -1422,7 +1456,7 @@ def compile_checked_to_obj(
     return false
   end
 
-  emit_llvm_or_obj(entry_path, tc, mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, lib_mode, debug_info, cfg_flags, false, obj_out, opt_level)
+  emit_llvm_or_obj(entry_path, tc, mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, lib_mode, debug_info, cfg_flags, false, obj_out, opt_level)
 end
 
 def run_test_file(
@@ -1563,7 +1597,7 @@ def run_test_file(
     return false
   end
 
-  ok = compile_checked_to_obj(backend, tfile, tc, loader.mods, target_triple, "", -1, "", false, false, false, debug_info, cfg_flags, obj_path, opt_level, "", "")
+  ok = compile_checked_to_obj(backend, tfile, tc, loader.mods, target_triple, "", -1, "", "", false, false, false, debug_info, cfg_flags, obj_path, opt_level, "", "")
   _ = os.remove_file(harness_path)
   if !ok
     return false
@@ -1680,6 +1714,7 @@ def main() -> I32
   cpu_name = ""
   reloc_mode: I32 = -1
   default_visibility = ""
+  symbol_prefix = ""
   linker_opt = ""
   cc_opt = ""
   sysroot_opt = ""
@@ -1695,6 +1730,8 @@ def main() -> I32
   emit_llvm = false
   emit_c = false
   emit_zig = false
+  emit_zig_abi_path = ""
+  emit_c_header_path = ""
   emit_obj_only = false
   emit_shared = false
   emit_static_lib = false
@@ -1728,6 +1765,27 @@ def main() -> I32
       emit_c = true
     elsif arg == "--emit-zig"
       emit_zig = true
+    elsif arg == "--emit-zig-abi"
+      if i + 1 >= n
+        os.eputs("hlc: expected output path after '--emit-zig-abi'")
+        return 1
+      end
+      i += 1
+      emit_zig_abi_path = os.argv(i)
+    elsif arg == "--emit-c-header"
+      if i + 1 >= n
+        os.eputs("hlc: expected output path after '--emit-c-header'")
+        return 1
+      end
+      i += 1
+      emit_c_header_path = os.argv(i)
+    elsif arg == "--symbol-prefix"
+      if i + 1 >= n
+        os.eputs("hlc: expected symbol prefix after '--symbol-prefix'")
+        return 1
+      end
+      i += 1
+      symbol_prefix = os.argv(i)
     elsif arg == "--backend"
       if i + 1 >= n
         os.eputs("hlc: expected backend (llvm|c|zig) after '--backend'")
@@ -2155,8 +2213,59 @@ def main() -> I32
     end
   end
 
+  if emit_zig_abi_path.len > 0
+    ze_abi = ZigEmitter.new()
+    ze_abi.set_target_info(tc.target_info)
+    if freestanding_mode
+      ze_abi.enable_freestanding()
+    elsif no_gc_mode
+      ze_abi.enable_no_gc()
+    end
+    if emit_shared or emit_static_lib
+      ze_abi.enable_lib_mode()
+    end
+    z_abi_src = ze_abi.emit_zig_abi(tc, loader.mods, symbol_prefix)
+    if z_abi_src == nil
+      os.eputs("hlc: Zig ABI header emission failed")
+      return 1
+    end
+    if z_abi_src != nil
+      if os.write_file(emit_zig_abi_path, z_abi_src) != 0
+        os.eputs("hlc: failed to write '#{emit_zig_abi_path}'")
+        return 1
+      end
+    end
+    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
+      return 0
+    end
+  end
+
+  if emit_c_header_path.len > 0
+    ce_hdr = CEmitter.new()
+    ce_hdr.set_target_info(tc.target_info)
+    if freestanding_mode
+      ce_hdr.enable_freestanding()
+    elsif no_gc_mode
+      ce_hdr.enable_no_gc()
+    end
+    c_hdr_src = ce_hdr.emit_c_header(tc, loader.mods, symbol_prefix)
+    if c_hdr_src == nil
+      os.eputs("hlc: C header emission failed")
+      return 1
+    end
+    if c_hdr_src != nil
+      if os.write_file(emit_c_header_path, c_hdr_src) != 0
+        os.eputs("hlc: failed to write '#{emit_c_header_path}'")
+        return 1
+      end
+    end
+    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
+      return 0
+    end
+  end
+
   if emit_llvm
-    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, "", opt_level)
+    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, "", opt_level)
       return 1
     end
     return 0
@@ -2173,7 +2282,7 @@ def main() -> I32
         obj_out = "#{strip_hl_ext(entry_path)}.o"
       end
     end
-    ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt)
+    ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt)
     if !ok_c
       return 1
     end
@@ -2184,7 +2293,7 @@ def main() -> I32
   if win_target
     obj_path = join_temp("hl_self_#{pid}.obj")
   end
-  ok = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt)
+  ok = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt)
   if !ok
     return 1
   end

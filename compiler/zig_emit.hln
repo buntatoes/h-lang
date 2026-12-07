@@ -4709,4 +4709,271 @@ class ZigEmitter
 
     ze_join(hdr)
   end
+
+  # Emits a zero-body Zig ABI binding file declaring types and extern function links
+  # against a native LLVM-compiled H object file (.o/.obj).
+  def emit_zig_abi(tc: TypeChecker, mods: Array[ModuleAst], sym_prefix: String) -> String?
+    @mods = mods
+
+    ei: Usize = 0
+    while ei < tc.enums.len
+      te = tc.enums[ei]
+      m = @mods[te.owner_mod.to_usize]
+      zsym = "E_#{m.name}__#{te.decl.name}"
+      @enums.push(ZEnum.new(te.owner_mod, zsym, te.decl, te.has_payload, te.repr_type, te.disc_vals))
+      ei += 1
+    end
+
+    ai: Usize = 0
+    while ai < tc.aggs.len
+      ta = tc.aggs[ai]
+      zsym = "T_#{ta.sym_name}"
+      @aggs.push(ZAgg.new(ta.owner_mod, ta.sym_name, zsym, ta.decl))
+      ai += 1
+    end
+
+    gi: Usize = 0
+    while gi < tc.globals.len
+      tg = tc.globals[gi]
+      m = @mods[tg.owner_mod.to_usize]
+      zsym = "G_#{m.name}__#{tg.name}"
+      if tg.is_extern
+        zsym = tg.export_name
+      elsif tg.is_export and tg.export_name.len > 0
+        zsym = tg.export_name
+      end
+      @globals.push(ZGlobal.new(
+        tg.owner_mod, tg.name, zsym, tg.ty, tg.is_const,
+        tg.is_export, tg.export_name, tg.export_aliases, tg.is_extern,
+        tg.is_thread_local, tg.align_bytes, tg.section, tg.init_expr
+      ))
+      gi += 1
+    end
+
+    fi: Usize = 0
+    while fi < tc.fns.len
+      tf = tc.fns[fi]
+      if @no_gc_mode and !tf.is_nogc and !tf.is_extern
+        fi += 1
+        next
+      end
+      z_agg: ZAgg? = nil
+      toa = tf.owner_agg
+      if toa != nil
+        z_agg = self.find_agg_in_mod(toa.owner_mod, toa.decl.name)
+      end
+      zsym = "F_#{tf.sym_name}"
+      is_exp = tf.is_export
+      if tf.is_extern
+        zsym = tf.sym_name
+      elsif tf.is_export and tf.export_name.len > 0
+        zsym = tf.export_name
+      end
+      fe = ZFn.new(
+        tf.owner_mod, tf.short_name, tf.sym_name, zsym, tf.param_tys, tf.ret_ty,
+        tf.is_extern, tf.is_variadic, tf.is_mut, tf.is_nogc,
+        is_exp, tf.export_name, tf.export_aliases, tf.callconv, tf.section,
+        tf.uses_yield, tf.ast_decl, z_agg
+      )
+      @fns.push(fe)
+      fi += 1
+    end
+
+    body = Array[String].new()
+
+    # Enums
+    ei = 0
+    while ei < @enums.len
+      en = @enums[ei]
+      @cur_mod_id = en.owner_mod
+      if !en.has_payload
+        body.push("pub const #{en.z_sym} = enum(#{self.enum_repr_zig_type(en.repr_type)}) {\n")
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          dv: I64 = vi.to_i64
+          if vi < en.disc_vals.len
+            dv = en.disc_vals[vi]
+          end
+          body.push("    #{ze_safe_ident(en.decl.variants[vi].name)} = #{dv},\n")
+          vi += 1
+        end
+        body.push("    _,\n};\n\n")
+      else
+        body.push("pub const #{en.z_sym} = extern struct {\n    tag: i32 = 0,\n    payload: extern union {\n")
+        any_p = false
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          vd = en.decl.variants[vi]
+          if vd.payload.len > 0
+            any_p = true
+            body.push("        v#{vi}: extern struct { ")
+            pi: Usize = 0
+            while pi < vd.payload.len
+              if pi > 0
+                body.push(", ")
+              end
+              body.push("p#{pi}: #{self.zig_type(vd.payload[pi])} = #{self.zig_zero_init(vd.payload[pi])}")
+              pi += 1
+            end
+            body.push(" },\n")
+          end
+          vi += 1
+        end
+        if !any_p
+          body.push("        _empty: u8,\n")
+        end
+        body.push("    } = .{ ")
+        if any_p
+          vi2: Usize = 0
+          while vi2 < en.decl.variants.len
+            if en.decl.variants[vi2].payload.len > 0
+              body.push(".v#{vi2} = .{}")
+              break
+            end
+            vi2 += 1
+          end
+        else
+          body.push("._empty = 0")
+        end
+        body.push(" },\n};\n\n")
+      end
+      ei += 1
+    end
+
+    # Structs / Unions
+    ai = 0
+    while ai < @aggs.len
+      a = @aggs[ai]
+      @cur_mod_id = a.owner_mod
+      if a.decl.is_union
+        body.push("pub const #{a.z_sym} = extern union {\n")
+        if a.decl.fields.len == 0
+          body.push("    _empty: u8,\n")
+        else
+          fi2: Usize = 0
+          while fi2 < a.decl.fields.len
+            fld = a.decl.fields[fi2]
+            body.push("    #{ze_safe_ident(fld.name)}: #{self.zig_type(fld.ty)},\n")
+            fi2 += 1
+          end
+        end
+        body.push("};\n\n")
+      else
+        body.push("pub const #{a.z_sym} = extern struct {\n")
+        if a.decl.fields.len == 0
+          body.push("    _empty: u8 = 0,\n")
+        else
+          fi2: Usize = 0
+          while fi2 < a.decl.fields.len
+            fld = a.decl.fields[fi2]
+            al_s = ""
+            if a.decl.is_packed
+              al_s = " align(1)"
+            elsif fi2 == 0 and a.decl.align_bytes > 0
+              al_s = " align(#{a.decl.align_bytes})"
+            end
+            body.push("    #{ze_safe_ident(fld.name)}: #{self.zig_type(fld.ty)}#{al_s} = #{self.zig_zero_init(fld.ty)},\n")
+            fi2 += 1
+          end
+        end
+        body.push("};\n\n")
+      end
+      ai += 1
+    end
+
+    # Compile-time module constants
+    gi = 0
+    while gi < @globals.len
+      g = @globals[gi]
+      if !g.is_extern and g.is_const
+        @cur_mod_id = g.owner_mod
+        iex = g.init_expr
+        if iex != nil
+          cinit = self.emit_const_global_expr(iex, g.ty)
+          if cinit != nil
+            body.push("pub const #{g.z_sym}: #{self.zig_type(g.ty)} = #{cinit};\n")
+          end
+        end
+      end
+      gi += 1
+    end
+    if @globals.len > 0
+      body.push("\n")
+    end
+
+    # Extern declarations + inline wrappers targeting native LLVM-compiled H symbols
+    fi = 0
+    while fi < @fns.len
+      fe = @fns[fi]
+      if !fe.is_extern and !fe.uses_yield and fe.sym_name != "__hl_user_main" and fe.sym_name != "main"
+        @cur_mod_id = fe.owner_mod
+        llvm_sym = fe.sym_name
+        if sym_prefix.len > 0 and !fe.is_export
+          llvm_sym = "#{sym_prefix}#{fe.sym_name}"
+        end
+        cc_s = ze_callconv_str(fe.callconv, @target_info)
+        ret_s = self.zig_type(fe.ret_ty)
+
+        ext_parts = Array[String].new()
+        wrap_params = Array[String].new()
+        call_args = Array[String].new()
+        pi: Usize = 0
+        while pi < fe.param_tys.len
+          if pi > 0
+            ext_parts.push(", ")
+            wrap_params.push(", ")
+            call_args.push(", ")
+          end
+          pty_s = self.zig_type(fe.param_tys[pi])
+          ext_parts.push(pty_s)
+          wrap_params.push("_p#{pi}: #{pty_s}")
+          call_args.push("_p#{pi}")
+          pi += 1
+        end
+        if fe.is_variadic
+          if fe.param_tys.len > 0
+            ext_parts.push(", ")
+          end
+          ext_parts.push("...")
+        end
+
+        if llvm_sym == fe.z_sym
+          body.push("pub extern fn #{llvm_sym}(#{ze_join(ext_parts)}) callconv(#{cc_s}) #{ret_s};\n\n")
+        else
+          body.push("extern fn #{llvm_sym}(#{ze_join(ext_parts)}) callconv(#{cc_s}) #{ret_s};\n")
+          if !fe.is_variadic
+            body.push("pub inline fn #{fe.z_sym}(#{ze_join(wrap_params)}) #{ret_s} {\n")
+            if fe.ret_ty.kind == TypeKind.void_t
+              body.push("    #{llvm_sym}(#{ze_join(call_args)});\n")
+            else
+              body.push("    return #{llvm_sym}(#{ze_join(call_args)});\n")
+            end
+            body.push("}\n\n")
+          end
+        end
+      end
+      fi += 1
+    end
+
+    hdr = Array[String].new()
+    hdr.push("// Generated by hlc --emit-zig-abi (links against native LLVM-compiled H object)\n\n")
+    hdr.push("pub const HlArray = extern struct {\n    data: ?*anyopaque = null,\n    len: usize = 0,\n    cap: usize = 0,\n};\n\n")
+    hdr.push("pub const HlStr = extern struct {\n    ptr: [*c]u8 = null,\n    len: usize = 0,\n};\n\n")
+    hdr.push("pub const HlClosure = extern struct {\n    fn_ptr: ?*anyopaque = null,\n    env: ?*anyopaque = null,\n};\n\n")
+
+    si: Usize = 0
+    while si < @slice_types.len
+      st = @slice_types[si]
+      @cur_mod_id = 0
+      hdr.push("pub const HlSlice_#{st.mangled} = extern struct {\n    ptr: [*c]#{self.zig_type(st.inner)} = null,\n    len: usize = 0,\n};\n\n")
+      si += 1
+    end
+
+    bi: Usize = 0
+    while bi < body.len
+      hdr.push(body[bi])
+      bi += 1
+    end
+    ze_join(hdr)
+  end
 end
