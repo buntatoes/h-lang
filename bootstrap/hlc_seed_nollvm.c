@@ -67352,7 +67352,7 @@ static int32_t hlf___hl_user_main(void) {
   }
   bool _cond39824 = _or39822;
   if (_cond39824) {
-  HlString _str39825 = { (uint8_t *)"hlc 0.3.2", 9ULL };
+  HlString _str39825 = { (uint8_t *)"hlc 0.3.3", 9ULL };
   int32_t _puts39826 = hl_puts_len((_str39825).ptr, (_str39825).len);
   int32_t _ret39827 = ((int32_t)(0LL));
   return _ret39827;

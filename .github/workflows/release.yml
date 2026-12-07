@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.3.2)"
+        description: "Release version without leading v (e.g. 0.3.3)"
         required: true
-        default: "0.3.2"
+        default: "0.3.3"
 
 jobs:
   package-linux-x86_64:
@@ -44,8 +44,8 @@ jobs:
           mkdir -p win-rel-objs
           HLC=./build/bin/hlc
           TGT=x86_64-pc-windows-msvc
-          "$HLC" -c -O2 --target "$TGT" runtime/hl_gc.hln -o win-rel-objs/hl_gc.obj
-          "$HLC" -c -O2 --target "$TGT" runtime/hl_runtime.hln -o win-rel-objs/hl_runtime_core.obj
+          "$HLC" -c -O3 --target "$TGT" runtime/hl_gc.hln -o win-rel-objs/hl_gc.obj
+          "$HLC" -c -O3 --target "$TGT" runtime/hl_runtime.hln -o win-rel-objs/hl_runtime_core.obj
           "$HLC" -c -O2 --target "$TGT" compiler/ -o win-rel-objs/hlc.obj
           "$HLC" -c -O2 --target "$TGT" tools/hlfmt.hln -o win-rel-objs/hlfmt.obj
           "$HLC" -c -O2 --target "$TGT" tools/hl_lsp.hln -o win-rel-objs/hl-lsp.obj
@@ -238,6 +238,8 @@ jobs:
           # Run native Windows hlc.exe test on core, File/IO/Embed, systems ABI, and hash/compress test suites
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\core_lang_test.hln
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test core_lang_test" }
+          & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\gc_test.hln
+          if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test gc_test" }
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\io_fs_embed_test.hln
           if ($LASTEXITCODE -ne 0) { throw "FAIL native Windows hlc.exe test io_fs_embed_test" }
           & (Join-Path $smokeRoot "$pkgName\bin\hlc.exe") test tests\systems_abi_test.hln
