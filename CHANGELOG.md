@@ -2,13 +2,16 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
-## [Unreleased]
+## [0.3.3] - 2026-12-07 (Pre-release)
 
 ### Added
 - **Direct Native Object FFI & Symbol Prefixing (`--symbol-prefix`, `--emit-zig-abi`, `--emit-c-header`):**
   - Added `--symbol-prefix <pfx>` to `hlc` (`compiler/codegen.hln`, `compiler/main.hln`) to prefix non-`extern`, non-`@[export]` LLVM function and global symbols so multiple freestanding H `.o`/`.obj` object files can be linked into one binary or DLL without helper symbol collisions.
   - Added `--emit-zig-abi <path.zig>` (`compiler/zig_emit.hln`) to emit zero-body Zig ABI bindings (`extern struct`, `enum`, compile-time `const` globals, `extern fn` declarations, and inline wrappers) linking directly against native LLVM-compiled H `.o`/`.obj` files (usable standalone or alongside `-c -o <out>`).
   - Added `--emit-c-header <path.h>` (`compiler/c_emit.hln`) to emit C11 headers (`typedef enum`, `typedef struct`/`union`, and `extern` prototypes) matching emitted native object symbols (payload enums and classes are omitted from the C header).
+- **Per-Thread TLABs, 64 KiB BIBOP Slabs, Atomic Scalar Arrays & Bitmask GC Marking:**
+  - Upgraded `runtime/hl_gc.hln`, `runtime/hl_os.c`, and `runtime/hl_os_win32.c` with `64 KiB`-aligned inline BIBOP slabs (`posix_memalign` on POSIX, `VirtualAlloc` on Windows), open-addressed $O(1)$ chunk-table lookup, division-free slot indexing, partial-only slab lists, a bounded 64-slab recycled block cache, and lock-free per-thread TLAB bins scanned during Stop-The-World (marking remains Stop-The-World; sweeping runs after resuming mutator threads).
+  - Added `hl_gc_alloc_typed`, `hl_array_new_atomic`, and `hl_array_push_slot_atomic` across `runtime/` and `compiler/{codegen,c_emit,zig_emit}.hln` so scalar-only `Array[T]` buffers and scalar classes/closures allocate in atomic slabs without payload scanning, and pointer-bearing classes/closures up to 64 words pass exact field pointer bitmasks (`hlc` LLVM backend; stack and root scanning remain conservative).
 
 ### Fixed
 - Attached LLVM `zeroext` attributes to `Bool` (`i1`) return values and parameters in `compiler/codegen.hln` to match C/Zig/GCC `bool` ABI across SysV64, Win64, i386, and AAPCS64 targets.
