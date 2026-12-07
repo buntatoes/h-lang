@@ -32,6 +32,8 @@ extern "C" def hl_os_gc_resume_world() -> Void = "hl_os_gc_resume_world"
 extern "C" def hl_os_gc_tlab() -> Ptr[HlGcTlabView]? = "hl_os_gc_tlab"
 extern "C" def hl_os_gc_alloc_slab(sz: Usize) -> Ptr[Void]? = "hl_os_gc_alloc_slab"
 extern "C" def hl_os_gc_free_slab(p: Ptr[Void]?, sz: Usize) -> Void = "hl_os_gc_free_slab"
+extern "C" def hl_os_atomic_load_usize(p: Ptr[Usize]) -> Usize = "hl_os_atomic_load_usize"
+extern "C" def hl_os_atomic_store_usize(p: Ptr[Usize], v: Usize) -> Void = "hl_os_atomic_store_usize"
 
 # 32-byte header for large objects (> 256 bytes); guarantees 16-byte payload alignment.
 # flags bit 0 (1): marked during current collection
@@ -586,6 +588,9 @@ def hl_gc__slab_fill_batch_locked(
     addr = s.data_base + b_idx * ssz
     virgin = s.virgin_zeroed
     dirty_masks = s.has_typed_masks
+    if g_hl_gc_mt != 0
+      dirty_masks = hl_os_atomic_load_usize(&s.has_typed_masks)
+    end
     sm = s.slot_masks
     k: Usize = 0
     while k < take
@@ -615,6 +620,9 @@ def hl_gc__slab_fill_batch_locked(
   wi = s.search_wi
   all1 = hl_gc__all_ones_u64()
   dirty_masks2 = s.has_typed_masks
+  if g_hl_gc_mt != 0
+    dirty_masks2 = hl_os_atomic_load_usize(&s.has_typed_masks)
+  end
   sm2 = s.slot_masks
   dbase = s.data_base
 
@@ -1147,7 +1155,11 @@ def hl_gc__apply_small_mask(p: Ptr[Void], mask32: U32) -> Void
   mask64k: Usize = 65535
   s = hl_gc__usize_to_ptr(addr & (~mask64k)).as_ptr[HlGcSlab]()
   if mask32 == 0
-    if s.has_typed_masks != 0
+    has_tm = s.has_typed_masks
+    if g_hl_gc_mt != 0
+      has_tm = hl_os_atomic_load_usize(&s.has_typed_masks)
+    end
+    if has_tm != 0
       sm0 = s.slot_masks
       if sm0 != nil
         sm0[hl_gc__slab_slot_index(s, addr)] = 0
@@ -1157,7 +1169,11 @@ def hl_gc__apply_small_mask(p: Ptr[Void], mask32: U32) -> Void
   end
   sm = s.slot_masks
   if sm != nil
-    s.has_typed_masks = 1
+    if g_hl_gc_mt == 0
+      s.has_typed_masks = 1
+    elsif hl_os_atomic_load_usize(&s.has_typed_masks) == 0
+      hl_os_atomic_store_usize(&s.has_typed_masks, 1)
+    end
     sm[hl_gc__slab_slot_index(s, addr)] = mask32
   end
 end

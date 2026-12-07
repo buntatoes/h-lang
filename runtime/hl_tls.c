@@ -18,6 +18,7 @@
 #include <security.h>
 #include <schannel.h>
 #else
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
@@ -190,6 +191,10 @@ void *hl_tls_connect(
 ) {
     if (tcp_handle < 0) {
         hl_tls_set_err(err_buf, err_cap, "invalid TCP handle for TLS");
+        return NULL;
+    }
+    if (!insecure_skip_verify && (!server_name || server_name[0] == '\0')) {
+        hl_tls_set_err(err_buf, err_cap, "TLS hostname verification requires non-empty server_name");
         return NULL;
     }
 
@@ -452,6 +457,8 @@ typedef void (*fn_SSL_free_t)(void *);
 typedef int (*fn_SSL_set_fd_t)(void *, int);
 typedef long (*fn_SSL_ctrl_t)(void *, int, long, void *);
 typedef int (*fn_SSL_set1_host_t)(void *, const char *);
+typedef void *(*fn_SSL_get0_param_t)(void *);
+typedef int (*fn_X509_VERIFY_PARAM_set1_ip_asc_t)(void *, const char *);
 typedef int (*fn_SSL_connect_t)(void *);
 typedef int (*fn_SSL_read_t)(void *, void *, int);
 typedef int (*fn_SSL_write_t)(void *, const void *, int);
@@ -473,6 +480,8 @@ typedef struct HlOpenSslApi {
     fn_SSL_set_fd_t p_SSL_set_fd;
     fn_SSL_ctrl_t p_SSL_ctrl;
     fn_SSL_set1_host_t p_SSL_set1_host;
+    fn_SSL_get0_param_t p_SSL_get0_param;
+    fn_X509_VERIFY_PARAM_set1_ip_asc_t p_X509_VERIFY_PARAM_set1_ip_asc;
     fn_SSL_connect_t p_SSL_connect;
     fn_SSL_read_t p_SSL_read;
     fn_SSL_write_t p_SSL_write;
@@ -519,6 +528,8 @@ static void hl_init_openssl_once(void) {
     if (hl_load_sym(h_ssl, "SSL_set_fd", &g_ssl.p_SSL_set_fd) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_ctrl", &g_ssl.p_SSL_ctrl) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_set1_host", &g_ssl.p_SSL_set1_host) != 0) return;
+    (void)hl_load_sym(h_ssl, "SSL_get0_param", &g_ssl.p_SSL_get0_param);
+    (void)hl_load_sym(h_crypto, "X509_VERIFY_PARAM_set1_ip_asc", &g_ssl.p_X509_VERIFY_PARAM_set1_ip_asc);
     if (hl_load_sym(h_ssl, "SSL_connect", &g_ssl.p_SSL_connect) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_read", &g_ssl.p_SSL_read) != 0) return;
     if (hl_load_sym(h_ssl, "SSL_write", &g_ssl.p_SSL_write) != 0) return;
@@ -545,6 +556,10 @@ void *hl_tls_connect(
 ) {
     if (tcp_handle < 0) {
         hl_tls_set_err(err_buf, err_cap, "invalid TCP handle for TLS");
+        return NULL;
+    }
+    if (!insecure_skip_verify && (!server_name || server_name[0] == '\0')) {
+        hl_tls_set_err(err_buf, err_cap, "TLS hostname verification requires non-empty server_name");
         return NULL;
     }
     pthread_once(&g_ssl_once, hl_init_openssl_once);
@@ -592,14 +607,35 @@ void *hl_tls_connect(
     }
 
     if (server_name && server_name[0] != '\0') {
-        (void)g_ssl.p_SSL_ctrl(
-            ssl,
-            HL_SSL_CTRL_SET_TLSEXT_HOSTNAME,
-            HL_TLSEXT_NAMETYPE_host_name,
-            (void *)(uintptr_t)server_name
-        );
+        const char *host_clean = server_name;
+        char ip_buf[128];
+        size_t sn_len = strlen(server_name);
+        if (sn_len >= 3 && server_name[0] == '[' && server_name[sn_len - 1] == ']' && sn_len - 2 < sizeof(ip_buf)) {
+            memcpy(ip_buf, server_name + 1, sn_len - 2);
+            ip_buf[sn_len - 2] = '\0';
+            host_clean = ip_buf;
+        }
+        unsigned char ip_tmp[16];
+        int is_ip = (inet_pton(AF_INET, host_clean, ip_tmp) == 1) || (inet_pton(AF_INET6, host_clean, ip_tmp) == 1);
+        if (!is_ip) {
+            (void)g_ssl.p_SSL_ctrl(
+                ssl,
+                HL_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                HL_TLSEXT_NAMETYPE_host_name,
+                (void *)(uintptr_t)server_name
+            );
+        }
         if (!insecure_skip_verify) {
-            if (g_ssl.p_SSL_set1_host(ssl, server_name) != 1) {
+            if (is_ip) {
+                void *vparam = g_ssl.p_SSL_get0_param ? g_ssl.p_SSL_get0_param(ssl) : NULL;
+                if (!vparam || !g_ssl.p_X509_VERIFY_PARAM_set1_ip_asc ||
+                    g_ssl.p_X509_VERIFY_PARAM_set1_ip_asc(vparam, host_clean) != 1) {
+                    g_ssl.p_SSL_free(ssl);
+                    g_ssl.p_SSL_CTX_free(ctx);
+                    hl_tls_set_err(err_buf, err_cap, "X509_VERIFY_PARAM_set1_ip_asc() failed");
+                    return NULL;
+                }
+            } else if (g_ssl.p_SSL_set1_host(ssl, server_name) != 1) {
                 g_ssl.p_SSL_free(ssl);
                 g_ssl.p_SSL_CTX_free(ctx);
                 hl_tls_set_err(err_buf, err_cap, "SSL_set1_host() failed");

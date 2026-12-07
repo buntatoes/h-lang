@@ -25,11 +25,20 @@ def main() -> I32
   ap.register_flag("json")
   ap.register_flag("help")
   ap.register_flag("h")
+  ap.register_opt("ext")
+  ap.set_strict(true)
   ap.parse(process.args(), 1)
 
   if ap.has_flag("help") or ap.has_flag("h")
     print_usage()
     return 0
+  end
+
+  unk = ap.first_unknown()
+  if unk != nil
+    process.eputs("hlcheck: unknown option '#{unk}'")
+    print_usage()
+    return 2
   end
 
   if ap.positionals.len == 0

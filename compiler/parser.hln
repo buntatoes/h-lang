@@ -973,6 +973,10 @@ class Parser
         mfd2.cfg = m_cfg
         methods.push(mfd2)
       elsif self.cur().kind == TokenKind.ident and self.peek(1).kind == TokenKind.colon
+        if m_nogc or m_cfg != nil
+          self.set_err("attributes are not supported on struct/class/union fields")
+          break
+        end
         fname = self.advance().lexeme
         _ = self.advance()
         fty = self.parse_type()
@@ -1669,7 +1673,7 @@ class Parser
         mname = self.expect(TokenKind.ident, "expected field or method name after '.'").lexeme
         targ: TypeRef? = nil
         targs = Array[TypeRef].new()
-        if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open)
+        if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open or (self.peek(1).kind == TokenKind.lparen and self.peek(2).kind == TokenKind.type_ident))
           _ = self.advance()
           while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
             targs.push(self.parse_type())
@@ -1855,7 +1859,7 @@ class Parser
       _ = self.advance()
       call_targs = Array[TypeRef].new()
       extra_field_arg: Expr? = nil
-      if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open)
+      if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open or (self.peek(1).kind == TokenKind.lparen and self.peek(2).kind == TokenKind.type_ident))
         _ = self.advance()
         while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
           call_targs.push(self.parse_type())
@@ -1897,6 +1901,9 @@ class Parser
         ce = ast.expr_call(t.lexeme, Array[Expr].new(), blk, ln)
         ce.type_args = call_targs
         return ce
+      end
+      if call_targs.len > 0
+        self.set_err("type arguments on '#{t.lexeme}' must be followed by '(...)' or 'do'")
       end
       return ast.expr_ident(t.lexeme, ln)
     end

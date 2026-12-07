@@ -213,6 +213,7 @@ class Lexer
     is_float = false
     if first == '0' and (self.peek(0) == 'x' or self.peek(0) == 'X')
       _ = self.advance()
+      hex_digs: Usize = 0
       while @pos < @src.len
         c = self.peek(0)
         if c == '_'
@@ -221,8 +222,13 @@ class Lexer
           end
         elsif !is_hex(c)
           break
+        else
+          hex_digs += 1
         end
         _ = self.advance()
+      end
+      if hex_digs == 0
+        self.set_err("expected hexadecimal digit after '0x'")
       end
     else
       while @pos < @src.len

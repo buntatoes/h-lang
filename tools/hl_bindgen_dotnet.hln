@@ -258,6 +258,10 @@ def h_zero_lit(ty: String) -> String
     return "0.0"
   elsif ty == "Bool"
     return "false"
+  elsif ty == "String"
+    return "\"\""
+  elsif str.starts_with(ty, "Ptr[")
+    return "bitcast[#{ty}](0.to_usize)"
   end
   "0"
 end
@@ -265,6 +269,8 @@ end
 def h_c_struct_zero_lit(ty: String) -> String
   if ty == "F32" or ty == "F64"
     return "0.0"
+  elsif str.starts_with(ty, "Ptr[")
+    return "bitcast[#{ty}](0.to_usize)"
   end
   "0"
 end
@@ -397,6 +403,10 @@ def parse_csharp_spec(root: JsonValue) -> CSharpSpec?
   if cs_val == nil
     return nil
   end
+  if json.as_obj(cs_val) == nil
+    process.eputs("hl-bindgen-dotnet: 'csharp' section must be a JSON object")
+    return nil
+  end
   ns = json.obj_get_str(cs_val, "namespace") ?? "HlDotNet"
   bc = json.obj_get_str(cs_val, "bridge_class") ?? "GeneratedExports"
   asm = json.obj_get_str(cs_val, "assembly") ?? "CSharpLib"
@@ -410,6 +420,10 @@ end
 def parse_fsharp_spec(root: JsonValue) -> FSharpSpec?
   fs_val = json.obj_get(root, "fsharp")
   if fs_val == nil
+    return nil
+  end
+  if json.as_obj(fs_val) == nil
+    process.eputs("hl-bindgen-dotnet: 'fsharp' section must be a JSON object")
     return nil
   end
   ns = json.obj_get_str(fs_val, "namespace") ?? "HlFSharp"

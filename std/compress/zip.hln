@@ -155,6 +155,9 @@ class ZipArchive
       return Result[ZipEntryReader, String].err("unsupported zip compression method #{entry.method}")
     end
 
+    if entry.local_offset > 0x7FFFFFFFFFFFFFFF
+      return Result[ZipEntryReader, String].err("zip local file header offset overflow")
+    end
     lhdr = StaticArray[U8, 30].zero()
     n = @file.read_at(lhdr.as_slice, entry.local_offset.to_i64)?
     if n < 30
@@ -166,7 +169,15 @@ class ZipArchive
     end
     name_len = binary.get_u16_le(lhdr.as_slice, 26).to_u64
     extra_len = binary.get_u16_le(lhdr.as_slice, 28).to_u64
-    data_off = (entry.local_offset + 30 + name_len + extra_len).to_i64
+    hdr_total = 30.to_u64 + name_len + extra_len
+    if entry.local_offset > 0x7FFFFFFFFFFFFFFF - hdr_total
+      return Result[ZipEntryReader, String].err("zip entry data offset overflow")
+    end
+    data_off_u = entry.local_offset + hdr_total
+    data_off = data_off_u.to_i64
+    if entry.comp_size > 0x7FFFFFFFFFFFFFFF
+      return Result[ZipEntryReader, String].err("zip compressed size overflow")
+    end
 
     if entry.method == 0
       return Result[ZipEntryReader, String].ok(
@@ -342,7 +353,7 @@ def open_file(path: String) -> Result[ZipArchive, String]
     end
   end
 
-  if cd_off.to_i64 + cd_size.to_i64 > file_size
+  if file_size < 0 or cd_off > file_size.to_u64 or cd_size > file_size.to_u64 - cd_off
     file.close()
     return Result[ZipArchive, String].err("zip central directory extends past EOF")
   end
@@ -410,6 +421,11 @@ def open_file(path: String) -> Result[ZipArchive, String]
 
     pos += 46 + name_len + extra_len + comment_len
     ei += 1
+  end
+
+  if ei < cd_entries
+    file.close()
+    return Result[ZipArchive, String].err("truncated zip central directory")
   end
 
   Result[ZipArchive, String].ok(ZipArchive.new(file, entries))

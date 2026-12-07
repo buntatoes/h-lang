@@ -27,16 +27,22 @@ def decode_utf8_step(s: String, pos: Usize, out_cp: Ptr[U32]) -> Usize
   if (b0 & 0xE0) == 0xC0 and pos + 1 < s.len
     b1 = s[pos + 1].to_u32
     if (b1 & 0xC0) == 0x80
-      out_cp.* = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-      return 2
+      cp2 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp2 >= 0x80
+        out_cp.* = cp2
+        return 2
+      end
     end
   end
   if (b0 & 0xF0) == 0xE0 and pos + 2 < s.len
     b1 = s[pos + 1].to_u32
     b2 = s[pos + 2].to_u32
     if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
-      out_cp.* = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-      return 3
+      cp3 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp3 >= 0x800 and !(cp3 >= 0xD800 and cp3 <= 0xDFFF)
+        out_cp.* = cp3
+        return 3
+      end
     end
   end
   if (b0 & 0xF8) == 0xF0 and pos + 3 < s.len
@@ -44,8 +50,11 @@ def decode_utf8_step(s: String, pos: Usize, out_cp: Ptr[U32]) -> Usize
     b2 = s[pos + 2].to_u32
     b3 = s[pos + 3].to_u32
     if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
-      out_cp.* = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-      return 4
+      cp4 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp4 >= 0x10000 and cp4 <= 0x10FFFF
+        out_cp.* = cp4
+        return 4
+      end
     end
   end
   out_cp.* = 0xFFFD
@@ -60,7 +69,9 @@ def encode_units(s: String, nul_term: Bool = false) -> Array[U16]
     while i < s.len
       step = decode_utf8_step(s, i, cp_slot)
       cp = cp_slot.*
-      if cp <= 0xFFFF
+      if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+        out.push(0xFFFD)
+      elsif cp <= 0xFFFF
         out.push(cp.to_u16)
       else
         adj = cp - 0x10000

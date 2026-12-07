@@ -441,8 +441,16 @@ def find_enum(enums: Array[CppEnum], raw_ty: String, cur_ns: String) -> CppEnum?
   nil
 end
 
-def cpp_prim_to_h(raw: String, is_msvc: Bool) -> String
+def strip_value_cv(raw: String) -> String
   t = collapse_spaces(strip_declspecs(raw))
+  if !str.contains(t, "*") and !str.contains(t, "&")
+    t = collapse_spaces(strip_keyword_token(strip_keyword_token(t, "const"), "volatile"))
+  end
+  t
+end
+
+def cpp_prim_to_h(raw: String, is_msvc: Bool) -> String
+  t = strip_value_cv(raw)
   if t == "void"
     return "Void"
   elsif t == "bool"
@@ -511,7 +519,7 @@ def cpp_type_to_c_abi_cpp(raw: String, enums: Array[CppEnum], cur_ns: String) ->
 end
 
 def cpp_type_suffix(raw: String, is_msvc: Bool) -> String
-  t = collapse_spaces(strip_declspecs(raw))
+  t = strip_value_cv(raw)
   if t == "int8_t" or t == "std::int8_t" or t == "signed char" or t == "__int8"
     return "i8"
   elsif t == "uint8_t" or t == "std::uint8_t" or t == "unsigned char" or t == "unsigned __int8"
@@ -664,6 +672,13 @@ def split_top_level_commas(s: String) -> Array[String]
   out
 end
 
+def is_cpp_type_keyword(tok: String) -> Bool
+  if str.contains(tok, "::") or str.contains(tok, "<") or str.contains(tok, ">")
+    return true
+  end
+  tok == "int" or tok == "long" or tok == "short" or tok == "char" or tok == "signed" or tok == "unsigned" or tok == "float" or tok == "double" or tok == "bool" or tok == "void" or tok == "const" or tok == "volatile" or tok == "size_t" or tok == "int8_t" or tok == "int16_t" or tok == "int32_t" or tok == "int64_t" or tok == "uint8_t" or tok == "uint16_t" or tok == "uint32_t" or tok == "uint64_t" or tok == "__int8" or tok == "__int16" or tok == "__int32" or tok == "__int64"
+end
+
 def parse_cpp_params(raw: String) -> Array[CppParam]
   out = Array[CppParam].new()
   cleaned = str.trim(raw)
@@ -681,17 +696,19 @@ def parse_cpp_params(raw: String) -> Array[CppParam]
         if item[split_at] == '*' or item[split_at] == '&'
           ty_part = str.trim(item.slice(0, split_at + 1).to_string)
           nm_part = str.trim(item.slice(split_at + 1, item.len).to_string)
-          if nm_part.len == 0
-            nm_part = "arg#{i}"
+          if nm_part.len == 0 or is_cpp_type_keyword(nm_part)
+            out.push(CppParam.new(item, "arg#{i}"))
+          else
+            out.push(CppParam.new(ty_part, nm_part))
           end
-          out.push(CppParam.new(ty_part, nm_part))
         else
           ty_part = str.trim(item.slice(0, split_at).to_string)
           nm_part = str.trim(item.slice(split_at + 1, item.len).to_string)
-          if nm_part.len == 0
-            nm_part = "arg#{i}"
+          if nm_part.len == 0 or is_cpp_type_keyword(nm_part)
+            out.push(CppParam.new(item, "arg#{i}"))
+          else
+            out.push(CppParam.new(ty_part, nm_part))
           end
-          out.push(CppParam.new(ty_part, nm_part))
         end
       else
         out.push(CppParam.new(item, "arg#{i}"))
@@ -885,7 +902,7 @@ def preprocess_header(src: String, insts: Array[InstSpec]) -> String
         # Skip preprocessor directive (including backslash line continuations)
         while i < src.len
           if src[i] == '\n'
-            prev_bs = (i > 0) and (src[i - 1] == '\\')
+            prev_bs = ((i > 0) and (src[i - 1] == '\\')) or ((i > 1) and (src[i - 1] == '\r') and (src[i - 2] == '\\'))
             out.push('\n')
             i += 1
             if !prev_bs
@@ -1117,6 +1134,8 @@ def assign_overloads(classes: Array[CppClass], free_fns: Array[CppFreeFn]) -> Vo
 
   f_seen = Array[String].new()
   f_counts = Array[I64].new()
+  h_seen = Array[String].new()
+  h_counts = Array[I64].new()
   fi: Usize = 0
   while fi < free_fns.len
     f = free_fns[fi]
@@ -1138,13 +1157,33 @@ def assign_overloads(classes: Array[CppClass], free_fns: Array[CppFreeFn]) -> Vo
       cnt2 = f_counts[idx2.to_usize] + 1
       f_counts[idx2.to_usize] = cnt2
     end
-    base_fh = to_snake_ident(f.name)
     if cnt2 == 1
       f.c_name = key
-      f.h_name = base_fh
     else
       f.c_name = "#{key}_#{cnt2}"
-      f.h_name = "#{base_fh}_#{cnt2}"
+    end
+    base_fh = to_snake_ident(f.name)
+    hidx: I64 = -1
+    hi2: Usize = 0
+    while hi2 < h_seen.len
+      if h_seen[hi2] == base_fh
+        hidx = hi2.to_i64
+        break
+      end
+      hi2 += 1
+    end
+    hcnt: I64 = 1
+    if hidx < 0
+      h_seen.push(base_fh)
+      h_counts.push(1)
+    else
+      hcnt = h_counts[hidx.to_usize] + 1
+      h_counts[hidx.to_usize] = hcnt
+    end
+    if hcnt == 1
+      f.h_name = base_fh
+    else
+      f.h_name = "#{base_fh}_#{hcnt}"
     end
     fi += 1
   end

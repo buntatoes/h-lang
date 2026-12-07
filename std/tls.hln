@@ -115,6 +115,10 @@ class TlsStream
 end
 
 def wrap_client(tcp: TcpStream, server_name: String, insecure_skip_verify: Bool = false) -> Result[TlsStream, String]
+  if !insecure_skip_verify and server_name.len == 0
+    tcp.close()
+    return Result[TlsStream, String].err("TLS hostname verification requires non-empty server_name")
+  end
   fd = tcp.detach()
   if fd < 0
     return Result[TlsStream, String].err("invalid TCP stream for TLS")

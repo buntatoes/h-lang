@@ -6,6 +6,7 @@ import result
 import str
 import fs
 import env
+import "../compiler/os" as os
 import "../compiler/token" as token
 import "../compiler/lexer" as lexer
 import "../compiler/ast" as ast
@@ -84,8 +85,31 @@ def send_lsp(payload: JsonValue) -> Void
   write_all_stdout(body)
 end
 
+def starts_with_ci(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    a = s[i]
+    b = prefix[i]
+    if a >= 'A' and a <= 'Z'
+      a = a + 32
+    end
+    if b >= 'A' and b <= 'Z'
+      b = b + 32
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 def read_lsp_message() -> String?
   content_len: I64 = -1
+  saw_header = false
   while true
     line = read_line_stdin()
     if line == nil
@@ -95,13 +119,19 @@ def read_lsp_message() -> String?
       if content_len >= 0
         break
       end
+      if saw_header
+        return nil
+      end
       next
     end
-    if str.starts_with(line, "Content-Length:")
+    saw_header = true
+    if starts_with_ci(line, "Content-Length:")
       rest = str.trim(line.slice(15, line.len).to_string)
       parsed = str.parse_i64(rest)
-      if parsed != nil
+      if parsed != nil and parsed >= 0 and parsed <= 67108864
         content_len = parsed
+      else
+        return nil
       end
     end
   end
@@ -137,6 +167,37 @@ def is_word_byte(c: U8) -> Bool
   (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
 end
 
+def utf16_col_to_byte_offset(ln: String, col0: I64) -> Usize
+  if col0 <= 0
+    return 0
+  end
+  u16_pos: I64 = 0
+  bi: Usize = 0
+  while bi < ln.len and u16_pos < col0
+    b = ln[bi]
+    if b < 0x80
+      bi += 1
+      u16_pos += 1
+    elsif (b & 0xE0) == 0xC0
+      bi += 2
+      u16_pos += 1
+    elsif (b & 0xF0) == 0xE0
+      bi += 3
+      u16_pos += 1
+    elsif (b & 0xF8) == 0xF0
+      bi += 4
+      u16_pos += 2
+    else
+      bi += 1
+      u16_pos += 1
+    end
+  end
+  if bi > ln.len
+    return ln.len
+  end
+  bi
+end
+
 def word_at_position(src: String, line0: I64, col0: I64) -> String
   lines = str.split(src, '\n')
   if line0 < 0 or line0.to_usize >= lines.len
@@ -146,7 +207,7 @@ def word_at_position(src: String, line0: I64, col0: I64) -> String
   if ln.len == 0 or col0 < 0
     return ""
   end
-  pos = col0.to_usize
+  pos = utf16_col_to_byte_offset(ln, col0)
   if pos >= ln.len
     pos = ln.len - 1
   end
@@ -181,15 +242,78 @@ def parse_doc_ast(uri: String, text: String) -> ModuleAst?
   m
 end
 
+def hex_nibble_lsp(c: U8) -> I32
+  if c >= '0' and c <= '9'
+    return (c - '0').to_i32
+  elsif c >= 'a' and c <= 'f'
+    return (c - 'a' + 10).to_i32
+  elsif c >= 'A' and c <= 'F'
+    return (c - 'A' + 10).to_i32
+  end
+  -1
+end
+
+def percent_decode_uri(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '%' and i + 2 < s.len
+      hi = hex_nibble_lsp(s[i + 1])
+      lo = hex_nibble_lsp(s[i + 2])
+      if hi >= 0 and lo >= 0
+        out.push(((hi << 4) | lo).to_u8)
+        i += 3
+        next
+      end
+    end
+    out.push(s[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
 def uri_to_path(uri: String) -> String
+  if str.starts_with(uri, "file://localhost/")
+    p = percent_decode_uri(uri.slice(16, uri.len).to_string)
+    if p.len >= 3 and p[0] == '/' and p[2] == ':'
+      return p.slice(1, p.len).to_string
+    end
+    return p
+  end
   if str.starts_with(uri, "file://")
-    p = uri.slice(7, uri.len).to_string
+    p = percent_decode_uri(uri.slice(7, uri.len).to_string)
     if p.len >= 3 and p[0] == '/' and p[2] == ':'
       return p.slice(1, p.len).to_string
     end
     return p
   end
   uri
+end
+
+def detect_h_home_lsp() -> String
+  eh = env.get("H_HOME")
+  if eh != nil and eh.len > 0
+    if fs.exists("#{eh}/std/math.hln")
+      return eh
+    end
+  end
+  ep = os.exe_path()
+  if ep.len > 0
+    exe_dir = path_dir_lsp(ep)
+    parent = path_dir_lsp(exe_dir)
+    share_h = "#{parent}/share/h"
+    if fs.exists("#{share_h}/std/math.hln")
+      return share_h
+    end
+    grandparent = path_dir_lsp(parent)
+    if fs.exists("#{grandparent}/std/math.hln")
+      return grandparent
+    end
+    if fs.exists("#{exe_dir}/std/math.hln")
+      return exe_dir
+    end
+  end
+  "."
 end
 
 def path_dir_lsp(path: String) -> String
@@ -259,6 +383,7 @@ class LspLoader
   dep_dirs: Array[String]
   search_dirs: Array[String]
   h_home: String
+  target_info: TargetInfo
   ok: Bool
   err_msg: String?
   err_line: I64
@@ -271,7 +396,8 @@ class LspLoader
     @dep_names = Array[String].new()
     @dep_dirs = Array[String].new()
     @search_dirs = Array[String].new()
-    @h_home = env.get_or("H_HOME", ".")
+    @h_home = detect_h_home_lsp()
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
     @ok = true
     @err_msg = nil
     @err_line = 1
@@ -391,6 +517,10 @@ class LspLoader
     vi: Usize = 0
     while vi < @visiting.len
       if @visiting[vi] == file_path
+        if @err_msg == nil
+          @err_msg = "import cycle involving '#{file_path}'"
+          @err_line = 1
+        end
         @ok = false
         return -1
       end
@@ -399,7 +529,12 @@ class LspLoader
     @visiting.push(file_path)
     lex = Lexer.new(text)
     toks = lex.tokenize_all()
-    if lex.err_msg != nil
+    lerr = lex.err_msg
+    if lerr != nil
+      if @err_msg == nil
+        @err_msg = "lex error in '#{file_path}': #{lerr}"
+        @err_line = 1
+      end
       @ok = false
       _ = @visiting.pop
       return -1
@@ -411,34 +546,52 @@ class LspLoader
     p = Parser.new(toks)
     m = p.parse_module(-1, mname, file_path, is_entry)
     m.source = text
-    if p.err_msg != nil
+    perr = p.err_msg
+    if perr != nil
+      if @err_msg == nil
+        @err_msg = "parse error in '#{file_path}': #{perr}"
+        @err_line = 1
+      end
       @ok = false
       _ = @visiting.pop
       return -1
     end
     pdir = path_dir_lsp(file_path)
+    active_imports = Array[ImportDecl].new()
     ii: Usize = 0
     while ii < m.imports.len
-      cp = self.resolve_imp(pdir, m.imports[ii].path)
-      csrc = fs.read_file(cp)
-      if csrc == nil
-        if is_entry and @err_msg == nil
-          @err_msg = "cannot resolve import '#{m.imports[ii].path}'"
-          @err_line = m.imports[ii].line
+      imp = m.imports[ii]
+      if ast.eval_cfg(imp.cfg, @target_info)
+        cp = self.resolve_imp(pdir, imp.path)
+        csrc = fs.read_file(cp)
+        if csrc == nil
+          if @err_msg == nil
+            @err_msg = "cannot resolve import '#{imp.path}'"
+            if is_entry
+              @err_line = imp.line
+            else
+              @err_line = 1
+            end
+          end
+          @ok = false
+          _ = @visiting.pop
+          return -1
         end
-        @ok = false
-        _ = @visiting.pop
-        return -1
+        cid = self.load_text(cp, csrc, false)
+        if cid < 0
+          if is_entry and @err_msg != nil and @err_line <= 1
+            @err_line = imp.line
+          end
+          @ok = false
+          _ = @visiting.pop
+          return -1
+        end
+        active_imports.push(imp)
+        m.import_ids.push(cid)
       end
-      cid = self.load_text(cp, csrc, false)
-      if cid < 0
-        @ok = false
-        _ = @visiting.pop
-        return -1
-      end
-      m.import_ids.push(cid)
       ii += 1
     end
+    m.imports = active_imports
     _ = @visiting.pop
     mid = @mods.len.to_i32
     m.id = mid
@@ -833,6 +986,18 @@ def send_response(id_val: JsonValue, res_val: JsonValue) -> Void
   send_lsp(resp)
 end
 
+def send_error_response(id_val: JsonValue, code: I64, msg: String) -> Void
+  resp = json.j_obj([
+    JsonField.new("jsonrpc", json.j_str("2.0")),
+    JsonField.new("id", id_val),
+    JsonField.new("error", json.j_obj([
+      JsonField.new("code", json.j_int(code)),
+      JsonField.new("message", json.j_str(msg))
+    ]))
+  ])
+  send_lsp(resp)
+end
+
 def main() -> I32
   docs = StrMap.new()
   shutdown_req = false
@@ -914,46 +1079,74 @@ def main() -> I32
           end
         end
       elsif method == "textDocument/documentSymbol"
-        if id_opt != nil and params_opt != nil
-          td = json.obj_get(params_opt, "textDocument")
-          if td != nil
-            uri = json.obj_get_str(td, "uri") ?? ""
-            txt = docs.get(uri) ?? ""
-            send_response(id_opt, handle_document_symbols(uri, txt))
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              txt = docs.get(uri) ?? ""
+              send_response(id_opt, handle_document_symbols(uri, txt))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
           end
         end
       elsif method == "textDocument/definition"
-        if id_opt != nil and params_opt != nil
-          td = json.obj_get(params_opt, "textDocument")
-          pos = json.obj_get(params_opt, "position")
-          if td != nil and pos != nil
-            uri = json.obj_get_str(td, "uri") ?? ""
-            line0 = json.obj_get_i64(pos, "line") ?? 0
-            col0 = json.obj_get_i64(pos, "character") ?? 0
-            txt = docs.get(uri) ?? ""
-            send_response(id_opt, handle_definition(uri, txt, line0, col0))
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            pos = json.obj_get(params_opt, "position")
+            if td != nil and pos != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              line0 = json.obj_get_i64(pos, "line") ?? 0
+              col0 = json.obj_get_i64(pos, "character") ?? 0
+              txt = docs.get(uri) ?? ""
+              send_response(id_opt, handle_definition(uri, txt, line0, col0))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument or position param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
           end
         end
       elsif method == "textDocument/hover"
-        if id_opt != nil and params_opt != nil
-          td = json.obj_get(params_opt, "textDocument")
-          pos = json.obj_get(params_opt, "position")
-          if td != nil and pos != nil
-            uri = json.obj_get_str(td, "uri") ?? ""
-            line0 = json.obj_get_i64(pos, "line") ?? 0
-            col0 = json.obj_get_i64(pos, "character") ?? 0
-            txt = docs.get(uri) ?? ""
-            send_response(id_opt, handle_hover(uri, txt, line0, col0))
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            pos = json.obj_get(params_opt, "position")
+            if td != nil and pos != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              line0 = json.obj_get_i64(pos, "line") ?? 0
+              col0 = json.obj_get_i64(pos, "character") ?? 0
+              txt = docs.get(uri) ?? ""
+              send_response(id_opt, handle_hover(uri, txt, line0, col0))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument or position param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
           end
         end
       elsif method == "textDocument/completion"
-        if id_opt != nil and params_opt != nil
-          td = json.obj_get(params_opt, "textDocument")
-          if td != nil
-            uri = json.obj_get_str(td, "uri") ?? ""
-            txt = docs.get(uri) ?? ""
-            send_response(id_opt, handle_completion(uri, txt))
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              txt = docs.get(uri) ?? ""
+              send_response(id_opt, handle_completion(uri, txt))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
           end
+        end
+      else
+        if id_opt != nil
+          send_error_response(id_opt, -32601, "method not found: #{method}")
         end
       end
     end

@@ -5,16 +5,37 @@ class ArgParser
   opts: StrMap
   positionals: Array[String]
   bool_flags: Set[String]
+  value_opts: Set[String]
+  unknown_flags: Array[String]
+  strict_mode: Bool
 
   def initialize()
     @flags = Set[String].new()
     @opts = StrMap.new()
     @positionals = Array[String].new()
     @bool_flags = Set[String].new()
+    @value_opts = Set[String].new()
+    @unknown_flags = Array[String].new()
+    @strict_mode = false
   end
 
   def register_flag(name: String) -> Void
     _ = @bool_flags.add(name)
+  end
+
+  def register_opt(name: String) -> Void
+    _ = @value_opts.add(name)
+  end
+
+  def set_strict(enabled: Bool) -> Void
+    @strict_mode = enabled
+  end
+
+  def first_unknown() -> String?
+    if @unknown_flags.len > 0
+      return @unknown_flags[0]
+    end
+    nil
   end
 
   def parse(argv: Array[String], start_idx: Usize) -> Void
@@ -46,9 +67,20 @@ class ArgParser
         if eq_pos >= 0
           k = rest.slice(0, eq_pos.to_usize).to_string
           v = rest.slice(eq_pos.to_usize + 1, rest.len).to_string
-          @opts.set(k, v)
+          if @strict_mode and !@value_opts.has(k)
+            @unknown_flags.push(arg)
+          else
+            @opts.set(k, v)
+          end
         elsif @bool_flags.has(rest)
           _ = @flags.add(rest)
+        elsif @strict_mode
+          if @value_opts.has(rest) and i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
+            i += 1
+            @opts.set(rest, argv[i])
+          else
+            @unknown_flags.push(arg)
+          end
         elsif i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
           i += 1
           @opts.set(rest, argv[i])
@@ -59,6 +91,13 @@ class ArgParser
         k = arg.slice(1, 2).to_string
         if @bool_flags.has(k)
           _ = @flags.add(k)
+        elsif @strict_mode
+          if @value_opts.has(k) and i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
+            i += 1
+            @opts.set(k, argv[i])
+          else
+            @unknown_flags.push(arg)
+          end
         elsif i + 1 < argv.len and !(argv[i + 1].len > 1 and argv[i + 1][0] == '-')
           i += 1
           @opts.set(k, argv[i])

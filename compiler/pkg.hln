@@ -488,6 +488,7 @@ def cmd_pin(args: Array[String]) -> I32
       cfg.deps.push(d)
     end
 
+    prev_lock_raw = os.read_file("h.lock")
     # If switching to local path, drop any stale lock entry for that name
     if d.kind == 0
       if !os.is_dir(d.local_path)
@@ -519,6 +520,9 @@ def cmd_pin(args: Array[String]) -> I32
 
     prev_toml = os.read_file("h.toml") ?? ""
     if os.write_file("h.toml", manifest.format_manifest_toml(cfg)) != 0
+      if prev_lock_raw != nil
+        _ = os.write_file("h.lock", prev_lock_raw)
+      end
       os.eputs("hlpkg pin: failed updating h.toml")
       return 1
     end
@@ -526,8 +530,13 @@ def cmd_pin(args: Array[String]) -> I32
     names = Array[String].new()
     dirs = Array[String].new()
     if !resolve_project_dependencies(".", false, false, names, dirs, err)
-      # Roll back h.toml on fetch failure
+      # Roll back h.toml and h.lock on fetch failure
       _ = os.write_file("h.toml", prev_toml)
+      if prev_lock_raw != nil
+        _ = os.write_file("h.lock", prev_lock_raw)
+      else
+        _ = os.remove_file("h.lock")
+      end
       emsg = err.msg ?? "failed resolving dependencies"
       os.eputs("hlpkg pin: #{emsg}")
       return 1
@@ -540,7 +549,11 @@ def cmd_pin(args: Array[String]) -> I32
       le_now = lf_now.find_by_name(d.name)
       sha_s = ""
       if le_now != nil
-        sha_s = " (sha256: #{le_now.sha256.slice(0, 16).to_string}...)"
+        if le_now.sha256.len >= 16
+          sha_s = " (sha256: #{le_now.sha256.slice(0, 16).to_string}...)"
+        elsif le_now.sha256.len > 0
+          sha_s = " (sha256: #{le_now.sha256})"
+        end
       end
       puts("Pinned package '#{d.name}' -> #{d.url}#{sha_s}")
     end
@@ -625,7 +638,7 @@ def cmd_drop(args: Array[String]) -> I32
   err = PkgErrBox.new()
   names = Array[String].new()
   dirs = Array[String].new()
-  _ = resolve_project_dependencies(".", false, true, names, dirs, err)
+  resolved_ok = resolve_project_dependencies(".", false, true, names, dirs, err)
 
   lf = manifest.load_lockfile(".")
   if lf.found
@@ -633,17 +646,24 @@ def cmd_drop(args: Array[String]) -> I32
     li: Usize = 0
     while li < lf.entries.len
       le = lf.entries[li]
-      still_used = false
-      ni: Usize = 0
-      while ni < names.len
-        if names[ni] == le.name
-          still_used = true
-          break
+      if resolved_ok
+        still_used = false
+        ni: Usize = 0
+        while ni < names.len
+          if names[ni] == le.name
+            still_used = true
+            break
+          end
+          ni += 1
         end
-        ni += 1
-      end
-      if still_used
-        pruned.push(le)
+        if still_used
+          pruned.push(le)
+        end
+      else
+        # Offline resolution incomplete: remove only the explicitly dropped target
+        if le.name != target
+          pruned.push(le)
+        end
       end
       li += 1
     end

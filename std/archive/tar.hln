@@ -72,22 +72,34 @@ end
 def parse_pax_records(data: Slice[U8]) -> PaxOverrides
   out = PaxOverrides.new(false, "", false, 0)
   pos: Usize = 0
+  z: Usize = 0
+  max_u = ~z
   while pos < data.len
     # Record format: "<decimal_len> <key>=<value>\n"
     sp = pos
     rec_len: Usize = 0
     has_digits = false
+    overflow = false
     while sp < data.len and data[sp] >= '0' and data[sp] <= '9'
-      rec_len = rec_len * 10 + (data[sp] - '0').to_usize
+      d = (data[sp] - '0').to_usize
+      if rec_len > (max_u - d) / 10
+        overflow = true
+        break
+      end
+      rec_len = rec_len * 10 + d
       has_digits = true
       sp += 1
     end
-    if !has_digits or sp >= data.len or data[sp] != ' ' or rec_len <= (sp - pos + 1)
+    if overflow or !has_digits or sp >= data.len or data[sp] != ' ' or rec_len <= (sp - pos + 1)
       break
     end
-    rec_end = pos + rec_len
-    if rec_end > data.len
-      rec_end = data.len
+    rem = data.len - pos
+    rec_end = data.len
+    if rec_len <= rem
+      rec_end = pos + rec_len
+    end
+    if rec_end <= sp + 1
+      break
     end
     val_end = rec_end
     if val_end > sp + 1 and data[val_end - 1] == '\n'
@@ -123,6 +135,8 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
   has_next_path = false
   next_size_override: U64 = 0
   has_next_size = false
+  z64: U64 = 0
+  max_u64 = ~z64
 
   while off + 512 <= raw.len
     hdr = raw.slice(off, off + 512)
@@ -148,12 +162,21 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
     end
 
     data_off = off + 512
-    padded = ((sz + 511) & (~(511.to_u64))).to_usize
-    if data_off > raw.len or sz.to_usize > raw.len - data_off or padded > raw.len - data_off
+    eff_sz = sz
+    if tflag != 'L' and tflag != 'x' and tflag != 'g' and has_next_size
+      eff_sz = next_size_override
+    end
+    if eff_sz > max_u64 - 511
+      return Result[Array[TarEntry], String].err("tar entry size overflow on '#{name}'")
+    end
+    padded64 = (eff_sz + 511) & (~(511.to_u64))
+    rem_raw = (raw.len - data_off).to_u64
+    if data_off > raw.len or eff_sz > rem_raw or padded64 > rem_raw
       return Result[Array[TarEntry], String].err("truncated tar entry '#{name}'")
     end
+    padded = padded64.to_usize
 
-    payload = raw.slice(data_off, data_off + sz.to_usize)
+    payload = raw.slice(data_off, data_off + eff_sz.to_usize)
 
     if tflag == 'L'
       # GNU LongLink filename override for next header
@@ -179,15 +202,8 @@ def read_tar(raw: Slice[U8]) -> Result[Array[TarEntry], String]
       eff_name = name
       if has_next_path
         eff_name = next_path_override
-      elsif has_global_path
+      elsif eff_name.len == 0 and has_global_path
         eff_name = pax_global_path
-      end
-      eff_sz = sz
-      if has_next_size
-        eff_sz = next_size_override
-        if eff_sz.to_usize > raw.len - data_off
-          return Result[Array[TarEntry], String].err("truncated PAX size on tar entry '#{eff_name}'")
-        end
       end
       has_next_path = false
       next_path_override = ""

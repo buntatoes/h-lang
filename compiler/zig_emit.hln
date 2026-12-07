@@ -364,10 +364,15 @@ class ZigEmitter
   body_chunks: Array[String]
   extra_top_chunks: Array[String]
   locals: Array[ZLocal]
+  outer_local_names: Array[String]
+  in_lambda: Bool
   cur_mod_id: I32
   cur_self_agg: ZAgg?
+  cur_self_name: String
   cur_fn_ret: TypeRef
   cur_fn_is_mut: Bool
+  yield_break_label: String
+  yield_ret_var: String
   next_id: I64
   terminated: Bool
   has_user_main: Bool
@@ -390,10 +395,15 @@ class ZigEmitter
     @body_chunks = Array[String].new()
     @extra_top_chunks = Array[String].new()
     @locals = Array[ZLocal].new()
+    @outer_local_names = Array[String].new()
+    @in_lambda = false
     @cur_mod_id = 0
     @cur_self_agg = nil
+    @cur_self_name = "_self"
     @cur_fn_ret = ast.type_simple(TypeKind.void_t)
     @cur_fn_is_mut = false
+    @yield_break_label = ""
+    @yield_ret_var = ""
     @next_id = 1
     @terminated = false
     @has_user_main = false
@@ -1574,6 +1584,17 @@ class ZigEmitter
     end
   end
 
+  def is_outer_local(name: String) -> Bool
+    i: Usize = 0
+    while i < @outer_local_names.len
+      if @outer_local_names[i] == name
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
   def emit_const_global_expr(iex: Expr, ty: TypeRef) -> String?
     if iex.kind == ExprKind.int_lit and ast.type_is_int(ty)
       return "@as(#{self.zig_type(ty)}, #{iex.int_val})"
@@ -1596,24 +1617,168 @@ class ZigEmitter
     if iex.kind == ExprKind.str_lit and ty.kind == TypeKind.string_t
       return "HlStr{ .ptr = @constCast((#{ze_escape_str(iex.text)}).ptr), .len = #{iex.text.len} }"
     end
-    if iex.kind == ExprKind.unary and iex.uop == UnaryOp.neg
-      inn = iex.lhs
-      if inn != nil
-        if inn.kind == ExprKind.int_lit and ast.type_is_int(ty)
-          return "@as(#{self.zig_type(ty)}, -#{inn.int_val})"
+    if iex.kind == ExprKind.ident
+      if ty.kind == TypeKind.fn_t and ty.fn_nogc
+        fe = self.find_fn_for_expr(iex)
+        if fe != nil
+          return "&#{fe.z_sym}"
         end
-        if inn.kind == ExprKind.float_lit and ast.type_is_float(ty)
-          return "@as(#{self.zig_type(ty)}, -#{inn.float_val})"
+      end
+      cg = self.find_global(iex.text)
+      if cg != nil and cg.is_const
+        if ast.type_eql(cg.ty, ty)
+          return cg.z_sym
+        elsif ast.type_is_int(cg.ty) and ast.type_is_int(ty)
+          return self.emit_int_cast_expr(cg.z_sym, cg.ty, ty)
+        elsif ast.type_is_float(cg.ty) and ast.type_is_float(ty)
+          return "@as(#{self.zig_type(ty)}, @floatCast(#{cg.z_sym}))"
         end
       end
     end
-    if iex.kind == ExprKind.ident and ty.kind == TypeKind.fn_t and ty.fn_nogc
-      fe = self.find_fn_for_expr(iex)
-      if fe != nil
-        return "&#{fe.z_sym}"
+    if iex.kind == ExprKind.unary
+      inn = iex.lhs
+      if inn != nil
+        if iex.uop == UnaryOp.neg
+          if inn.kind == ExprKind.int_lit and ast.type_is_int(ty)
+            return "@as(#{self.zig_type(ty)}, -#{inn.int_val})"
+          end
+          if inn.kind == ExprKind.float_lit and ast.type_is_float(ty)
+            return "@as(#{self.zig_type(ty)}, -#{inn.float_val})"
+          end
+          sub = self.emit_const_global_expr(inn, ty)
+          if sub != nil
+            if ast.type_is_int(ty)
+              return "@as(#{self.zig_type(ty)}, -%(#{sub}))"
+            elsif ast.type_is_float(ty)
+              return "@as(#{self.zig_type(ty)}, -(#{sub}))"
+            end
+          end
+        elsif iex.uop == UnaryOp.not_op and ty.kind == TypeKind.bool_t
+          sub = self.emit_const_global_expr(inn, ty)
+          if sub != nil
+            return "(!(#{sub}))"
+          end
+        elsif iex.uop == UnaryOp.bit_not and ast.type_is_int(ty)
+          sub = self.emit_const_global_expr(inn, ty)
+          if sub != nil
+            return "@as(#{self.zig_type(ty)}, ~(#{sub}))"
+          end
+        end
+      end
+    end
+    if iex.kind == ExprKind.binary
+      l = iex.lhs
+      r = iex.rhs
+      if l != nil and r != nil
+        if iex.bop == BinOp.and_op or iex.bop == BinOp.or_op
+          if ty.kind == TypeKind.bool_t
+            ls = self.emit_const_global_expr(l, ty)
+            rs = self.emit_const_global_expr(r, ty)
+            if ls != nil and rs != nil
+              if iex.bop == BinOp.and_op
+                return "((#{ls}) and (#{rs}))"
+              end
+              return "((#{ls}) or (#{rs}))"
+            end
+          end
+        elsif ast.type_is_int(ty)
+          ls = self.emit_const_global_expr(l, ty)
+          rs = self.emit_const_global_expr(r, ty)
+          if ls != nil and rs != nil
+            zt = self.zig_type(ty)
+            match iex.bop
+            when .add
+              return "@as(#{zt}, (#{ls}) +% (#{rs}))"
+            when .sub
+              return "@as(#{zt}, (#{ls}) -% (#{rs}))"
+            when .mul
+              return "@as(#{zt}, (#{ls}) *% (#{rs}))"
+            when .div
+              return "@as(#{zt}, @divTrunc(#{ls}, #{rs}))"
+            when .mod
+              return "@as(#{zt}, @rem(#{ls}, #{rs}))"
+            when .bit_and
+              return "@as(#{zt}, (#{ls}) & (#{rs}))"
+            when .bit_or
+              return "@as(#{zt}, (#{ls}) | (#{rs}))"
+            when .bit_xor
+              return "@as(#{zt}, (#{ls}) ^ (#{rs}))"
+            when .shl
+              return "@as(#{zt}, (#{ls}) << @intCast(#{rs}))"
+            when .shr
+              return "@as(#{zt}, (#{ls}) >> @intCast(#{rs}))"
+            else
+            end
+          end
+        elsif ast.type_is_float(ty)
+          ls = self.emit_const_global_expr(l, ty)
+          rs = self.emit_const_global_expr(r, ty)
+          if ls != nil and rs != nil
+            zt = self.zig_type(ty)
+            match iex.bop
+            when .add
+              return "@as(#{zt}, (#{ls}) + (#{rs}))"
+            when .sub
+              return "@as(#{zt}, (#{ls}) - (#{rs}))"
+            when .mul
+              return "@as(#{zt}, (#{ls}) * (#{rs}))"
+            when .div
+              return "@as(#{zt}, (#{ls}) / (#{rs}))"
+            else
+            end
+          end
+        end
+      end
+    end
+    if iex.kind == ExprKind.call and ast.type_is_int(ty)
+      targ = iex.type_arg
+      if targ != nil
+        if iex.aux == "sizeof"
+          return "@as(#{self.zig_type(ty)}, @sizeOf(#{self.zig_type(targ)}))"
+        elsif iex.aux == "alignof"
+          return "@as(#{self.zig_type(ty)}, @alignOf(#{self.zig_type(targ)}))"
+        elsif iex.aux == "offsetof" and iex.args.len >= 1
+          return "@as(#{self.zig_type(ty)}, @offsetOf(#{self.zig_type(targ)}, #{ze_escape_str(iex.args[0].text)}))"
+        end
       end
     end
     if iex.kind == ExprKind.type_call
+      if iex.text == "Target" and iex.args.len == 0
+        if iex.aux == "ptr_bits" and ast.type_is_int(ty)
+          return "@as(#{self.zig_type(ty)}, #{@target_info.ptr_bits})"
+        elsif iex.aux == "is_windows" and ty.kind == TypeKind.bool_t
+          if @target_info.os == "windows"
+            return "true"
+          end
+          return "false"
+        elsif iex.aux == "is_linux" and ty.kind == TypeKind.bool_t
+          if @target_info.os == "linux"
+            return "true"
+          end
+          return "false"
+        elsif iex.aux == "is_64bit" and ty.kind == TypeKind.bool_t
+          if @target_info.ptr_bits == 64
+            return "true"
+          end
+          return "false"
+        elsif iex.aux == "is_freestanding" and ty.kind == TypeKind.bool_t
+          if @target_info.is_freestanding
+            return "true"
+          end
+          return "false"
+        elsif iex.aux == "is_nogc" and ty.kind == TypeKind.bool_t
+          if @target_info.is_nogc
+            return "true"
+          end
+          return "false"
+        elsif iex.aux == "arch" and ty.kind == TypeKind.string_t
+          return "HlStr{ .ptr = @constCast((#{ze_escape_str(@target_info.arch)}).ptr), .len = #{@target_info.arch.len} }"
+        elsif iex.aux == "os" and ty.kind == TypeKind.string_t
+          return "HlStr{ .ptr = @constCast((#{ze_escape_str(@target_info.os)}).ptr), .len = #{@target_info.os.len} }"
+        elsif iex.aux == "abi" and ty.kind == TypeKind.string_t
+          return "HlStr{ .ptr = @constCast((#{ze_escape_str(@target_info.abi)}).ptr), .len = #{@target_info.abi.len} }"
+        end
+      end
       if iex.aux == "zero"
         return self.zig_zero_init(ty)
       end
@@ -1691,20 +1856,28 @@ class ZigEmitter
       if lv != nil
         return ZVal.new("&#{lv.z_name}", ast.type_ptr(lv.ty), false)
       end
+      if @in_lambda and self.is_outer_local(e.text)
+        self.set_err(e.line, "zig backend does not support capturing outer local '#{e.text}' in closure")
+        return nil
+      end
       g = self.find_global(e.text)
       if g != nil
         return ZVal.new("&#{g.z_sym}", ast.type_ptr(g.ty), false)
       end
       return nil
     when .ivar
+      if @in_lambda
+        self.set_err(e.line, "zig backend does not support capturing '@#{e.text}' in closure")
+        return nil
+      end
       sa = @cur_self_agg
       if sa != nil
         fld = self.find_agg_field(sa.decl, e.text)
         if fld != nil
           if sa.decl.is_class or @cur_fn_is_mut
-            return ZVal.new("&_self.?.*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+            return ZVal.new("&#{@cur_self_name}.?.*.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
           end
-          return ZVal.new("&_self.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
+          return ZVal.new("&#{@cur_self_name}.#{ze_safe_ident(fld.name)}", ast.type_ptr(fld.ty), false)
         end
       end
       return nil
@@ -2007,13 +2180,17 @@ class ZigEmitter
 
     when .ident
       if e.text == "self"
+        if @in_lambda
+          self.set_err(e.line, "zig backend does not support capturing 'self' in closure")
+          return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+        end
         sa = @cur_self_agg
         if sa != nil
           sty = ast.type_named_mod(sa.decl.name, sa.owner_mod)
           if !sa.decl.is_class and @cur_fn_is_mut
-            return ZVal.new("_self.?.*", sty, false)
+            return ZVal.new("#{@cur_self_name}.?.*", sty, false)
           end
-          return ZVal.new("_self", sty, false)
+          return ZVal.new(@cur_self_name, sty, false)
         end
       end
       lv = self.find_local(e.text)
@@ -2026,6 +2203,10 @@ class ZigEmitter
           return ZVal.new("(#{lv.z_name}).?", nr, false)
         end
         return ZVal.new(lv.z_name, lv.ty, false)
+      end
+      if @in_lambda and self.is_outer_local(e.text)
+        self.set_err(e.line, "zig backend does not support capturing outer local '#{e.text}' in closure")
+        return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
       end
       g = self.find_global(e.text)
       if g != nil
@@ -2064,14 +2245,18 @@ class ZigEmitter
       return ZVal.new("null", ast.type_simple(TypeKind.void_t), true)
 
     when .ivar
+      if @in_lambda
+        self.set_err(e.line, "zig backend does not support capturing '@#{e.text}' in closure")
+        return ZVal.new("0", ast.type_simple(TypeKind.i64_t), false)
+      end
       sa = @cur_self_agg
       if sa != nil
         fld = self.find_agg_field(sa.decl, e.text)
         if fld != nil
           if sa.decl.is_class or @cur_fn_is_mut
-            return ZVal.new("_self.?.*.#{ze_safe_ident(fld.name)}", fld.ty, false)
+            return ZVal.new("#{@cur_self_name}.?.*.#{ze_safe_ident(fld.name)}", fld.ty, false)
           end
-          return ZVal.new("_self.#{ze_safe_ident(fld.name)}", fld.ty, false)
+          return ZVal.new("#{@cur_self_name}.#{ze_safe_ident(fld.name)}", fld.ty, false)
         end
       end
       self.set_err(e.line, "unknown ivar '@#{e.text}'")
@@ -2427,10 +2612,27 @@ class ZigEmitter
     # Save current emitter body state and emit lambda function into @extra_top_chunks
     saved_chunks = @body_chunks
     saved_locals = @locals
+    saved_outer = @outer_local_names
+    saved_in_lam = @in_lambda
+    saved_self_agg = @cur_self_agg
     saved_ret = @cur_fn_ret
     saved_term = @terminated
+    new_outer = Array[String].new()
+    oi: Usize = 0
+    while oi < saved_outer.len
+      new_outer.push(saved_outer[oi])
+      oi += 1
+    end
+    li: Usize = 0
+    while li < saved_locals.len
+      new_outer.push(saved_locals[li].name)
+      li += 1
+    end
     @body_chunks = Array[String].new()
     @locals = Array[ZLocal].new()
+    @outer_local_names = new_outer
+    @in_lambda = true
+    @cur_self_agg = nil
     @cur_fn_ret = rty
     @terminated = false
 
@@ -2460,6 +2662,9 @@ class ZigEmitter
 
     @body_chunks = saved_chunks
     @locals = saved_locals
+    @outer_local_names = saved_outer
+    @in_lambda = saved_in_lam
+    @cur_self_agg = saved_self_agg
     @cur_fn_ret = saved_ret
     @terminated = saved_term
 
@@ -2529,7 +2734,17 @@ class ZigEmitter
       targ = e.type_arg
       if targ != nil and e.args.len == 1
         av = self.emit_expr_expected(e.args[0], nil)
-        return ZVal.new("@as(#{self.zig_type(targ)}, @bitCast(#{av.expr}))", targ, false)
+        dst_z = self.zig_type(targ)
+        if targ.kind == TypeKind.ptr_t and ast.type_is_int(av.ty)
+          return ZVal.new("@as(#{dst_z}, @ptrFromInt(@as(usize, @intCast(#{av.expr}))))", targ, false)
+        elsif ast.type_is_int(targ) and av.ty.kind == TypeKind.ptr_t
+          return ZVal.new("@as(#{dst_z}, @intCast(@intFromPtr(#{av.expr})))", targ, false)
+        elsif targ.kind == TypeKind.bool_t and ast.type_is_int(av.ty)
+          return ZVal.new("(#{av.expr} != 0)", targ, false)
+        elsif ast.type_is_int(targ) and av.ty.kind == TypeKind.bool_t
+          return ZVal.new("@as(#{dst_z}, @intFromBool(#{av.expr}))", targ, false)
+        end
+        return ZVal.new("@as(#{dst_z}, @bitCast(#{av.expr}))", targ, false)
       end
     end
 
@@ -3045,6 +3260,10 @@ class ZigEmitter
               self_arg = "&#{tmp}"
             end
           end
+          if mfe_chk.uses_yield
+            agg_ty_m = ast.type_named_mod(oa.decl.name, oa.owner_mod)
+            return self.emit_yield_inline(mfe_chk, ZVal.new(self_arg, ast.type_ptr(agg_ty_m), false), e.args, e.block, e.line)
+          end
           cargs = self.emit_call_args_with_defaults(mfe_chk, e.args, 1, e.line)
           all_a = [self_arg]
           ci: Usize = 0
@@ -3081,32 +3300,72 @@ class ZigEmitter
 
     recv = self.emit_expr_expected(recv_ex, nil)
 
-    # Atomic pointer methods
+    # Atomic pointer methods (both Atomic* wrappers and Ptr[T].atomic_*)
     if recv.ty.kind == TypeKind.ptr_t
       pinn = recv.ty.inner
-      if pinn != nil and self.is_atomic_type(pinn)
-        ity = self.atomic_inner_ty(pinn)
-        zt = self.zig_type(ity)
-        ap = "@as(*#{zt}, @ptrCast(@alignCast(#{recv.expr})))"
-        if e.text == "load"
-          return ZVal.new("@atomicLoad(#{zt}, #{ap}, .seq_cst)", ity, false)
-        elsif e.text == "store" and e.args.len >= 1
-          vv = self.emit_expr_expected(e.args[0], ity)
-          self.emit_line("@atomicStore(#{zt}, #{ap}, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst);")
-          return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
-        elsif e.text == "fetch_add" and e.args.len >= 1
-          vv = self.emit_expr_expected(e.args[0], ity)
-          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Add, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
-        elsif e.text == "fetch_sub" and e.args.len >= 1
-          vv = self.emit_expr_expected(e.args[0], ity)
-          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Sub, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
-        elsif e.text == "swap" and e.args.len >= 1
-          vv = self.emit_expr_expected(e.args[0], ity)
-          return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Xchg, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
-        elsif e.text == "compare_exchange" and e.args.len >= 2
-          ev = self.emit_expr_expected(e.args[0], ity)
-          dv = self.emit_expr_expected(e.args[1], ity)
-          return ZVal.new("(@cmpxchgStrong(#{zt}, #{ap}, #{self.coerce_zval(ev, ity, e.line).expr}, #{self.coerce_zval(dv, ity, e.line).expr}, .seq_cst, .seq_cst) == null)", ast.type_simple(TypeKind.bool_t), false)
+      if pinn != nil
+        if self.is_atomic_type(pinn)
+          ity = self.atomic_inner_ty(pinn)
+          zt = self.zig_type(ity)
+          ap = "@as(*#{zt}, @ptrCast(@alignCast(#{recv.expr})))"
+          if e.text == "load"
+            return ZVal.new("@atomicLoad(#{zt}, #{ap}, .seq_cst)", ity, false)
+          elsif e.text == "store" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], ity)
+            self.emit_line("@atomicStore(#{zt}, #{ap}, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst);")
+            return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+          elsif e.text == "fetch_add" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], ity)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Add, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+          elsif e.text == "fetch_sub" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], ity)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Sub, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+          elsif e.text == "swap" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], ity)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Xchg, #{self.coerce_zval(vv, ity, e.line).expr}, .seq_cst)", ity, false)
+          elsif e.text == "compare_exchange" and e.args.len >= 2
+            ev = self.emit_expr_expected(e.args[0], ity)
+            dv = self.emit_expr_expected(e.args[1], ity)
+            return ZVal.new("(@cmpxchgStrong(#{zt}, #{ap}, #{self.coerce_zval(ev, ity, e.line).expr}, #{self.coerce_zval(dv, ity, e.line).expr}, .seq_cst, .seq_cst) == null)", ast.type_simple(TypeKind.bool_t), false)
+          end
+        elsif e.text == "atomic_load" or e.text == "atomic_store" or e.text == "atomic_xchg" or e.text == "atomic_add" or e.text == "atomic_sub" or e.text == "atomic_and" or e.text == "atomic_or" or e.text == "atomic_xor" or e.text == "atomic_cas" or e.text == "atomic_cmpxchg"
+          zt = self.zig_type(pinn)
+          ap = "@as(*#{zt}, @ptrCast(@alignCast(#{recv.expr})))"
+          if e.text == "atomic_load"
+            return ZVal.new("@atomicLoad(#{zt}, #{ap}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_store" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            self.emit_line("@atomicStore(#{zt}, #{ap}, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst);")
+            return ZVal.new("{}", ast.type_simple(TypeKind.void_t), false)
+          elsif e.text == "atomic_xchg" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Xchg, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_add" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Add, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_sub" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Sub, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_and" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .And, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_or" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Or, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_xor" and e.args.len >= 1
+            vv = self.emit_expr_expected(e.args[0], pinn)
+            return ZVal.new("@atomicRmw(#{zt}, #{ap}, .Xor, #{self.coerce_zval(vv, pinn, e.line).expr}, .seq_cst)", pinn, false)
+          elsif e.text == "atomic_cas" and e.args.len >= 2
+            ev = self.emit_expr_expected(e.args[0], pinn)
+            dv = self.emit_expr_expected(e.args[1], pinn)
+            return ZVal.new("(@cmpxchgStrong(#{zt}, #{ap}, #{self.coerce_zval(ev, pinn, e.line).expr}, #{self.coerce_zval(dv, pinn, e.line).expr}, .seq_cst, .seq_cst) == null)", ast.type_simple(TypeKind.bool_t), false)
+          elsif e.text == "atomic_cmpxchg" and e.args.len >= 2
+            ev = self.emit_expr_expected(e.args[0], pinn)
+            dv = self.emit_expr_expected(e.args[1], pinn)
+            ec = self.coerce_zval(ev, pinn, e.line).expr
+            dc = self.coerce_zval(dv, pinn, e.line).expr
+            return ZVal.new("(@cmpxchgStrong(#{zt}, #{ap}, #{ec}, #{dc}, .seq_cst, .seq_cst) orelse #{ec})", pinn, false)
+          end
         end
       end
     end
@@ -3383,6 +3642,9 @@ class ZigEmitter
       fe = self.find_fn_for_expr(e)
       if fe != nil and fe.param_tys.len >= 1
         rc = self.coerce_zval(recv, fe.param_tys[0], e.line)
+        if fe.uses_yield
+          return self.emit_yield_inline(fe, rc, e.args, e.block, e.line)
+        end
         cargs = self.emit_call_args_with_defaults(fe, e.args, 1, e.line)
         all_a = [rc.expr]
         ci: Usize = 0
@@ -3474,24 +3736,72 @@ class ZigEmitter
   end
 
   def emit_yield_inline(fe: ZFn, self_v: ZVal?, args: Array[Expr], blk: DoBlock?, line: I64) -> ZVal
-    # Simple single-level yield expansion for H iterators
+    # Inline yield expansion for H iterators (free functions, UFCS, and methods)
     fd = fe.ast_decl
     if fd == nil or blk == nil
       return ZVal.new("{}", fe.ret_ty, false)
     end
+    res_var = ""
     if fd != nil and blk != nil
       saved_loc = @locals.len
       saved_mod = @cur_mod_id
-      self.emit_line("{")
+      saved_agg = @cur_self_agg
+      saved_sname = @cur_self_name
+      saved_ret = @cur_fn_ret
+      saved_mut = @cur_fn_is_mut
+      saved_ybl = @yield_break_label
+      saved_yrv = @yield_ret_var
+      saved_term = @terminated
+
+      is_non_void = fe.ret_ty.kind != TypeKind.void_t
+      lbl = self.fresh("_yl")
+      if is_non_void
+        res_var = self.fresh("_yr")
+        self.emit_line("var #{res_var}: #{self.zig_type(fe.ret_ty)} = #{self.zig_zero_init(fe.ret_ty)};")
+      end
+
+      self.emit_line("#{lbl}: {")
       p_off: Usize = 0
       if self_v != nil
         p_off = 1
       end
       cargs = self.emit_call_args_with_defaults(fe, args, p_off, line)
+
       @cur_mod_id = fe.owner_mod
+      @cur_self_agg = fe.owner_agg
+      @cur_fn_ret = fe.ret_ty
+      @cur_fn_is_mut = fe.is_mut
+      @yield_break_label = lbl
+      @yield_ret_var = res_var
+      @terminated = false
+
+      if self_v != nil
+        oa = fe.owner_agg
+        if oa != nil
+          sn = self.fresh("_yself")
+          if oa.decl.is_class or fe.is_mut
+            self.emit_line("var #{sn}: ?*#{oa.z_sym} = #{self_v.expr};")
+          else
+            self.emit_line("var #{sn}: #{self.zig_type(fe.param_tys[0])} = #{self_v.expr};")
+          end
+          self.emit_line("_ = &#{sn};")
+          @cur_self_name = sn
+        elsif fd.params.len > 0
+          pr0 = fd.params[0]
+          zn0 = self.fresh("_yp") + "_#{pr0.name}"
+          self.emit_line("var #{zn0}: #{self.zig_type(fe.param_tys[0])} = #{self_v.expr};")
+          self.emit_line("_ = &#{zn0};")
+          @locals.push(ZLocal.new(pr0.name, zn0, fe.param_tys[0], nil))
+        end
+      end
+
       pi: Usize = 0
-      while pi < fd.params.len and pi < cargs.len
-        pr = fd.params[pi]
+      arg_start: Usize = 0
+      if self_v != nil and fe.owner_agg == nil
+        arg_start = 1
+      end
+      while arg_start + pi < fd.params.len and pi < cargs.len
+        pr = fd.params[arg_start + pi]
         pty = fe.param_tys[pi + p_off]
         zn = self.fresh("_yp") + "_#{pr.name}"
         self.emit_line("var #{zn}: #{self.zig_type(pty)} = #{cargs[pi]};")
@@ -3499,23 +3809,52 @@ class ZigEmitter
         @locals.push(ZLocal.new(pr.name, zn, pty, nil))
         pi += 1
       end
-      self.emit_yield_stmts(fd.body, blk, saved_mod)
+
+      self.emit_yield_stmts(fd.body, blk, is_non_void, saved_mod, saved_agg, saved_sname, saved_ret, saved_mut, saved_ybl, saved_yrv)
       while @locals.len > saved_loc
         _ = @locals.pop
       end
       @cur_mod_id = saved_mod
+      @cur_self_agg = saved_agg
+      @cur_self_name = saved_sname
+      @cur_fn_ret = saved_ret
+      @cur_fn_is_mut = saved_mut
+      @yield_break_label = saved_ybl
+      @yield_ret_var = saved_yrv
+      @terminated = saved_term
       self.emit_line("}")
+    end
+    if res_var.len > 0
+      return ZVal.new(res_var, fe.ret_ty, false)
     end
     ZVal.new("{}", fe.ret_ty, false)
   end
 
-  def emit_yield_stmts(stmts: Array[Stmt], blk: DoBlock, caller_mod: I32) -> Void
+  def emit_yield_stmts(
+    stmts: Array[Stmt],
+    blk: DoBlock,
+    is_tail_body: Bool,
+    caller_mod: I32,
+    caller_agg: ZAgg?,
+    caller_sname: String,
+    caller_ret: TypeRef,
+    caller_mut: Bool,
+    caller_ybl: String,
+    caller_yrv: String
+  ) -> Void
     i: Usize = 0
-    while i < stmts.len and !self.has_err()
+    while i < stmts.len and !self.has_err() and !@terminated
       st = stmts[i]
+      is_last = (i + 1 == stmts.len)
       if st.kind == StmtKind.yield_s
         saved_loc = @locals.len
         saved_mod = @cur_mod_id
+        saved_agg = @cur_self_agg
+        saved_sname = @cur_self_name
+        saved_ret = @cur_fn_ret
+        saved_mut = @cur_fn_is_mut
+        saved_ybl = @yield_break_label
+        saved_yrv = @yield_ret_var
         yvals = Array[ZVal].new()
         yi: Usize = 0
         while yi < st.args.len
@@ -3523,6 +3862,12 @@ class ZigEmitter
           yi += 1
         end
         @cur_mod_id = caller_mod
+        @cur_self_agg = caller_agg
+        @cur_self_name = caller_sname
+        @cur_fn_ret = caller_ret
+        @cur_fn_is_mut = caller_mut
+        @yield_break_label = caller_ybl
+        @yield_ret_var = caller_yrv
         self.emit_line("{")
         bi: Usize = 0
         while bi < blk.params.len and bi < yvals.len
@@ -3538,8 +3883,14 @@ class ZigEmitter
         end
         self.emit_line("}")
         @cur_mod_id = saved_mod
+        @cur_self_agg = saved_agg
+        @cur_self_name = saved_sname
+        @cur_fn_ret = saved_ret
+        @cur_fn_is_mut = saved_mut
+        @yield_break_label = saved_ybl
+        @yield_ret_var = saved_yrv
       else
-        self.emit_stmt(st, false)
+        self.emit_stmt(st, is_tail_body and is_last)
       end
       i += 1
     end
@@ -3839,9 +4190,9 @@ class ZigEmitter
           v = self.emit_expr_expected(vx, fld.ty)
           vc = self.coerce_zval(v, fld.ty, st.line)
           if sa.decl.is_class or @cur_fn_is_mut
-            self.emit_line("_self.?.*.#{ze_safe_ident(fld.name)} = #{vc.expr};")
+            self.emit_line("#{@cur_self_name}.?.*.#{ze_safe_ident(fld.name)} = #{vc.expr};")
           else
-            self.emit_line("_self.#{ze_safe_ident(fld.name)} = #{vc.expr};")
+            self.emit_line("#{@cur_self_name}.#{ze_safe_ident(fld.name)} = #{vc.expr};")
           end
         end
       end
@@ -3909,7 +4260,14 @@ class ZigEmitter
         if is_tail and @cur_fn_ret.kind != TypeKind.void_t
           v = self.emit_expr_expected(ex, @cur_fn_ret)
           vc = self.coerce_zval(v, @cur_fn_ret, st.line)
-          self.emit_line("return #{vc.expr};")
+          if @yield_break_label.len > 0
+            if @yield_ret_var.len > 0
+              self.emit_line("#{@yield_ret_var} = #{vc.expr};")
+            end
+            self.emit_line("break :#{@yield_break_label};")
+          else
+            self.emit_line("return #{vc.expr};")
+          end
           @terminated = true
         else
           v = self.emit_expr_expected(ex, nil)
@@ -3924,9 +4282,20 @@ class ZigEmitter
       if ex != nil
         v = self.emit_expr_expected(ex, @cur_fn_ret)
         vc = self.coerce_zval(v, @cur_fn_ret, st.line)
-        self.emit_line("return #{vc.expr};")
+        if @yield_break_label.len > 0
+          if @yield_ret_var.len > 0
+            self.emit_line("#{@yield_ret_var} = #{vc.expr};")
+          end
+          self.emit_line("break :#{@yield_break_label};")
+        else
+          self.emit_line("return #{vc.expr};")
+        end
       else
-        self.emit_line("return;")
+        if @yield_break_label.len > 0
+          self.emit_line("break :#{@yield_break_label};")
+        else
+          self.emit_line("return;")
+        end
       end
       @terminated = true
 
@@ -4004,22 +4373,37 @@ class ZigEmitter
             self.emit_line("{")
             self.emit_line("  var #{ivar}: #{self.zig_type(sv.ty)} = #{sv.expr};")
             self.emit_line("  const #{evar}: #{self.zig_type(sv.ty)} = #{ec.expr};")
-            cmp_op = "<"
             if ix.bool_val
-              cmp_op = "<="
+              self.emit_line("  if (#{ivar} <= #{evar}) {")
+              self.emit_line("    while (true) {")
+              saved_loc = @locals.len
+              zn = self.fresh("_v") + "_#{st.name}"
+              self.emit_line("      var #{zn}: #{self.zig_type(sv.ty)} = #{ivar};")
+              self.emit_line("      _ = &#{zn};")
+              @locals.push(ZLocal.new(st.name, zn, sv.ty, nil))
+              self.emit_stmt_block(st.then_body, false)
+              @terminated = false
+              while @locals.len > saved_loc
+                _ = @locals.pop
+              end
+              self.emit_line("      if (#{ivar} == #{evar}) break;")
+              self.emit_line("      #{ivar} +%= 1;")
+              self.emit_line("    }")
+              self.emit_line("  }")
+            else
+              self.emit_line("  while (#{ivar} < #{evar}) : (#{ivar} +%= 1) {")
+              saved_loc = @locals.len
+              zn = self.fresh("_v") + "_#{st.name}"
+              self.emit_line("    var #{zn}: #{self.zig_type(sv.ty)} = #{ivar};")
+              self.emit_line("    _ = &#{zn};")
+              @locals.push(ZLocal.new(st.name, zn, sv.ty, nil))
+              self.emit_stmt_block(st.then_body, false)
+              @terminated = false
+              while @locals.len > saved_loc
+                _ = @locals.pop
+              end
+              self.emit_line("  }")
             end
-            self.emit_line("  while (#{ivar} #{cmp_op} #{evar}) : (#{ivar} +%= 1) {")
-            saved_loc = @locals.len
-            zn = self.fresh("_v") + "_#{st.name}"
-            self.emit_line("    var #{zn}: #{self.zig_type(sv.ty)} = #{ivar};")
-            self.emit_line("    _ = &#{zn};")
-            @locals.push(ZLocal.new(st.name, zn, sv.ty, nil))
-            self.emit_stmt_block(st.then_body, false)
-            @terminated = false
-            while @locals.len > saved_loc
-              _ = @locals.pop
-            end
-            self.emit_line("  }")
             self.emit_line("}")
           end
         else
@@ -4208,8 +4592,11 @@ class ZigEmitter
   def emit_fn_body(fe: ZFn, fd: FnDecl) -> Void
     @cur_mod_id = fe.owner_mod
     @cur_self_agg = fe.owner_agg
+    @cur_self_name = "_self"
     @cur_fn_ret = fe.ret_ty
     @cur_fn_is_mut = fe.is_mut
+    @yield_break_label = ""
+    @yield_ret_var = ""
     @locals = Array[ZLocal].new()
     @terminated = false
 
@@ -4754,6 +5141,9 @@ class ZigEmitter
           cinit = self.emit_const_global_expr(iex, g.ty)
           if cinit != nil
             init_s = cinit
+          elsif g.is_const
+            self.set_err(0, "zig backend cannot evaluate const global '#{g.name}' at compile time")
+            return nil
           end
         end
         if g.is_const
@@ -5040,6 +5430,14 @@ class ZigEmitter
             end
             body.push("}\n\n")
           end
+        end
+        ali: Usize = 0
+        while ali < fe.export_aliases.len
+          al_nm = fe.export_aliases[ali]
+          if al_nm.len > 0 and al_nm != llvm_sym
+            body.push("pub extern fn #{al_nm}(#{ze_join(ext_parts)}) callconv(#{cc_s}) #{ret_s};\n\n")
+          end
+          ali += 1
         end
       end
       fi += 1

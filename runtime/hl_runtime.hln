@@ -220,12 +220,24 @@ def hl_eputs(msg: Ptr[U8]?) -> Void
 end
 
 @[nogc]
+def hl_checked_mul_usize(a: Usize, b: Usize) -> Usize
+  if b != 0
+    z: Usize = 0
+    max_u = ~z
+    if a > max_u / b
+      hl_panic("array allocation size overflow")
+    end
+  end
+  a * b
+end
+
+@[nogc]
 def hl_array_new(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
   arr = hl_gc_alloc_typed(sizeof[HlArray](), 1).as_ptr[HlArray]()
   arr.len = init_len
   arr.cap = init_len
   if init_len > 0 and elem_size > 0
-    arr.data = hl_gc_alloc(init_len * elem_size)
+    arr.data = hl_gc_alloc(hl_checked_mul_usize(init_len, elem_size))
   else
     arr.data = nil
   end
@@ -238,7 +250,7 @@ def hl_array_new_atomic(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
   arr.len = init_len
   arr.cap = init_len
   if init_len > 0 and elem_size > 0
-    arr.data = hl_gc_alloc_atomic(init_len * elem_size)
+    arr.data = hl_gc_alloc_atomic(hl_checked_mul_usize(init_len, elem_size))
   else
     arr.data = nil
   end
@@ -255,13 +267,13 @@ def hl_array_push_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
     if arr.len >= arr.cap
       new_cap: Usize = 4
       if arr.cap > 0
-        new_cap = arr.cap * 2
+        new_cap = hl_checked_mul_usize(arr.cap, 2)
       end
-      new_data = hl_gc_alloc(new_cap * esz)
+      new_data = hl_gc_alloc(hl_checked_mul_usize(new_cap, esz))
       old_data = arr.data
       if arr.len > 0
         if old_data != nil
-          _ = c_memcpy(new_data, old_data, arr.len * esz)
+          _ = c_memcpy(new_data, old_data, hl_checked_mul_usize(arr.len, esz))
         end
       end
       arr.data = new_data
@@ -288,13 +300,13 @@ def hl_array_push_slot_atomic(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
     if arr.len >= arr.cap
       new_cap: Usize = 4
       if arr.cap > 0
-        new_cap = arr.cap * 2
+        new_cap = hl_checked_mul_usize(arr.cap, 2)
       end
-      new_data = hl_gc_alloc_atomic(new_cap * esz)
+      new_data = hl_gc_alloc_atomic(hl_checked_mul_usize(new_cap, esz))
       old_data = arr.data
       if arr.len > 0
         if old_data != nil
-          _ = c_memcpy(new_data, old_data, arr.len * esz)
+          _ = c_memcpy(new_data, old_data, hl_checked_mul_usize(arr.len, esz))
         end
       end
       arr.data = new_data

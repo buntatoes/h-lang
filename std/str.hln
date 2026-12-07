@@ -170,19 +170,30 @@ def parse_i64(s: String) -> I64?
   if i >= s.len
     return nil
   end
-  acc: I64 = 0
+  acc: U64 = 0
+  limit: U64 = 0x7FFFFFFFFFFFFFFF
+  if neg
+    limit = 0x8000000000000000
+  end
   while i < s.len
     c = s[i]
     if c < '0' or c > '9'
       return nil
     end
-    acc = acc * 10 + (c - '0').to_i64
+    d = (c - '0').to_u64
+    if acc > (limit - d) / 10
+      return nil
+    end
+    acc = acc * 10 + d
     i += 1
   end
   if neg
-    return -acc
+    if acc == 0x8000000000000000
+      return (0.to_u64 - acc).to_i64
+    end
+    return -(acc.to_i64)
   end
-  acc
+  acc.to_i64
 end
 
 @[nogc]

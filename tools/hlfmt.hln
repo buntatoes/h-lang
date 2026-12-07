@@ -23,10 +23,34 @@ def first_word(line: String) -> String
   line.slice(0, i).to_string
 end
 
-def scan_code_tokens(line: String) -> Array[String]
+struct ScanLineRes
+  toks: Array[String]
+  in_str: Bool
+end
+
+def trim_left_ws(s: String) -> String
+  i: Usize = 0
+  while i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r')
+    i += 1
+  end
+  end_i = s.len
+  if end_i > i and s[end_i - 1] == '\r'
+    end_i -= 1
+  end
+  s.slice(i, end_i).to_string
+end
+
+def strip_trailing_cr(s: String) -> String
+  if s.len > 0 and s[s.len - 1] == '\r'
+    return s.slice(0, s.len - 1).to_string
+  end
+  s
+end
+
+def scan_code_tokens_ml(line: String, start_in_str: Bool) -> ScanLineRes
   toks = Array[String].new()
   i: Usize = 0
-  in_str = false
+  in_str = start_in_str
   in_char = false
   while i < line.len
     c = line[i]
@@ -78,7 +102,7 @@ def scan_code_tokens(line: String) -> Array[String]
     end
     i += 1
   end
-  toks
+  ScanLineRes.new(toks, in_str)
 end
 
 def count_paren_delta(toks: Array[String]) -> I64
@@ -128,11 +152,29 @@ def format_source(src: String) -> String
   paren_depth: I64 = 0
   match_stack = Array[Bool].new()
   prev_blank = true
+  in_multiline_str = false
 
   li: Usize = 0
   while li < lines.len
-    raw = str.trim(lines[li])
-    if raw.len == 0
+    if in_multiline_str
+      raw_ml = strip_trailing_cr(lines[li])
+      out.push(raw_ml)
+      prev_blank = false
+      scan_ml = scan_code_tokens_ml(raw_ml, true)
+      in_multiline_str = scan_ml.in_str
+      if !in_multiline_str
+        pdelta_ml = count_paren_delta(scan_ml.toks)
+        paren_depth += pdelta_ml
+        if paren_depth < 0
+          paren_depth = 0
+        end
+      end
+      li += 1
+      next
+    end
+
+    raw_trimmed = str.trim(lines[li])
+    if raw_trimmed.len == 0
       if !prev_blank and out.len > 0
         out.push("")
         prev_blank = true
@@ -142,7 +184,13 @@ def format_source(src: String) -> String
     end
     prev_blank = false
 
-    toks = scan_code_tokens(raw)
+    scan = scan_code_tokens_ml(trim_left_ws(lines[li]), false)
+    toks = scan.toks
+    in_multiline_str = scan.in_str
+    raw = raw_trimmed
+    if in_multiline_str
+      raw = trim_left_ws(lines[li])
+    end
     fw = first_word(raw)
 
     # Check whether this line closes a block
@@ -160,6 +208,9 @@ def format_source(src: String) -> String
       else
         if indent > 0
           indent -= 1
+        end
+        if match_stack.len > 0
+          _ = match_stack.pop
         end
       end
     elsif is_dedent_mid
@@ -209,7 +260,7 @@ def format_source(src: String) -> String
 
     opens_block = false
     opens_match = false
-    if fw == "def" or fw == "struct" or fw == "class" or fw == "enum" or fw == "interface"
+    if fw == "def" or fw == "struct" or fw == "union" or fw == "class" or fw == "enum" or fw == "interface"
       opens_block = true
     elsif fw == "mut" and toks.len >= 2 and toks[1] == "def"
       opens_block = true
@@ -251,6 +302,9 @@ def format_source(src: String) -> String
       extra = end_count - 1
       while extra > 0 and indent > 0
         indent -= 1
+        if match_stack.len > 0
+          _ = match_stack.pop
+        end
         extra -= 1
       end
     end

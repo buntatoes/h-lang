@@ -140,6 +140,9 @@ class BufReader
   end
 
   def read(dst: Slice[U8]) -> Result[Usize, String]
+    if @freed
+      return Result[Usize, String].err("BufReader is closed")
+    end
     if dst.len == 0
       return Result[Usize, String].ok(0)
     end
@@ -164,6 +167,9 @@ class BufReader
   end
 
   def read_line() -> Result[String?, String]
+    if @freed
+      return Result[String?, String].err("BufReader is closed")
+    end
     line = Array[U8].new()
     saw_any = false
     while true
@@ -193,6 +199,8 @@ class BufReader
   def close() -> Void
     if !@freed
       Heap.free_slice(@buf)
+      @pos = 0
+      @filled = 0
       @freed = true
     end
   end

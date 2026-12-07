@@ -8,6 +8,9 @@ extern "C" def pow_f64(base: F64, exp: F64) -> F64 = "pow"
 @[nogc]
 def abs_i64(x: I64) -> I64
   if x < 0
+    if x.to_u64 == 0x8000000000000000
+      return 0x7FFFFFFFFFFFFFFF.to_i64
+    end
     return -x
   end
   x
@@ -95,14 +98,23 @@ end
 
 @[nogc]
 def gcd(a: I64, b: I64) -> I64
-  x = abs_i64(a)
-  y = abs_i64(b)
+  x = a.to_u64
+  if a < 0
+    x = 0.to_u64 - x
+  end
+  y = b.to_u64
+  if b < 0
+    y = 0.to_u64 - y
+  end
   while y != 0
     t = x % y
     x = y
     y = t
   end
-  x
+  if x >= 0x8000000000000000
+    return 0x7FFFFFFFFFFFFFFF.to_i64
+  end
+  x.to_i64
 end
 
 @[nogc]

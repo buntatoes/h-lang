@@ -174,6 +174,8 @@ void hl_os_gc_resume_world(void);
 HlGcTlabView *hl_os_gc_tlab(void);
 void *hl_os_gc_alloc_slab(size_t size);
 void hl_os_gc_free_slab(void *ptr, size_t size);
+size_t hl_os_atomic_load_usize(size_t *p);
+void hl_os_atomic_store_usize(size_t *p, size_t v);
 
 /* Platform threading primitives (threads automatically register with GC) */
 int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle);

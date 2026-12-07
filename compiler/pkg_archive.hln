@@ -865,21 +865,35 @@ end
 
 def pa_parse_pax_kv(payload: Slice[U8], out_path: Array[String], out_size: Array[U64]) -> Void
   pos: Usize = 0
+  z_u: Usize = 0
+  max_u = ~z_u
+  z64: U64 = 0
+  max_u64 = ~z64
   while pos < payload.len
     sp = pos
     rlen: Usize = 0
     has_d = false
+    ovf = false
     while sp < payload.len and payload[sp] >= '0' and payload[sp] <= '9'
-      rlen = rlen * 10 + (payload[sp] - '0').to_usize
+      d = (payload[sp] - '0').to_usize
+      if rlen > (max_u - d) / 10
+        ovf = true
+        break
+      end
+      rlen = rlen * 10 + d
       has_d = true
       sp += 1
     end
-    if !has_d or sp >= payload.len or payload[sp] != ' ' or rlen <= (sp - pos + 1)
+    if ovf or !has_d or sp >= payload.len or payload[sp] != ' ' or rlen <= (sp - pos + 1)
       break
     end
-    rend = pos + rlen
-    if rend > payload.len
-      rend = payload.len
+    rem = payload.len - pos
+    rend = payload.len
+    if rlen <= rem
+      rend = pos + rlen
+    end
+    if rend <= sp + 1
+      break
     end
     vend = rend
     if vend > sp + 1 and payload[vend - 1] == '\n'
@@ -905,7 +919,12 @@ def pa_parse_pax_kv(payload: Slice[U8], out_path: Array[String], out_size: Array
             ok_d = false
             break
           end
-          sv = sv * 10 + (v[si] - '0').to_u64
+          d64 = (v[si] - '0').to_u64
+          if sv > (max_u64 - d64) / 10
+            ok_d = false
+            break
+          end
+          sv = sv * 10 + d64
           si += 1
         end
         if ok_d
@@ -960,12 +979,24 @@ def pa_extract_tar_bytes(raw: Slice[U8], dest_dir: String, err: PkgErrBox) -> Bo
     end
 
     data_off = off + 512
-    padded = ((sz + 511) & (~(511.to_u64))).to_usize
-    if data_off > raw.len or sz.to_usize > raw.len - data_off or padded > raw.len - data_off
+    eff_sz = sz
+    if tflag != 'L' and tflag != 'x' and tflag != 'g' and tflag != 'K' and has_next_sz
+      eff_sz = next_sz
+    end
+    z64_t: U64 = 0
+    max_u64_t = ~z64_t
+    if eff_sz > max_u64_t - 511
+      err.fail("tar archive entry size overflow '#{name}'")
+      return false
+    end
+    padded64 = (eff_sz + 511) & (~(511.to_u64))
+    rem_raw = (raw.len - data_off).to_u64
+    if data_off > raw.len or eff_sz > rem_raw or padded64 > rem_raw
       err.fail("truncated tar archive entry '#{name}'")
       return false
     end
-    payload = raw.slice(data_off, data_off + sz.to_usize)
+    padded = padded64.to_usize
+    payload = raw.slice(data_off, data_off + eff_sz.to_usize)
 
     if tflag == 'L'
       next_path = pa_trim_tar_cstr(payload)
@@ -986,10 +1017,6 @@ def pa_extract_tar_bytes(raw: Slice[U8], dest_dir: String, err: PkgErrBox) -> Bo
       eff_name = name
       if has_next_path
         eff_name = next_path
-      end
-      eff_sz = sz
-      if has_next_sz
-        eff_sz = next_sz
       end
       has_next_path = false
       has_next_sz = false
@@ -1311,6 +1338,15 @@ end
 
 def pa_parse_url(raw: String, err: PkgErrBox) -> PaUrl?
   s = pa_trim(raw)
+  ctl_i: Usize = 0
+  while ctl_i < s.len
+    b = s[ctl_i]
+    if b <= 32 or b == 127
+      err.fail("invalid control or whitespace byte in package URL")
+      return nil
+    end
+    ctl_i += 1
+  end
   fi = pa_str_index_of(s, '#')
   if fi >= 0
     s = s.slice(0, fi.to_usize).to_string
@@ -1486,8 +1522,9 @@ def pa_parse_chunk_sz(line: Slice[U8]) -> I64
   while i < line.len and (line[i] == ' ' or line[i] == '\t')
     i += 1
   end
-  val: I64 = 0
+  val: U64 = 0
   digs: Usize = 0
+  max_before_shift: U64 = 0x07FFFFFFFFFFFFFF
   while i < line.len
     b = line[i]
     if b == ';' or b == ' ' or b == '\t'
@@ -1497,14 +1534,17 @@ def pa_parse_chunk_sz(line: Slice[U8]) -> I64
     if nb < 0
       return -1
     end
-    val = (val << 4) | nb.to_i64
+    if val > max_before_shift
+      return -1
+    end
+    val = (val << 4) | nb.to_u64
     digs += 1
     i += 1
   end
   if digs == 0
     return -1
   end
-  val
+  val.to_i64
 end
 
 def pa_chunked_done(body: Slice[U8]) -> I32
@@ -1520,7 +1560,7 @@ def pa_chunked_done(body: Slice[U8]) -> I32
     end
     pos = le.to_usize + 2
     if csz == 0
-      if pos + 2 <= body.len and body[pos] == '\r' and body[pos + 1] == '\n'
+      if body.len - pos >= 2 and body[pos] == '\r' and body[pos + 1] == '\n'
         return 1
       end
       if pa_find_crlfcrlf(body.slice(pos, body.len)) >= 0
@@ -1529,7 +1569,7 @@ def pa_chunked_done(body: Slice[U8]) -> I32
       return 0
     end
     u = csz.to_usize
-    if pos + u + 2 > body.len
+    if u > body.len - pos or body.len - pos - u < 2
       return 0
     end
     if body[pos + u] != '\r' or body[pos + u + 1] != '\n'
@@ -1559,8 +1599,12 @@ def pa_decode_chunked(body: Slice[U8], err: PkgErrBox) -> Array[U8]?
       return out
     end
     u = csz.to_usize
-    if pos + u + 2 > body.len
+    if u > body.len - pos or body.len - pos - u < 2
       err.fail("truncated chunk data in HTTP response")
+      return nil
+    end
+    if body[pos + u] != '\r' or body[pos + u + 1] != '\n'
+      err.fail("missing CRLF after HTTP chunk")
       return nil
     end
     i: Usize = 0

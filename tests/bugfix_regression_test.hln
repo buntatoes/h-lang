@@ -1,0 +1,631 @@
+import "std/test" as t
+import "std/io" as io
+import "std/fs" as fs
+import "std/url" as url
+import "std/http" as http
+import "std/net" as net
+import "std/tls" as tls
+import "std/thread" as thread
+import "std/archive/tar" as tar
+import "std/compress/zip" as zip
+import "std/map" as map
+import "std/binary" as binary
+import "std/json" as json
+import "std/str" as str
+import "std/math" as math
+import "std/utf16" as utf16
+
+# --- Nested payload enum declared before inner enum ---
+
+enum OuterPayload
+  empty
+  wrapped(InnerBigPayload)
+end
+
+struct BigQuad
+  a: I64
+  b: I64
+  c: I64
+  d: I64
+end
+
+enum InnerBigPayload
+  none
+  quad(BigQuad)
+end
+
+# --- Union with @ivar methods accessing field indices >= 1 ---
+
+union RegOverlay
+  raw: U64
+  flt: F64
+  bytes: StaticArray[U8, 8]
+
+  mut def set_flt(v: F64) -> Void
+    @flt = v
+  end
+
+  def get_flt() -> F64
+    @flt
+  end
+
+  mut def set_byte(idx: Usize, b: U8) -> Void
+    p = (&@bytes).as_ptr[U8]()
+    p[idx] = b
+  end
+
+  def get_byte(idx: Usize) -> U8
+    @bytes[idx]
+  end
+end
+
+# --- Large sret struct + nested closure ABI test ---
+
+@[repr(C)]
+struct BigRec
+  a: I64
+  b: I64
+  c: I64
+  d: I64
+end
+
+def raw_big_add(flag: Bool, r: BigRec) -> BigRec
+  bump: I64 = 0
+  if flag
+    bump = 10
+  end
+  BigRec.new(r.a + bump, r.b + bump, r.c + bump, r.d + bump)
+end
+
+def outer_sret_with_nested_closures(seed: I64) -> BigRec
+  # Capturing closure returning a scalar inside an sret outer function
+  cap_fn = fn(flag: Bool, x: I64) -> I64 do
+    if flag
+      return x + seed
+    end
+    x - seed
+  end
+  # Stateless closure taking Bool and returning an sret struct
+  stateless_sret = fn(flag: Bool, base: BigRec) -> BigRec do
+    if flag
+      return BigRec.new(base.a + 1, base.b + 2, base.c + 3, base.d + 4)
+    end
+    base
+  end
+  # Capturing closure returning an sret struct
+  cap_sret = fn(flag: Bool, base: BigRec) -> BigRec do
+    if flag
+      return BigRec.new(base.a + seed, base.b + seed, base.c + seed, base.d + seed)
+    end
+    base
+  end
+
+  v1 = cap_fn(true, 5)
+  v2 = cap_fn(false, 5)
+  r0 = stateless_sret(true, BigRec.new(v1, v2, 10, 20))
+  r1 = cap_sret(true, r0)
+  boxed: Fn(Bool, BigRec) -> BigRec = &raw_big_add
+  boxed(true, r1)
+end
+
+# --- Cross-ABI value aggregate passing (String, Slice, Opt[F64], payload enum) ---
+
+@[callconv("win64")]
+def win64_echo_str(s: String, opt_f: F64?) -> String
+  if opt_f != nil
+    if opt_f > 1.0
+      return s
+    end
+  end
+  "fallback"
+end
+
+@[callconv("sysv64")]
+def sysv64_echo_opt(x: F64?) -> F64?
+  if x != nil
+    return x + 2.5
+  end
+  nil
+end
+
+# --- Yield with return value, early return, and loop isolation ---
+
+def yield_sum_until(limit: I64) -> I64
+  acc: I64 = 0
+  i: I64 = 1
+  while i <= 10
+    yield i
+    acc += i
+    if acc >= limit
+      return acc
+    end
+    i += 1
+  end
+  acc
+end
+
+def test_nested_payload_enum_and_union_ivars() -> Void
+  q = BigQuad.new(11, 22, 33, 44)
+  inner = InnerBigPayload.quad(q)
+  outer = OuterPayload.wrapped(inner)
+  got_sum: I64 = 0
+  match outer
+  when .wrapped(iv)
+    match iv
+    when .quad(bq)
+      got_sum = bq.a + bq.b + bq.c + bq.d
+    else
+      got_sum = -1
+    end
+  else
+    got_sum = -2
+  end
+  t.assert_eq_i64(got_sum, 110, "nested payload enum declared before inner preserves all fields")
+
+  u = RegOverlay.zero()
+  u.set_flt(1.5)
+  t.assert_eq_u64(u.raw, 0x3FF8000000000000, "union @flt write overlays @raw")
+  t.assert(u.get_flt() > 1.49 and u.get_flt() < 1.51, "union @flt read")
+  u.set_byte(0, 0x42)
+  t.assert_eq_i64(u.get_byte(0).to_i64, 0x42, "union &@bytes write and @bytes read")
+end
+
+def test_closure_and_value_agg_abi() -> Void
+  res = outer_sret_with_nested_closures(7)
+  # v1 = 12, v2 = -2 -> r0 = (13, 0, 13, 24) -> r1 = (20, 7, 20, 31) -> boxed = (30, 17, 30, 41)
+  t.assert_eq_i64(res.a, 30, "nested closure sret a")
+  t.assert_eq_i64(res.b, 17, "nested closure sret b")
+  t.assert_eq_i64(res.c, 30, "nested closure sret c")
+  t.assert_eq_i64(res.d, 41, "nested closure sret d")
+
+  es = win64_echo_str("hello-abi", 3.5)
+  t.assert_eq_str(es, "hello-abi", "win64 String + Opt[F64] roundtrip")
+  ef = sysv64_echo_opt(4.0)
+  t.assert(ef != nil, "sysv64 Opt[F64] non-nil")
+  if ef != nil
+    t.assert(ef > 6.49 and ef < 6.51, "sysv64 Opt[F64] value")
+  end
+  ef_nil = sysv64_echo_opt(nil)
+  t.assert(ef_nil == nil, "sysv64 Opt[F64] nil")
+end
+
+def test_yield_return_and_loop_isolation() -> Void
+  seen: I64 = 0
+  outer_iters: I64 = 0
+  k: I64 = 0
+  while k < 2
+    rv = yield_sum_until(10) do |x|
+      seen += x
+    end
+    t.assert_eq_i64(rv, 10, "yield early return returns callee value instead of returning from caller")
+    outer_iters += 1
+    k += 1
+  end
+  t.assert_eq_i64(outer_iters, 2, "outer loop completes after yield early return")
+  t.assert_eq_i64(seen, 20, "yield delivered 1+2+3+4 twice")
+end
+
+def test_bufreader_closed_rejects_reads() -> Void
+  tmp = "/tmp/hl_bufreader_close_test.txt"
+  t.assert(fs.write_file(tmp, "line1\nline2\nline3\n"), "write tmp file")
+  defer fs.remove(tmp)
+
+  f_res = fs.open_read(tmp)
+  match f_res
+  when .ok(f)
+    defer f.close()
+    br = BufReader.new(f, 1024)
+    l1 = br.read_line()
+    match l1
+    when .ok(s1)
+      t.assert(s1 != nil and s1 == "line1", "first line read before close")
+    when .err(e)
+      t.fail("unexpected read_line err: #{e}")
+    end
+    # Buffer now still holds unread bytes ("line2\nline3\n"); closing must invalidate reads.
+    br.close()
+    after_l = br.read_line()
+    match after_l
+    when .ok(_)
+      t.fail("expected error on BufReader.read_line after close")
+    when .err(_)
+      t.assert(true, "BufReader.read_line rejects after close")
+    end
+    dst = StaticArray[U8, 8].zero()
+    after_r = br.read(dst.as_slice)
+    match after_r
+    when .ok(_)
+      t.fail("expected error on BufReader.read after close")
+    when .err(_)
+      t.assert(true, "BufReader.read rejects after close")
+    end
+  when .err(e)
+    t.fail("open_read failed: #{e}")
+  end
+end
+
+def test_http_url_tls_and_chunked_guards() -> Void
+  # URL CRLF / space rejection
+  match url.parse("http://example.com/a\r\nInjected: 1")
+  when .ok(_)
+    t.fail("url.parse must reject CRLF")
+  when .err(_)
+    t.assert(true, "url.parse rejects CRLF")
+  end
+  match url.parse("http://example.com/a b")
+  when .ok(_)
+    t.fail("url.parse must reject space")
+  when .err(_)
+    t.assert(true, "url.parse rejects space")
+  end
+
+  # HTTP header injection rejection
+  bad_hdrs = StrMap.new()
+  bad_hdrs.set("X-Bad", "val\r\nEvil: 1")
+  match http.http_request("127.0.0.1", 1, "GET", "/", "", "text/plain", bad_hdrs)
+  when .ok(_)
+    t.fail("http_request must reject CRLF header value")
+  when .err(_)
+    t.assert(true, "http_request rejects CRLF header value")
+  end
+
+  # parse_request / parse_response require CRLFCRLF terminator
+  match http.parse_request("GET / HTTP/1.1\r\nHost: x")
+  when .ok(_)
+    t.fail("parse_request must reject missing CRLFCRLF")
+  when .err(_)
+    t.assert(true, "parse_request rejects missing CRLFCRLF")
+  end
+  match http.parse_response("HTTP/1.1 200 OK\r\nContent-Length: 0")
+  when .ok(_)
+    t.fail("parse_response must reject missing CRLFCRLF")
+  when .err(_)
+    t.assert(true, "parse_response rejects missing CRLFCRLF")
+  end
+
+  # Chunked integer overflow guards
+  bad_chunk1 = "10000000000000000\r\n\r\n"
+  t.assert_eq_i64(http.try_decode_chunked(bad_chunk1.slice(0, bad_chunk1.len)).to_i64, -1, "chunk size > 64-bit hex rejected")
+  bad_chunk2 = "fffffffffffffff0\r\nabc\r\n0\r\n\r\n"
+  t.assert_eq_i64(http.try_decode_chunked(bad_chunk2.slice(0, bad_chunk2.len)).to_i64, 0, "chunk size near Usize::MAX does not wrap")
+  match http.decode_chunked_bytes(bad_chunk2.slice(0, bad_chunk2.len))
+  when .ok(_)
+    t.fail("decode_chunked_bytes must reject truncated huge chunk")
+  when .err(_)
+    t.assert(true, "decode_chunked_bytes safely rejects huge chunk without OOB")
+  end
+
+  # TLS empty server_name rejection when verification is enabled
+  ln_res = net.tcp_listen("127.0.0.1", 0)
+  match ln_res
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    c_res = net.tcp_connect("127.0.0.1", port)
+    match c_res
+    when .ok(tcp)
+      match tls.wrap_client(tcp, "", false)
+      when .ok(ts)
+        ts.close()
+        t.fail("tls.wrap_client must reject empty server_name when verify is enabled")
+      when .err(_)
+        t.assert(true, "tls.wrap_client rejects empty server_name with verify enabled")
+      end
+    when .err(e)
+      t.fail("tcp_connect failed: #{e}")
+    end
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  end
+end
+
+def write_tar_hdr(dst: Array[U8], name: String, sz: U64, tflag: U8) -> Void
+  hdr = StaticArray[U8, 512].zero()
+  i: Usize = 0
+  while i < name.len and i < 100
+    hdr[i] = name[i]
+    i += 1
+  end
+  # Octal size at 124..135
+  rem = sz
+  pos: I64 = 134
+  while pos >= 124
+    hdr[pos.to_usize] = ('0'.to_u64 + (rem & 7)).to_u8
+    rem = rem >> 3
+    pos -= 1
+  end
+  hdr[135] = 0
+  hdr[156] = tflag
+  # Magic "ustar\0"
+  hdr[257] = 'u'
+  hdr[258] = 's'
+  hdr[259] = 't'
+  hdr[260] = 'a'
+  hdr[261] = 'r'
+  hdr[262] = 0
+  k: Usize = 0
+  while k < 512
+    dst.push(hdr[k])
+    k += 1
+  end
+end
+
+def push_tar_payload_padded(dst: Array[U8], data: String) -> Void
+  i: Usize = 0
+  while i < data.len
+    dst.push(data[i])
+    i += 1
+  end
+  rem = data.len % 512
+  if rem != 0
+    pad = 512 - rem
+    p: Usize = 0
+    while p < pad
+      dst.push(0)
+      p += 1
+    end
+  end
+end
+
+def test_tar_pax_size_and_overflow_and_zip64_guard() -> Void
+  # PAX 'x' size override with ustar header size=0 followed by a second entry
+  raw = Array[U8].new()
+  pax_rec = "10 size=6\n"
+  write_tar_hdr(raw, "pax_hdr", pax_rec.len.to_u64, 'x')
+  push_tar_payload_padded(raw, pax_rec)
+  write_tar_hdr(raw, "first.txt", 0, '0')
+  push_tar_payload_padded(raw, "abcdef")
+  write_tar_hdr(raw, "second.txt", 3, '0')
+  push_tar_payload_padded(raw, "xyz")
+  # Two zero blocks
+  z: Usize = 0
+  while z < 1024
+    raw.push(0)
+    z += 1
+  end
+
+  tr = tar.read_tar(raw.as_slice)
+  match tr
+  when .ok(entries)
+    t.assert_eq_i64(entries.len.to_i64, 2, "PAX size= override advances offset to second entry")
+    if entries.len == 2
+      t.assert_eq_str(entries[0].name, "first.txt", "first entry name")
+      t.assert_eq_u64(entries[0].size, 6, "first entry PAX size")
+      t.assert_eq_str(entries[1].name, "second.txt", "second entry name intact")
+      t.assert_eq_u64(entries[1].size, 3, "second entry size")
+    end
+  when .err(e)
+    t.fail("PAX size override tar failed: #{e}")
+  end
+
+  # Crafted overflowing PAX record length must not abort or loop infinitely
+  bad_raw = Array[U8].new()
+  bad_pax = "9 a=1\n18446744073709551610 path=bad\n"
+  write_tar_hdr(bad_raw, "badpax", bad_pax.len.to_u64, 'x')
+  push_tar_payload_padded(bad_raw, bad_pax)
+  write_tar_hdr(bad_raw, "ok.txt", 2, '0')
+  push_tar_payload_padded(bad_raw, "hi")
+  z = 0
+  while z < 1024
+    bad_raw.push(0)
+    z += 1
+  end
+  match tar.read_tar(bad_raw.as_slice)
+  when .ok(ents)
+    t.assert_eq_i64(ents.len.to_i64, 1, "overflowing PAX record stops safely without abort")
+  when .err(_)
+    t.assert(true, "overflowing PAX record rejected safely")
+  end
+
+  # Crafted ZIP64 EOCD with cd_size = 0x8000000000000000 must be rejected without OOM panic
+  zip_path = "/tmp/hl_bad_zip64_test.zip"
+  zbuf = Array[U8].new()
+  # ZIP64 EOCD record (56 bytes at offset 0)
+  zi: Usize = 0
+  while zi < 56 + 20 + 22
+    zbuf.push(0)
+    zi += 1
+  end
+  zsl = zbuf.as_slice
+  binary.put_u32_le(zsl, 0, 0x06064B50)
+  binary.put_u64_le(zsl, 4, 44)
+  binary.put_u64_le(zsl, 24, 1)
+  binary.put_u64_le(zsl, 32, 1)
+  binary.put_u64_le(zsl, 40, 0x8000000000000000)
+  binary.put_u64_le(zsl, 48, 0)
+  # ZIP64 EOCD locator (20 bytes at offset 56)
+  binary.put_u32_le(zsl, 56, 0x07064B50)
+  binary.put_u64_le(zsl, 64, 0)
+  # Classic EOCD (22 bytes at offset 76) with 0xFFFFFFFF sentinels
+  binary.put_u32_le(zsl, 76, 0x06054B50)
+  binary.put_u16_le(zsl, 86, 0xFFFF)
+  binary.put_u32_le(zsl, 88, 0xFFFFFFFF)
+  binary.put_u32_le(zsl, 92, 0xFFFFFFFF)
+  t.assert(fs.write_bytes(zip_path, zsl), "write crafted zip64")
+  defer fs.remove(zip_path)
+
+  match zip.open_file(zip_path)
+  when .ok(za)
+    za.close()
+    t.fail("zip.open_file must reject overflowing ZIP64 cd_size")
+  when .err(_)
+    t.assert(true, "zip.open_file rejects overflowing ZIP64 cd_size without OOM")
+  end
+end
+
+class ThreadBox
+  val: I64
+  tag: String
+
+  def initialize(@val: I64, @tag: String)
+  end
+end
+
+def test_thread_spawn_arg_gc_safety() -> Void
+  # Spawn threads passing freshly GC-allocated boxes while triggering GC on parent
+  ts = Array[Thread].new()
+  i: I64 = 0
+  while i < 8
+    box = ThreadBox.new(i * 10 + 1, "worker-#{i}")
+    th = thread.spawn(fn() -> Void do
+      _ = box.val + box.tag.len.to_i64
+    end)
+    ts.push(th)
+    i += 1
+  end
+  j: Usize = 0
+  while j < ts.len
+    t.assert(ts[j].join(), "thread joined cleanly")
+    j += 1
+  end
+end
+
+@[align(64)]
+struct InnerAlign64
+  x: U64
+end
+
+struct OuterAlign64
+  tag: U8
+  inner: InnerAlign64
+  tail: U32
+end
+
+def test_inclusive_max_loop_float_match_and_nested_align() -> Void
+  # Inclusive range ending at U8::MAX must terminate cleanly without wraparound
+  lo: U8 = 254
+  hi: U8 = 255
+  acc: U64 = 0
+  iters: I64 = 0
+  for v in lo..=hi
+    acc += v.to_u64
+    iters += 1
+  end
+  t.assert_eq_i64(iters, 2, "inclusive range at U8::MAX runs exactly 2 iterations")
+  t.assert_eq_u64(acc, 509, "inclusive range sum 254 + 255")
+
+  # Float match dispatch
+  f_hit: I64 = 0
+  fv: F64 = 2.5
+  match fv
+  when 1.5
+    f_hit = 1
+  when 2.5
+    f_hit = 2
+  else
+    f_hit = 3
+  end
+  t.assert_eq_i64(f_hit, 2, "match on F64 dispatches to matching float arm")
+
+  # Nested @[align(64)] struct field offset and outer alignment
+  t.assert_eq_u64(offsetof[OuterAlign64]("inner").to_u64, 64, "nested @[align(64)] field offset is 64")
+  t.assert_eq_u64(alignof[OuterAlign64]().to_u64, 64, "outer struct inherits nested @[align(64)] alignment")
+  o = OuterAlign64.new(7, InnerAlign64.new(123456), 99)
+  t.assert_eq_i64(o.tag.to_i64, 7, "outer tag preserved")
+  t.assert_eq_u64(o.inner.x, 123456, "nested aligned field value preserved")
+  t.assert_eq_i64(o.tail.to_i64, 99, "outer tail field preserved")
+end
+
+def test_stdlib_medium_edge_cases() -> Void
+  # JSON \uXXXX non-ASCII & surrogate pairs
+  match json.parse("\"\\u00e9\"")
+  when .ok(jv)
+    s = json.as_str(jv) ?? ""
+    t.assert_eq_i64(s.len.to_i64, 2, "JSON \\u00e9 decodes to 2-byte UTF-8")
+    t.assert_eq_i64(s[0].to_i64, 0xC3, "JSON \\u00e9 byte 0")
+    t.assert_eq_i64(s[1].to_i64, 0xA9, "JSON \\u00e9 byte 1")
+  when .err(e)
+    t.fail("JSON \\u00e9 parse failed: #{e}")
+  end
+
+  match json.parse("\"\\uD83D\\uDE00\"")
+  when .ok(jv)
+    s = json.as_str(jv) ?? ""
+    t.assert_eq_i64(s.len.to_i64, 4, "JSON surrogate pair decodes to 4-byte UTF-8")
+    t.assert_eq_i64(s[0].to_i64, 0xF0, "surrogate UTF-8 byte 0")
+    t.assert_eq_i64(s[1].to_i64, 0x9F, "surrogate UTF-8 byte 1")
+    t.assert_eq_i64(s[2].to_i64, 0x98, "surrogate UTF-8 byte 2")
+    t.assert_eq_i64(s[3].to_i64, 0x80, "surrogate UTF-8 byte 3")
+  when .err(e)
+    t.fail("JSON surrogate pair parse failed: #{e}")
+  end
+
+  # JSON control character escaping and NaN/Inf -> null
+  esc_bytes: Array[U8] = [27]
+  esc_str = json.stringify(json.j_str(esc_bytes.as_slice.to_string))
+  t.assert_eq_str(esc_str, "\"\\u001b\"", "JSON stringify escapes 0x1B as \\u001b")
+  zero_f: F64 = 0.0
+  nan_f: F64 = zero_f / zero_f
+  inf_f: F64 = 1.0 / zero_f
+  t.assert_eq_str(json.stringify(json.j_num(nan_f)), "null", "JSON stringify emits null for NaN")
+  t.assert_eq_str(json.stringify(json.j_num(inf_f)), "null", "JSON stringify emits null for Inf")
+
+  # JSON malformed/huge exponent handling
+  match json.parse("1e")
+  when .ok(_)
+    t.fail("json.parse must reject trailing exponent without digits")
+  when .err(_)
+    t.assert(true, "json.parse rejects '1e'")
+  end
+  match json.parse("1e1000000000")
+  when .ok(_)
+    t.assert(true, "json.parse handles huge exponent without DoS loop")
+  when .err(_)
+    t.assert(true, "json.parse rejects huge exponent without DoS loop")
+  end
+
+  # str.parse_i64 exact bounds and overflow rejection
+  pmax = str.parse_i64("9223372036854775807")
+  t.assert(pmax != nil and pmax == 9223372036854775807, "parse_i64 parses I64_MAX")
+  pmin = str.parse_i64("-9223372036854775808")
+  i64_min: I64 = -9223372036854775807 - 1
+  t.assert(pmin != nil and pmin == i64_min, "parse_i64 parses exact I64_MIN")
+  t.assert(str.parse_i64("9223372036854775808") == nil, "parse_i64 rejects I64_MAX+1 overflow")
+  t.assert(str.parse_i64("-9223372036854775809") == nil, "parse_i64 rejects I64_MIN-1 underflow")
+
+  # math.abs_i64 & math.gcd on I64_MIN
+  t.assert_eq_i64(math.abs_i64(i64_min), 9223372036854775807, "abs_i64(I64_MIN) saturates safely")
+  t.assert_eq_i64(math.gcd(i64_min, 4), 4, "gcd(I64_MIN, 4) computes unsigned magnitude safely")
+
+  # url.resolve_redirect with query-only '?...' preserves base.path
+  match url.parse("http://example.com/docs/api?old=1")
+  when .ok(base_u)
+    match url.resolve_redirect(base_u, "?page=2")
+    when .ok(ru)
+      t.assert_eq_str(ru.path, "/docs/api", "query-only redirect preserves base path")
+      t.assert_eq_str(ru.query, "page=2", "query-only redirect updates query")
+    when .err(e)
+      t.fail("resolve_redirect query failed: #{e}")
+    end
+  when .err(e)
+    t.fail("url.parse base failed: #{e}")
+  end
+
+  # utf16.encode_units rejects overlong UTF-8 and surrogate code points -> U+FFFD
+  overlong: Array[U8] = [0xC0, 0xAF]
+  ov_u16 = utf16.encode_units(overlong.as_slice.to_string)
+  t.assert(ov_u16.len >= 1 and ov_u16[0] == 0xFFFD, "utf16 replaces overlong UTF-8 with U+FFFD")
+  surr: Array[U8] = [0xED, 0xA0, 0x80]
+  su_u16 = utf16.encode_units(surr.as_slice.to_string)
+  t.assert(su_u16.len >= 1 and su_u16[0] == 0xFFFD, "utf16 replaces UTF-8 surrogate with U+FFFD")
+
+  # zip.open_file rejects truncated central directory (cd_entries = 2, only 1 valid entry)
+  z_trunc = "/tmp/hl_zip_trunc_cd_test.zip"
+  # 1 CD entry (46 bytes) + classic EOCD (22 bytes) = 68 bytes
+  tb = StaticArray[U8, 68].zero()
+  tsl = tb.as_slice
+  binary.put_u32_le(tsl, 0, 0x02014B50)
+  binary.put_u32_le(tsl, 46, 0x06054B50)
+  binary.put_u16_le(tsl, 56, 2)
+  binary.put_u32_le(tsl, 58, 46)
+  binary.put_u32_le(tsl, 62, 0)
+  t.assert(fs.write_bytes(z_trunc, tsl), "write truncated zip")
+  defer fs.remove(z_trunc)
+  match zip.open_file(z_trunc)
+  when .ok(za)
+    za.close()
+    t.fail("zip.open_file must reject truncated central directory")
+  when .err(_)
+    t.assert(true, "zip.open_file rejects truncated central directory")
+  end
+end

@@ -43,9 +43,13 @@ class Thread
 
   def join() -> Bool
     if @joined
-      return true
+      return @handle != 0
     end
     @joined = true
+    if @handle == 0
+      @slot_keepalive = nil
+      return false
+    end
     rc = hl_thread_join(@handle)
     @slot_keepalive = nil
     rc == 0
@@ -57,11 +61,15 @@ def spawn(task: Fn() -> Void) -> Thread
   slot = raw_slot.as_ptr[TaskSlot]()
   slot.task = task
   handle_val: U64 = 0
+  spawn_rc: I32 = -1
   with_arena(32) do |a|
     handle_ptr = a.alloc[U64]()
     handle_ptr.* = 0
-    _ = hl_thread_spawn(&hl_thread_trampoline, raw_slot, handle_ptr)
+    spawn_rc = hl_thread_spawn(&hl_thread_trampoline, raw_slot, handle_ptr)
     handle_val = handle_ptr.*
+  end
+  if spawn_rc != 0 or handle_val == 0
+    return Thread.new(0, nil)
   end
   Thread.new(handle_val, raw_slot)
 end
