@@ -114,6 +114,61 @@ def normalize_slashes(path: String) -> String
   out
 end
 
+def canonicalize_mod_path(raw: String) -> String
+  norm = normalize_slashes(raw)
+  is_abs = (norm.len > 0 and norm[0] == '/')
+  drive = ""
+  start: Usize = 0
+  if norm.len >= 2 and norm[1] == ':'
+    drive = norm.slice(0, 2).to_string
+    start = 2
+    if norm.len > 2 and norm[2] == '/'
+      is_abs = true
+      start = 3
+    end
+  elsif is_abs
+    start = 1
+  end
+  segs = Array[String].new()
+  i = start
+  while i <= norm.len
+    if i == norm.len or norm[i] == '/'
+      if i > start
+        seg = norm.slice(start, i).to_string
+        if seg == "."
+          # skip
+        elsif seg == ".."
+          if segs.len > 0 and segs[segs.len - 1] != ".."
+            _ = segs.pop
+          elsif !is_abs
+            segs.push(seg)
+          end
+        else
+          segs.push(seg)
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  out = drive
+  if is_abs
+    out = out + "/"
+  end
+  si: Usize = 0
+  while si < segs.len
+    if si > 0
+      out = out + "/"
+    end
+    out = out + segs[si]
+    si += 1
+  end
+  if out.len == 0
+    return "."
+  end
+  out
+end
+
 def win_slashes(path: String) -> String
   out = ""
   i: Usize = 0
@@ -517,7 +572,8 @@ class ModuleLoader
     with_ext
   end
 
-  def load_file(file_path: String, is_entry: Bool) -> I32
+  def load_file(raw_file_path: String, is_entry: Bool) -> I32
+    file_path = canonicalize_mod_path(raw_file_path)
     existing = self.find_loaded(file_path)
     if existing >= 0
       return existing
@@ -764,18 +820,18 @@ def link_windows_gnu(
     el = extra_link[i]
     if (el == "-e" or el == "--entry") and i + 1 < extra_link.len
       i += 1
-      args.push("/ENTRY:#{extra_link[i]}")
+      args.push("-Wl,-e,#{extra_link[i]}")
       has_entry = true
     else
-      if has_prefix(el, "/ENTRY:") or has_prefix(el, "/entry:") or el == "/NOENTRY" or el == "/noentry"
+      if has_prefix(el, "-Wl,-e,") or has_prefix(el, "-Wl,--entry=")
         has_entry = true
       end
       args.push(el)
     end
     i += 1
   end
-  if is_shared and freestanding_mode and !has_entry
-    args.push("/NOENTRY")
+  if is_shared and freestanding_mode
+    args.push("-nostdlib")
   end
   if !freestanding_mode
     args.push("-lws2_32")
@@ -866,18 +922,18 @@ def link_windows_msvc(
     el = extra_link[i]
     if (el == "-e" or el == "--entry") and i + 1 < extra_link.len
       i += 1
-      args.push("/ENTRY:#{extra_link[i]}")
+      args.push("-Wl,-e,#{extra_link[i]}")
       has_entry = true
     else
-      if has_prefix(el, "/ENTRY:") or has_prefix(el, "/entry:") or el == "/NOENTRY" or el == "/noentry"
+      if has_prefix(el, "-Wl,-e,") or has_prefix(el, "-Wl,--entry=")
         has_entry = true
       end
       args.push(el)
     end
     i += 1
   end
-  if is_shared and freestanding_mode and !has_entry
-    args.push("/NOENTRY")
+  if is_shared and freestanding_mode
+    args.push("-nostdlib")
   end
   if !freestanding_mode
     args.push("ws2_32.lib")
@@ -1339,6 +1395,13 @@ def emit_llvm_or_obj(
   if emit_llvm
     ir = cg.verify_and_print_ir()
     if ir != nil
+      if obj_out.len > 0
+        if os.write_file(obj_out, ir) != 0
+          os.eputs("hlc: failed to write LLVM IR to '#{obj_out}'")
+          return false
+        end
+        return true
+      end
       _ = os.c_printf("%s", ir.cstr)
       return true
     end
@@ -1494,10 +1557,16 @@ def run_test_file(
       os.eputs(diag.format_error(tfile, src, p.err_line, p.err_col, "parse error", perr))
       return false
     end
+    ti_pre = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+    cfi_pre: Usize = 0
+    while cfi_pre < cfg_flags.len
+      ti_pre.add_flag(cfg_flags[cfi_pre])
+      cfi_pre += 1
+    end
     fi: Usize = 0
     while fi < m.fns.len
       fd = m.fns[fi]
-      if has_prefix(fd.name, "test_") and fd.params.len == 0 and fd.type_params.len == 0
+      if has_prefix(fd.name, "test_") and fd.params.len == 0 and fd.type_params.len == 0 and ast.eval_cfg(fd.cfg, ti_pre)
         test_names.push(fd.name)
       end
       fi += 1
@@ -2235,7 +2304,7 @@ def main() -> I32
         return 1
       end
     end
-    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
+    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and emit_c_header_path.len == 0 and output_path.len == 0
       return 0
     end
   end
@@ -2265,7 +2334,7 @@ def main() -> I32
   end
 
   if emit_llvm
-    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, "", opt_level)
+    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, output_path, opt_level)
       return 1
     end
     return 0

@@ -181,14 +181,68 @@ def find_crlf_crlf(s: String) -> I64
   -1
 end
 
+def http_has_crlf_or_nul(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\r' or c == '\n' or c == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def http_has_ctl_or_space(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c == 127
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def http_valid_header_name(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c >= 127 or c == ':'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def http_strip_crlf_nul(s: String) -> String
+  if !http_has_crlf_or_nul(s)
+    return s
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c != '\r' and c != '\n' and c != 0
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
 def parse_request(raw: String) -> Result[HttpRequest, String]
   sep = find_crlf_crlf(raw)
-  head = raw
-  body = ""
-  if sep >= 0
-    head = raw.slice(0, sep.to_usize).to_string
-    body = raw.slice(sep.to_usize + 4, raw.len).to_string
+  if sep < 0
+    return Result[HttpRequest, String].err("incomplete HTTP request headers")
   end
+  head = raw.slice(0, sep.to_usize).to_string
+  body = raw.slice(sep.to_usize + 4, raw.len).to_string
   lines = str.split(head, '\n')
   if lines.len == 0
     return Result[HttpRequest, String].err("empty HTTP request")
@@ -221,12 +275,16 @@ def parse_request(raw: String) -> Result[HttpRequest, String]
 end
 
 def format_response_headers(resp: HttpResponse) -> String
-  head = "HTTP/1.1 #{resp.status} #{resp.reason}\r\nContent-Type: #{resp.content_type}\r\nContent-Length: #{resp.body.len}\r\nConnection: close\r\n"
+  safe_reason = http_strip_crlf_nul(resp.reason)
+  safe_ctype = http_strip_crlf_nul(resp.content_type)
+  head = "HTTP/1.1 #{resp.status} #{safe_reason}\r\nContent-Type: #{safe_ctype}\r\nContent-Length: #{resp.body.len}\r\nConnection: close\r\n"
   i: Usize = 0
   while i < resp.header_names.len
-    low = str.to_lower(resp.header_names[i])
-    if low != "content-type" and low != "content-length" and low != "connection"
-      head = head + "#{resp.header_names[i]}: #{resp.header_vals[i]}\r\n"
+    hname = resp.header_names[i]
+    low = str.to_lower(hname)
+    if http_valid_header_name(hname) and low != "content-type" and low != "content-length" and low != "connection"
+      hval = http_strip_crlf_nul(resp.header_vals[i])
+      head = head + "#{hname}: #{hval}\r\n"
     end
     i += 1
   end
@@ -239,12 +297,11 @@ end
 
 def parse_response(raw: String) -> Result[HttpResponse, String]
   sep = find_crlf_crlf(raw)
-  head = raw
-  body = ""
-  if sep >= 0
-    head = raw.slice(0, sep.to_usize).to_string
-    body = raw.slice(sep.to_usize + 4, raw.len).to_string
+  if sep < 0
+    return Result[HttpResponse, String].err("incomplete HTTP response headers")
   end
+  head = raw.slice(0, sep.to_usize).to_string
+  body = raw.slice(sep.to_usize + 4, raw.len).to_string
   lines = str.split(head, '\n')
   if lines.len == 0
     return Result[HttpResponse, String].err("empty HTTP response")
@@ -293,24 +350,57 @@ def read_http_stream(stream: TcpStream) -> Result[String, String]
     sep = find_crlf_crlf(acc)
     if sep >= 0
       head = acc.slice(0, sep.to_usize).to_string
-      body_len = acc.len - (sep.to_usize + 4)
+      body_start = sep.to_usize + 4
+      body_len = acc.len - body_start
       lines = str.split(head, '\n')
+      has_clen = false
       need: Usize = 0
+      is_chunked = false
       for i in 1..lines.len
         ln = str.trim(lines[i])
         cpos = str.index_of(ln, ":")
         if cpos != nil and cpos > 0
           k = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+          v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
           if k == "content-length"
-            v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
-            need = (str.parse_i64(v) ?? 0).to_usize
+            pv = str.parse_u64(v)
+            if pv == nil
+              return Result[String, String].err("invalid Content-Length header")
+            end
+            if pv != nil
+              if has_clen and need != pv.to_usize
+                return Result[String, String].err("conflicting duplicate Content-Length headers")
+              end
+              has_clen = true
+              need = pv.to_usize
+            end
+          elsif k == "transfer-encoding"
+            if str.contains(str.to_lower(v), "chunked")
+              is_chunked = true
+            end
           end
         end
       end
-      if body_len >= need
+      if has_clen and is_chunked
+        return Result[String, String].err("HTTP message has both Transfer-Encoding and Content-Length")
+      end
+      if is_chunked
+        body_sl = acc.slice(body_start, acc.len)
+        cst = try_decode_chunked(body_sl)
+        if cst < 0
+          return Result[String, String].err("malformed chunked HTTP body")
+        end
+        if cst == 1
+          decoded = decode_chunked_bytes(body_sl)?
+          return Result[String, String].ok(head + "\r\n\r\n" + decoded.as_slice.to_string)
+        end
+      elsif body_len >= need
         break
       end
     end
+  end
+  if find_crlf_crlf(acc) < 0
+    return Result[String, String].err("incomplete HTTP message headers")
   end
   Result[String, String].ok(acc)
 end
@@ -335,6 +425,16 @@ class HttpConn
     if @closed
       return Result[Bool, String].err("connection closed")
     end
+    if http_has_crlf_or_nul(resp.reason) or http_has_crlf_or_nul(resp.content_type)
+      return Result[Bool, String].err("invalid CR/LF/NUL in HTTP response status or Content-Type")
+    end
+    hi: Usize = 0
+    while hi < resp.header_names.len
+      if !http_valid_header_name(resp.header_names[hi]) or http_has_crlf_or_nul(resp.header_vals[hi])
+        return Result[Bool, String].err("invalid HTTP response header name or value")
+      end
+      hi += 1
+    end
     head = format_response_headers(resp)
     _ = @stream.write_str(head)?
     if resp.body.len > 0
@@ -356,6 +456,9 @@ class HttpConn
         low = str.to_lower(k)
         if low != "content-type" and low != "cache-control" and low != "connection"
           v = extra_headers.get(k) ?? ""
+          if !http_valid_header_name(k) or http_has_crlf_or_nul(v)
+            return Result[Bool, String].err("invalid SSE response header")
+          end
           head = head + "#{k}: #{v}\r\n"
         end
         i += 1
@@ -369,6 +472,9 @@ class HttpConn
   def send_sse_event(data: String, event_name: String = "") -> Result[Bool, String]
     if @closed
       return Result[Bool, String].err("connection closed")
+    end
+    if http_has_crlf_or_nul(event_name)
+      return Result[Bool, String].err("invalid CR/LF/NUL in SSE event name")
     end
     msg = ""
     if event_name.len > 0
@@ -388,6 +494,9 @@ class HttpConn
   def send_sse_comment(text: String = "keepalive") -> Result[Bool, String]
     if @closed
       return Result[Bool, String].err("connection closed")
+    end
+    if http_has_crlf_or_nul(text)
+      return Result[Bool, String].err("invalid CR/LF/NUL in SSE comment")
     end
     _ = @stream.write_str(": #{text}\n\n")?
     Result[Bool, String].ok(true)
@@ -445,8 +554,9 @@ def http_request(
   content_type: String = "text/plain",
   extra_headers: StrMap? = nil
 ) -> Result[HttpResponse, String]
-  conn = net.tcp_connect(host, port)?
-  defer conn.close()
+  if method.len == 0 or http_has_ctl_or_space(method) or path.len == 0 or http_has_ctl_or_space(path) or http_has_ctl_or_space(host) or http_has_crlf_or_nul(content_type)
+    return Result[HttpResponse, String].err("invalid control or whitespace character in HTTP request parameters")
+  end
   req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
   if extra_headers != nil
     ks = extra_headers.all_keys()
@@ -456,12 +566,17 @@ def http_request(
       low = str.to_lower(k)
       if low != "host" and low != "content-type" and low != "content-length" and low != "connection"
         v = extra_headers.get(k) ?? ""
+        if !http_valid_header_name(k) or http_has_crlf_or_nul(v)
+          return Result[HttpResponse, String].err("invalid HTTP request header")
+        end
         req = req + "#{k}: #{v}\r\n"
       end
       i += 1
     end
   end
   req = req + "\r\n"
+  conn = net.tcp_connect(host, port)?
+  defer conn.close()
   _ = conn.write_str(req)?
   if body.len > 0
     _ = conn.write_str(body)?
@@ -512,6 +627,8 @@ def parse_hex_chunk_size(line: Slice[U8]) -> Result[Usize, String]
   end
   val: Usize = 0
   digits: Usize = 0
+  z: Usize = 0
+  max_before_shift = (~z) >> 4
   while i < line.len
     b = line[i]
     if b == ';' or b == ' ' or b == '\t'
@@ -520,6 +637,9 @@ def parse_hex_chunk_size(line: Slice[U8]) -> Result[Usize, String]
     nib = hex_nibble(b)
     if nib < 0
       return Result[Usize, String].err("invalid hex digit in chunked transfer-encoding size")
+    end
+    if val > max_before_shift
+      return Result[Usize, String].err("chunk size overflow in chunked transfer-encoding")
     end
     val = (val << 4) | nib.to_usize
     digits += 1
@@ -547,7 +667,7 @@ def try_decode_chunked(buf: Slice[U8]) -> I32
       pos = le.to_usize + 2
       if csz == 0
         # Expect trailing CRLF (or trailers ending in CRLFCRLF)
-        if pos + 2 <= buf.len and buf[pos] == '\r' and buf[pos + 1] == '\n'
+        if buf.len - pos >= 2 and buf[pos] == '\r' and buf[pos + 1] == '\n'
           return 1
         end
         tr_end = find_crlf_crlf_bytes(buf.slice(pos, buf.len))
@@ -556,7 +676,7 @@ def try_decode_chunked(buf: Slice[U8]) -> I32
         end
         return 0
       end
-      if pos + csz + 2 > buf.len
+      if csz > buf.len - pos or buf.len - pos - csz < 2
         return 0
       end
       if buf[pos + csz] != '\r' or buf[pos + csz + 1] != '\n'
@@ -581,7 +701,7 @@ def decode_chunked_bytes(buf: Slice[U8]) -> Result[Array[U8], String]
     if csz == 0
       return Result[Array[U8], String].ok(out)
     end
-    if pos + csz + 2 > buf.len
+    if csz > buf.len - pos or buf.len - pos - csz < 2
       return Result[Array[U8], String].err("truncated chunk payload in HTTP response")
     end
     if buf[pos + csz] != '\r' or buf[pos + csz + 1] != '\n'
@@ -658,6 +778,9 @@ def finalize_wire_response(raw_bytes: Slice[U8], method: String) -> Result[HttpR
   if info.is_chunked
     decoded = decode_chunked_bytes(body_sl)?
   else
+    if info.has_clen and body_sl.len < info.clen
+      return Result[HttpResponse, String].err("truncated HTTP response body (expected #{info.clen} bytes, got #{body_sl.len})")
+    end
     take = body_sl.len
     if info.has_clen and info.clen < take
       take = info.clen
@@ -814,6 +937,9 @@ def request_url(
   max_redirects: I32 = 5,
   insecure_skip_verify: Bool = false
 ) -> Result[HttpResponse, String]
+  if method.len == 0 or http_has_ctl_or_space(method) or http_has_crlf_or_nul(content_type)
+    return Result[HttpResponse, String].err("invalid control or whitespace character in HTTP request parameters")
+  end
   cur_url = url.parse(raw_url)?
   cur_method = method
   cur_body = body
@@ -825,8 +951,22 @@ def request_url(
     head = head + "Host: #{cur_url.host_header()}\r\n"
     head = head + "User-Agent: h-http/0.3\r\n"
     head = head + "Accept-Encoding: gzip\r\n"
+    has_extra_ctype = false
+    if extra_headers != nil
+      eks = extra_headers.all_keys()
+      ei_ct: Usize = 0
+      while ei_ct < eks.len
+        if str.to_lower(eks[ei_ct]) == "content-type"
+          has_extra_ctype = true
+          break
+        end
+        ei_ct += 1
+      end
+    end
     if cur_body.len > 0 or cur_method == "POST" or cur_method == "PUT" or cur_method == "PATCH"
-      head = head + "Content-Type: #{content_type}\r\n"
+      if !has_extra_ctype
+        head = head + "Content-Type: #{content_type}\r\n"
+      end
       head = head + "Content-Length: #{cur_body.len}\r\n"
     end
     head = head + "Connection: close\r\n"
@@ -842,11 +982,10 @@ def request_url(
             i += 1
             next
           end
-          if low == "content-type" and (cur_body.len > 0 or cur_method == "POST" or cur_method == "PUT" or cur_method == "PATCH")
-            i += 1
-            next
-          end
           v = extra_headers.get(k) ?? ""
+          if !http_valid_header_name(k) or http_has_crlf_or_nul(v)
+            return Result[HttpResponse, String].err("invalid HTTP request header")
+          end
           head = head + "#{k}: #{v}\r\n"
         end
         i += 1

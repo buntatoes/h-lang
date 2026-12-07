@@ -86,6 +86,7 @@ class CFn
   is_variadic: Bool
   is_mut: Bool
   is_export: Bool
+  export_aliases: Array[String]
   ast_decl: FnDecl?
   owner_agg: CAgg?
 
@@ -103,6 +104,7 @@ class CFn
     @owner_agg: CAgg?
   )
     @is_export = false
+    @export_aliases = Array[String].new()
   end
 end
 
@@ -2439,6 +2441,9 @@ class CEmitter
         vi: Usize = 0
         while vi < en.decl.variants.len
           if en.decl.variants[vi].name == pat.variant_name
+            if vi < en.disc_vals.len
+              return en.disc_vals[vi]
+            end
             return vi.to_i64
           end
           vi += 1
@@ -2548,6 +2553,70 @@ class CEmitter
         @terminated = true
       else
         @terminated = saved_term_s
+      end
+      if want_val
+        return CVal.new(mres, res_ty, false)
+      end
+      return self.dummy_val(res_ty)
+    end
+
+    if ast.type_is_float(sv.ty)
+      ftmp = self.fresh("_msf")
+      self.emit_line("#{self.c_type(sv.ty)} #{ftmp} = #{sv.expr};")
+      saved_term_f = @terminated
+      all_term_f = true
+      ai_f: Usize = 0
+      while ai_f < e.arms.len
+        arm_f = e.arms[ai_f]
+        c_str = ""
+        pi_f: Usize = 0
+        while pi_f < arm_f.patterns.len
+          pe_f = arm_f.patterns[pi_f].expr
+          if pe_f != nil
+            pv_f = self.emit_expr_expected(pe_f, sv.ty)
+            if c_str.len > 0
+              c_str = "#{c_str} || (#{ftmp} == #{pv_f.expr})"
+            else
+              c_str = "(#{ftmp} == #{pv_f.expr})"
+            end
+          end
+          pi_f += 1
+        end
+        kw_f = "if"
+        if ai_f > 0
+          kw_f = "else if"
+        end
+        if c_str.len == 0
+          c_str = "false"
+        end
+        self.emit_line("#{kw_f} (#{c_str}) {")
+        @terminated = false
+        self.emit_match_arm_body(arm_f.body, want_val, mres, res_ty)
+        if !@terminated
+          all_term_f = false
+        end
+        self.emit_line("}")
+        ai_f += 1
+      end
+      if e.has_else
+        if e.arms.len > 0
+          self.emit_line("else {")
+        else
+          self.emit_line("{")
+        end
+        @terminated = false
+        self.emit_match_arm_body(e.else_body, want_val, mres, res_ty)
+        if !@terminated
+          all_term_f = false
+        end
+        self.emit_line("}")
+      else
+        all_term_f = false
+      end
+      if all_term_f and e.has_else
+        @terminated = true
+      else
+        @terminated = saved_term_f
       end
       if want_val
         return CVal.new(mres, res_ty, false)
@@ -2798,8 +2867,12 @@ class CEmitter
       end
       csym = tf.sym_name
       if !tf.is_extern
-        if tf.is_export and tf.export_name.len > 0
-          csym = tf.export_name
+        if tf.is_export
+          if tf.export_name.len > 0
+            csym = tf.export_name
+          else
+            csym = tf.sym_name
+          end
         else
           csym = "hlf_#{tf.sym_name}"
         end
@@ -2870,6 +2943,41 @@ class CEmitter
         self.emit_line("return 0;")
       end
       self.emit("}\n")
+    elsif @lib_mode
+      need_linit = false
+      lgi: Usize = 0
+      while lgi < @globals.len
+        lg = @globals[lgi]
+        if lg.init_expr != nil or (!@no_gc_mode and self.type_may_hold_gc_ptr(lg.ty))
+          need_linit = true
+          break
+        end
+        lgi += 1
+      end
+      if need_linit
+        self.emit("static void __attribute__((constructor)) __hl_lib_init(void) {\n")
+        lgi = 0
+        while lgi < @globals.len
+          rg = @globals[lgi]
+          @cur_mod_id = rg.owner_mod
+          if !@no_gc_mode and self.type_may_hold_gc_ptr(rg.ty)
+            self.emit_line("hl_gc_add_root((void *)&#{rg.c_sym}, sizeof(#{rg.c_sym}));")
+          end
+          iex = rg.init_expr
+          if iex != nil
+            @locals = Array[CLocal].new()
+            @cleanups = Array[CCleanup].new()
+            @loops = Array[CLoop].new()
+            @scope_depth = 0
+            @terminated = false
+            iv = self.emit_expr_expected(iex, rg.ty)
+            ic = self.coerce_cval(iv, rg.ty, 0)
+            self.emit_line("#{rg.c_sym} = #{ic.expr};")
+          end
+          lgi += 1
+        end
+        self.emit("}\n")
+      end
     end
 
     if self.has_err()
@@ -3124,6 +3232,7 @@ class CEmitter
         tf.ast_decl, c_agg
       )
       cfn.is_export = tf.is_export
+      cfn.export_aliases = tf.export_aliases
       @fns.push(cfn)
       fi += 1
     end
@@ -3133,21 +3242,28 @@ class CEmitter
     hdr.push("#pragma once\n")
     hdr.push("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n")
     hdr.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+    hdr.push("typedef struct HlArena HlArena;\n")
+    hdr.push("typedef struct HlArray { void *data; size_t len; size_t cap; } HlArray;\n")
+    hdr.push("typedef struct HlString { uint8_t *ptr; size_t len; } HlString;\n")
+    hdr.push("typedef struct HlSlice { void *ptr; size_t len; } HlSlice;\n\n")
+
+    body_h = Array[String].new()
 
     ei = 0
     while ei < @enums.len
       en = @enums[ei]
-      hdr.push("typedef enum #{en.c_sym} {\n")
+      body_h.push("typedef #{self.enum_c_repr_type(en.repr_type)} #{en.c_sym};\n")
+      body_h.push("enum {\n")
       vi: Usize = 0
       while vi < en.decl.variants.len
         dv: I64 = vi.to_i64
         if vi < en.disc_vals.len
           dv = en.disc_vals[vi]
         end
-        hdr.push("  #{en.c_sym}_#{en.decl.variants[vi].name} = #{dv},\n")
+        body_h.push("  #{en.c_sym}_#{en.decl.variants[vi].name} = #{dv},\n")
         vi += 1
       end
-      hdr.push("} #{en.c_sym};\n\n")
+      body_h.push("};\n\n")
       ei += 1
     end
 
@@ -3156,22 +3272,28 @@ class CEmitter
       a = @aggs[ai]
       if !a.decl.is_class
         @cur_mod_id = a.owner_mod
+        kw_a = "struct"
         if a.decl.is_union
-          hdr.push("typedef union #{a.c_sym} {\n")
-        else
-          hdr.push("typedef struct #{a.c_sym} {\n")
+          kw_a = "union"
         end
+        attr_pre = ""
+        if a.decl.is_packed
+          attr_pre = "__attribute__((packed)) "
+        elsif a.decl.align_bytes > 0
+          attr_pre = "__attribute__((aligned(#{a.decl.align_bytes}))) "
+        end
+        body_h.push("typedef #{kw_a} #{attr_pre}#{a.c_sym} {\n")
         if a.decl.fields.len == 0
-          hdr.push("  uint8_t _empty;\n")
+          body_h.push("  uint8_t _empty;\n")
         else
           fi2: Usize = 0
           while fi2 < a.decl.fields.len
             fld = a.decl.fields[fi2]
-            hdr.push("  #{self.c_type(fld.ty)} #{fld.name};\n")
+            body_h.push("  #{self.c_type(fld.ty)} #{fld.name};\n")
             fi2 += 1
           end
         end
-        hdr.push("} #{a.c_sym};\n\n")
+        body_h.push("} #{a.c_sym};\n\n")
       end
       ai += 1
     end
@@ -3181,34 +3303,59 @@ class CEmitter
       fe = @fns[fi]
       if !fe.is_extern and fe.sym_name != "__hl_user_main" and fe.sym_name != "main"
         @cur_mod_id = fe.owner_mod
-        parts = Array[String].new()
-        parts.push("extern ")
-        parts.push(self.c_type(fe.ret_ty))
-        parts.push(" ")
-        parts.push(fe.c_sym)
-        parts.push("(")
+        ret_s = self.c_type(fe.ret_ty)
+        p_parts = Array[String].new()
         if fe.param_tys.len == 0 and !fe.is_variadic
-          parts.push("void")
+          p_parts.push("void")
         else
           pi: Usize = 0
           while pi < fe.param_tys.len
             if pi > 0
-              parts.push(", ")
+              p_parts.push(", ")
             end
-            parts.push(self.c_type(fe.param_tys[pi]))
+            p_parts.push(self.c_type(fe.param_tys[pi]))
             pi += 1
           end
           if fe.is_variadic
             if fe.param_tys.len > 0
-              parts.push(", ")
+              p_parts.push(", ")
             end
-            parts.push("...")
+            p_parts.push("...")
           end
         end
-        parts.push(");\n")
-        hdr.push(ce_join_chunks(parts))
+        sig_args = ce_join_chunks(p_parts)
+        body_h.push("extern #{ret_s} #{fe.c_sym}(#{sig_args});\n")
+        eai: Usize = 0
+        while eai < fe.export_aliases.len
+          al_s = fe.export_aliases[eai]
+          if al_s.len > 0 and al_s != fe.c_sym
+            body_h.push("extern #{ret_s} #{al_s}(#{sig_args});\n")
+          end
+          eai += 1
+        end
       end
       fi += 1
+    end
+
+    oi_h: Usize = 0
+    while oi_h < @opt_types.len
+      ot_h = @opt_types[oi_h]
+      @cur_mod_id = 0
+      hdr.push("typedef struct HlOpt_#{ot_h.mangled} { bool has; #{self.c_type(ot_h.inner)} val; } HlOpt_#{ot_h.mangled};\n")
+      oi_h += 1
+    end
+    if @opt_types.len > 0
+      hdr.push("\n")
+    end
+
+    if self.has_err()
+      return nil
+    end
+
+    bi_h: Usize = 0
+    while bi_h < body_h.len
+      hdr.push(body_h[bi_h])
+      bi_h += 1
     end
 
     hdr.push("\n#ifdef __cplusplus\n}\n#endif\n")

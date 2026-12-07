@@ -523,11 +523,14 @@ class Bzip2Reader
 
         sym = self.decode_huff(cur_tree)?
         if sym == 0 or sym == 1
-          add = (sym + 1).to_usize * run_power
-          run_len += add
-          if run_len > @block_size
+          if run_power > @block_size
             return Result[Bool, String].err("bzip2 RLE0 run exceeds block size")
           end
+          add = (sym + 1).to_usize * run_power
+          if add > @block_size - run_len
+            return Result[Bool, String].err("bzip2 RLE0 run exceeds block size")
+          end
+          run_len += add
           run_power = run_power << 1
           next
         end

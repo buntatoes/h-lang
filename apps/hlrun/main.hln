@@ -61,6 +61,11 @@ def main() -> I32
     i += 1
   end
 
+  if json_mode and !capture_mode
+    process.eputs("hlrun: --json requires --capture")
+    return 2
+  end
+
   if list_mode
     if positionals.len != 1
       process.eputs("hlrun: --list expects exactly one <dir>")

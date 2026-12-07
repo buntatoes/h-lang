@@ -417,7 +417,219 @@ check_reject "'times' block accepts at most 1 parameter" "def main() -> I32
   end
   0
 end"
-echo "  30 negative SPEC cases passed"
+check_reject "requires Ptr[T]" "def main() -> I32
+  x: I64 = 1
+  p: Ptr[I64]? = &x
+  if p != nil
+    if p != nil
+      p = nil
+    end
+    _ = p.*
+  end
+  0
+end"
+check_reject "requires Ptr[T]" "def main() -> I32
+  x: I64 = 1
+  p: Ptr[I64]? = &x
+  if p != nil
+    p = nil
+  else
+    return 0
+  end
+  _ = p.*
+  0
+end"
+check_reject "requires Ptr[T]" "def main() -> I32
+  x: I64 = 1
+  q: Ptr[I64]? = &x
+  if q == nil
+    return 0
+  end
+  i: I64 = 0
+  while i < 2
+    _ = q.*
+    q = nil
+    i += 1
+  end
+  0
+end"
+check_reject "immutable" "def main() -> I32
+  const c: I64 = 10
+  p = &c
+  _ = p
+  0
+end"
+check_reject "immutable" "struct Box
+  v: I64
+  def bad() -> Ptr[I64]
+    &@v
+  end
+end
+def main() -> I32
+  0
+end"
+check_reject "immutable" "struct Counter
+  n: I64
+  mut def inc() -> Void
+    @n += 1
+  end
+end
+def main() -> I32
+  const c: Counter? = Counter.new(0)
+  c&.inc()
+  0
+end"
+check_reject "missing return value" "def bad_yield() -> I64
+  yield 1
+end
+def main() -> I32
+  _ = bad_yield() do |x|
+    _ = x
+  end
+  0
+end"
+check_reject "hex" "def main() -> I32
+  x = 0x
+  _ = x
+  0
+end"
+check_reject "attributes are not supported on struct/class/union fields" "struct BadFld
+  @[cfg(os = \"linux\")]
+  x: I64
+end
+def main() -> I32
+  0
+end"
+check_reject "must be followed by" "def id[T](x: T) -> T
+  x
+end
+def main() -> I32
+  _ = id[I64]
+  0
+end"
+check_reject "multi-pattern" "enum Val
+  a(I64)
+  b(I64)
+end
+def main() -> I32
+  v = Val.a(1)
+  match v
+  when .a(x), .b(y)
+    _ = x
+    _ = y
+  end
+  0
+end"
+check_reject "type mismatch" "def main() -> I32
+  x: I64 = 1
+  match x
+  when \"nope\"
+    _ = 1
+  else
+    _ = 2
+  end
+  0
+end"
+check_reject "numeric" "def main() -> I32
+  _ = -\"abc\"
+  0
+end"
+check_reject "integer" "def main() -> I32
+  _ = ~3.14
+  0
+end"
+check_reject "arithmetic operator requires matching numeric operands" "def main() -> I32
+  _ = true + \"hi\"
+  0
+end"
+check_reject "bitcast size mismatch" "def main() -> I32
+  x: I64 = 1
+  _ = bitcast[U8](x)
+  0
+end"
+check_reject "mut" "interface Reader
+  def read() -> I64
+end
+struct MutReader
+  n: I64
+  mut def read() -> I64
+    @n += 1
+    @n
+  end
+end
+def use_r[T: Reader](r: T) -> I64
+  r.read()
+end
+def main() -> I32
+  _ = use_r(MutReader.new(0))
+  0
+end"
+echo "  47 negative SPEC & soundness cases passed"
+
+# CLI flag & tool regression checks (--emit-llvm -o, --emit-zig-abi + --emit-c-header, hlcheck/hlrun strict flags)
+cat << 'EOF' > "$TMP_DIR/cli_emit_test.hln"
+@[align(16)]
+struct Aligned16
+  a: U64
+end
+@[export]
+def add_cli(x: I32, y: I32) -> I32
+  x + y
+end
+EOF
+"$HLC" --emit-llvm "$TMP_DIR/cli_emit_test.hln" -o "$TMP_DIR/cli_out.ll"
+grep -Fq "define" "$TMP_DIR/cli_out.ll"
+"$HLC" --emit-zig-abi "$TMP_DIR/cli_out.zig" --emit-c-header "$TMP_DIR/cli_out.h" "$TMP_DIR/cli_emit_test.hln"
+test -s "$TMP_DIR/cli_out.zig"
+test -s "$TMP_DIR/cli_out.h"
+printf '#include "%s"\nint dummy(void) { return add_cli(1, 2); }\n' "$TMP_DIR/cli_out.h" > "$TMP_DIR/cli_hdr_chk.c"
+gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only "$TMP_DIR/cli_hdr_chk.c"
+if "$BUILD_DIR/bin/hlcheck" --unknown-flag apps/hlcheck >/dev/null 2>&1; then
+  echo "FAIL: hlcheck accepted unknown flag" >&2
+  exit 1
+fi
+if "$BUILD_DIR/bin/hlrun" --json "$BUILD_DIR/bin" hlcheck >/dev/null 2>&1; then
+  echo "FAIL: hlrun accepted --json without --capture" >&2
+  exit 1
+fi
+
+# Non-I32 main() return types (U8 and Bool) must compile and exit cleanly
+cat << 'EOF' > "$TMP_DIR/main_u8.hln"
+def main() -> U8
+  0
+end
+EOF
+"$HLC" "$TMP_DIR/main_u8.hln" --runtime "$RT" -o "$TMP_DIR/main_u8_bin"
+"$TMP_DIR/main_u8_bin"
+
+cat << 'EOF' > "$TMP_DIR/main_bool.hln"
+def main() -> Bool
+  false
+end
+EOF
+"$HLC" "$TMP_DIR/main_bool.hln" --runtime "$RT" -o "$TMP_DIR/main_bool_bin"
+"$TMP_DIR/main_bool_bin"
+
+# hlfmt regression: match arm containing if/end and multi-line string literal preservation
+cat << 'EOF' > "$TMP_DIR/fmt_test.hln"
+def demo(x: I64) -> String
+  match x
+  when 1
+    if x > 0
+      _ = 1
+    end
+  when 2
+    _ = 2
+  end
+  s = "line 1
+    indented line
+
+end # not a real end
+"
+  s
+end
+EOF
+"$BUILD_DIR/bin/hlfmt" --check "$TMP_DIR/fmt_test.hln"
 
 echo "=== 7. Multi-module visibility & ambiguity checks ==="
 cat << 'EOF' > "$TMP_DIR/mod_leaf.hln"

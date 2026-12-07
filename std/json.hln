@@ -138,6 +138,35 @@ def obj_get_bool(v: JsonValue, key: String) -> Bool?
   as_bool(val)
 end
 
+def hex_digit_lower(v: U8) -> U8
+  if v < 10
+    return '0' + v
+  end
+  'a' + (v - 10)
+end
+
+def push_utf8_cp_json(out: Array[U8], cp: U32) -> Void
+  if cp <= 0x7F
+    out.push(cp.to_u8)
+  elsif cp <= 0x7FF
+    out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0xFFFF
+    out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0x10FFFF
+    out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push(0xEF)
+    out.push(0xBF)
+    out.push(0xBD)
+  end
+end
+
 def escape_json_str(s: String) -> String
   out = Array[U8].new()
   out.push('"')
@@ -150,6 +179,12 @@ def escape_json_str(s: String) -> String
     elsif c == '\\'
       out.push('\\')
       out.push('\\')
+    elsif c == 8
+      out.push('\\')
+      out.push('b')
+    elsif c == 12
+      out.push('\\')
+      out.push('f')
     elsif c == '\n'
       out.push('\\')
       out.push('n')
@@ -159,6 +194,13 @@ def escape_json_str(s: String) -> String
     elsif c == '\t'
       out.push('\\')
       out.push('t')
+    elsif c < 32
+      out.push('\\')
+      out.push('u')
+      out.push('0')
+      out.push('0')
+      out.push(hex_digit_lower((c >> 4) & 0x0F))
+      out.push(hex_digit_lower(c & 0x0F))
     else
       out.push(c)
     end
@@ -178,6 +220,9 @@ def stringify(v: JsonValue) -> String
     end
     "false"
   when .jnum(n)
+    if ((bitcast[U64](n) >> 52) & 0x7FF) == 0x7FF
+      return "null"
+    end
     ni = n.to_i64
     if n > -9007199254740992.0 and n < 9007199254740992.0 and ni.to_f64 == n
       return "#{ni}"
@@ -285,17 +330,17 @@ class JsonParser
           if @pos + 4 > @src.len
             return Result[String, String].err("truncated \\u escape")
           end
-          cp: I64 = 0
+          cp: U32 = 0
           k: Usize = 0
           while k < 4
             hc = @src[@pos + k]
-            d: I64 = 0
+            d: U32 = 0
             if hc >= '0' and hc <= '9'
-              d = (hc - '0').to_i64
+              d = (hc - '0').to_u32
             elsif hc >= 'a' and hc <= 'f'
-              d = (hc - 'a').to_i64 + 10
+              d = (hc - 'a').to_u32 + 10
             elsif hc >= 'A' and hc <= 'F'
-              d = (hc - 'A').to_i64 + 10
+              d = (hc - 'A').to_u32 + 10
             else
               return Result[String, String].err("invalid hex in \\u escape")
             end
@@ -303,10 +348,42 @@ class JsonParser
             k += 1
           end
           @pos += 4
-          if cp < 128
-            bytes.push(cp.to_u8)
+          if cp >= 0xD800 and cp <= 0xDBFF
+            # High surrogate: decode following \uXXXX low surrogate if present
+            if @pos + 6 <= @src.len and @src[@pos] == '\\' and @src[@pos + 1] == 'u'
+              lo: U32 = 0
+              lk: Usize = 0
+              lo_ok = true
+              while lk < 4
+                lhc = @src[@pos + 2 + lk]
+                ld: U32 = 0
+                if lhc >= '0' and lhc <= '9'
+                  ld = (lhc - '0').to_u32
+                elsif lhc >= 'a' and lhc <= 'f'
+                  ld = (lhc - 'a').to_u32 + 10
+                elsif lhc >= 'A' and lhc <= 'F'
+                  ld = (lhc - 'A').to_u32 + 10
+                else
+                  lo_ok = false
+                  break
+                end
+                lo = lo * 16 + ld
+                lk += 1
+              end
+              if lo_ok and lo >= 0xDC00 and lo <= 0xDFFF
+                @pos += 6
+                full_cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                push_utf8_cp_json(bytes, full_cp)
+              else
+                push_utf8_cp_json(bytes, 0xFFFD)
+              end
+            else
+              push_utf8_cp_json(bytes, 0xFFFD)
+            end
+          elsif cp >= 0xDC00 and cp <= 0xDFFF
+            push_utf8_cp_json(bytes, 0xFFFD)
           else
-            bytes.push('?')
+            push_utf8_cp_json(bytes, cp)
           end
         else
           return Result[String, String].err("invalid escape in JSON string")
@@ -354,17 +431,31 @@ class JsonParser
       elsif self.peek() == '+'
         @pos += 1
       end
+      if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+        return Result[F64, String].err("expected digit in exponent at offset #{@pos}")
+      end
       exp: I64 = 0
       while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
-        exp = exp * 10 + (@src[@pos] - '0').to_i64
+        if exp < 10000
+          exp = exp * 10 + (@src[@pos] - '0').to_i64
+        end
         @pos += 1
+      end
+      if exp > 400
+        exp = 400
       end
       ei: I64 = 0
       while ei < exp
         if exp_neg
           val /= 10.0
+          if val == 0.0
+            break
+          end
         else
           val *= 10.0
+          if ((bitcast[U64](val) >> 52) & 0x7FF) == 0x7FF
+            break
+          end
         end
         ei += 1
       end

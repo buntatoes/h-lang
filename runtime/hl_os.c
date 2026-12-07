@@ -349,10 +349,19 @@ int32_t hl_capture_argv(
         close(out_pipe[0]);
         close(err_pipe[0]);
         close(exec_pipe[0]);
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        (void)dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[1]);
-        close(err_pipe[1]);
+        int out_fd = out_pipe[1];
+        int err_fd = err_pipe[1];
+        if (err_fd == STDOUT_FILENO) {
+            int moved = dup(err_fd);
+            if (moved >= 0) {
+                close(err_fd);
+                err_fd = moved;
+            }
+        }
+        (void)dup2(out_fd, STDOUT_FILENO);
+        (void)dup2(err_fd, STDERR_FILENO);
+        if (out_fd > STDERR_FILENO) close(out_fd);
+        if (err_fd > STDERR_FILENO && err_fd != out_fd) close(err_fd);
 
         execvp(prog, exec_argv);
         int32_t e = errno > 0 ? errno : ENOENT;
@@ -917,6 +926,8 @@ typedef struct HlGcThread {
 
 static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_os_gc_inited = 0;
+static pthread_key_t g_gc_tls_key;
+static int g_gc_tls_key_ready = 0;
 static HlGcThread *g_gc_threads = NULL;
 #if defined(__GNUC__) || defined(__clang__)
 static __thread __attribute__((tls_model("initial-exec"))) HlGcThread *t_hl_gc_self = NULL;
@@ -946,6 +957,26 @@ static void hl_query_current_stack(uintptr_t *out_lo, uintptr_t *out_hi) {
         }
         pthread_attr_destroy(&attr);
     }
+#elif defined(__APPLE__)
+    void *top = pthread_get_stackaddr_np(pthread_self());
+    size_t sz = pthread_get_stacksize_np(pthread_self());
+    if (top != NULL && sz > 0) {
+        hi = (uintptr_t)top;
+        lo = hi > sz ? (hi - sz) : 0;
+    }
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_get_np(pthread_self(), &attr) == 0) {
+            void *base = NULL;
+            size_t sz = 0;
+            if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base != NULL && sz > 0) {
+                lo = (uintptr_t)base;
+                hi = lo + sz;
+            }
+        }
+        pthread_attr_destroy(&attr);
+    }
 #endif
 
     if (hi == 0 || sp < lo || sp >= hi) {
@@ -972,6 +1003,9 @@ static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintpt
     if (existing != NULL) {
         if (pthread_equal(tid, pthread_self())) {
             t_hl_gc_self = existing;
+            if (g_gc_tls_key_ready) {
+                (void)pthread_setspecific(g_gc_tls_key, existing);
+            }
         }
         return existing;
     }
@@ -988,6 +1022,9 @@ static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintpt
     g_gc_threads = node;
     if (pthread_equal(tid, pthread_self())) {
         t_hl_gc_self = node;
+        if (g_gc_tls_key_ready) {
+            (void)pthread_setspecific(g_gc_tls_key, node);
+        }
     }
     return node;
 }
@@ -995,6 +1032,9 @@ static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintpt
 static void hl_unregister_thread_locked(pthread_t tid) {
     if (pthread_equal(tid, pthread_self())) {
         t_hl_gc_self = NULL;
+        if (g_gc_tls_key_ready) {
+            (void)pthread_setspecific(g_gc_tls_key, NULL);
+        }
     }
     HlGcThread **pp = &g_gc_threads;
     while (*pp != NULL) {
@@ -1006,6 +1046,13 @@ static void hl_unregister_thread_locked(pthread_t tid) {
         }
         pp = &cur->next;
     }
+}
+
+static void hl_gc_thread_tls_dtor(void *val) {
+    if (!val) return;
+    hl_os_gc_lock();
+    hl_unregister_thread_locked(pthread_self());
+    hl_os_gc_unlock();
 }
 
 static inline void hl_capture_callee_regs(uintptr_t out[12]) {
@@ -1146,6 +1193,10 @@ static void hl_os_gc_init_locked(void) {
     if (g_os_gc_inited) return;
     g_os_gc_inited = 1;
 
+    if (pthread_key_create(&g_gc_tls_key, hl_gc_thread_tls_dtor) == 0) {
+        g_gc_tls_key_ready = 1;
+    }
+
     (void)sem_init(&g_stw_ack_sem, 0, 0);
     (void)sem_init(&g_stw_resumed_sem, 0, 0);
 
@@ -1209,6 +1260,14 @@ void *hl_os_gc_alloc_slab(size_t size) {
 void hl_os_gc_free_slab(void *ptr, size_t size) {
     (void)size;
     free(ptr);
+}
+
+size_t hl_os_atomic_load_usize(size_t *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+void hl_os_atomic_store_usize(size_t *p, size_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
 }
 
 __attribute__((noinline))
@@ -1348,6 +1407,8 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
     if (!fn || !out_handle) return -1;
     *out_handle = 0;
 
+    void *volatile arg_pin = arg;
+
     uintptr_t parent_lo = 0;
     uintptr_t parent_hi = 0;
     hl_query_current_stack(&parent_lo, &parent_hi);
@@ -1390,6 +1451,7 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
     (void)pthread_cond_destroy(&st->ready_cv);
     (void)pthread_mutex_destroy(&st->ready_mtx);
     free(st);
+    (void)arg_pin;
 
     *out_handle = (uint64_t)(uintptr_t)h;
     return 0;
@@ -1797,9 +1859,9 @@ int32_t hl_spawn_piped(
         if (out_p[1] > STDERR_FILENO) close(out_p[1]);
         if (err_p[1] > STDERR_FILENO) close(err_p[1]);
         execvp(prog, argv);
-        int e = errno;
-        ssize_t ignored = write(exec_p[1], &e, sizeof(e));
-        (void)ignored;
+        int32_t e = errno > 0 ? errno : ENOENT;
+        write_exec_errno(exec_p[1], e);
+        close(exec_p[1]);
         _exit(127);
     }
 
@@ -1809,16 +1871,15 @@ int32_t hl_spawn_piped(
     close(err_p[1]);
     close(exec_p[1]);
 
-    int child_err = 0;
-    ssize_t n = read(exec_p[0], &child_err, sizeof(child_err));
+    int32_t child_err = read_exec_errno(exec_p[0]);
     close(exec_p[0]);
-    if (n > 0) {
+    if (child_err > 0) {
         int st = 0;
-        (void)waitpid(pid, &st, 0);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         close(in_p[1]);
         close(out_p[0]);
         close(err_p[0]);
-        return child_err > 0 ? -child_err : -1;
+        return -child_err;
     }
 
     *out_stdin_h = (int64_t)in_p[1];

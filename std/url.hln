@@ -65,6 +65,14 @@ end
 
 def parse(raw: String) -> Result[Url, String]
   s = str.trim(raw)
+  ci: Usize = 0
+  while ci < s.len
+    b = s[ci]
+    if b <= 32 or b == 127
+      return Result[Url, String].err("invalid control or whitespace byte in URL")
+    end
+    ci += 1
+  end
   # Strip fragment (#...)
   frag_idx = str.index_of(s, "#")
   if frag_idx != nil
@@ -199,6 +207,9 @@ def resolve_redirect(base: Url, location: String) -> Result[Url, String]
   end
   if loc[0] == '/'
     return parse("#{base.origin()}#{loc}")
+  end
+  if loc[0] == '?'
+    return parse("#{base.origin()}#{base.path}#{loc}")
   end
   dir = base_dir_path(base.path)
   parse("#{base.origin()}#{dir}#{loc}")
