@@ -22,6 +22,78 @@ class GcChainNode
   end
 end
 
+class GcScalarHolder
+  raw_addr: Usize
+  keep_label: String
+  checksum: I64
+
+  def initialize(@raw_addr: Usize, @keep_label: String, @checksum: I64)
+  end
+end
+
+# Exercises 48-byte (6 x 8B) and 96-byte (12 x 8B) non-power-of-two size classes.
+class GcBox48
+  a: I64
+  b: I64
+  label: String
+  c: I64
+  d: I64
+
+  def initialize(@a: I64, @b: I64, @label: String, @c: I64, @d: I64)
+  end
+end
+
+class GcBox96
+  x0: I64
+  x1: I64
+  x2: I64
+  x3: I64
+  first: String
+  x4: I64
+  x5: I64
+  second: String
+  x6: I64
+  x7: I64
+
+  def initialize(
+    @x0: I64,
+    @x1: I64,
+    @x2: I64,
+    @x3: I64,
+    @first: String,
+    @x4: I64,
+    @x5: I64,
+    @second: String,
+    @x6: I64,
+    @x7: I64
+  )
+  end
+end
+
+def obj_addr_of_slice(sl: Slice[U8]) -> Usize
+  slot = StaticArray[Usize, 1].zero()
+  sp = slot.as_slice.ptr
+  sp.as_ptr[Ptr[U8]]().* = sl.ptr
+  sp.*
+end
+
+def alloc_disguised_blocks(holders: Array[GcScalarHolder], raw_addrs: Array[Usize], count: I64) -> Usize
+  i: I64 = 0
+  while i < count
+    blk = Array[U8].new()
+    j: I64 = 0
+    while j < 4096
+      blk.push((j & 255).to_u8)
+      j += 1
+    end
+    addr = obj_addr_of_slice(blk.slice(0, 16))
+    raw_addrs.push(addr)
+    holders.push(GcScalarHolder.new(addr, "live-tag-#{i}", i * 7))
+    i += 1
+  end
+  hl_gc_live_bytes()
+end
+
 g_gc_rooted_items: Array[String]? = nil
 
 def scrub_stack() -> I64
@@ -210,4 +282,112 @@ def test_gc_multithread_stw_stress() -> Void
   end
   ch.close()
   ch.destroy()
+end
+
+def test_gc_precise_mask_ignores_scalar_false_pointers() -> Void
+  hl_gc_collect()
+  base_live = hl_gc_live_bytes()
+  holders = Array[GcScalarHolder].new()
+  raw_addrs = Array[Usize].new()
+  peak_live = alloc_disguised_blocks(holders, raw_addrs, 256)
+  _ = scrub_stack()
+  hl_gc_collect()
+  hl_gc_collect()
+  after_live = hl_gc_live_bytes()
+
+  test.assert(peak_live > base_live + 900000, "disguised 4 KiB blocks allocated > 900 KB")
+  test.assert(after_live < base_live + 120000, "dead blocks reclaimed despite integer addresses in live scalar fields and Array[Usize]")
+  test.assert_eq(holders.len, 256, "all 256 scalar+string holders retained")
+  test.assert_eq(raw_addrs.len, 256, "all 256 disguised Usize addresses intact")
+  test.assert(holders[0].raw_addr == raw_addrs[0] and raw_addrs[0] != 0, "holder 0 scalar address preserved")
+  test.assert_eq_str(holders[0].keep_label, "live-tag-0", "holder 0 pointer field traced via bitmask")
+  test.assert_eq_str(holders[255].keep_label, "live-tag-255", "holder 255 pointer field traced via bitmask")
+  test.assert_eq(holders[255].checksum, 1785, "holder 255 scalar checksum preserved")
+end
+
+def test_gc_non_power_of_two_size_classes() -> Void
+  b48 = Array[GcBox48].new()
+  b96 = Array[GcBox96].new()
+  i: I64 = 0
+  while i < 1600
+    if (i & 1) == 0
+      b48.push(GcBox48.new(i, i + 1, "b48-#{i}", i + 2, i + 3))
+    else
+      _ = GcBox48.new(i, 0, "dead48-#{i}", 0, 0)
+    end
+    if (i % 3) == 0
+      b96.push(GcBox96.new(i, 1, 2, 3, "f96-#{i}", 4, 5, "s96-#{i}", 6, i * 2))
+    else
+      _ = GcBox96.new(0, 0, 0, 0, "dead96a-#{i}", 0, 0, "dead96b-#{i}", 0, 0)
+    end
+    i += 1
+  end
+  _ = scrub_stack()
+  hl_gc_collect()
+  test.assert_eq(b48.len, 800, "800 live 48-byte objects retained across multiple slabs")
+  test.assert_eq_str(b48[0].label, "b48-0", "first 48-byte slot intact")
+  test.assert_eq_str(b48[799].label, "b48-1598", "last 48-byte slot intact")
+  test.assert_eq(b96.len, 534, "534 live 96-byte objects retained across multiple slabs")
+  test.assert_eq_str(b96[0].first, "f96-0", "first 96-byte first string intact")
+  test.assert_eq_str(b96[533].second, "s96-1599", "last 96-byte second string intact")
+  test.assert_eq(b96[533].x7, 3198, "last 96-byte trailing field intact")
+end
+
+def test_gc_multithread_tlab_contention_and_exit() -> Void
+  hl_gc_collect()
+  baseline = hl_gc_live_bytes()
+  ch = Channel[I64].new()
+  workers = Array[Thread].new()
+  w: I64 = 0
+  while w < 8
+    wid = w
+    t = thread.spawn(fn() -> Void do
+      survivors = Array[GcNode].new()
+      nums = Array[I64].new()
+      k: I64 = 0
+      while k < 600
+        tmp = "ephemeral-#{wid}-#{k}"
+        if (k & 7) == 0
+          survivors.push(GcNode.new(k, tmp))
+        end
+        nums.push(k)
+        k += 1
+      end
+      acc: I64 = 0
+      si: Usize = 0
+      while si < survivors.len
+        acc += survivors[si].id + survivors[si].label.len.to_i64
+        si += 1
+      end
+      _ = ch.send(acc + nums.len.to_i64)
+    end)
+    workers.push(t)
+    w += 1
+  end
+
+  wi: Usize = 0
+  while wi < workers.len
+    test.assert(workers[wi].join(), "8-thread TLAB worker joined")
+    wi += 1
+  end
+
+  got: I64 = 0
+  total_acc: I64 = 0
+  while got < 8
+    v = ch.recv()
+    test.assert(v != nil, "8-thread TLAB result received")
+    if v != nil
+      total_acc += v
+    end
+    got += 1
+  end
+  ch.close()
+  ch.destroy()
+  test.assert(total_acc > 180000, "all 8 concurrent TLAB workers produced valid checksums")
+
+  _ = scrub_stack()
+  hl_gc_collect()
+  hl_gc_collect()
+  after = hl_gc_live_bytes()
+  test.assert(after < baseline + 131072, "unpopped TLAB slots and worker heaps reclaimed after thread exit")
 end

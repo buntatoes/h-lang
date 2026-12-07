@@ -4,6 +4,7 @@
 extern "C" def hl_gc_init() -> Void = "hl_gc_init"
 extern "C" def hl_gc_alloc(sz: Usize) -> Ptr[Void] = "hl_gc_alloc"
 extern "C" def hl_gc_alloc_atomic(sz: Usize) -> Ptr[Void] = "hl_gc_alloc_atomic"
+extern "C" def hl_gc_alloc_typed(sz: Usize, mask: U64) -> Ptr[Void] = "hl_gc_alloc_typed"
 extern "C" def hl_os_write_stderr(buf: Ptr[U8], n: Usize) -> Void = "hl_os_write_stderr"
 extern "C" def hl_os_write_stdout_line(buf: Ptr[U8]?, n: Usize) -> Void = "hl_os_write_stdout_line"
 extern "C" def hl_os_file_seek_end_tell(f: Ptr[Void]) -> I64 = "hl_os_file_seek_end_tell"
@@ -220,11 +221,24 @@ end
 
 @[nogc]
 def hl_array_new(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
-  arr = hl_gc_alloc(sizeof[HlArray]()).as_ptr[HlArray]()
+  arr = hl_gc_alloc_typed(sizeof[HlArray](), 1).as_ptr[HlArray]()
   arr.len = init_len
   arr.cap = init_len
   if init_len > 0 and elem_size > 0
     arr.data = hl_gc_alloc(init_len * elem_size)
+  else
+    arr.data = nil
+  end
+  arr
+end
+
+@[nogc]
+def hl_array_new_atomic(elem_size: Usize, init_len: Usize) -> Ptr[HlArray]
+  arr = hl_gc_alloc_typed(sizeof[HlArray](), 1).as_ptr[HlArray]()
+  arr.len = init_len
+  arr.cap = init_len
+  if init_len > 0 and elem_size > 0
+    arr.data = hl_gc_alloc_atomic(init_len * elem_size)
   else
     arr.data = nil
   end
@@ -262,6 +276,39 @@ def hl_array_push_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
   end
   hl_panic("null array in push")
   hl_gc_alloc(1)
+end
+
+@[nogc]
+def hl_array_push_slot_atomic(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
+  if arr != nil
+    esz = elem_size
+    if esz == 0
+      esz = 1
+    end
+    if arr.len >= arr.cap
+      new_cap: Usize = 4
+      if arr.cap > 0
+        new_cap = arr.cap * 2
+      end
+      new_data = hl_gc_alloc_atomic(new_cap * esz)
+      old_data = arr.data
+      if arr.len > 0
+        if old_data != nil
+          _ = c_memcpy(new_data, old_data, arr.len * esz)
+        end
+      end
+      arr.data = new_data
+      arr.cap = new_cap
+    end
+    idx = arr.len
+    arr.len = idx + 1
+    d = arr.data
+    if d != nil
+      return d.as_ptr[U8]().offset((idx * esz).to_i64).as_ptr[Void]()
+    end
+  end
+  hl_panic("null array in push")
+  hl_gc_alloc_atomic(1)
 end
 
 @[nogc]

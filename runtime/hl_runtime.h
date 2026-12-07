@@ -23,6 +23,14 @@ typedef struct HlArray {
     size_t cap;
 } HlArray;
 
+#define HL_GC_TLAB_CLASSES 16
+#define HL_GC_TLAB_CAP 64
+
+typedef struct HlGcTlabView {
+    size_t *counts;
+    void **slots;
+} HlGcTlabView;
+
 typedef void (*HlGcMarkFn)(uintptr_t lo, uintptr_t hi);
 typedef void *(*HlThreadStartFn)(void *arg);
 
@@ -149,18 +157,23 @@ void hl_tls_close(void *tls_conn);
 void hl_gc_init(void);
 void *hl_gc_alloc(size_t size);
 void *hl_gc_alloc_atomic(size_t size);
+void *hl_gc_alloc_typed(size_t size, uint64_t ptr_mask);
+void hl_gc_notify_multithreaded(void);
 void hl_gc_add_root(void *ptr, size_t size);
 void hl_gc_remove_root(void *ptr);
 void hl_gc_collect(void);
 size_t hl_gc_live_bytes(void);
 size_t hl_gc_total_collections(void);
 
-/* Platform GC synchronization and Stop-The-World stack scanning hooks */
+/* Platform GC synchronization, TLAB, aligned slabs, and Stop-The-World hooks */
 void hl_os_gc_init(void);
 void hl_os_gc_lock(void);
 void hl_os_gc_unlock(void);
 void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb);
 void hl_os_gc_resume_world(void);
+HlGcTlabView *hl_os_gc_tlab(void);
+void *hl_os_gc_alloc_slab(size_t size);
+void hl_os_gc_free_slab(void *ptr, size_t size);
 
 /* Platform threading primitives (threads automatically register with GC) */
 int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle);
@@ -177,7 +190,9 @@ void hl_cond_destroy(void *cv);
 
 /* GC-managed growable Array[T] helpers */
 HlArray *hl_array_new(size_t elem_size, size_t init_len);
+HlArray *hl_array_new_atomic(size_t elem_size, size_t init_len);
 void *hl_array_push_slot(HlArray *arr, size_t elem_size);
+void *hl_array_push_slot_atomic(HlArray *arr, size_t elem_size);
 void *hl_array_pop_slot(HlArray *arr, size_t elem_size);
 
 /* Runtime bounds and slice range checks */

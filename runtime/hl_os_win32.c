@@ -1010,6 +1010,9 @@ typedef struct HlGcThread {
     HANDLE hThread;
     uintptr_t stack_lo;
     uintptr_t stack_hi;
+    size_t tlab_counts[HL_GC_TLAB_CLASSES];
+    void *tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP];
+    HlGcTlabView tlab_view;
     int suspended;
     struct HlGcThread *next;
 } HlGcThread;
@@ -1018,6 +1021,11 @@ static INIT_ONCE g_gc_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_gc_lock;
 static int g_os_gc_inited = 0;
 static HlGcThread *g_gc_threads = NULL;
+#if defined(_MSC_VER)
+static __declspec(thread) HlGcThread *t_hl_gc_self = NULL;
+#else
+static __thread HlGcThread *t_hl_gc_self = NULL;
+#endif
 
 static BOOL CALLBACK hl_init_gc_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once;
@@ -1060,7 +1068,10 @@ static HlGcThread *hl_find_thread_unlocked(DWORD tid) {
 static HlGcThread *hl_register_current_thread_locked(uintptr_t lo, uintptr_t hi) {
     DWORD tid = GetCurrentThreadId();
     HlGcThread *existing = hl_find_thread_unlocked(tid);
-    if (existing != NULL) return existing;
+    if (existing != NULL) {
+        t_hl_gc_self = existing;
+        return existing;
+    }
 
     HlGcThread *node = (HlGcThread *)calloc(1, sizeof(HlGcThread));
     if (!node) hl_panic("out of memory registering Win32 GC thread");
@@ -1080,12 +1091,16 @@ static HlGcThread *hl_register_current_thread_locked(uintptr_t lo, uintptr_t hi)
     node->hThread = hDup;
     node->stack_lo = lo;
     node->stack_hi = hi;
+    node->tlab_view.counts = &node->tlab_counts[0];
+    node->tlab_view.slots = &node->tlab_slots[0];
     node->next = g_gc_threads;
     g_gc_threads = node;
+    t_hl_gc_self = node;
     return node;
 }
 
 static void hl_unregister_current_thread_locked(void) {
+    t_hl_gc_self = NULL;
     DWORD tid = GetCurrentThreadId();
     HlGcThread **pp = &g_gc_threads;
     while (*pp != NULL) {
@@ -1119,6 +1134,22 @@ void hl_os_gc_lock(void) {
 void hl_os_gc_unlock(void) {
     if (g_gc_multithreaded == 0) return;
     LeaveCriticalSection(&g_gc_lock);
+}
+
+HlGcTlabView *hl_os_gc_tlab(void) {
+    HlGcThread *me = t_hl_gc_self;
+    return me != NULL ? &me->tlab_view : NULL;
+}
+
+void *hl_os_gc_alloc_slab(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+void hl_os_gc_free_slab(void *ptr, size_t size) {
+    (void)size;
+    if (ptr != NULL) {
+        (void)VirtualFree(ptr, 0, MEM_RELEASE);
+    }
 }
 
 static void hl_scan_context_gprs(const CONTEXT *ctx, HlGcMarkFn mark_cb) {
@@ -1229,6 +1260,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
+        mark_cb(
+            (uintptr_t)&t->tlab_slots[0],
+            (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
+        );
         if (!t->suspended || t->hThread == NULL) continue;
 #if defined(_MSC_VER)
         __declspec(align(16)) CONTEXT ctx;
@@ -1311,6 +1346,7 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
     InterlockedExchange(&g_gc_multithreaded, 1);
     hl_os_gc_lock();
     hl_os_gc_init();
+    hl_gc_notify_multithreaded();
     (void)hl_register_current_thread_locked(parent_lo, parent_hi);
     hl_os_gc_unlock();
 

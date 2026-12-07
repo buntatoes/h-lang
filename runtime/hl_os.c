@@ -908,6 +908,9 @@ typedef struct HlGcThread {
     uintptr_t stack_hi;
     uintptr_t saved_sp;
     uintptr_t saved_regs[32];
+    size_t tlab_counts[HL_GC_TLAB_CLASSES];
+    void *tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP];
+    HlGcTlabView tlab_view;
     int signaled;
     struct HlGcThread *next;
 } HlGcThread;
@@ -915,6 +918,11 @@ typedef struct HlGcThread {
 static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_os_gc_inited = 0;
 static HlGcThread *g_gc_threads = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+static __thread __attribute__((tls_model("initial-exec"))) HlGcThread *t_hl_gc_self = NULL;
+#else
+static __thread HlGcThread *t_hl_gc_self = NULL;
+#endif
 static sem_t g_stw_ack_sem;
 static sem_t g_stw_resumed_sem;
 static sigset_t g_resume_mask;
@@ -962,6 +970,9 @@ static HlGcThread *hl_find_thread_unlocked(pthread_t tid) {
 static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintptr_t hi) {
     HlGcThread *existing = hl_find_thread_unlocked(tid);
     if (existing != NULL) {
+        if (pthread_equal(tid, pthread_self())) {
+            t_hl_gc_self = existing;
+        }
         return existing;
     }
     HlGcThread *node = (HlGcThread *)calloc(1, sizeof(HlGcThread));
@@ -971,12 +982,20 @@ static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintpt
     node->tid = tid;
     node->stack_lo = lo;
     node->stack_hi = hi;
+    node->tlab_view.counts = &node->tlab_counts[0];
+    node->tlab_view.slots = &node->tlab_slots[0];
     node->next = g_gc_threads;
     g_gc_threads = node;
+    if (pthread_equal(tid, pthread_self())) {
+        t_hl_gc_self = node;
+    }
     return node;
 }
 
 static void hl_unregister_thread_locked(pthread_t tid) {
+    if (pthread_equal(tid, pthread_self())) {
+        t_hl_gc_self = NULL;
+    }
     HlGcThread **pp = &g_gc_threads;
     while (*pp != NULL) {
         HlGcThread *cur = *pp;
@@ -1037,7 +1056,10 @@ static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
     jmp_buf jb;
     (void)setjmp(jb);
 
-    HlGcThread *me = hl_find_thread_unlocked(pthread_self());
+    HlGcThread *me = t_hl_gc_self;
+    if (me == NULL) {
+        me = hl_find_thread_unlocked(pthread_self());
+    }
     if (me != NULL) {
         uintptr_t sp = (uintptr_t)&jb;
 #if defined(__linux__) && defined(__x86_64__)
@@ -1170,6 +1192,25 @@ void hl_os_gc_unlock(void) {
     (void)pthread_mutex_unlock(&g_gc_lock);
 }
 
+HlGcTlabView *hl_os_gc_tlab(void) {
+    HlGcThread *me = t_hl_gc_self;
+    return me != NULL ? &me->tlab_view : NULL;
+}
+
+void *hl_os_gc_alloc_slab(size_t size) {
+    void *p = NULL;
+    if (posix_memalign(&p, 65536, size) != 0 || p == NULL) {
+        return NULL;
+    }
+    memset(p, 0, size);
+    return p;
+}
+
+void hl_os_gc_free_slab(void *ptr, size_t size) {
+    (void)size;
+    free(ptr);
+}
+
 __attribute__((noinline))
 static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkFn mark_cb) {
     uintptr_t callee_regs[12];
@@ -1220,6 +1261,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
+        mark_cb(
+            (uintptr_t)&t->tlab_slots[0],
+            (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
+        );
         if (!t->signaled) continue;
         mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[32]);
         uintptr_t sp = __atomic_load_n(&t->saved_sp, __ATOMIC_ACQUIRE);
@@ -1309,6 +1354,7 @@ int32_t hl_thread_spawn(HlThreadStartFn fn, void *arg, uint64_t *out_handle) {
     __atomic_store_n(&g_gc_multithreaded, 1, __ATOMIC_RELEASE);
     hl_os_gc_lock();
     hl_os_gc_init_locked();
+    hl_gc_notify_multithreaded();
     (void)hl_register_thread_locked(pthread_self(), parent_lo, parent_hi);
     hl_os_gc_unlock();
 
