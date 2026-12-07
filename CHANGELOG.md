@@ -14,8 +14,25 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
   - Added `hl_gc_alloc_typed`, `hl_array_new_atomic`, and `hl_array_push_slot_atomic` across `runtime/` and `compiler/{codegen,c_emit,zig_emit}.hln` so scalar-only `Array[T]` buffers and scalar classes/closures allocate in atomic slabs without payload scanning, and pointer-bearing classes/closures up to 64 words pass exact field pointer bitmasks (`hlc` LLVM backend; stack and root scanning remain conservative).
 
 ### Fixed
-- Attached LLVM `zeroext` attributes to `Bool` (`i1`) return values and parameters in `compiler/codegen.hln` to match C/Zig/GCC `bool` ABI across SysV64, Win64, i386, and AAPCS64 targets.
-- Translated `-e`/`--entry` to `/ENTRY:<sym>` and defaulted `--shared --freestanding` Windows MSVC/`lld-link` links without an explicit entry point to `/NOENTRY` in `compiler/main.hln` (verified emitting a standalone freestanding `PE32+` x86-64 DLL with `lld-link`; Windows runtime execution of standalone DLLs is not run in CI).
+- **Runtime, GC, TLS & OS Layer:**
+  - Fixed GC stop-the-world thread registration, TLAB draining, and thread-spawn closure argument rooting (`runtime/hl_gc.hln`, `runtime/hl_runtime.hln`, `runtime/hl_os.c`, `runtime/hl_os_win32.c`, `std/thread.hln`).
+  - Hardened TLS certificate verification and record handling (`runtime/hl_tls.c`, `std/tls.hln`), including rejecting empty `server_name` when verification is enabled and guarding against truncated/malformed records.
+  - Fixed `hl_capture_argv` child FD handling when stdio FDs are closed and added macOS/BSD stack-bound queries in `runtime/hl_os.c`.
+  - Upgraded Win32 filesystem/directory helpers in `runtime/hl_os_win32.c` to UTF-8 `*W` APIs, clamped socket connect timeouts, implemented `hl_fs_readlink` / `hl_fs_realpath` via Win32 reparse-point and handle path APIs, and serialized RNG initialization with `InitOnceExecuteOnce`.
+- **Compiler Frontend, Typechecker & CLI:**
+  - Fixed flow-sensitive optional narrowing invalidation across reassignments, branches, and loops; enforced immutability for `&` address-of and `&.` mutating calls; enforced `yield` arity/types and non-`Void` return checks (`compiler/typecheck.hln`).
+  - Tightened lexer, parser, and typechecker checks for bare `0x` literals, attributes on aggregate fields, bare generic type arguments without `(`/`do`, interface method mutability matching, unary/binary operand types, `bitcast` bit widths, multi-pattern `when` payload bindings, non-enum `match` patterns, and `?` Result shapes (`compiler/{lexer,parser,typecheck}.hln`).
+  - Canonicalized module import paths, fixed `windows-gnu` entry flags, honored `-o` with `--emit-llvm`, allowed combining `--emit-zig-abi` with `--emit-c-header`, filtered `hlc test` functions by `@[cfg]`, and translated `-e`/`--entry` and `/NOENTRY` for MSVC/`lld-link` (`compiler/main.hln`).
+- **Compiler Backends (LLVM, C, Zig):**
+  - Attached LLVM `zeroext` attributes to `Bool` (`i1`) return values and parameters across SysV64, Win64, i386, and AAPCS64; fixed nested payload enum layout ordering, union `@ivar` access, large `sret` struct/closure ABI lowering, `yield` early-return/loop isolation, non-`I32` `main()` returns, inclusive `..=` loops at integer max, float `match`, nested `@[align(N)]` struct padding/alignment, and `--lib` GC root constructor emission (`compiler/codegen.hln`).
+  - Fixed explicit enum discriminants, float `match`, `@[export]` names, `--lib` constructor init, and `--emit-c-header` typedefs/alignment/`export_aliases` in `compiler/c_emit.hln`.
+  - Fixed inclusive `..=` wraparound, `Ptr`/`Bool` `bitcast`, pointer atomics, `--emit-zig-abi` export aliases, compile-time `const` global expressions, and capturing-closure diagnostics in `compiler/zig_emit.hln`.
+- **Standard Library & Package Manager:**
+  - Hardened `std/http.hln`, `std/url.hln`, `std/archive/tar.hln`, `std/compress/{zip,bzip2}.hln`, and `compiler/pkg*.hln` against CRLF/header injection, missing header terminators, truncated `Content-Length` responses, chunk-size/PAX/ZIP64 integer overflows, truncated ZIP central directories, and path traversal.
+  - Fixed `BufReader` post-close read rejection (`std/io.hln`), JSON `\uXXXX`/surrogate-pair decoding, control-char escaping, NaN/Inf serialization, and exponent bounds (`std/json.hln`), `parse_i64` overflow and `I64_MIN` handling (`std/str.hln`, `std/math.hln`), query-only redirect resolution (`std/url.hln`), and UTF-8 validation in `std/utf16.hln`.
+- **Tools & Apps:**
+  - Improved `hl-lsp` (`H_HOME` exe-relative discovery, transitive/lex/parse/cycle diagnostics, `@[cfg]` import filtering, case-insensitive/bounded `Content-Length`, percent-decoded `file://` URIs, UTF-16 column conversion, and JSON-RPC error responses).
+  - Fixed `hlfmt` match-arm and multi-line string formatting, `hl-bindgen-cpp` qualifier/unnamed-param/CRLF/namespace-collision handling, `hl-bindgen-dotnet` pointer zero literals and JSON schema validation, strict unknown-option rejection in `hlcheck`, and `--json` without `--capture` validation in `hlrun`.
 
 ---
 
