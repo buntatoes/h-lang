@@ -783,7 +783,7 @@ def link_with_gcc(
     end
   end
 
-  if os.os_name() == "macos"
+  if os.os_name() == "macos" or os.os_name() == "freebsd"
     return os.run_argv("clang", gcc_args)
   end
   os.run_argv("gcc", gcc_args)
@@ -1246,7 +1246,7 @@ def compile_c_to_obj(
       rc = os.run_argv("clang", cl_args)
     end
   else
-    if os.os_name() == "macos"
+    if os.os_name() == "macos" or os.os_name() == "freebsd"
       rc = os.run_argv("clang", args)
       if rc < 0
         rc = os.run_argv("gcc", args)

@@ -390,3 +390,63 @@ jobs:
           path: |
             dist/h-*-macos-arm64.tar.gz
             dist/SHA256SUMS-macos-arm64.txt
+
+  package-freebsd-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bootstrap, test, and package FreeBSD x86_64 toolchain in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          mem: 6G
+          cpu: 4
+          prepare: |
+            pkg install -y llvm20 gmake python3 zstd
+          run: |
+            set -eu
+            gmake bootstrap
+            ./build/bin/hlc test tests/ --runtime build/lib/libhl_runtime_h.o
+            ./build/bin/hlc test apps/hlcheck/ --runtime build/lib/libhl_runtime_h.o
+            ./build/bin/hlc test apps/hlrun/ --runtime build/lib/libhl_runtime_h.o
+            chmod +x scripts/package-freebsd.sh
+            LLVM_STATIC=1 ./scripts/package-freebsd.sh "${{ inputs.version }}" dist
+
+      - name: Scan FreeBSD x86_64 release archive binaries and files
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("h-*-freebsd-x86_64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name == "bin":
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          print(f"FreeBSD x86_64 archive scan hits: {len(hits)}")
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h-${{ inputs.version }}-freebsd-x86_64
+          path: |
+            dist/h-*-freebsd-x86_64.tar.gz
+            dist/SHA256SUMS-freebsd-x86_64.txt
