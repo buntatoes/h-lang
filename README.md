@@ -138,4 +138,6 @@ See [BENCHMARKS.md](BENCHMARKS.md) for all 15 workloads, compiler versions, flag
 
 ## License
 
-Copyright 2026 buntatoes. Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Copyright 2026 buntatoes. Compiler, runtime, standard library, and tools are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE); see [NOTICE](NOTICE)).
+
+The website (`site/`) is All Rights Reserved (`Copyright 2026 buntatoes`), and the **H** logo (`logo.png`) and marks are trademarks of **buntatoes** (`All rights reserved`).
