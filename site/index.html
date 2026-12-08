@@ -56,6 +56,7 @@
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="#overview">Overview</a>
+        <a href="hllib/">hllib</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#install">Get Started</a>
         <a href="blog/">Blog</a>
@@ -257,6 +258,79 @@
           <div class="feature-content">
             <h3>Platform targets</h3>
             <p>Native toolchains for Linux (<code>x86_64</code> &amp; <code>ARM64</code>), macOS Apple Silicon (<code>arm64</code>), FreeBSD (<code>x86_64</code>), and Windows (<code>x86_64</code>), plus ARM cross-compilation.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <hr class="divider">
+
+    <!-- HLLIB (STDLIB + HLLIBS) -->
+    <section class="section" id="hllib">
+      <div class="container">
+        <div class="hllib-band-head">
+          <div>
+            <h2><code>hllib</code> &mdash; Standard Library &amp; <code>hllibs</code></h2>
+            <p class="lede">Searchable API reference for the 34 built-in <code>std/*</code> modules and the external <code>hllibs</code> package ecosystem.</p>
+          </div>
+          <a class="btn btn-primary" href="hllib/">Browse hllib docs &rarr;</a>
+        </div>
+
+        <div class="hllib-band-grid">
+          <div class="hllib-panel">
+            <div class="hllib-panel-body">
+              <div class="hllib-panel-head">
+                <h3>std/*</h3>
+                <span class="hllib-badge">34 modules &middot; Apache-2.0</span>
+              </div>
+              <p>Included directly with <code>hlc</code>. Import standard modules for files, JSON, compression, hashing, atomics, OS threads, dual-stack sockets, HTTP/1.1, and client TLS.</p>
+              <div class="hllib-chip-row">
+                <a class="hllib-mod-chip" href="hllib/#std/fs">std/fs</a>
+                <a class="hllib-mod-chip" href="hllib/#std/io">std/io</a>
+                <a class="hllib-mod-chip" href="hllib/#std/str">std/str</a>
+                <a class="hllib-mod-chip" href="hllib/#std/json">std/json</a>
+                <a class="hllib-mod-chip" href="hllib/#std/map">std/map</a>
+                <a class="hllib-mod-chip" href="hllib/#std/http">std/http</a>
+                <a class="hllib-mod-chip" href="hllib/#std/net">std/net</a>
+                <a class="hllib-mod-chip" href="hllib/#std/tls">std/tls</a>
+                <a class="hllib-mod-chip" href="hllib/#std/sync">std/sync</a>
+                <a class="hllib-mod-chip" href="hllib/#std/thread">std/thread</a>
+                <a class="hllib-mod-chip" href="hllib/#std/process">std/process</a>
+                <a class="hllib-mod-chip" href="hllib/#std/ffi">std/ffi</a>
+                <a class="hllib-mod-chip" href="hllib/#std/compress/zip">std/compress/zip</a>
+                <a class="hllib-mod-chip" href="hllib/#std/compress/gzip">std/compress/gzip</a>
+                <a class="hllib-mod-chip" href="hllib/#std/hash/sha256">std/hash/sha256</a>
+                <a class="hllib-mod-chip" href="hllib/#std/archive/tar">std/archive/tar</a>
+                <a class="hllib-mod-chip" href="hllib/#std/interop/v">std/interop/v</a>
+              </div>
+            </div>
+            <div class="hllib-panel-foot">
+              <code>import "std/http" as http</code>
+              <a href="hllib/#std">All std modules &rarr;</a>
+            </div>
+          </div>
+
+          <div class="hllib-panel">
+            <div class="hllib-panel-body">
+              <div class="hllib-panel-head">
+                <h3>hllibs</h3>
+                <span class="hllib-badge">7 packages &middot; hlpkg</span>
+              </div>
+              <p>Standalone H libraries installed with <code>hlpkg pin</code> or declared in <code>h.toml</code>.</p>
+              <div class="hllib-eco-list">
+                <a class="hllib-eco-item" href="hllib/#hllibs/hlwin"><span class="hllib-eco-name">hlwin</span><span class="hllib-eco-desc">Wayland wire &amp; dynamic X11 windowing</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hlgraphics"><span class="hllib-eco-name">hlgraphics</span><span class="hllib-eco-desc">2D SDF canvas, FreeType &amp; Vulkan 3D</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hlgui"><span class="hllib-eco-name">hlgui</span><span class="hllib-eco-desc">Immediate-mode GUI widgets &amp; layout</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hlshaders"><span class="hllib-eco-name">hlshaders</span><span class="hllib-eco-desc">SPIR-V 1.0 PBR, ocean, fluid &amp; cloth</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hltensor"><span class="hllib-eco-name">hltensor</span><span class="hllib-eco-desc">BF16/FP16 planes, Q8/Q4 GEMV &amp; safetensors</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hl-zip"><span class="hllib-eco-name">hl-zip</span><span class="hllib-eco-desc">Parallel HLZ1 filters, LZ77 &amp; 4-way tANS</span></a>
+                <a class="hllib-eco-item" href="hllib/#hllibs/hl-zbench"><span class="hllib-eco-name">hl-zbench</span><span class="hllib-eco-desc">Compression &amp; tensor benchmark suite</span></a>
+              </div>
+            </div>
+            <div class="hllib-panel-foot">
+              <code>hlpkg pin buntatoes/hltensor@v0.2.0</code>
+              <a href="hllib/#hllibs">All hllibs &rarr;</a>
+            </div>
           </div>
         </div>
       </div>
@@ -509,6 +583,7 @@
     <div class="container footer-inner">
       <p class="footer-copy"><img class="footer-logo" src="logo.png" alt="" width="20" height="20" aria-hidden="true"><span>H compiler &amp; stdlib: Apache-2.0 &middot; Website: &copy; 2026 buntatoes, All rights reserved &middot; H logo is a trademark of buntatoes.</span></p>
       <nav class="footer-links" aria-label="Footer">
+        <a href="hllib/">hllib</a>
         <a href="blog/">Blog</a>
         <a href="https://github.com/buntatoes/h-lang">GitHub</a>
         <a href="https://github.com/buntatoes/h-lang/releases">Releases</a>
