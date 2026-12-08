@@ -1206,6 +1206,10 @@ void hl_os_gc_init(void) {
 
 static volatile LONG g_gc_multithreaded = 0;
 
+void hl_os_gc_set_multithreaded(void) {
+    InterlockedExchange(&g_gc_multithreaded, 1);
+}
+
 void hl_os_gc_lock(void) {
     if (g_gc_multithreaded == 0) return;
     InitOnceExecuteOnce(&g_gc_lock_once, hl_init_gc_lock_cb, NULL, NULL);
@@ -1403,7 +1407,6 @@ void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
             continue;
         }
         if (!t->suspended || t->hThread == NULL) continue;
-        hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
 #if defined(_MSC_VER)
         __declspec(align(16)) CONTEXT ctx;
 #else
@@ -1411,7 +1414,10 @@ void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
 #endif
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(t->hThread, &ctx)) {
+        // GetThreadContext synchronizes Windows's asynchronous SuspendThread before reading TLAB state.
+        BOOL got_ctx = GetThreadContext(t->hThread, &ctx);
+        hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
+        if (got_ctx) {
             hl_scan_context_gprs(&ctx, mark_cb);
 #if defined(_M_X64) || defined(__x86_64__)
             uintptr_t sp = (uintptr_t)ctx.Rsp;

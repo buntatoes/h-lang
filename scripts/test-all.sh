@@ -627,7 +627,63 @@ def main() -> I32
   _ = use_r(MutReader.new(0))
   0
 end"
-echo "  47 negative SPEC & soundness cases passed"
+check_reject "cannot infer type of global" "const a = b + 1
+const b = 2
+def main() -> I32
+  _ = a
+  0
+end"
+check_reject "inside 'defer'" "def helper() -> I64?
+  nil
+end
+def bad() -> I64?
+  defer helper()?
+  1
+end
+def main() -> I32
+  _ = bad()
+  0
+end"
+check_reject "captured in an active 'defer'" "def bad(flag: Bool) -> I64
+  v: I64 = 7
+  p: Ptr[I64]? = &v
+  if p == nil
+    return 0
+  end
+  defer p.*
+  if flag
+    p = nil
+  end
+  1
+end
+def main() -> I32
+  _ = bad(true)
+  0
+end"
+check_reject "type mismatch" "def uncalled_y() -> Void
+  x: I64 = \"bad\"
+  yield 1
+end
+def main() -> I32
+  0
+end"
+check_reject "requires Ptr[T]" "def main() -> I32
+  x: I64 = 1
+  q: Ptr[I64]? = &x
+  if q == nil
+    return 0
+  end
+  i: I64 = 0
+  while i < 2
+    _ = q.*
+    if i == 0
+      q = nil
+    end
+    i += 1
+  end
+  0
+end"
+echo "  52 negative SPEC & soundness cases passed"
 
 # CLI flag & tool regression checks (--emit-llvm -o, --emit-c-header, hlcheck/hlrun strict flags)
 cat << 'EOF' > "$TMP_DIR/cli_emit_test.hln"
@@ -1974,6 +2030,30 @@ grep -Fq 'x86_stdcallcc' "$TMP_DIR/cross_i686_win.ll"
 "$HLC" --target aarch64-pc-windows-msvc --freestanding --emit-llvm "$TMP_DIR/cross_targets_check.hln" > "$TMP_DIR/cross_arm64_win.ll"
 grep -Fq 'dllexport' "$TMP_DIR/cross_arm64_win.ll"
 
+cat << 'EOF' > "$TMP_DIR/sysv_f64_f32.hln"
+struct F64F32
+  a: F64
+  b: F32
+end
+@[export("take_f64_f32")]
+@[nogc]
+def take_f64_f32(v: F64F32) -> F64
+  v.a + v.b.to_f64
+end
+EOF
+"$HLC" --target x86_64-linux-gnu --freestanding --emit-llvm "$TMP_DIR/sysv_f64_f32.hln" > "$TMP_DIR/sysv_f64_f32.ll"
+grep -Fq 'define double @take_f64_f32(double %0, float %1)' "$TMP_DIR/sysv_f64_f32.ll"
+
+cat << 'EOF' > "$TMP_DIR/i686_idx64.hln"
+@[nogc]
+def idx64(s: Slice[U8], u: U64, i: I64) -> U8
+  (s[u] + s[i]).to_u8
+end
+EOF
+"$HLC" --target i686-linux-gnu --freestanding --emit-llvm "$TMP_DIR/i686_idx64.hln" > "$TMP_DIR/i686_idx64.ll"
+grep -Fq 'icmp ugt i64' "$TMP_DIR/i686_idx64.ll"
+grep -Fq '4294967295' "$TMP_DIR/i686_idx64.ll"
+
 echo "  ARM64/ARM32/i686/WinARM64 cross-compile, AAPCS64+SysV64 C<->H ABI interop, AArch64 GC runtime, and --freestanding passed"
 
 echo "=== 12. Optional LLVM (NO_LLVM=1) & C backend ==="
@@ -2003,6 +2083,110 @@ if [ "$nollvm_c_out" != "nollvm_ok:x86_64" ] && [ "$nollvm_c_out" != "nollvm_ok:
   echo "FAIL: zero-LLVM hlc --backend c got '$nollvm_c_out'" >&2
   exit 1
 fi
+
+# C backend regression checks: multi-module Fn/place globals, mixed-width ints, narrowing, defer shadow, --no-gc, bitcast guard
+mkdir -p "$TMP_DIR/c_mods"
+cat << 'EOF' > "$TMP_DIR/c_mods/cm_sub.hln"
+struct CModPair
+  x: I64
+  y: I64
+end
+def cm_mul2(v: I64) -> I64
+  v * 2
+end
+cm_val: I64 = 10
+cm_pair: CModPair = CModPair.new(3, 4)
+cm_cb: Fn(I64) -> I64 = &cm_mul2
+EOF
+cat << 'EOF' > "$TMP_DIR/c_mods/c_reg_main.hln"
+import "cm_sub" as sub
+
+def add1(v: I64) -> I64
+  v + 1
+end
+g_c_cb: Fn(I64) -> I64 = &add1
+g_c_def: I64 = 0
+
+def set_c_def(v: I64) -> Void
+  g_c_def = v
+end
+
+def check_c_defer() -> I64
+  g_c_def = 0
+  x: I64 = 111
+  defer set_c_def(x)
+  if true
+    with_arena(256) do |x|
+      _ = x
+    end
+  end
+  0
+end
+
+def main() -> I32
+  a: U8 = 1
+  b: U16 = 257
+  sub.cm_val += 5
+  sub.cm_pair.x += 6
+  n: I64? = 10
+  if n == nil
+    return 1
+  end
+  _ = check_c_defer()
+  puts("mix=#{(a == b) == false}:#{a + b} eqf=#{n == nil} mv=#{sub.cm_val}:#{sub.cm_pair.x} cb=#{g_c_cb(4)}:#{sub.cm_cb(21)} def=#{g_c_def}")
+  0
+end
+EOF
+c_reg_out="$("$HLC" --backend c --run --runtime "$RT" -I "$TMP_DIR/c_mods" "$TMP_DIR/c_mods/c_reg_main.hln")"
+if [ "$c_reg_out" != "mix=true:258 eqf=false mv=15:9 cb=5:42 def=111" ]; then
+  echo "FAIL: C backend regression output got '$c_reg_out'" >&2
+  exit 1
+fi
+
+cat << 'EOF' > "$TMP_DIR/c_nogc_chk.hln"
+@[cfg(no_gc)]
+const c_has_nogc = true
+@[cfg(not(no_gc))]
+const c_has_nogc = false
+
+@[nogc]
+def main() -> I32
+  sum: I64 = 0
+  with_arena(256) do |a|
+    sl = a.alloc_slice[I64](2)
+    sl[0] = 19
+    sl[1] = 23
+    sum = sl[0] + sl[1]
+  end
+  if c_has_nogc and sum == 42 and "a" == "a"
+    puts("c_nogc_ok")
+    return 0
+  end
+  1
+end
+EOF
+c_nogc_out="$("$NOLLVM_HLC" --backend c --no-gc --run "$TMP_DIR/c_nogc_chk.hln")"
+if [ "$c_nogc_out" != "c_nogc_ok" ]; then
+  echo "FAIL: C backend --no-gc got '$c_nogc_out'" >&2
+  exit 1
+fi
+
+cat << 'EOF' > "$TMP_DIR/c_bitcast_bad.hln"
+struct S4
+  x: I32
+end
+def main() -> I32
+  s = S4.new(1)
+  _ = bitcast[U64](s)
+  0
+end
+EOF
+if "$HLC" --backend c "$TMP_DIR/c_bitcast_bad.hln" --runtime "$RT" -o "$TMP_DIR/c_bitcast_bad.bin" 2>"$TMP_DIR/c_bitcast.err"; then
+  echo "FAIL: expected --backend c to reject mismatched bitcast size" >&2
+  exit 1
+fi
+grep -Fq "bitcast size mismatch" "$TMP_DIR/c_bitcast.err"
+
 echo "  NO_LLVM=1 cold-start C-backend bootstrap & --backend c execution passed"
 
 echo "All verification suites passed (zero libgc)."

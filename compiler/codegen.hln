@@ -19,8 +19,10 @@ end
 class NarrowSave
   lv: LocalVar
   prev: TypeRef?
+  saved_gen: I64
 
   def initialize(@lv: LocalVar, @prev: TypeRef?)
+    @saved_gen = lv.assign_gen
   end
 end
 
@@ -40,8 +42,10 @@ class LocalVar
   alloca: Ptr[Void]
   is_const: Bool
   narrowed: TypeRef?
+  assign_gen: I64
 
   def initialize(@name: String, @ty: TypeRef, @alloca: Ptr[Void], @is_const: Bool, @narrowed: TypeRef?)
+    @assign_gen = 0
   end
 end
 
@@ -892,7 +896,7 @@ class Codegen
 
   def sysv_eb_ll_type(cls: I32, fkind: I32, eb_bytes: U64) -> Ptr[Void]
     if cls == 2
-      if fkind == 1 and eb_bytes <= 4
+      if fkind == 1
         return @f32_ty
       elsif fkind == 2
         return llvm_c.vector_type(@f32_ty, 2)
@@ -1023,9 +1027,9 @@ class Codegen
             return AbiArg.new(1, orig_ll, @i64_ty, @void_ty, sz, 8, al)
           end
         end
-        return AbiArg.new(5, orig_ll, @ptr_ty, @void_ty, sz, 4, 4)
+        return AbiArg.new(5, orig_ll, @ptr_ty, @void_ty, sz, 4, al)
       end
-      return AbiArg.new(4, orig_ll, @ptr_ty, @void_ty, sz, 4, 4)
+      return AbiArg.new(4, orig_ll, @ptr_ty, @void_ty, sz, 4, al)
     end
 
     if eff_abi == "arm32"
@@ -2470,6 +2474,13 @@ class Codegen
       return self.peek_expr_type_cg(ex)
     end
     if ex.kind == ExprKind.chain and !ex.safe_nav and !ex.has_parens and ex.args.len == 0
+      if ex.aux == "mod_global"
+        mge = self.find_global_in_mod(ex.int_val.to_i32, ex.resolved_sym)
+        if mge != nil and !mge.is_const
+          return mge.ty
+        end
+        return nil
+      end
       lex = ex.lhs
       if lex != nil
         lt = self.peek_expr_type_cg(lex)
@@ -2655,11 +2666,7 @@ class Codegen
               if p_place != nil
                 if elem_ty != nil
                   iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
-                  idx_ll = self.coerce_to_usize(iv)
-                  fbc = self.find_rt_fn("hl_bounds_check")
-                  if fbc != nil
-                    _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@usize_ll_ty, lt.arr_len, 0)], "")
-                  end
+                  idx_ll = self.coerce_checked_index(iv, llvm_c.const_int(@usize_ll_ty, lt.arr_len, 0))
                   z0 = llvm_c.const_int(@i64_ty, 0, 0)
                   gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(lt), p_place.ll, [z0, idx_ll].as_slice.ptr, 2, "saplace")
                   return Val.new(gep, elem_ty)
@@ -2670,15 +2677,11 @@ class Codegen
               if elem_ty != nil
                 tv = self.emit_expr_expected(lex, nil)
                 iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
-                idx_ll = self.coerce_to_usize(iv)
                 dp_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 0, "adp")
                 dp = llvm_c.build_load2(@builder, @ptr_ty, dp_p, "ad")
                 len_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 1, "alenp")
                 len_v = llvm_c.build_load2(@builder, @usize_ll_ty, len_p, "alen")
-                fbc = self.find_rt_fn("hl_bounds_check")
-                if fbc != nil
-                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
-                end
+                idx_ll = self.coerce_checked_index(iv, len_v)
                 gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "aplace")
                 return Val.new(gep, elem_ty)
               end
@@ -2687,13 +2690,9 @@ class Codegen
               if elem_ty != nil
                 tv = self.emit_expr_expected(lex, nil)
                 iv = self.emit_expr_expected(rex, ast.type_simple(TypeKind.usize_t))
-                idx_ll = self.coerce_to_usize(iv)
                 dp = llvm_c.build_extract_value(@builder, tv.ll, 0, "sdp")
                 len_v = llvm_c.build_extract_value(@builder, tv.ll, 1, "slen")
-                fbc = self.find_rt_fn("hl_bounds_check")
-                if fbc != nil
-                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
-                end
+                idx_ll = self.coerce_checked_index(iv, len_v)
                 gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "slplace")
                 return Val.new(gep, elem_ty)
               end
@@ -3616,14 +3615,32 @@ class Codegen
           while vi < en.decl.variants.len
             v = en.decl.variants[vi]
             vb: U64 = 0
+            vmax_al: U64 = 8
             pi: Usize = 0
             while pi < v.payload.len
-              pb = self.estimate_type_bytes(v.payload[pi])
-              if pb < 8
-                pb = 8
+              pty_e = v.payload[pi]
+              pb = self.estimate_type_bytes(pty_e)
+              pa = self.estimate_type_align(pty_e)
+              if pa < 1
+                pa = 1
+              end
+              if pa > vmax_al
+                vmax_al = pa
+              end
+              if pa > 1
+                rem_p = vb % pa
+                if rem_p != 0
+                  vb += pa - rem_p
+                end
               end
               vb += pb
               pi += 1
+            end
+            if vmax_al > 1 and vb > 0
+              rem_t = vb % vmax_al
+              if rem_t != 0
+                vb += vmax_al - rem_t
+              end
             end
             if vb > max_b
               max_b = vb
@@ -4009,6 +4026,27 @@ class Codegen
     -1
   end
 
+  def mask_const_i64(val: I64, kind: TypeKind) -> I64
+    u = val.to_u64
+    if kind == TypeKind.u8_t or kind == TypeKind.bool_t
+      return (u & 0xFF).to_i64
+    elsif kind == TypeKind.u16_t
+      return (u & 0xFFFF).to_i64
+    elsif kind == TypeKind.u32_t or (kind == TypeKind.usize_t and @target_info.ptr_bits == 32)
+      return (u & 0xFFFFFFFF).to_i64
+    elsif kind == TypeKind.i8_t
+      b8: U8 = (u & 0xFF).to_u8
+      return bitcast[I8](b8).to_i64
+    elsif kind == TypeKind.i16_t
+      b16: U16 = (u & 0xFFFF).to_u16
+      return bitcast[I16](b16).to_i64
+    elsif kind == TypeKind.i32_t or (kind == TypeKind.isize_t and @target_info.ptr_bits == 32)
+      b32: U32 = (u & 0xFFFFFFFF).to_u32
+      return bitcast[I32](b32).to_i64
+    end
+    val
+  end
+
   def try_eval_const_i64_cg(e: Expr) -> I64?
     match e.kind
     when .int_lit, .char_lit
@@ -4044,7 +4082,10 @@ class Codegen
         if ge.is_const
           ie = ge.init_expr
           if ie != nil
-            return self.try_eval_const_i64_cg(ie)
+            rv_g = self.try_eval_const_i64_cg(ie)
+            if rv_g != nil
+              return self.mask_const_i64(rv_g, ge.ty.kind)
+            end
           end
         end
       end
@@ -4060,7 +4101,10 @@ class Codegen
               @cur_mod_id = e.int_val.to_i32
               rv = self.try_eval_const_i64_cg(ie)
               @cur_mod_id = saved_m
-              return rv
+              if rv != nil
+                return self.mask_const_i64(rv, mge.ty.kind)
+              end
+              return nil
             end
           end
         end
@@ -4070,22 +4114,22 @@ class Codegen
         if e.text == "to_i8" or e.text == "to_i16" or e.text == "to_i32" or e.text == "to_i64" or e.text == "to_isize" or e.text == "to_u8" or e.text == "to_u16" or e.text == "to_u32" or e.text == "to_u64" or e.text == "to_usize"
           cv_ch = self.try_eval_const_i64_cg(lo_ch)
           if cv_ch != nil
-            u_ch = cv_ch.to_u64
             if e.text == "to_u8"
-              return (u_ch & 0xFF).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.u8_t)
             elsif e.text == "to_u16"
-              return (u_ch & 0xFFFF).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.u16_t)
             elsif e.text == "to_u32"
-              return (u_ch & 0xFFFFFFFF).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.u32_t)
+            elsif e.text == "to_usize"
+              return self.mask_const_i64(cv_ch, TypeKind.usize_t)
             elsif e.text == "to_i8"
-              b8: U8 = (u_ch & 0xFF).to_u8
-              return bitcast[I8](b8).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.i8_t)
             elsif e.text == "to_i16"
-              b16: U16 = (u_ch & 0xFFFF).to_u16
-              return bitcast[I16](b16).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.i16_t)
             elsif e.text == "to_i32"
-              b32: U32 = (u_ch & 0xFFFFFFFF).to_u32
-              return bitcast[I32](b32).to_i64
+              return self.mask_const_i64(cv_ch, TypeKind.i32_t)
+            elsif e.text == "to_isize"
+              return self.mask_const_i64(cv_ch, TypeKind.isize_t)
             end
             return cv_ch
           end
@@ -4094,7 +4138,14 @@ class Codegen
       return nil
     when .call
       if e.aux == "bitcast" and e.args.len == 1
-        return self.try_eval_const_i64_cg(e.args[0])
+        bv_c = self.try_eval_const_i64_cg(e.args[0])
+        if bv_c != nil
+          tb_c = e.type_arg
+          if tb_c != nil
+            return self.mask_const_i64(bv_c, tb_c.kind)
+          end
+        end
+        return bv_c
       elsif e.aux == "sizeof"
         targ = e.type_arg
         if targ != nil
@@ -5326,6 +5377,31 @@ class Codegen
     llvm_c.build_sext(@builder, v.ll, @usize_ll_ty, "sz")
   end
 
+  def coerce_checked_index(v: Val, len_ll: Ptr[Void]) -> Ptr[Void]
+    fb = ast.type_bit_width_for(v.ty, @target_info.ptr_bits)
+    tb = @target_info.ptr_bits
+    idx_ll = self.coerce_to_usize(v)
+    fbc = self.find_rt_fn("hl_bounds_check")
+    if fbc != nil
+      chk_idx = idx_ll
+      if fb > tb
+        v_ll_ty = self.ll_type(v.ty)
+        max_u = llvm_c.const_int(v_ll_ty, 0xFFFFFFFF, 0)
+        too_big = v.ll
+        if ast.type_is_unsigned_int(v.ty)
+          too_big = llvm_c.build_icmp(@builder, 34, v.ll, max_u, "idxhi")
+        else
+          neg = llvm_c.build_icmp(@builder, 40, v.ll, llvm_c.const_int(v_ll_ty, 0, 0), "idxneg")
+          hi = llvm_c.build_icmp(@builder, 38, v.ll, max_u, "idxhi")
+          too_big = llvm_c.build_or(@builder, neg, hi, "idxoob")
+        end
+        chk_idx = llvm_c.build_select(@builder, too_big, len_ll, idx_ll, "idxchk")
+      end
+      _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [chk_idx, len_ll], "")
+    end
+    idx_ll
+  end
+
   def ensure_fs_zero_fn() -> Ptr[Void]
     existing = llvm_c.get_named_function(@mod, "__hl_fs_zero")
     if existing != nil
@@ -5404,12 +5480,17 @@ class Codegen
           if is_zero_type_call(ex)
             self.emit_store_zero_mem(existing.alloca, existing.ty)
             existing.narrowed = nil
+            existing.assign_gen += 1
             return
           end
           v = self.emit_expr_expected(ex, existing.ty)
+          if self.block_terminated()
+            return
+          end
           cv = self.coerce_val(v, existing.ty, st.line)
           _ = llvm_c.build_store(@builder, cv.ll, existing.alloca)
           existing.narrowed = nil
+          existing.assign_gen += 1
           return
         end
 
@@ -5420,6 +5501,9 @@ class Codegen
             return
           end
           v = self.emit_expr_expected(ex, gvar.ty)
+          if self.block_terminated()
+            return
+          end
           cv = self.coerce_val(v, gvar.ty, st.line)
           _ = llvm_c.build_store(@builder, cv.ll, gvar.ll_ptr)
           return
@@ -5432,6 +5516,9 @@ class Codegen
             self.emit_store_zero_mem(slot, ann)
           else
             v = self.emit_expr_expected(ex, ann)
+            if self.block_terminated()
+              return
+            end
             cv = self.coerce_val(v, ann, st.line)
             _ = llvm_c.build_store(@builder, cv.ll, slot)
           end
@@ -5449,6 +5536,9 @@ class Codegen
             end
           end
           v = self.emit_expr_expected(ex, nil)
+          if self.block_terminated() or v.ty.kind == TypeKind.void_t
+            return
+          end
           slot = self.emit_alloca_ty(v.ty, st.name)
           _ = llvm_c.build_store(@builder, v.ll, slot)
           @locals.push(LocalVar.new(st.name, v.ty, slot, st.is_const, nil))
@@ -5590,13 +5680,9 @@ class Codegen
                 if p_addr != nil
                   if elem_ty != nil
                     iv = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
-                    idx_ll = self.coerce_to_usize(iv)
+                    idx_ll = self.coerce_checked_index(iv, llvm_c.const_int(@usize_ll_ty, pt_ia.arr_len, 0))
                     v = self.emit_expr_expected(val_ex, elem_ty)
                     cv = self.coerce_val(v, elem_ty, st.line)
-                    fbc = self.find_rt_fn("hl_bounds_check")
-                    if fbc != nil
-                      _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@usize_ll_ty, pt_ia.arr_len, 0)], "")
-                    end
                     z0 = llvm_c.const_int(@i64_ty, 0, 0)
                     gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(pt_ia), p_addr.ll, [z0, idx_ll].as_slice.ptr, 2, "sae")
                     _ = llvm_c.build_store(@builder, cv.ll, gep)
@@ -5643,7 +5729,6 @@ class Codegen
             end
 
             iv = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
-            idx_ll = self.coerce_to_usize(iv)
             if tv.ty.kind == TypeKind.array_t
               elem_ty = tv.ty.inner
               if elem_ty != nil
@@ -5651,10 +5736,7 @@ class Codegen
                 cv = self.coerce_val(v, elem_ty, st.line)
                 len_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 1, "alenp")
                 len_v = llvm_c.build_load2(@builder, @usize_ll_ty, len_p, "alen")
-                fbc = self.find_rt_fn("hl_bounds_check")
-                if fbc != nil
-                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
-                end
+                idx_ll = self.coerce_checked_index(iv, len_v)
                 dp_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 0, "adp")
                 dp = llvm_c.build_load2(@builder, @ptr_ty, dp_p, "ad")
                 gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "eptr")
@@ -5667,16 +5749,14 @@ class Codegen
                 cv = self.coerce_val(v, elem_ty, st.line)
                 dp = llvm_c.build_extract_value(@builder, tv.ll, 0, "sdp")
                 len_v = llvm_c.build_extract_value(@builder, tv.ll, 1, "slen")
-                fbc = self.find_rt_fn("hl_bounds_check")
-                if fbc != nil
-                  _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, len_v], "")
-                end
+                idx_ll = self.coerce_checked_index(iv, len_v)
                 gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(elem_ty), dp, [idx_ll].as_slice.ptr, 1, "eptr")
                 _ = llvm_c.build_store(@builder, cv.ll, gep)
               end
             elsif tv.ty.kind == TypeKind.ptr_t
               elem_ty = tv.ty.inner
               if elem_ty != nil
+                idx_ll = self.coerce_to_usize(iv)
                 v = self.emit_expr_expected(val_ex, elem_ty)
                 cv = self.coerce_val(v, elem_ty, st.line)
                 gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(elem_ty), tv.ll, [idx_ll].as_slice.ptr, 1, "eptr")
@@ -5906,7 +5986,13 @@ class Codegen
       dex = st.expr
       if dex != nil
         dci = CleanupItem.new(false, @void_ty, dex, @scope_depth)
-        dci.saved_locals = @locals
+        dup_l = Array[LocalVar].new()
+        dli: Usize = 0
+        while dli < @locals.len
+          dup_l.push(@locals[dli])
+          dli += 1
+        end
+        dci.saved_locals = dup_l
         dci.saved_mod = @cur_mod_id
         dci.saved_agg = @cur_agg
         dci.saved_is_mut = @cur_is_mut
@@ -6064,6 +6150,19 @@ class Codegen
     end
   end
 
+  def snapshot_all_narrowings_cg() -> Array[NarrowSave]
+    snaps = Array[NarrowSave].new()
+    i: Usize = 0
+    while i < @locals.len
+      lv = @locals[i]
+      if lv.narrowed != nil
+        snaps.push(NarrowSave.new(lv, lv.narrowed))
+      end
+      i += 1
+    end
+    snaps
+  end
+
   def apply_narrowings(vars: Array[LocalVar]) -> Array[NarrowSave]
     saves = Array[NarrowSave].new()
     i: Usize = 0
@@ -6101,6 +6200,20 @@ class Codegen
       self.collect_narrowings(cond_ex, then_vars, else_vars)
 
       cv = self.emit_expr_expected(cond_ex, ast.type_simple(TypeKind.bool_t))
+      base_snaps = self.snapshot_all_narrowings_cg()
+      then_gens = Array[I64].new()
+      tgi: Usize = 0
+      while tgi < then_vars.len
+        then_gens.push(then_vars[tgi].assign_gen)
+        tgi += 1
+      end
+      else_gens = Array[I64].new()
+      egi: Usize = 0
+      while egi < else_vars.len
+        else_gens.push(else_vars[egi].assign_gen)
+        egi += 1
+      end
+
       then_bb = llvm_c.append_bb(@ctx, @cur_fn, "if.then")
       else_bb = llvm_c.append_bb(@ctx, @cur_fn, "if.else")
       merge_bb = llvm_c.append_bb(@ctx, @cur_fn, "if.merge")
@@ -6108,33 +6221,114 @@ class Codegen
       _ = llvm_c.build_cond_br(@builder, cv.ll, then_bb, else_bb)
 
       llvm_c.position_at_end(@builder, then_bb)
+      then_base_gens = Array[I64].new()
+      bi: Usize = 0
+      while bi < base_snaps.len
+        then_base_gens.push(base_snaps[bi].lv.assign_gen)
+        bi += 1
+      end
       saved_then = self.apply_narrowings(then_vars)
       self.emit_stmt_list(st.then_body, implicit_ret)
-      self.restore_narrowings(saved_then)
       then_term = self.block_terminated()
+      then_assigned = Array[I32].new()
+      tgi = 0
+      while tgi < then_vars.len
+        if then_vars[tgi].assign_gen != then_gens[tgi]
+          then_assigned.push(1)
+        else
+          then_assigned.push(0)
+        end
+        tgi += 1
+      end
+      cleared_in_then = Array[I32].new()
+      bi = 0
+      while bi < base_snaps.len
+        bs = base_snaps[bi]
+        if !then_term and bs.lv.assign_gen != then_base_gens[bi] and bs.lv.narrowed == nil
+          cleared_in_then.push(1)
+        else
+          cleared_in_then.push(0)
+        end
+        bi += 1
+      end
+      self.restore_narrowings(saved_then)
+      self.restore_narrowings(base_snaps)
       if !then_term
         _ = llvm_c.build_br(@builder, merge_bb)
       end
 
       llvm_c.position_at_end(@builder, else_bb)
+      else_base_gens = Array[I64].new()
+      bi = 0
+      while bi < base_snaps.len
+        else_base_gens.push(base_snaps[bi].lv.assign_gen)
+        bi += 1
+      end
       saved_else = self.apply_narrowings(else_vars)
       self.emit_stmt_list(st.else_body, implicit_ret)
-      self.restore_narrowings(saved_else)
       else_term = self.block_terminated()
+      else_assigned = Array[I32].new()
+      egi = 0
+      while egi < else_vars.len
+        if else_vars[egi].assign_gen != else_gens[egi]
+          else_assigned.push(1)
+        else
+          else_assigned.push(0)
+        end
+        egi += 1
+      end
+      cleared_in_else = Array[I32].new()
+      bi = 0
+      while bi < base_snaps.len
+        bs = base_snaps[bi]
+        if !else_term and bs.lv.assign_gen != else_base_gens[bi] and bs.lv.narrowed == nil
+          cleared_in_else.push(1)
+        else
+          cleared_in_else.push(0)
+        end
+        bi += 1
+      end
+      self.restore_narrowings(saved_else)
+      self.restore_narrowings(base_snaps)
       if !else_term
         _ = llvm_c.build_br(@builder, merge_bb)
       end
 
       llvm_c.position_at_end(@builder, merge_bb)
+      if !then_term or !else_term
+        bi = 0
+        while bi < base_snaps.len
+          if cleared_in_then[bi] != 0 or cleared_in_else[bi] != 0
+            base_snaps[bi].lv.narrowed = nil
+          end
+          bi += 1
+        end
+      end
       if then_term and !else_term
-        applied = self.apply_narrowings(else_vars)
+        keep_else = Array[LocalVar].new()
+        egi = 0
+        while egi < else_vars.len
+          if else_assigned[egi] == 0
+            keep_else.push(else_vars[egi])
+          end
+          egi += 1
+        end
+        applied = self.apply_narrowings(keep_else)
         ai: Usize = 0
         while ai < applied.len
           post_saves.push(applied[ai])
           ai += 1
         end
       elsif else_term and !then_term
-        applied = self.apply_narrowings(then_vars)
+        keep_then = Array[LocalVar].new()
+        tgi = 0
+        while tgi < then_vars.len
+          if then_assigned[tgi] == 0
+            keep_then.push(then_vars[tgi])
+          end
+          tgi += 1
+        end
+        applied = self.apply_narrowings(keep_then)
         ai: Usize = 0
         while ai < applied.len
           post_saves.push(applied[ai])
@@ -6964,11 +7158,7 @@ class Codegen
             elem_ty = pt_ix.inner
             if elem_ty != nil
               iv = self.emit_expr_expected(idx_opt, ast.type_simple(TypeKind.usize_t))
-              idx_ll = self.coerce_to_usize(iv)
-              fbc = self.find_rt_fn("hl_bounds_check")
-              if fbc != nil
-                _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@usize_ll_ty, pt_ix.arr_len, 0)], "")
-              end
+              idx_ll = self.coerce_checked_index(iv, llvm_c.const_int(@usize_ll_ty, pt_ix.arr_len, 0))
               z0 = llvm_c.const_int(@i64_ty, 0, 0)
               gep = llvm_c.build_inbounds_gep2(@builder, self.ll_type(pt_ix), p_addr.ll, [z0, idx_ll].as_slice.ptr, 2, "sae")
               return Val.new(llvm_c.build_load2(@builder, self.ll_type(elem_ty), gep, "sav"), elem_ty)
@@ -6994,15 +7184,11 @@ class Codegen
         end
 
         iv = self.emit_expr_expected(idx_opt, ast.type_simple(TypeKind.usize_t))
-        idx_ll = self.coerce_to_usize(iv)
 
         if tv.ty.kind == TypeKind.static_array_t
           elem_ty = tv.ty.inner
           if elem_ty != nil
-            fbc = self.find_rt_fn("hl_bounds_check")
-            if fbc != nil
-              _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, llvm_c.const_int(@usize_ll_ty, tv.ty.arr_len, 0)], "")
-            end
+            idx_ll = self.coerce_checked_index(iv, llvm_c.const_int(@usize_ll_ty, tv.ty.arr_len, 0))
             sall = self.ll_type(tv.ty)
             tmp = self.emit_alloca(sall, "satmp")
             _ = llvm_c.build_store(@builder, tv.ll, tmp)
@@ -7015,10 +7201,7 @@ class Codegen
         if tv.ty.kind == TypeKind.string_t
           dp = llvm_c.build_extract_value(@builder, tv.ll, 0, "sp")
           ln = llvm_c.build_extract_value(@builder, tv.ll, 1, "sl")
-          fbc = self.find_rt_fn("hl_bounds_check")
-          if fbc != nil
-            _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, ln], "")
-          end
+          idx_ll = self.coerce_checked_index(iv, ln)
           gep = llvm_c.build_inbounds_gep2(@builder, @i8_ty, dp, [idx_ll].as_slice.ptr, 1, "cp")
           ch = llvm_c.build_load2(@builder, @i8_ty, gep, "ch")
           return Val.new(ch, ast.type_simple(TypeKind.u8_t))
@@ -7029,10 +7212,7 @@ class Codegen
           if elem_ty != nil
             dp = llvm_c.build_extract_value(@builder, tv.ll, 0, "sdp")
             ln = llvm_c.build_extract_value(@builder, tv.ll, 1, "slen")
-            fbc = self.find_rt_fn("hl_bounds_check")
-            if fbc != nil
-              _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, ln], "")
-            end
+            idx_ll = self.coerce_checked_index(iv, ln)
             ell = self.ll_type(elem_ty)
             gep = llvm_c.build_inbounds_gep2(@builder, ell, dp, [idx_ll].as_slice.ptr, 1, "ep")
             ev = llvm_c.build_load2(@builder, ell, gep, "ev")
@@ -7045,10 +7225,7 @@ class Codegen
           if elem_ty != nil
             len_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 1, "alenp")
             ln = llvm_c.build_load2(@builder, @usize_ll_ty, len_p, "alen")
-            fbc = self.find_rt_fn("hl_bounds_check")
-            if fbc != nil
-              _ = mk_call(@builder, fbc.ll_ty, fbc.ll_fn, [idx_ll, ln], "")
-            end
+            idx_ll = self.coerce_checked_index(iv, ln)
             dp_p = llvm_c.build_struct_gep2(@builder, @array_hdr_ty, tv.ll, 0, "adp")
             dp = llvm_c.build_load2(@builder, @ptr_ty, dp_p, "ad")
             ell = self.ll_type(elem_ty)
@@ -7061,6 +7238,7 @@ class Codegen
         if tv.ty.kind == TypeKind.ptr_t
           elem_ty = tv.ty.inner
           if elem_ty != nil
+            idx_ll = self.coerce_to_usize(iv)
             ell = self.ll_type(elem_ty)
             gep = llvm_c.build_inbounds_gep2(@builder, ell, tv.ll, [idx_ll].as_slice.ptr, 1, "ep")
             ev = llvm_c.build_load2(@builder, ell, gep, "ev")
@@ -7269,6 +7447,7 @@ class Codegen
     saved_len = @locals.len
     @scope_depth += 1
     my_depth = @scope_depth
+    arm_post = Array[NarrowSave].new()
     i: Usize = 0
     while i < stmts.len and !self.has_err()
       if self.block_terminated()
@@ -7293,17 +7472,18 @@ class Codegen
             end
           else
             v = self.emit_expr_expected(ex, mres.ty)
-            cv = self.coerce_val(v, mres.ty, line)
             if !self.block_terminated()
+              cv = self.coerce_val(v, mres.ty, line)
               _ = llvm_c.build_store(@builder, cv.ll, mres.slot)
             end
           end
         end
       else
-        self.emit_stmt(st)
+        self.emit_stmt_with_post(st, arm_post)
       end
       i += 1
     end
+    self.restore_narrowings(arm_post)
     self.pop_and_emit_cleanups(my_depth)
     @scope_depth -= 1
     while @locals.len > saved_len
@@ -7354,9 +7534,11 @@ class Codegen
 
         llvm_c.position_at_end(@builder, none_bb)
         rv = self.emit_expr_expected(rhs_ex, inner)
-        rcv = self.coerce_val(rv, inner, line)
-        _ = llvm_c.build_store(@builder, rcv.ll, res_slot)
-        _ = llvm_c.build_br(@builder, merge_bb)
+        if !self.block_terminated()
+          rcv = self.coerce_val(rv, inner, line)
+          _ = llvm_c.build_store(@builder, rcv.ll, res_slot)
+          _ = llvm_c.build_br(@builder, merge_bb)
+        end
 
         llvm_c.position_at_end(@builder, merge_bb)
         out = llvm_c.build_load2(@builder, self.ll_type(inner), res_slot, "qq.out")
@@ -7380,8 +7562,10 @@ class Codegen
       and_saves = self.apply_narrowings(and_then)
       rv = self.emit_expr_expected(rhs_ex, ast.type_simple(TypeKind.bool_t))
       self.restore_narrowings(and_saves)
-      _ = llvm_c.build_store(@builder, rv.ll, slot)
-      _ = llvm_c.build_br(@builder, merge_bb)
+      if !self.block_terminated()
+        _ = llvm_c.build_store(@builder, rv.ll, slot)
+        _ = llvm_c.build_br(@builder, merge_bb)
+      end
 
       llvm_c.position_at_end(@builder, merge_bb)
       out = llvm_c.build_load2(@builder, @i1_ty, slot, "and.out")
@@ -7403,8 +7587,10 @@ class Codegen
       or_saves = self.apply_narrowings(or_else)
       rv = self.emit_expr_expected(rhs_ex, ast.type_simple(TypeKind.bool_t))
       self.restore_narrowings(or_saves)
-      _ = llvm_c.build_store(@builder, rv.ll, slot)
-      _ = llvm_c.build_br(@builder, merge_bb)
+      if !self.block_terminated()
+        _ = llvm_c.build_store(@builder, rv.ll, slot)
+        _ = llvm_c.build_br(@builder, merge_bb)
+      end
 
       llvm_c.position_at_end(@builder, merge_bb)
       out = llvm_c.build_load2(@builder, @i1_ty, slot, "or.out")
@@ -7740,7 +7926,17 @@ class Codegen
         ll_args.push(llvm_c.build_global_string_ptr(@builder, args_ast[i].text.cstr, "vstr"))
       else
         av = self.emit_expr_expected(args_ast[i], nil)
-        ll_args.push(av.ll)
+        varg_ll = av.ll
+        if fe.is_variadic
+          if av.ty.kind == TypeKind.f32_t
+            varg_ll = llvm_c.build_fpext(@builder, av.ll, @f64_ty, "vfpext")
+          elsif av.ty.kind == TypeKind.bool_t or av.ty.kind == TypeKind.u8_t or av.ty.kind == TypeKind.u16_t
+            varg_ll = llvm_c.build_zext(@builder, av.ll, @i32_ty, "vzext")
+          elsif av.ty.kind == TypeKind.i8_t or av.ty.kind == TypeKind.i16_t
+            varg_ll = llvm_c.build_sext(@builder, av.ll, @i32_ty, "vsext")
+          end
+        end
+        ll_args.push(varg_ll)
       end
       i += 1
     end
@@ -7754,6 +7950,11 @@ class Codegen
       cname = "call"
     end
     rv = self.call_fn_entry(fe, ll_args, cname)
+    if fe.is_extern and (fe.short_name == "hl_panic" or fe.short_name == "abort" or fe.short_name == "c_abort" or fe.short_name == "exit" or fe.short_name == "c_exit" or fe.llvm_name == "hl_panic" or fe.llvm_name == "abort" or fe.llvm_name == "exit")
+      if !self.block_terminated()
+        _ = llvm_c.build_unreachable(@builder)
+      end
+    end
     Val.new(rv, fe.ret_ty)
   end
 
@@ -7768,6 +7969,18 @@ class Codegen
           callee = self.emit_unwrap_opt(callee, nr)
         end
         return self.emit_indirect_call(callee, e.args, e.line)
+      end
+      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+    end
+
+    if e.aux == "global_fn"
+      gv_f = self.find_global_in_mod(e.int_val.to_i32, e.resolved_sym)
+      if gv_f == nil
+        gv_f = self.find_global(e.text)
+      end
+      if gv_f != nil
+        raw_gf = llvm_c.build_load2(@builder, self.ll_type(gv_f.ty), gv_f.ll_ptr, gv_f.name.cstr)
+        return self.emit_indirect_call(Val.new(raw_gf, gv_f.ty), e.args, e.line)
       end
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
@@ -8548,6 +8761,15 @@ class Codegen
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
 
+    if e.aux == "mod_global_fn"
+      mge_f = self.find_global_in_mod(e.int_val.to_i32, e.resolved_sym)
+      if mge_f != nil
+        raw_mgf = llvm_c.build_load2(@builder, self.ll_type(mge_f.ty), mge_f.ll_ptr, mge_f.name.cstr)
+        return self.emit_indirect_call(Val.new(raw_mgf, mge_f.ty), e.args, e.line)
+      end
+      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+    end
+
     # 0b. Safe navigation (`recv&.member`)
     if e.safe_nav
       recv_opt = self.emit_expr_expected(recv_ex, nil)
@@ -8564,7 +8786,9 @@ class Codegen
         body_val = self.emit_chain_value(nil, uv, e)
 
         if body_val.ty.kind == TypeKind.void_t
-          _ = llvm_c.build_br(@builder, merge_bb)
+          if !self.block_terminated()
+            _ = llvm_c.build_br(@builder, merge_bb)
+          end
           llvm_c.position_at_end(@builder, none_bb)
           _ = llvm_c.build_br(@builder, merge_bb)
           llvm_c.position_at_end(@builder, merge_bb)
@@ -8577,9 +8801,11 @@ class Codegen
         end
         out_ll = self.ll_type(out_ty)
         res_slot = self.emit_alloca(out_ll, "snav.res")
-        cv = self.coerce_val(body_val, out_ty, e.line)
-        _ = llvm_c.build_store(@builder, cv.ll, res_slot)
-        _ = llvm_c.build_br(@builder, merge_bb)
+        if !self.block_terminated()
+          cv = self.coerce_val(body_val, out_ty, e.line)
+          _ = llvm_c.build_store(@builder, cv.ll, res_slot)
+          _ = llvm_c.build_br(@builder, merge_bb)
+        end
 
         llvm_c.position_at_end(@builder, none_bb)
         _ = llvm_c.build_store(@builder, llvm_c.const_null(out_ll), res_slot)
