@@ -24,11 +24,13 @@ typedef struct HlArray {
 } HlArray;
 
 #define HL_GC_TLAB_CLASSES 16
-#define HL_GC_TLAB_CAP 64
+#define HL_GC_TLAB_CAP 256
 
 typedef struct HlGcTlabView {
     size_t *counts;
     void **slots;
+    uintptr_t *bump_cur;
+    uintptr_t *bump_end;
 } HlGcTlabView;
 
 typedef void (*HlGcMarkFn)(uintptr_t lo, uintptr_t hi);
@@ -170,6 +172,8 @@ void hl_os_gc_init(void);
 void hl_os_gc_lock(void);
 void hl_os_gc_unlock(void);
 void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb);
+void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb);
+size_t hl_os_gc_thread_count(void);
 void hl_os_gc_resume_world(void);
 HlGcTlabView *hl_os_gc_tlab(void);
 void *hl_os_gc_alloc_slab(size_t size);

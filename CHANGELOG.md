@@ -2,6 +2,16 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Changed & Optimized
+- **Multi-Threaded GC & Bump-Pointer TLAB Allocator (`runtime/hl_gc.hln`, `runtime/hl_runtime.h`, `runtime/hl_os.c`, `runtime/hl_os_win32.c`):**
+  - Added an inline lock-free bump-pointer fast path in `hl_gc__alloc_small_fast` (`bump_cur`/`bump_end` cached per-thread alongside `tlab_slots`), skipping slot bit-scan/pop loops on fresh slabs during multi-threaded tree allocation.
+  - Raised `HL_GC_TLAB_CAP` (`64` -> `256`), moved slab `posix_memalign` and 64 KiB `memset` initialization out of `hl_os_gc_lock`, and issued whole-slab bump chunks once `slabs_len >= 64` (keeping 4 KiB warmup chunks below 64 slabs so small-heap workloads reclaim promptly).
+  - Updated Stop-The-World scanning (`hl_os_gc_stop_and_scan_ex`) to pass exact active TLAB counts (`tlab_cnt`) plus active `bump_cur`/`bump_end` ranges so unused TLAB/bump slots are not cleared or scanned conservatively, and bypassed redundant typed pointer bitmask application in `hl_gc_alloc_typed` when all allocated words are pointers (`(mask & full_mask) == full_mask`).
+  - Added SWAR popcount (`hl_gc__popcount64`) during sweeping, sparse-first partial-slab list ordering (deferring `>50%` full partial slabs during multi-threaded allocation), a larger recycled slab cache ceiling (`max_free_slabs = 2048` when `mt_threads > 1`) to eliminate cross-core `munmap`/`mmap` TLB-shootdown stalls, and a per-thread multi-threaded collection floor (`4 MiB * mt_threads`, clamped to `16-128 MiB`).
+- Added 16-thread allocation churn coverage in `tests/gc_test.hln` (`test_gc_16thread_tree_churn_and_bump_tlab`: `10 passed, 0 failed (81 checks)` in `gc_test.hln`; full `make self`, `make bootstrap`, `make install`, and `make test` suite passed).
+
 ## [0.3.3] - 2026-12-07
 
 > **Note:** Removed support for C#/F# (`.NET` / `hostfxr`), Objective-C, D, and the Zig backend/emitter due to maintainability, and pivoted to focus on optimizing H for C, C++, and V interop going forward.
