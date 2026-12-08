@@ -225,6 +225,11 @@ end`
   };
 
   const INSTALL = {
+    curl: {
+      note: "Downloads the latest release tarball (Linux x86_64/ARM64, macOS ARM64, or FreeBSD x86_64), verifies SHA-256, and extracts into ~/.local.",
+      code:
+`curl -fsSL https://h-lang.dev/install.sh | sh`
+    },
     source: {
       note: "Bootstraps from C11, runs make test, and installs hlc and tools to ~/.local.",
       code:
@@ -305,7 +310,7 @@ hlc build && hlc test`
       showSample("vec2");
     }
 
-    let curInstall = "source";
+    let curInstall = "curl";
     const installCode = document.getElementById("install-code");
     const installNote = document.getElementById("install-note");
     const installCopy = document.getElementById("install-copy");
@@ -317,7 +322,7 @@ hlc build && hlc test`
     if (installCode) {
       setupTabs("#install-tabs [data-install]", "data-install", showInstall);
       if (installCopy) installCopy.addEventListener("click", function () { copyWithFlash(installCopy, INSTALL[curInstall].code); });
-      showInstall("source");
+      showInstall("curl");
     }
 
     const benchCompile = document.getElementById("bench-compile");
