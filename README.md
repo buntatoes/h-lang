@@ -69,6 +69,11 @@ end
 
 ### Install
 
+**curl (Linux `x86_64`/`ARM64`, macOS `arm64`, FreeBSD `x86_64`):**
+```bash
+curl -fsSL https://h-lang.dev/install.sh | sh
+```
+
 **Ubuntu 24.04+ (PPA):**
 ```bash
 sudo add-apt-repository ppa:hlanguage/ppa
