@@ -1066,6 +1066,8 @@ typedef struct HlGcThread {
     uintptr_t stack_hi;
     size_t tlab_counts[HL_GC_TLAB_CLASSES];
     void *tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP];
+    uintptr_t tlab_bump_cur[HL_GC_TLAB_CLASSES];
+    uintptr_t tlab_bump_end[HL_GC_TLAB_CLASSES];
     HlGcTlabView tlab_view;
     int suspended;
     struct HlGcThread *next;
@@ -1074,6 +1076,7 @@ typedef struct HlGcThread {
 static INIT_ONCE g_gc_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_gc_lock;
 static int g_os_gc_inited = 0;
+static volatile LONG g_gc_thread_count = 0;
 static DWORD g_gc_fls_idx = FLS_OUT_OF_INDEXES;
 static HlGcThread *g_gc_threads = NULL;
 #if defined(_MSC_VER)
@@ -1151,8 +1154,11 @@ static HlGcThread *hl_register_current_thread_locked(uintptr_t lo, uintptr_t hi)
     node->stack_hi = hi;
     node->tlab_view.counts = &node->tlab_counts[0];
     node->tlab_view.slots = &node->tlab_slots[0];
+    node->tlab_view.bump_cur = &node->tlab_bump_cur[0];
+    node->tlab_view.bump_end = &node->tlab_bump_end[0];
     node->next = g_gc_threads;
     g_gc_threads = node;
+    InterlockedIncrement(&g_gc_thread_count);
     t_hl_gc_self = node;
     if (g_gc_fls_idx != FLS_OUT_OF_INDEXES) {
         (void)FlsSetValue(g_gc_fls_idx, node);
@@ -1171,6 +1177,7 @@ static void hl_unregister_current_thread_locked(void) {
         HlGcThread *cur = *pp;
         if (cur->tid == tid) {
             *pp = cur->next;
+            InterlockedDecrement(&g_gc_thread_count);
             if (cur->hThread != NULL) CloseHandle(cur->hThread);
             free(cur);
             return;
@@ -1213,6 +1220,11 @@ void hl_os_gc_unlock(void) {
 HlGcTlabView *hl_os_gc_tlab(void) {
     HlGcThread *me = t_hl_gc_self;
     return me != NULL ? &me->tlab_view : NULL;
+}
+
+size_t hl_os_gc_thread_count(void) {
+    LONG v = InterlockedCompareExchange(&g_gc_thread_count, 0, 0);
+    return v > 0 ? (size_t)v : 0;
 }
 
 void *hl_os_gc_alloc_slab(size_t size) {
@@ -1347,7 +1359,25 @@ static void hl_win_scan_committed_range(uintptr_t lo, uintptr_t hi, HlGcMarkFn m
     }
 }
 
-void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
+static void hl_win_scan_thread_tlab(const HlGcThread *t, HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
+    for (int c = 0; c < HL_GC_TLAB_CLASSES; c++) {
+        size_t cnt = t->tlab_counts[c];
+        if (cnt > 0) {
+            size_t lim = cnt <= HL_GC_TLAB_CAP ? cnt : HL_GC_TLAB_CAP;
+            uintptr_t sbase = (uintptr_t)&t->tlab_slots[c * HL_GC_TLAB_CAP];
+            mark_cb(sbase, sbase + lim * sizeof(void *));
+        }
+        if (bump_cb != NULL) {
+            uintptr_t bcur = t->tlab_bump_cur[c];
+            uintptr_t bend = t->tlab_bump_end[c];
+            if (bcur != 0 && bcur < bend) {
+                bump_cb(bcur, bend);
+            }
+        }
+    }
+}
+
+void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
     if (!mark_cb) return;
     hl_os_gc_init();
 
@@ -1369,13 +1399,11 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
         if (t->tid == self_tid) {
-            mark_cb(
-                (uintptr_t)&t->tlab_slots[0],
-                (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
-            );
+            hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
             continue;
         }
         if (!t->suspended || t->hThread == NULL) continue;
+        hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
 #if defined(_MSC_VER)
         __declspec(align(16)) CONTEXT ctx;
 #else
@@ -1384,10 +1412,6 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(t->hThread, &ctx)) {
-            mark_cb(
-                (uintptr_t)&t->tlab_slots[0],
-                (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
-            );
             hl_scan_context_gprs(&ctx, mark_cb);
 #if defined(_M_X64) || defined(__x86_64__)
             uintptr_t sp = (uintptr_t)ctx.Rsp;
@@ -1409,6 +1433,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     hl_os_gc_scan_self(self_node->stack_lo, self_node->stack_hi, mark_cb);
+}
+
+void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
+    hl_os_gc_stop_and_scan_ex(mark_cb, NULL);
 }
 
 void hl_os_gc_resume_world(void) {
