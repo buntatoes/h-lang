@@ -294,7 +294,7 @@ end
 def test_process_argv_and_capture() -> Void
   # 1. Direct argv capture with shell metacharacters and spaces (zero shell interpolation)
   literal_arg = "$HOME; echo injected; $(id) 'quoted'"
-  cres = process.capture("/bin/printf", ["%s|%s", "first arg", literal_arg])
+  cres = process.capture("printf", ["%s|%s", "first arg", literal_arg])
   match cres
   when .ok(out)
     test.assert_eq(out.status.to_i64, 0, "printf exit 0")
@@ -317,7 +317,7 @@ def test_process_argv_and_capture() -> Void
   end
 
   # 3. Direct run_argv exit code forwarding
-  r_ok = process.run_argv("/bin/true", Array[String].new())
+  r_ok = process.run_argv("true", Array[String].new())
   match r_ok
   when .ok(st)
     test.assert_eq(st.to_i64, 0, "run_argv /bin/true == 0")
@@ -325,7 +325,7 @@ def test_process_argv_and_capture() -> Void
     test.fail("run_argv true failed: #{e}")
   end
 
-  r_false = process.run_argv("/bin/false", Array[String].new())
+  r_false = process.run_argv("false", Array[String].new())
   match r_false
   when .ok(st)
     test.assert_eq(st.to_i64, 1, "run_argv /bin/false == 1")
@@ -334,7 +334,7 @@ def test_process_argv_and_capture() -> Void
   end
 
   # 4. spawn_argv + kill + wait signal exit code (128 + SIGTERM = 143)
-  sres = process.spawn_argv("/bin/sleep", ["30"])
+  sres = process.spawn_argv("sleep", ["30"])
   match sres
   when .ok(child)
     test.assert(child.pid > 0, "spawned child pid > 0")
