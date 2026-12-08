@@ -32,7 +32,7 @@ H was originally built for use in my own projects as a **Hybrid** compiled langu
 
 - **Path to 1.0:** H will be actively supported until a stable **1.0** release. What happens after **1.0** — including whether the language will enter a feature freeze like some other languages — is undetermined at this time.
 - **Release cadence:** Main updates to H will ship **weekly** unless something critical occurs or is found, with **occasional pre-releases** to test new features early and catch bugs before main updates.
-- **Upcoming platforms:** **macOS** and **BSD** support will come at some point alongside existing Linux and Windows targets.
+- **Upcoming Features** TBD, Expect alot of QOL features, Lots and lots of bug fixes in the short term. Long term i'm unsure. As this is a relatively new project, i don't have a community to hear an opinion from, so most features at the moment are at my whim (as it was originally designed for me, for Pisco.)
 
 Release-by-release changes and current subsystem limits are tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
