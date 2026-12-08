@@ -7,6 +7,9 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 > **Note:** Removed support for C#/F# (`.NET` / `hostfxr`), Objective-C, D, and the Zig backend/emitter due to maintainability, and pivoted to focus on optimizing H for C, C++, and V interop going forward.
 
 ### Added
+- **Expanded Platform Release Builds (Linux ARM64, macOS Apple Silicon, FreeBSD x86_64):**
+  - Added Darwin (`aarch64-apple-darwin`) and FreeBSD (`x86_64-unknown-freebsd`) OS/GC/TLS shims in `runtime/hl_os.c`, `runtime/hl_nogc_rt.c`, `runtime/hl_tls.c`, and `compiler/{ast,main}.hln`.
+  - Added native release packaging scripts (`scripts/package-linux.sh` arch-aware, `scripts/package-macos.sh`, `scripts/package-freebsd.sh`) and GitHub Actions release jobs for Linux `aarch64`, macOS `arm64`, and FreeBSD `x86_64` alongside Linux `x86_64` and Windows `x86_64` (shipping going forward).
 - **Bidirectional V Interop (`std/interop/v.hln`, `hl-bindgen-v`, `examples/v_interop/`):**
   - Added `std/interop/v.hln` with V 0.5.3 C-ABI struct layouts (`VString`, `VArray`, `VDenseArray`, `VMapData`, `VMap`), zero-copy borrow/copy helpers, bounds-checked typed array accessors, tombstone-aware `VMap` lookup helpers, and dynamic library loading (`open_lib`, `init_v_gc`).
   - Added `hl-bindgen-v` (`tools/hl_bindgen_v.hln`) to scan single `.v` files or V package directories, emit H bindings and `--emit-v-shim` wrappers (including `pub fn`, struct methods, `?T` optionals, `!T` results, fixed arrays, callbacks, `map[K]V`, `pub enum ... as <repr>`, and `mut` pointer parameters), and generate V bindings from H modules via `--from-h <file.hln> --out-v <bind.v>`.

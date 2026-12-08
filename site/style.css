@@ -333,6 +333,8 @@ p code, li code, td code {
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 .download-main:hover { background: var(--crimson-bright); border-color: var(--crimson-bright); z-index: 1; }
+.dl-os-icon { display: inline-flex; align-items: center; justify-content: center; }
+.dl-os-icon svg, .btn-icon { width: 17px; height: 17px; flex: none; }
 .os-btn {
   display: inline-flex;
   align-items: center;
