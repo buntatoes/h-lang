@@ -917,3 +917,193 @@ def test_stdlib_audit_fixes() -> Void
   t.assert_eq_i64(v_rt.array_get_i64(sliced_va, 0) ?? -1, 30, "sliced VArray[0] reads 30 without double offset")
   t.assert_eq_i64(v_rt.array_get_i64(sliced_va, 1) ?? -1, 40, "sliced VArray[1] reads 40 without double offset")
 end
+
+extern "C" def audit_c_snprintf(buf: Ptr[U8], n: Usize, fmt: Ptr[U8], ...) -> I32 = "snprintf"
+extern "C" def c_abort() -> Void = "abort"
+
+const g_audit_masked_u8: U8 = 0x1FF.to_u8
+const g_audit_masked_i8: I8 = (-1).to_i8
+const g_audit_bitcast_u8: U8 = bitcast[U8](255.to_u8)
+static_assert(g_audit_masked_u8.to_u64 + 1 == 256, "typed U8 const global masked")
+static_assert(g_audit_masked_i8.to_i64 == -1, "signed I8 const global sign-extended")
+static_assert(g_audit_bitcast_u8.to_u64 == 255, "const bitcast masked cleanly")
+
+struct AuditNarrowBox
+  v: I64
+
+  def try_val(fail: Bool) -> I64?
+    if fail
+      return nil
+    end
+    @v + 1
+  end
+end
+
+enum AuditPadEnum
+  none_v
+  wide_v(StaticArray[U8, 10], U64, StaticArray[U8, 10])
+end
+
+def audit_global_add1(x: I64) -> I64
+  x + 1
+end
+
+g_audit_cb: Fn(I64) -> I64 = &audit_global_add1
+g_audit_def_val: I64 = 0
+
+def audit_set_def_val(v: I64) -> Void
+  g_audit_def_val = v
+end
+
+def audit_pick_opt[T](a: T, b: T?) -> T?
+  _ = a
+  b
+end
+
+def audit_maybe_ok(ok: Bool) -> I64?
+  if ok
+    return 11
+  end
+  nil
+end
+
+def audit_coalesce_match_ret(flag: Bool) -> I64
+  x: I64? = nil
+  if flag
+    x = 77
+  end
+  v = x ?? match flag
+  when false
+    return 42
+  else
+    99
+  end
+  v + 1
+end
+
+def audit_coalesce_try(x: I64?, ok: Bool) -> I64?
+  v = x ?? audit_maybe_ok(ok)?
+  v + 10
+end
+
+def audit_shortcircuit_try(x: I64?, do_or: Bool) -> I64?
+  if do_or
+    if x != nil or (audit_maybe_ok(false)? > 0)
+      return x ?? 99
+    end
+  else
+    if x != nil and (audit_maybe_ok(false)? > 0)
+      return 0
+    end
+  end
+  10
+end
+
+def audit_snav_try(b: AuditNarrowBox?, fail: Bool) -> I64?
+  b&.try_val(fail)?
+end
+
+def audit_match_diverge_call(k: I64) -> I64
+  match k
+  when 1
+    100
+  when 2
+    c_abort()
+  else
+    200
+  end
+end
+
+def audit_match_arm_narrow(k: I64, b: AuditNarrowBox?) -> I64
+  match k
+  when 1
+    if b == nil
+      return -1
+    end
+    b.v
+  else
+    0
+  end
+end
+
+def audit_narrow_branch_reset(cond: Bool) -> I64
+  b: AuditNarrowBox? = AuditNarrowBox.new(55)
+  if b == nil
+    return -1
+  end
+  if cond
+    b = AuditNarrowBox.new(66)
+    return 11
+  end
+  if b == nil
+    return -2
+  end
+  b.v
+end
+
+def audit_defer_shadow_check() -> I64
+  g_audit_def_val = 0
+  x: I64 = 111
+  defer audit_set_def_val(x)
+  if true
+    with_arena(256) do |x|
+      _ = x
+    end
+  end
+  0
+end
+
+def audit_check_enum_pad() -> U64
+  s10_a: StaticArray[U8, 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  s10_b: StaticArray[U8, 10] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+  e = AuditPadEnum.wide_v(s10_a, 0xBBBBCCCCDDDD1111, s10_b)
+  match e
+  when .wide_v(a, mid, b)
+    if a[9] == 10 and b[9] == 20
+      return mid
+    end
+    0
+  else
+    0
+  end
+end
+
+def test_compiler_codegen_and_narrowing_fixes() -> Void
+  # 1. Generic nil inference & global Fn value call
+  p_nil = audit_pick_opt(10, nil)
+  t.assert(p_nil == nil, "generic call infers T without prematurely failing on nil arg")
+  t.assert_eq_i64(g_audit_cb(4), 5, "global Fn value direct call")
+
+  # 2. Masked typed const globals
+  t.assert_eq_i64(g_audit_masked_u8.to_i64, 255, "typed U8 const global runtime value")
+  t.assert_eq_i64(g_audit_masked_i8.to_i64, -1, "signed I8 const global runtime value")
+
+  # 3. Payload enum aligned field packing
+  t.assert_eq_u64(audit_check_enum_pad(), 0xBBBBCCCCDDDD1111, "aligned enum payload preserves middle U64")
+
+  # 4. Terminated-block IR guards in coalesce, short-circuit, safe nav, and diverging calls
+  t.assert_eq_i64(audit_coalesce_match_ret(false), 42, "coalesce terminating RHS")
+  t.assert_eq_i64(audit_coalesce_match_ret(true), 78, "coalesce non-nil LHS")
+  t.assert(audit_coalesce_try(nil, false) == nil, "coalesce ? early return")
+  t.assert_eq_i64(audit_coalesce_try(nil, true) ?? -1, 21, "coalesce ? ok fallback")
+  t.assert(audit_shortcircuit_try(12, false) == nil, "and RHS ? early return")
+  t.assert(audit_shortcircuit_try(nil, true) == nil, "or RHS ? early return")
+  t.assert(audit_snav_try(AuditNarrowBox.new(5), true) == nil, "safe nav ? early return")
+  t.assert(audit_snav_try(nil, true) == nil, "safe nav nil short-circuit")
+  t.assert_eq_i64(audit_match_diverge_call(1), 100, "match arm alongside diverging abort call")
+
+  # 5. Narrowing snapshot/restore across branches & match arms, plus defer local cloning
+  t.assert_eq_i64(audit_narrow_branch_reset(false), 55, "outer narrowing survives terminating then-branch")
+  t.assert_eq_i64(audit_narrow_branch_reset(true), 11, "terminating branch return")
+  t.assert_eq_i64(audit_match_arm_narrow(1, AuditNarrowBox.new(88)), 88, "match arm multi-statement narrowing")
+  _ = audit_defer_shadow_check()
+  t.assert_eq_i64(g_audit_def_val, 111, "defer preserves outer local when inner block shadows name")
+
+  # 6. Variadic C default argument promotions (F32 -> double, U8/I8 -> int)
+  buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  f32v: F32 = 2.5.to_f32
+  u8v: U8 = 200
+  i8v: I8 = -5
+  _ = audit_c_snprintf(&buf[0], 64, "%.1f:%u:%d", f32v, u8v, i8v)
+  t.assert_eq_str(String.from_cstr(&buf[0]), "2.5:200:-5", "variadic C default promotions for F32/U8/I8")
+end

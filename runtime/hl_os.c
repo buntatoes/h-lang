@@ -1421,13 +1421,17 @@ void hl_os_gc_init(void) {
 
 static int g_gc_multithreaded = 0;
 
+void hl_os_gc_set_multithreaded(void) {
+    __atomic_store_n(&g_gc_multithreaded, 1, __ATOMIC_RELEASE);
+}
+
 void hl_os_gc_lock(void) {
-    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_ACQUIRE)) return;
     (void)pthread_mutex_lock(&g_gc_lock);
 }
 
 void hl_os_gc_unlock(void) {
-    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_ACQUIRE)) return;
     (void)pthread_mutex_unlock(&g_gc_lock);
 }
 

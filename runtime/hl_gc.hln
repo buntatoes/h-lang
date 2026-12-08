@@ -27,6 +27,7 @@ struct HlGcFreeSlab
 end
 
 extern "C" def hl_os_gc_init() -> Void = "hl_os_gc_init"
+extern "C" def hl_os_gc_set_multithreaded() -> Void = "hl_os_gc_set_multithreaded"
 extern "C" def hl_os_gc_lock() -> Void = "hl_os_gc_lock"
 extern "C" def hl_os_gc_unlock() -> Void = "hl_os_gc_unlock"
 extern "C" def hl_os_gc_stop_and_scan(cb: @[nogc] Fn(Usize, Usize) -> Void) -> Void = "hl_os_gc_stop_and_scan"
@@ -276,6 +277,7 @@ end
 
 @[nogc]
 def hl_gc_notify_multithreaded() -> Void
+  hl_os_gc_set_multithreaded()
   if g_hl_gc_mt == 0
     g_hl_gc_mt = 1
     sc = g_hl_gc_st_counts
@@ -1456,7 +1458,9 @@ def hl_gc__alloc_small_slow(cls: Usize, atomic: Bool, mask32: U32) -> Ptr[Void]
     while filled < batch
       s = ph[cls]
       if s == nil
-        if filled > 0 and g_hl_gc_live_bytes + 65536 >= g_hl_gc_threshold
+        # Never drop the GC lock via hl_gc__new_slab() while tv.slots holds unpublished
+        # slots that tv.counts[cls] has not committed yet; STW would miss scanning them.
+        if filled > 0
           break
         end
         s = hl_gc__new_slab(cls, slot_size, atomic)

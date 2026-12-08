@@ -169,6 +169,7 @@ size_t hl_gc_total_collections(void);
 
 /* Platform GC synchronization, TLAB, aligned slabs, and Stop-The-World hooks */
 void hl_os_gc_init(void);
+void hl_os_gc_set_multithreaded(void);
 void hl_os_gc_lock(void);
 void hl_os_gc_unlock(void);
 void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb);

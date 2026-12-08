@@ -459,3 +459,44 @@ def test_gc_16thread_tree_churn_and_bump_tlab() -> Void
   after = hl_gc_live_bytes()
   test.assert(after < baseline + 131072, "16-thread bump TLAB and worker trees reclaimed cleanly")
 end
+
+def test_gc_multithread_early_slab_refill() -> Void
+  hl_gc_collect()
+  baseline = hl_gc_live_bytes()
+  res_sl = Heap.alloc_slice[I64](8)
+  defer Heap.free_slice(res_sl)
+  workers = Array[Thread].new()
+  w: Usize = 0
+  while w < 8
+    wid = w
+    res_p = res_sl.ptr
+    t = thread.spawn(fn() -> Void do
+      sum: I64 = 0
+      i: I64 = 0
+      while i < 1500
+        b48 = GcBox48.new(i, i + 1, "t#{i & 7}", i + 2, i + 3)
+        b96 = GcBox96.new(i, 1, 2, 3, "a", 4, 5, "b", 6, b48.d)
+        sum += b96.x7
+        i += 1
+      end
+      res_p[wid] = sum
+    end)
+    workers.push(t)
+    w += 1
+  end
+
+  w = 0
+  total: I64 = 0
+  while w < 8
+    test.assert(workers[w].join(), "early slab refill worker joined")
+    total += res_sl[w]
+    w += 1
+  end
+  test.assert(total > 0, "early slab refill checksum non-zero")
+
+  _ = scrub_stack()
+  hl_gc_collect()
+  hl_gc_collect()
+  after = hl_gc_live_bytes()
+  test.assert(after < baseline + 131072, "8-thread mixed slab refill allocations reclaimed cleanly")
+end
