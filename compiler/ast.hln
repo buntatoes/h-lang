@@ -638,6 +638,8 @@ def parse_target_triple(triple: String, host_os: String, host_arch: String) -> T
       os_s = "linux"
     elsif str_contains_ast(triple, "darwin") or str_contains_ast(triple, "macos")
       os_s = "macos"
+    elsif str_contains_ast(triple, "freebsd")
+      os_s = "freebsd"
     elsif str_contains_ast(triple, "none") or str_contains_ast(triple, "elf") or str_contains_ast(triple, "freestanding")
       os_s = "none"
     end
@@ -706,6 +708,8 @@ def eval_cfg(c: CfgExpr?, ti: TargetInfo) -> Bool
         return ti.os == "linux"
       elsif c.key == "macos"
         return ti.os == "macos"
+      elsif c.key == "freebsd"
+        return ti.os == "freebsd"
       elsif c.key == "x86_64" or c.key == "aarch64" or c.key == "arm64" or c.key == "x86" or c.key == "arm"
         return ti.arch == norm_cfg_arch(c.key)
       end

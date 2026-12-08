@@ -9,7 +9,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build}"
 HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ]; then
+if [ "$HOST_OS" = "Darwin" ] || [ "$HOST_OS" = "FreeBSD" ]; then
   CC="${CC:-clang}"
 else
   CC="${CC:-gcc}"
@@ -42,9 +42,9 @@ done
 
 LLVM_CFG=""
 if [ "$NO_LLVM" != "1" ]; then
-  for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config \
+  for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config20 llvm-config19 llvm-config \
     /opt/homebrew/opt/llvm/bin/llvm-config /opt/homebrew/opt/llvm@20/bin/llvm-config /opt/homebrew/opt/llvm@19/bin/llvm-config \
-    /usr/local/opt/llvm/bin/llvm-config; do
+    /usr/local/opt/llvm/bin/llvm-config /usr/local/bin/llvm-config20 /usr/local/bin/llvm-config19; do
     if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
       LLVM_CFG="$cand"
       break
@@ -62,16 +62,20 @@ if [ "$NO_LLVM" != "1" ]; then
   LLVM_LIBDIR="$("$LLVM_CFG" --libdir)"
   if [ "$HOST_OS" = "Darwin" ] && [ -e "$LLVM_LIBDIR/libLLVM.dylib" ]; then
     LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
+  elif [ -e "$LLVM_LIBDIR/libLLVM-$LLVM_VER.so" ]; then
+    LLVM_FLAGS="-lLLVM-$LLVM_VER"
+    case "$LLVM_LIBDIR" in
+      /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
+      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+    esac
+  elif [ -e "$LLVM_LIBDIR/libLLVM.so" ]; then
+    LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
   else
     LLVM_FLAGS="-lLLVM-$LLVM_VER"
-    if [ -e "/usr/lib/x86_64-linux-gnu/libLLVM-$LLVM_VER.so" ] || [ -e "/usr/lib/aarch64-linux-gnu/libLLVM-$LLVM_VER.so" ]; then
-      :
-    else
-      case "$LLVM_LIBDIR" in
-        /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
-        *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
-      esac
-    fi
+    case "$LLVM_LIBDIR" in
+      /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
+      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+    esac
   fi
 fi
 
@@ -146,13 +150,24 @@ echo "=== 3. Building self-hosted compiler ($LLVM_FLAGS) ==="
 "$OUT_DIR/seed/hlc-seed" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc"
 
 echo "=== 4. Verifying two-stage fixed-point and C snapshot reproducibility ==="
-# shellcheck disable=SC2086
-"$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/seed/hlc2"
-# shellcheck disable=SC2086
-"$OUT_DIR/seed/hlc2" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/seed/hlc3"
-cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/seed/hlc2"
-cmp "$OUT_DIR/seed/hlc2" "$OUT_DIR/seed/hlc3"
-rm -f "$OUT_DIR/seed/hlc2" "$OUT_DIR/seed/hlc3"
+if [ "$HOST_OS" = "Darwin" ]; then
+  # Apple Silicon ad-hoc Mach-O code signatures embed the output filename;
+  # verify bit-for-bit identical compiler object code across Stage 1 -> Stage 2 -> Stage 3.
+  # shellcheck disable=SC2086
+  "$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/seed/hlc2"
+  "$OUT_DIR/bin/hlc" -c compiler/ -o "$OUT_DIR/seed/hlc1.o"
+  "$OUT_DIR/seed/hlc2" -c compiler/ -o "$OUT_DIR/seed/hlc2.o"
+  cmp "$OUT_DIR/seed/hlc1.o" "$OUT_DIR/seed/hlc2.o"
+  rm -f "$OUT_DIR/seed/hlc2" "$OUT_DIR/seed/hlc1.o" "$OUT_DIR/seed/hlc2.o"
+else
+  # shellcheck disable=SC2086
+  "$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/seed/hlc2"
+  # shellcheck disable=SC2086
+  "$OUT_DIR/seed/hlc2" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/seed/hlc3"
+  cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/seed/hlc2"
+  cmp "$OUT_DIR/seed/hlc2" "$OUT_DIR/seed/hlc3"
+  rm -f "$OUT_DIR/seed/hlc2" "$OUT_DIR/seed/hlc3"
+fi
 
 "$OUT_DIR/bin/hlc" --emit-c compiler/ -o "$OUT_DIR/seed/hlc_seed_check.c"
 cmp bootstrap/hlc_seed.c "$OUT_DIR/seed/hlc_seed_check.c"

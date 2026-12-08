@@ -47,6 +47,8 @@ const char *hl_os_name(void) {
     return "windows";
 #elif defined(__APPLE__)
     return "macos";
+#elif defined(__FreeBSD__)
+    return "freebsd";
 #else
     return "linux";
 #endif

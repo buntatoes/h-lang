@@ -15,6 +15,10 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#elif defined(__FreeBSD__)
+#include <pthread_np.h>
+#include <semaphore.h>
+#include <sys/sysctl.h>
 #else
 #include <semaphore.h>
 #include <sys/random.h>
@@ -544,6 +548,12 @@ int64_t hl_exe_path(char *buf, size_t cap) {
             return (int64_t)rlen;
         }
     }
+    buf[cap - 1] = '\0';
+    return (int64_t)strlen(buf);
+#elif defined(__FreeBSD__)
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    size_t sz = cap;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) != 0 || sz == 0) return -1;
     buf[cap - 1] = '\0';
     return (int64_t)strlen(buf);
 #else
@@ -1303,6 +1313,43 @@ static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
                 sp = uc_sp;
             }
         }
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            me->saved_regs[0] = (uintptr_t)uc->uc_mcontext.mc_rax;
+            me->saved_regs[1] = (uintptr_t)uc->uc_mcontext.mc_rbx;
+            me->saved_regs[2] = (uintptr_t)uc->uc_mcontext.mc_rcx;
+            me->saved_regs[3] = (uintptr_t)uc->uc_mcontext.mc_rdx;
+            me->saved_regs[4] = (uintptr_t)uc->uc_mcontext.mc_rsi;
+            me->saved_regs[5] = (uintptr_t)uc->uc_mcontext.mc_rdi;
+            me->saved_regs[6] = (uintptr_t)uc->uc_mcontext.mc_rbp;
+            me->saved_regs[7] = (uintptr_t)uc->uc_mcontext.mc_rsp;
+            me->saved_regs[8] = (uintptr_t)uc->uc_mcontext.mc_r8;
+            me->saved_regs[9] = (uintptr_t)uc->uc_mcontext.mc_r9;
+            me->saved_regs[10] = (uintptr_t)uc->uc_mcontext.mc_r10;
+            me->saved_regs[11] = (uintptr_t)uc->uc_mcontext.mc_r11;
+            me->saved_regs[12] = (uintptr_t)uc->uc_mcontext.mc_r12;
+            me->saved_regs[13] = (uintptr_t)uc->uc_mcontext.mc_r13;
+            me->saved_regs[14] = (uintptr_t)uc->uc_mcontext.mc_r14;
+            me->saved_regs[15] = (uintptr_t)uc->uc_mcontext.mc_r15;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.mc_rsp;
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
+#elif defined(__FreeBSD__) && defined(__aarch64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            for (int ri = 0; ri < 30; ri++) {
+                me->saved_regs[ri] = (uintptr_t)uc->uc_mcontext.mc_gpregs.gp_x[ri];
+            }
+            me->saved_regs[30] = (uintptr_t)uc->uc_mcontext.mc_gpregs.gp_lr;
+            me->saved_regs[31] = (uintptr_t)uc->uc_mcontext.mc_gpregs.gp_sp;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext.mc_gpregs.gp_sp;
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
 #else
         (void)uctx;
 #endif
@@ -1651,6 +1698,8 @@ void hl_cond_destroy(void *cv) {
 const char *hl_os_name(void) {
 #if defined(__APPLE__)
     return "macos";
+#elif defined(__FreeBSD__)
+    return "freebsd";
 #else
     return "linux";
 #endif
@@ -1872,7 +1921,7 @@ int64_t hl_fs_temp_dir(char *buf, size_t cap) {
 
 int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
     if (!buf && len > 0) return -EINVAL;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__FreeBSD__)
     if (len > 0) {
         arc4random_buf(buf, len);
     }

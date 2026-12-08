@@ -6,7 +6,7 @@ set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ]; then
+if [ "$HOST_OS" = "Darwin" ] || [ "$HOST_OS" = "FreeBSD" ]; then
   CC="${CC:-clang}"
 else
   CC="${CC:-gcc}"
@@ -51,9 +51,9 @@ fi
 
 LLVM_CFG=""
 if [ "$NO_LLVM" != "1" ]; then
-  for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config \
+  for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config20 llvm-config19 llvm-config \
     /opt/homebrew/opt/llvm/bin/llvm-config /opt/homebrew/opt/llvm@20/bin/llvm-config /opt/homebrew/opt/llvm@19/bin/llvm-config \
-    /usr/local/opt/llvm/bin/llvm-config; do
+    /usr/local/opt/llvm/bin/llvm-config /usr/local/bin/llvm-config20 /usr/local/bin/llvm-config19; do
     if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
       LLVM_CFG="$cand"
       break
@@ -101,6 +101,14 @@ LLVM_VER="$("$LLVM_CFG" --version | cut -d. -f1)"
 LLVM_LIBDIR="$("$LLVM_CFG" --libdir)"
 if [ "$HOST_OS" = "Darwin" ] && [ -e "$LLVM_LIBDIR/libLLVM.dylib" ]; then
   LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
+elif [ -e "$LLVM_LIBDIR/libLLVM-$LLVM_VER.so" ]; then
+  LLVM_FLAGS="-lLLVM-$LLVM_VER"
+  case "$LLVM_LIBDIR" in
+    /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
+    *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+  esac
+elif [ -e "$LLVM_LIBDIR/libLLVM.so" ]; then
+  LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
 else
   LLVM_FLAGS="-lLLVM-$LLVM_VER"
   case "$LLVM_LIBDIR" in
@@ -126,10 +134,19 @@ echo "Building self-hosted compiler ($LLVM_FLAGS)..."
 "$SEED_HLC" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc"
 
 echo "Verifying bit-for-bit fixed-point..."
-# shellcheck disable=SC2086
-"$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc2"
-cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlc2"
-rm -f "$OUT_DIR/bin/hlc2"
+if [ "$HOST_OS" = "Darwin" ]; then
+  # shellcheck disable=SC2086
+  "$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc2"
+  "$OUT_DIR/bin/hlc" -c compiler/ -o "$OUT_DIR/bin/hlc1.o"
+  "$OUT_DIR/bin/hlc2" -c compiler/ -o "$OUT_DIR/bin/hlc2.o"
+  cmp "$OUT_DIR/bin/hlc1.o" "$OUT_DIR/bin/hlc2.o"
+  rm -f "$OUT_DIR/bin/hlc2" "$OUT_DIR/bin/hlc1.o" "$OUT_DIR/bin/hlc2.o"
+else
+  # shellcheck disable=SC2086
+  "$OUT_DIR/bin/hlc" compiler/ --runtime "$OUT_DIR/lib/libhl_runtime_h.o" $LLVM_FLAGS -o "$OUT_DIR/bin/hlc2"
+  cmp "$OUT_DIR/bin/hlc" "$OUT_DIR/bin/hlc2"
+  rm -f "$OUT_DIR/bin/hlc2"
+fi
 
 if list_dyn_deps "$OUT_DIR/bin/hlc" | grep -q 'libgc\.'; then
   echo "error: self-hosted hlc unexpectedly links libgc" >&2
