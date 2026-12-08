@@ -1,11 +1,16 @@
 #!/usr/bin/env sh
-# Package a standalone Linux x86_64 release tarball of the H toolchain.
+# Package a standalone Linux (x86_64 or aarch64) release tarball of the H toolchain.
 # Set LLVM_STATIC=1 (recommended on Ubuntu/Debian CI) to link LLVM statically into hlc.
 set -eu
 
 VERSION="${1:-0.3.3}"
 OUT_DIR="${2:-dist}"
 LLVM_STATIC="${LLVM_STATIC:-0}"
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+  arm64) HOST_ARCH="aarch64" ;;
+esac
+ARCH="${ARCH:-$HOST_ARCH}"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -21,7 +26,7 @@ if [ ! -x "$BUILD_DIR/bin/hlc" ] || [ ! -f "$BUILD_DIR/lib/libhl_runtime_h.o" ];
   exit 1
 fi
 
-PKG_NAME="h-${VERSION}-linux-x86_64"
+PKG_NAME="h-${VERSION}-linux-${ARCH}"
 STAGE_ROOT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 PKG_DIR="$STAGE_ROOT/$PKG_NAME"
@@ -111,7 +116,8 @@ fi
 "$TEST_ROOT/$PKG_NAME/bin/hlcheck" "$TEST_ROOT/smoke.hln" >/dev/null
 "$TEST_ROOT/$PKG_NAME/bin/hlpkg" --version >/dev/null
 
-(cd "$OUT_DIR" && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
+(cd "$OUT_DIR" && sha256sum "${PKG_NAME}.tar.gz" > "SHA256SUMS-linux-${ARCH}.txt")
+cp "$OUT_DIR/SHA256SUMS-linux-${ARCH}.txt" "$OUT_DIR/SHA256SUMS.txt"
 echo "Packaged and verified: $TARBALL"
 ls -lh "$TARBALL"
 ldd "$TEST_ROOT/$PKG_NAME/bin/hlc"
