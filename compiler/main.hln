@@ -724,6 +724,9 @@ def link_with_gcc(
     gcc_args.push("-lm")
     gcc_args.push("-lpthread")
     gcc_args.push("-ldl")
+    if os.os_name() == "macos" and ti.os == "macos"
+      gcc_args.push("-Wl,-no_uuid")
+    end
   end
   gcc_args.push("-o")
   gcc_args.push(out_path)
@@ -780,6 +783,9 @@ def link_with_gcc(
     end
   end
 
+  if os.os_name() == "macos"
+    return os.run_argv("clang", gcc_args)
+  end
   os.run_argv("gcc", gcc_args)
 end
 
@@ -1240,9 +1246,16 @@ def compile_c_to_obj(
       rc = os.run_argv("clang", cl_args)
     end
   else
-    rc = os.run_argv("gcc", args)
-    if rc < 0
+    if os.os_name() == "macos"
       rc = os.run_argv("clang", args)
+      if rc < 0
+        rc = os.run_argv("gcc", args)
+      end
+    else
+      rc = os.run_argv("gcc", args)
+      if rc < 0
+        rc = os.run_argv("clang", args)
+      end
     end
   end
   _ = os.remove_all(c_dir)

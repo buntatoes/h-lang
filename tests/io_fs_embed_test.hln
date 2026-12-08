@@ -315,16 +315,16 @@ def test_str_time_env_and_piped_process() -> Void
 
   # Env & process extras
   osn = env.os_name()
-  test.assert(osn == "linux" or osn == "windows", "env.os_name")
-  test.assert_eq_str(env.arch_name(), "x86_64", "env.arch_name")
+  test.assert(osn == "linux" or osn == "windows" or osn == "macos", "env.os_name")
+  test.assert_eq_str(env.arch_name(), Target.arch, "env.arch_name")
   test.assert(process.exe_path().len > 0, "process.exe_path non-empty")
 
   process.watch_interrupt()
   test.assert(!process.interrupted(), "not interrupted initially")
   process.reset_interrupt()
 
-  # Piped child streaming IPC on Linux
-  if osn == "linux"
+  # Piped child streaming IPC on POSIX (Linux / macOS)
+  if osn == "linux" or osn == "macos"
     sh_path = process.look_path("sh")
     test.assert(sh_path != nil, "process.look_path('sh') found")
     cat_path = process.look_path("cat")

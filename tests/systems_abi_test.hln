@@ -248,6 +248,7 @@ def test_cross_abi_callconv_direct_and_indirect() -> Void
   t.assert_eq_i64(fp_s(9, 8, 7, 6, 5, 4), 913578, "indirect sysv64 6-arg call")
 end
 
+@[cfg(arch = "x86_64")]
 def test_inline_asm_att_intel_cpuid_and_rdtsc() -> Void
   asm("nop")
 
@@ -267,6 +268,17 @@ def test_inline_asm_att_intel_cpuid_and_rdtsc() -> Void
   c1 = asm[U64]("rdtsc\nshlq $$32, %rdx\norq %rdx, %rax", "={rax},~{rdx},~{dirflag},~{fpsr},~{flags}")
   c2 = asm[U64]("rdtsc\nshlq $$32, %rdx\norq %rdx, %rax", "={rax},~{rdx},~{dirflag},~{fpsr},~{flags}")
   t.assert(c2 >= c1 and c1 > 0, "rdtsc monotonic cycle counter")
+end
+
+@[cfg(arch = "aarch64")]
+def test_inline_asm_aarch64() -> Void
+  asm("nop")
+
+  sum_arm = asm[I64]("add $0, $1, $2, lsl #2", "=r,r,r", 10, 8)
+  t.assert_eq_i64(sum_arm, 42, "AArch64 inline asm add+lsl")
+
+  swapped = asm_pure[U32]("rev ${0:w}, ${1:w}", "=r,r", 0x12345678.to_u32)
+  t.assert_eq_u64(swapped.to_u64, 0x78563412, "AArch64 asm_pure rev")
 end
 
 def test_volatile_atomics_and_multithreaded_tls() -> Void

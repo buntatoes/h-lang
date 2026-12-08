@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #include "hl_runtime.h"
 
 #include <arpa/inet.h>
@@ -9,13 +12,18 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#else
 #include <semaphore.h>
+#include <sys/random.h>
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -521,10 +529,25 @@ int32_t hl_os_format_f64(double val, char *buf, size_t cap) {
 
 int64_t hl_exe_path(char *buf, size_t cap) {
     if (!buf || cap < 2) return -1;
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)(cap > 0xFFFFFFFFu ? 0xFFFFFFFFu : cap);
+    if (_NSGetExecutablePath(buf, &sz) != 0) return -1;
+    char resolved[4096];
+    if (realpath(buf, resolved) != NULL) {
+        size_t rlen = strlen(resolved);
+        if (rlen < cap) {
+            memcpy(buf, resolved, rlen + 1);
+            return (int64_t)rlen;
+        }
+    }
+    buf[cap - 1] = '\0';
+    return (int64_t)strlen(buf);
+#else
     ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
     if (n < 0 || (size_t)n >= cap - 1) return -1;
     buf[n] = '\0';
     return (int64_t)n;
+#endif
 }
 
 /* ---------- Portable POSIX Environment, Clocks & Networking ---------- */
@@ -972,13 +995,36 @@ static int g_os_gc_inited = 0;
 static pthread_key_t g_gc_tls_key;
 static int g_gc_tls_key_ready = 0;
 static HlGcThread *g_gc_threads = NULL;
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__)
 static __thread __attribute__((tls_model("initial-exec"))) HlGcThread *t_hl_gc_self = NULL;
 #else
 static __thread HlGcThread *t_hl_gc_self = NULL;
 #endif
-static sem_t g_stw_ack_sem;
-static sem_t g_stw_resumed_sem;
+#if defined(__APPLE__)
+typedef semaphore_t HlStwSem;
+static void hl_stw_sem_init(HlStwSem *s) {
+    (void)semaphore_create(mach_task_self(), s, SYNC_POLICY_FIFO, 0);
+}
+static void hl_stw_sem_post(HlStwSem *s) {
+    (void)semaphore_signal(*s);
+}
+static void hl_stw_sem_wait(HlStwSem *s) {
+    while (semaphore_wait(*s) == KERN_ABORTED) {}
+}
+#else
+typedef sem_t HlStwSem;
+static void hl_stw_sem_init(HlStwSem *s) {
+    (void)sem_init(s, 0, 0);
+}
+static void hl_stw_sem_post(HlStwSem *s) {
+    (void)sem_post(s);
+}
+static void hl_stw_sem_wait(HlStwSem *s) {
+    while (sem_wait(s) != 0 && errno == EINTR) {}
+}
+#endif
+static HlStwSem g_stw_ack_sem;
+static HlStwSem g_stw_resumed_sem;
 static sigset_t g_resume_mask;
 static volatile int g_stw_world_stopped = 0;
 static int g_stw_stopped_count = 0;
@@ -1215,19 +1261,57 @@ static void hl_gc_suspend_handler(int sig, siginfo_t *si, void *uctx) {
                 sp = uc_sp;
             }
         }
+#elif defined(__APPLE__) && defined(__aarch64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            for (int ri = 0; ri < 29; ri++) {
+                me->saved_regs[ri] = (uintptr_t)uc->uc_mcontext->__ss.__x[ri];
+            }
+            me->saved_regs[29] = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+            me->saved_regs[30] = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+            me->saved_regs[31] = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
+#elif defined(__APPLE__) && defined(__x86_64__)
+        if (uctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            me->saved_regs[0] = (uintptr_t)uc->uc_mcontext->__ss.__rax;
+            me->saved_regs[1] = (uintptr_t)uc->uc_mcontext->__ss.__rbx;
+            me->saved_regs[2] = (uintptr_t)uc->uc_mcontext->__ss.__rcx;
+            me->saved_regs[3] = (uintptr_t)uc->uc_mcontext->__ss.__rdx;
+            me->saved_regs[4] = (uintptr_t)uc->uc_mcontext->__ss.__rsi;
+            me->saved_regs[5] = (uintptr_t)uc->uc_mcontext->__ss.__rdi;
+            me->saved_regs[6] = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
+            me->saved_regs[7] = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+            me->saved_regs[8] = (uintptr_t)uc->uc_mcontext->__ss.__r8;
+            me->saved_regs[9] = (uintptr_t)uc->uc_mcontext->__ss.__r9;
+            me->saved_regs[10] = (uintptr_t)uc->uc_mcontext->__ss.__r10;
+            me->saved_regs[11] = (uintptr_t)uc->uc_mcontext->__ss.__r11;
+            me->saved_regs[12] = (uintptr_t)uc->uc_mcontext->__ss.__r12;
+            me->saved_regs[13] = (uintptr_t)uc->uc_mcontext->__ss.__r13;
+            me->saved_regs[14] = (uintptr_t)uc->uc_mcontext->__ss.__r14;
+            me->saved_regs[15] = (uintptr_t)uc->uc_mcontext->__ss.__r15;
+            uintptr_t uc_sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+            if (uc_sp >= me->stack_lo && uc_sp < me->stack_hi) {
+                sp = uc_sp;
+            }
+        }
 #else
         (void)uctx;
 #endif
         __atomic_store_n(&me->saved_sp, sp, __ATOMIC_RELEASE);
     }
 
-    sem_post(&g_stw_ack_sem);
+    hl_stw_sem_post(&g_stw_ack_sem);
 
     while (__atomic_load_n(&g_stw_world_stopped, __ATOMIC_ACQUIRE) != 0) {
         sigsuspend(&g_resume_mask);
     }
 
-    sem_post(&g_stw_resumed_sem);
+    hl_stw_sem_post(&g_stw_resumed_sem);
     errno = saved_errno;
 }
 
@@ -1243,8 +1327,8 @@ static void hl_os_gc_init_locked(void) {
         g_gc_tls_key_ready = 1;
     }
 
-    (void)sem_init(&g_stw_ack_sem, 0, 0);
-    (void)sem_init(&g_stw_resumed_sem, 0, 0);
+    hl_stw_sem_init(&g_stw_ack_sem);
+    hl_stw_sem_init(&g_stw_resumed_sem);
 
     sigemptyset(&g_resume_mask);
     (void)pthread_sigmask(SIG_SETMASK, NULL, &g_resume_mask);
@@ -1362,7 +1446,7 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     for (int i = 0; i < g_stw_stopped_count; i++) {
-        while (sem_wait(&g_stw_ack_sem) != 0 && errno == EINTR) {}
+        hl_stw_sem_wait(&g_stw_ack_sem);
     }
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
@@ -1403,7 +1487,7 @@ void hl_os_gc_resume_world(void) {
     }
 
     for (int i = 0; i < g_stw_stopped_count; i++) {
-        while (sem_wait(&g_stw_resumed_sem) != 0 && errno == EINTR) {}
+        hl_stw_sem_wait(&g_stw_resumed_sem);
     }
     g_stw_stopped_count = 0;
 }
@@ -1561,7 +1645,11 @@ void hl_cond_destroy(void *cv) {
 /* ---------- Chunked File Handles, FS Extras, CSPRNG, Signals & Piped Spawn ---------- */
 
 const char *hl_os_name(void) {
+#if defined(__APPLE__)
+    return "macos";
+#else
     return "linux";
+#endif
 }
 
 const char *hl_arch_name(void) {
@@ -1780,6 +1868,12 @@ int64_t hl_fs_temp_dir(char *buf, size_t cap) {
 
 int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
     if (!buf && len > 0) return -EINVAL;
+#if defined(__APPLE__)
+    if (len > 0) {
+        arc4random_buf(buf, len);
+    }
+    return 0;
+#else
     size_t off = 0;
     while (off < len) {
         ssize_t n = getrandom(buf + off, len - off, 0);
@@ -1809,6 +1903,7 @@ int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
         return (int32_t)hl_neg_errno();
     }
     return 0;
+#endif
 }
 
 static volatile sig_atomic_t g_hl_interrupted = 0;

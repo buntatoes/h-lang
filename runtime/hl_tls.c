@@ -518,8 +518,25 @@ static void hl_init_openssl_once(void) {
     memset(&g_ssl, 0, sizeof(g_ssl));
     /* Ignore SIGPIPE so OpenSSL write/shutdown on peer-closed sockets returns an error instead of killing the process. */
     (void)signal(SIGPIPE, SIG_IGN);
+#if defined(__APPLE__)
+    const char *crypto_names[] = {
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "libcrypto.3.dylib",
+        "libcrypto.dylib",
+        NULL
+    };
+    const char *ssl_names[] = {
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "libssl.3.dylib",
+        "libssl.dylib",
+        NULL
+    };
+#else
     const char *crypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", NULL};
     const char *ssl_names[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so", NULL};
+#endif
     void *h_crypto = NULL;
     void *h_ssl = NULL;
     for (int i = 0; crypto_names[i] && ssl_names[i]; i++) {
