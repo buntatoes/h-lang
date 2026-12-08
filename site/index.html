@@ -265,72 +265,86 @@
         </div>
 
         <div class="bench-panel is-active" id="bench-compile">
-          <p class="lede">Compile-time scaling from <code>200</code> to <code>20,000</code> generated lines of code (median of 3 ascending sweeps on Linux <code>x86_64</code>, AMD Ryzen 9 7950X3D; <code>gcc 16.2.1</code>, <code>V 0.5.3</code>, <code>go 1.27.4</code>, <code>rustc 1.100.1</code>, <code>hlc 0.3.3</code>). Source and rules in <a href="https://github.com/buntatoes/h-lang/blob/main/BENCHMARKS.md#compile-time-scaling-c-v-go-rust-and-h">BENCHMARKS.md</a> and <a href="https://github.com/buntatoes/hbench">buntatoes/hbench</a>.</p>
+          <p class="lede">Compile-time scaling from <code>200</code> to <code>20,000</code> generated lines of code (median of 3 ascending sweeps on Linux <code>x86_64</code>, AMD Ryzen 9 7950X3D; <code>gcc 16.2.1</code>, <code>clang 23.1.5</code>, <code>V 0.5.3</code>, <code>go 1.27.4</code>, <code>rustc 1.100.1</code>, <code>hlc 0.3.3</code>). Source and rules in <a href="https://github.com/buntatoes/h-lang/blob/main/BENCHMARKS.md#compile-time-scaling-c-v-go-rust-and-h">BENCHMARKS.md</a> and <a href="https://github.com/buntatoes/hbench">buntatoes/hbench</a>.</p>
           <div class="table-wrap">
             <table class="bench-table">
               <thead>
                 <tr>
                   <th>Scale &amp; Mode</th>
                   <th>C (<code>gcc</code>)</th>
+                  <th>C (<code>clang</code>)</th>
                   <th>V (<code>v -nocache</code>)</th>
                   <th>Go (<code>go</code>)</th>
                   <th>Rust (<code>rustc</code>)</th>
-                  <th class="col-h">H (<code>hlc 0.3.3</code>)</th>
+                  <th class="col-h">H (<code>hlc</code>)</th>
+                  <th>H (<code>--backend c</code>)</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td><code>1,000 LOC</code> <span class="bench-sub">Debug (-O0)</span></td>
-                  <td>55.5 ms</td>
-                  <td>265.1 ms</td>
-                  <td>137.6 ms</td>
-                  <td>72.7 ms</td>
-                  <td class="col-h">35.3 ms</td>
+                  <td>53.6 ms</td>
+                  <td>48.7 ms</td>
+                  <td>321.9 ms</td>
+                  <td>137.2 ms</td>
+                  <td>74.5 ms</td>
+                  <td class="col-h">34.9 ms</td>
+                  <td>93.4 ms</td>
                 </tr>
                 <tr>
                   <td><code>10,000 LOC</code> <span class="bench-sub">Debug (-O0)</span></td>
-                  <td>280.6 ms</td>
-                  <td>523.2 ms</td>
-                  <td>213.5 ms</td>
-                  <td>275.8 ms</td>
-                  <td class="col-h">129.9 ms</td>
+                  <td>275.7 ms</td>
+                  <td>113.1 ms</td>
+                  <td>578.6 ms</td>
+                  <td>210.0 ms</td>
+                  <td>277.3 ms</td>
+                  <td class="col-h">129.7 ms</td>
+                  <td>548.7 ms</td>
                 </tr>
                 <tr>
                   <td><code>20,000 LOC</code> <span class="bench-sub">Debug (-O0)</span></td>
-                  <td>542.2 ms</td>
-                  <td>833.5 ms</td>
-                  <td>293.7 ms</td>
-                  <td>513.5 ms</td>
-                  <td class="col-h">261.8 ms</td>
+                  <td>529.1 ms</td>
+                  <td>187.1 ms</td>
+                  <td>888.6 ms</td>
+                  <td>289.6 ms</td>
+                  <td>507.2 ms</td>
+                  <td class="col-h">254.7 ms</td>
+                  <td>1,075.3 ms</td>
                 </tr>
                 <tr>
                   <td><code>1,000 LOC</code> <span class="bench-sub">Release (-O3)</span></td>
-                  <td>87.5 ms</td>
-                  <td>995.8 ms</td>
-                  <td>150.2 ms</td>
-                  <td>98.5 ms</td>
-                  <td class="col-h">62.8 ms</td>
+                  <td>175.1 ms</td>
+                  <td>131.7 ms</td>
+                  <td>1,109.2 ms</td>
+                  <td>147.6 ms</td>
+                  <td>188.1 ms</td>
+                  <td class="col-h">127.1 ms</td>
+                  <td>198.6 ms</td>
                 </tr>
                 <tr>
                   <td><code>10,000 LOC</code> <span class="bench-sub">Release (-O3)</span></td>
-                  <td>1,851.9 ms</td>
-                  <td>3,099.3 ms</td>
-                  <td>348.3 ms</td>
-                  <td>1,075.2 ms</td>
-                  <td class="col-h">390.1 ms</td>
+                  <td>1,833.7 ms</td>
+                  <td>1,406.0 ms</td>
+                  <td>3,115.1 ms</td>
+                  <td>342.7 ms</td>
+                  <td>2,366.5 ms</td>
+                  <td class="col-h">1,356.3 ms</td>
+                  <td>1,927.2 ms</td>
                 </tr>
                 <tr>
                   <td><code>20,000 LOC</code> <span class="bench-sub">Release (-O3)</span></td>
-                  <td>3,868.1 ms</td>
-                  <td>5,473.9 ms</td>
-                  <td>303.8 ms</td>
-                  <td>4,027.3 ms</td>
-                  <td class="col-h">800.8 ms</td>
+                  <td>3,911.4 ms</td>
+                  <td>4,098.6 ms</td>
+                  <td>5,726.6 ms</td>
+                  <td>302.3 ms</td>
+                  <td>8,070.3 ms</td>
+                  <td class="col-h">4,088.1 ms</td>
+                  <td>4,105.1 ms</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p class="fine">Every run embeds a fresh comment nonce and executes the output binary to verify exact checksum parity across all five languages. Go uses its non-LLVM SSA backend; C, Rust, and H run full LLVM/GCC <code>-O3</code> in release mode.</p>
+          <p class="fine">Every run seeds the accumulator from runtime <code>argc</code> (preventing <code>-O3</code> constant-folding), embeds a fresh comment nonce, and executes the output binary for exact checksum parity. Go uses its non-LLVM SSA compiler; <code>hlc</code> tracks alongside <code>clang</code> under LLVM 23 <code>-O3</code>.</p>
         </div>
 
         <div class="bench-panel" id="bench-runtime">

@@ -113,38 +113,38 @@ python3 scripts/run.py --langs c,c3,rs,d,v,go,cs,h --warmup 1 --runs 5
 
 ## Compile-Time Scaling (C, V, Go, Rust, and H)
 
-Recorded across 3 ascending low-to-high sweeps (`200` to `20,000` LOC) on the same Linux `x86_64` machine (`AMD Ryzen 9 7950X3D`, Gen5 NVMe) with `hlc 0.3.3`, `gcc 16.2.1`, `V 0.5.3`, `go 1.27.4`, and `rustc 1.100.1`. Each unit generates one distinct 3-field `u64` struct, one 4-iteration branching bitwise function, and one call in `main` folded into a verified `RESULT=` checksum.
+Recorded across 3 ascending low-to-high sweeps (`200` to `20,000` LOC) on the same Linux `x86_64` machine (`AMD Ryzen 9 7950X3D`, Gen5 NVMe) with `gcc 16.2.1`, `clang 23.1.5`, `V 0.5.3`, `go 1.27.4`, `rustc 1.100.1`, and `hlc 0.3.3` (both LLVM and `--backend c`). Each unit generates one distinct 3-field `u64` struct, one 4-iteration branching bitwise function, and one call in `main` folded into a verified `RESULT=` checksum.
 
-- **Fairness notes:** Go's stdlib (`fmt`/runtime) was pre-warmed once before timing (matching precompiled `libc`, `libstd.rlib`, and H's runtime), while a unique per-run source comment forced a full recompile of the benchmark file each iteration. V was run with `-nocache` to avoid reusing cached builds, which also rebuilds its C builtin layer each run (incremental TCC builds on small edits are faster in daily V use). At `20k LOC` release, Go caps interprocedural inlining on very large functions, while GCC `-O3` and `rustc -C opt-level=3` spend several seconds optimizing the 1,000-call chain in `main`.
+- **Fairness notes:** Every language seeds the accumulator from runtime `argc` / `os.Args` / `hl_argc()` so `-O3` cannot constant-fold the call chain away. Go's stdlib (`fmt`/`os`/runtime) was pre-warmed once before timing (matching precompiled `libc`, `libstd.rlib`, and H's runtime), while a unique per-run source comment forced a full recompile of the benchmark file each iteration. V was run with `-nocache` to avoid reusing cached builds, which also rebuilds its C builtin layer each run (incremental TCC builds on small edits are faster in daily V use). `hlc --backend c` emits C and invokes `gcc`. In Release at scale, `hlc -O3` tracks right beside `clang -O3` because both run LLVM 23 `-O3`, while Go is much faster thanks to its non-LLVM SSA compiler.
 
 ### Debug Compile Time (3-Sweep Median, Lower Is Faster)
 
-Flags: `gcc -O0`, `v -nocache`, `go build -gcflags=all=-N -l`, `rustc -C opt-level=0`, `hlc -O0`
+Flags: `gcc -O0`, `clang -O0`, `v -nocache`, `go build -gcflags=all=-N -l`, `rustc -C opt-level=0`, `hlc -O0`, `hlc --backend c -O0`
 
-| Scale | Units | C (`gcc`) | V (`v`) | Go (`go`) | Rust (`rustc`) | **H (`hlc`)** | H Throughput |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `200 LOC` | 10 | 35.2 ms | 239.1 ms | 135.8 ms | 53.3 ms | **29.3 ms** | 7,755 LOC/s |
-| `1k LOC` | 50 | 55.5 ms | 265.1 ms | 137.6 ms | 72.7 ms | **35.3 ms** | 31,333 LOC/s |
-| `2.5k LOC` | 125 | 94.2 ms | 301.6 ms | 149.8 ms | 102.4 ms | **50.0 ms** | 55,140 LOC/s |
-| `5k LOC` | 250 | 154.2 ms | 371.9 ms | 166.7 ms | 158.2 ms | **74.1 ms** | 74,358 LOC/s |
-| `10k LOC` | 500 | 280.6 ms | 523.2 ms | 213.5 ms | 275.8 ms | **129.9 ms** | 84,760 LOC/s |
-| `20k LOC` | 1000 | 542.2 ms | 833.5 ms | 293.7 ms | 513.5 ms | **261.8 ms** | 84,057 LOC/s |
+| Scale | Units | C (`gcc`) | C (`clang`) | V (`v`) | Go (`go`) | Rust (`rustc`) | **H (`hlc`)** | H (`--backend c`) | H Throughput |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `200 LOC` | 10 | 35.4 ms | 43.2 ms | 301.2 ms | 131.1 ms | 56.9 ms | **28.0 ms** | 54.9 ms | 8,250 LOC/s |
+| `1k LOC` | 50 | 53.6 ms | 48.7 ms | 321.9 ms | 137.2 ms | 74.5 ms | **34.9 ms** | 93.4 ms | 31,870 LOC/s |
+| `2.5k LOC` | 125 | 94.2 ms | 60.1 ms | 358.4 ms | 151.0 ms | 108.4 ms | **48.7 ms** | 164.7 ms | 56,717 LOC/s |
+| `5k LOC` | 250 | 152.9 ms | 76.3 ms | 435.2 ms | 168.8 ms | 162.0 ms | **73.3 ms** | 288.8 ms | 75,163 LOC/s |
+| `10k LOC` | 500 | 275.7 ms | 113.1 ms | 578.6 ms | 210.0 ms | 277.3 ms | **129.7 ms** | 548.7 ms | 84,928 LOC/s |
+| `20k LOC` | 1000 | 529.1 ms | 187.1 ms | 888.6 ms | 289.6 ms | 507.2 ms | **254.7 ms** | 1075.3 ms | 86,415 LOC/s |
 
 ### Release Compile Time (3-Sweep Median, Lower Is Faster)
 
-Flags: `gcc -O3`, `v -nocache -prod`, `go build`, `rustc -C opt-level=3`, `hlc -O3`
+Flags: `gcc -O3`, `clang -O3`, `v -nocache -prod`, `go build`, `rustc -C opt-level=3`, `hlc -O3`, `hlc --backend c -O3`
 
-| Scale | Units | C (`gcc`) | V (`v`) | Go (`go`) | Rust (`rustc`) | **H (`hlc`)** | H Throughput |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `200 LOC` | 10 | 44.3 ms | 930.7 ms | 139.6 ms | 63.5 ms | **36.0 ms** | 6,302 LOC/s |
-| `1k LOC` | 50 | 87.5 ms | 995.8 ms | 150.2 ms | 98.5 ms | **62.8 ms** | 17,630 LOC/s |
-| `2.5k LOC` | 125 | 171.8 ms | 1156.0 ms | 177.1 ms | 179.9 ms | **116.2 ms** | 23,736 LOC/s |
-| `5k LOC` | 250 | 916.9 ms | 1952.4 ms | 226.4 ms | 372.4 ms | **205.1 ms** | 26,845 LOC/s |
-| `10k LOC` | 500 | 1851.9 ms | 3099.3 ms | 348.3 ms | 1075.2 ms | **390.1 ms** | 28,218 LOC/s |
-| `20k LOC` | 1000 | 3868.1 ms | 5473.9 ms | 303.8 ms | 4027.3 ms | **800.8 ms** | 27,482 LOC/s |
+| Scale | Units | C (`gcc`) | C (`clang`) | V (`v`) | Go (`go`) | Rust (`rustc`) | **H (`hlc`)** | H (`--backend c`) | H Throughput |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `200 LOC` | 10 | 62.5 ms | 63.0 ms | 965.7 ms | 136.9 ms | 90.5 ms | **47.6 ms** | 79.6 ms | 4,851 LOC/s |
+| `1k LOC` | 50 | 175.1 ms | 131.7 ms | 1109.2 ms | 147.6 ms | 188.1 ms | **127.1 ms** | 198.6 ms | 8,742 LOC/s |
+| `2.5k LOC` | 125 | 402.0 ms | 284.7 ms | 1421.2 ms | 176.3 ms | 414.4 ms | **259.3 ms** | 432.6 ms | 10,648 LOC/s |
+| `5k LOC` | 250 | 907.6 ms | 588.9 ms | 1991.4 ms | 221.8 ms | 876.5 ms | **553.0 ms** | 956.8 ms | 9,966 LOC/s |
+| `10k LOC` | 500 | 1833.7 ms | 1406.0 ms | 3115.1 ms | 342.7 ms | 2366.5 ms | **1356.3 ms** | 1927.2 ms | 8,118 LOC/s |
+| `20k LOC` | 1000 | 3911.4 ms | 4098.6 ms | 5726.6 ms | 302.3 ms | 8070.3 ms | **4088.1 ms** | 4105.1 ms | 5,384 LOC/s |
 
 ```bash
-python3 scripts/bench_compile.py --langs c,v,go,rs,h --mode both --suite scale --scales 10,50,125,250,500,1000 --warmup 1 --runs 1
+python3 scripts/bench_compile.py --langs c,clang,v,go,rs,h,h_c --mode both --suite scale --scales 10,50,125,250,500,1000 --warmup 1 --runs 1
 ```
 
 For the smaller in-repository smoke benchmarks (`benchmarks/sieve.hln`, `benchmarks/nbody.hln`, `benchmarks/json_bench.hln`), see [`benchmarks/run.sh`](benchmarks/run.sh) and [`wiki/Benchmarks.md`](wiki/Benchmarks.md).
