@@ -28,7 +28,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 
 static int32_t mode_to_kind(mode_t mode) {
