@@ -391,8 +391,14 @@ def test_std_ffi_dynlib() -> Void
       t.assert(k32.close(), "close kernel32.dll")
     end
   else
-    libm_opt = ffi.open("libm.so.6")
-    t.assert(libm_opt != nil, "ffi.open libm.so.6")
+    libm_name = "libm.so.6"
+    if env.os_name() == "macos"
+      libm_name = "libSystem.B.dylib"
+    elsif env.os_name() == "freebsd"
+      libm_name = "libm.so.5"
+    end
+    libm_opt = ffi.open(libm_name)
+    t.assert(libm_opt != nil, "ffi.open #{libm_name}")
     if libm_opt != nil
       libm = libm_opt
       cos_sym = libm.sym("cos")
