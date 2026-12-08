@@ -319,5 +319,26 @@ hlc build && hlc test`
       if (installCopy) installCopy.addEventListener("click", function () { copyWithFlash(installCopy, INSTALL[curInstall].code); });
       showInstall("source");
     }
+
+    const benchCompile = document.getElementById("bench-compile");
+    const benchRuntime = document.getElementById("bench-runtime");
+    if (benchCompile && benchRuntime) {
+      setupTabs("#bench-tabs [data-bench]", "data-bench", function (key) {
+        benchCompile.classList.toggle("is-active", key === "compile");
+        benchRuntime.classList.toggle("is-active", key === "runtime");
+      });
+    }
+
+    const dlBtn = document.getElementById("hero-download-btn");
+    if (dlBtn) {
+      const ua = (navigator.userAgent || "").toLowerCase();
+      if (ua.indexOf("win") !== -1) {
+        dlBtn.textContent = "Download H for Windows";
+        dlBtn.href = "https://github.com/buntatoes/h-lang/releases/download/v0.3.3/h-0.3.3-windows-x86_64.zip";
+      } else if (ua.indexOf("linux") !== -1) {
+        dlBtn.textContent = "Download H for Linux";
+        dlBtn.href = "https://github.com/buntatoes/h-lang/releases/download/v0.3.3/h-0.3.3-linux-x86_64.tar.gz";
+      }
+    }
   });
 })();
