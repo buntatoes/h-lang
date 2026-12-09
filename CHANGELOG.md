@@ -4,6 +4,25 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 
 ## [Unreleased]
 
+### Added
+- **C Variadic Function Definitions & `VaList` (`compiler/{ast,parser,typecheck,codegen,c_emit,llvm_c}.hln`):**
+  - Added trailing `...` parameter syntax on top-level, non-generic `def` declarations (requiring at least one fixed parameter; rejected on methods and generic functions) and `@[nogc] Fn(fixed..., ...) -> R` variadic function pointer types (with optional `@[callconv("...")]`).
+  - Added the opaque builtin `VaList` type (`VaList.zero()`) and `va_start(ap)`, `va_arg[T](ap)`, `va_copy(dst, src)`, and `va_end(ap)` intrinsics. `va_start` requires a mutable local/place inside a variadic function, and `va_arg[T]` rejects `Void`, `Bool`, `I8`/`I16`/`U8`/`U16`/`F32` (C default promotions promote `F32` to `F64` and sub-32-bit integers/booleans to `I32`/`U32`), `String`, `Array`, `Slice`, `VaList`, and `class` types.
+  - Added target ABI lowering across Windows (`x86_64`/`i686`/`aarch64` `char*`), `x86_64` SysV64 (24-byte `[1 x __va_list_tag]` with parameter pointer decay), and Linux `aarch64` (32-byte AAPCS64 `struct.__va_list` with inline register/stack `va_arg` lowering); `--backend c` / `--emit-c` emits `<stdarg.h>` `va_list` and `va_*` calls.
+  - Applied C default variadic argument promotions across direct and indirect variadic calls (`F32` -> `F64`, `Bool`/`U8`/`U16` -> zero-extended `I32`, `I8`/`I16` -> sign-extended `I32`, and plain string literals -> C `Ptr[U8]`).
+- **Module-Qualified Types, Enum Patterns & Constructors (`compiler/{ast,parser,typecheck,codegen}.hln`):**
+  - Added `mod.TypeName`, `mod.GenType[T]`, `mod.EnumName.variant`, `mod.TypeName.zero()` / `.new(...)`, `mod.TypeName { field: val, ... }`, `mod.GenType[T] { ... }`, and `when mod.EnumName.variant` (including payload bindings) in `match` arms so colliding type and enum names across imported modules resolve without ambiguity.
+- **Named & Partial Struct/Union Initialization (`compiler/{lexer,token,parser,ast,typecheck,codegen,c_emit}.hln`):**
+  - Added `Type { field: val, ... }` and empty `Type {}` literal initialization for value `struct` and `union` types with arbitrary field order, zero-initialized omitted fields, single-field enforcement on `union` literals, duplicate/unknown field rejection, and `class` literal rejection.
+  - Added compile-time constant folding for struct `const` globals (including padded/aligned structs, nested structs, and `StaticArray` fields) and empty `Union {}` globals; non-zero union `const` globals fall back to runtime global initialization. `--backend c` emits designated initializers (`.f_field = val`) or `{0}`.
+- **Freestanding Hardware Bit & Float Math Intrinsics (`compiler/{typecheck,codegen,c_emit}.hln`):**
+  - Added integer bit methods across `I8..I64`, `U8..U64`, `Isize`, and `Usize`: `.clz()`, `.ctz()`, `.popcount()`, `.bswap()`, `.bit_reverse()`, `.rotl(n)`, and `.rotr(n)` (`0.clz()` and `0.ctz()` return the integer's bit width; `.bswap()` on `I8`/`U8` is identity; `--backend c` emits `static inline` helpers).
+  - Added float methods on `F32` and `F64`: `.sqrt()`, `.fabs()`, `.abs()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.copysign(s)`, `.min(b)`, and `.max(b)`. In LLVM codegen, `.floor`/`.ceil`/`.trunc`/`.round` emit LLVM intrinsics on `aarch64` and SSE4.1+ `x86_64` CPUs and lower inline via IEEE-754 bit manipulation with zero `libm` calls on baseline `x86_64`, `i686`, and `arm`; `.min`/`.max` lower inline via `fcmp`+`select` on 32-bit `x86`. Non-freestanding `--backend c` emits `<math.h>` calls (not emitted under `--backend c --freestanding`).
+- **Indirect Callable Expressions & Freestanding Windows `_fltused` (`compiler/{parser,ast,typecheck,codegen,c_emit}.hln`):**
+  - Added direct call expressions (`expr(args)`) on arbitrary values of `Fn(...) -> R` type (such as `arr[i](args)`, `get_fn()(args)`, and `(&fn_name)(args)`, including variadic `@[nogc] Fn(..., ...)` pointers).
+  - Automatically emits a weak hidden `_fltused` global (`linkonce_odr hidden global i32 1` retained via `llvm.compiler.used`) under `--freestanding` on Windows targets (`x86_64`, `i686`, `aarch64`) when user code does not define `_fltused`.
+- Added unit and cross-target regression cases in `tests/systems_vodka_features_test.hln`, `tests/fixtures/qual_{left,right}.hln`, and `scripts/test-all.sh` (freestanding Windows PE DLL emission for `x86_64`, `i686`, and `aarch64`, plus Linux `aarch64` `VaList` C ABI interop).
+
 ### Changed & Optimized
 - **Multi-Threaded GC & Bump-Pointer TLAB Allocator (`runtime/hl_gc.hln`, `runtime/hl_runtime.h`, `runtime/hl_os.c`, `runtime/hl_os_win32.c`):**
   - Added an inline lock-free bump-pointer fast path in `hl_gc__alloc_small_fast` (`bump_cur`/`bump_end` cached per-thread alongside `tlab_slots`), skipping slot bit-scan/pop loops on fresh slabs during multi-threaded tree allocation.

@@ -53,7 +53,7 @@ For foreign interop (`std/interop/v`, `hl-bindgen-cpp`, and `hl-bindgen-v`), see
 
 ## `std/math`
 
-All functions in `std/math` are `@[nogc]` (including the `extern "C"` bindings to `libm`).
+All functions in `std/math` are `@[nogc]` (including the `extern "C"` bindings to `libm`). For freestanding builds with zero `libm` dependency, integer bit operations (`.clz()`, `.ctz()`, `.popcount()`, `.bswap()`, `.bit_reverse()`, `.rotl(n)`, `.rotr(n)`) and core float methods (`.sqrt()`, `.fabs()`, `.abs()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.copysign(s)`, `.min(b)`, `.max(b)`) are built-in primitive intrinsics; see [Language Guide](Language-Guide.md#primitive-bit--float-math-intrinsics).
 
 ### `libm` Bindings
 

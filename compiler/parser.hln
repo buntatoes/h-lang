@@ -677,6 +677,50 @@ class Parser
     ImportDecl.new(name, alias, ln)
   end
 
+  def looks_like_type_arg_list() -> Bool
+    if self.cur().kind != TokenKind.lbracket
+      return false
+    end
+    k1 = self.peek(1).kind
+    if k1 == TokenKind.attr_open
+      return true
+    end
+    if k1 == TokenKind.lparen and self.peek(2).kind == TokenKind.type_ident
+      return true
+    end
+    if k1 == TokenKind.type_ident
+      return self.peek(2).kind != TokenKind.dot
+    end
+    if k1 == TokenKind.ident and self.peek(2).kind == TokenKind.dot and self.peek(3).kind == TokenKind.type_ident
+      return self.peek(4).kind != TokenKind.dot
+    end
+    false
+  end
+
+  def parse_struct_lit(ty: TypeRef, ln: I64) -> Expr
+    _ = self.expect(TokenKind.lbrace, "expected '{'")
+    fnames = Array[String].new()
+    vals = Array[Expr].new()
+    self.skip_newlines()
+    while self.cur().kind != TokenKind.rbrace and self.cur().kind != TokenKind.eof and !self.has_err()
+      fn_tok = self.expect(TokenKind.ident, "expected field name in struct literal")
+      _ = self.expect(TokenKind.colon, "expected ':' after field name in struct literal")
+      self.skip_newlines()
+      fval = self.parse_expr()
+      fnames.push(fn_tok.lexeme)
+      vals.push(fval)
+      self.skip_newlines()
+      if self.cur().kind == TokenKind.comma
+        _ = self.advance()
+        self.skip_newlines()
+      else
+        break
+      end
+    end
+    _ = self.expect(TokenKind.rbrace, "expected '}' to close struct literal")
+    ast.expr_struct_lit(ty, fnames, vals, ln)
+  end
+
   def parse_type() -> TypeRef
     if self.cur().kind == TokenKind.lparen
       _ = self.advance()
@@ -712,16 +756,38 @@ class Parser
       _ = self.expect(TokenKind.rbracket, "expected ']' after type attribute")
     end
 
+    qual_mod = ""
+    if self.cur().kind == TokenKind.ident and self.peek(1).kind == TokenKind.dot and self.peek(2).kind == TokenKind.type_ident
+      if has_fn_attr
+        self.set_err("@[nogc] / @[callconv] type attributes are only valid on Fn(...) -> R")
+      end
+      qual_mod = self.advance().lexeme
+      _ = self.advance()
+    end
+
     t = self.expect(TokenKind.type_ident, "expected type name")
     base = ast.type_simple(TypeKind.void_t)
-    if t.lexeme == "Fn"
+    if qual_mod.len == 0 and t.lexeme == "Fn"
       if fn_cc.len > 0 and !fn_nogc
         self.set_err("@[callconv(...)] on Fn(...) -> R requires @[nogc]")
       end
       _ = self.expect(TokenKind.lparen, "expected '(' after Fn")
       ptys = Array[TypeRef].new()
+      fn_var = false
       self.skip_newlines()
       while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
+        if self.cur().kind == TokenKind.ellipsis
+          if ptys.len == 0
+            self.set_err("variadic Fn type requires at least one fixed parameter before '...'")
+          end
+          if !fn_nogc
+            self.set_err("variadic '...' in Fn type requires @[nogc]")
+          end
+          _ = self.advance()
+          fn_var = true
+          self.skip_newlines()
+          break
+        end
         ptys.push(self.parse_type())
         self.skip_newlines()
         if self.cur().kind == TokenKind.comma
@@ -737,57 +803,59 @@ class Parser
         _ = self.advance()
         ret = self.parse_type()
       end
-      base = ast.type_fn_cc(ptys, ret, fn_nogc, fn_cc)
+      base = ast.type_fn_full(ptys, ret, fn_nogc, fn_cc, fn_var)
     elsif has_fn_attr
       self.set_err("@[nogc] / @[callconv] type attributes are only valid on Fn(...) -> R")
-    elsif t.lexeme == "Void"
+    elsif qual_mod.len == 0 and t.lexeme == "Void"
       base = ast.type_simple(TypeKind.void_t)
-    elsif t.lexeme == "Bool"
+    elsif qual_mod.len == 0 and t.lexeme == "Bool"
       base = ast.type_simple(TypeKind.bool_t)
-    elsif t.lexeme == "I8"
+    elsif qual_mod.len == 0 and t.lexeme == "I8"
       base = ast.type_simple(TypeKind.i8_t)
-    elsif t.lexeme == "I16"
+    elsif qual_mod.len == 0 and t.lexeme == "I16"
       base = ast.type_simple(TypeKind.i16_t)
-    elsif t.lexeme == "I32"
+    elsif qual_mod.len == 0 and t.lexeme == "I32"
       base = ast.type_simple(TypeKind.i32_t)
-    elsif t.lexeme == "I64"
+    elsif qual_mod.len == 0 and t.lexeme == "I64"
       base = ast.type_simple(TypeKind.i64_t)
-    elsif t.lexeme == "Isize"
+    elsif qual_mod.len == 0 and t.lexeme == "Isize"
       base = ast.type_simple(TypeKind.isize_t)
-    elsif t.lexeme == "U8"
+    elsif qual_mod.len == 0 and t.lexeme == "U8"
       base = ast.type_simple(TypeKind.u8_t)
-    elsif t.lexeme == "U16"
+    elsif qual_mod.len == 0 and t.lexeme == "U16"
       base = ast.type_simple(TypeKind.u16_t)
-    elsif t.lexeme == "U32"
+    elsif qual_mod.len == 0 and t.lexeme == "U32"
       base = ast.type_simple(TypeKind.u32_t)
-    elsif t.lexeme == "U64"
+    elsif qual_mod.len == 0 and t.lexeme == "U64"
       base = ast.type_simple(TypeKind.u64_t)
-    elsif t.lexeme == "Usize"
+    elsif qual_mod.len == 0 and t.lexeme == "Usize"
       base = ast.type_simple(TypeKind.usize_t)
-    elsif t.lexeme == "F32"
+    elsif qual_mod.len == 0 and t.lexeme == "F32"
       base = ast.type_simple(TypeKind.f32_t)
-    elsif t.lexeme == "F64"
+    elsif qual_mod.len == 0 and t.lexeme == "F64"
       base = ast.type_simple(TypeKind.f64_t)
-    elsif t.lexeme == "String"
+    elsif qual_mod.len == 0 and t.lexeme == "String"
       base = ast.type_simple(TypeKind.string_t)
-    elsif t.lexeme == "Arena"
+    elsif qual_mod.len == 0 and t.lexeme == "Arena"
       base = ast.type_simple(TypeKind.arena_t)
-    elsif t.lexeme == "Ptr"
+    elsif qual_mod.len == 0 and t.lexeme == "VaList"
+      base = ast.type_simple(TypeKind.va_list_t)
+    elsif qual_mod.len == 0 and t.lexeme == "Ptr"
       _ = self.expect(TokenKind.lbracket, "expected '[' after Ptr")
       inner = self.parse_type()
       _ = self.expect(TokenKind.rbracket, "expected ']' after Ptr[T]")
       base = ast.type_ptr(inner)
-    elsif t.lexeme == "Array"
+    elsif qual_mod.len == 0 and t.lexeme == "Array"
       _ = self.expect(TokenKind.lbracket, "expected '[' after Array")
       inner = self.parse_type()
       _ = self.expect(TokenKind.rbracket, "expected ']' after Array[T]")
       base = ast.type_array(inner)
-    elsif t.lexeme == "Slice"
+    elsif qual_mod.len == 0 and t.lexeme == "Slice"
       _ = self.expect(TokenKind.lbracket, "expected '[' after Slice")
       inner = self.parse_type()
       _ = self.expect(TokenKind.rbracket, "expected ']' after Slice[T]")
       base = ast.type_slice(inner)
-    elsif t.lexeme == "StaticArray"
+    elsif qual_mod.len == 0 and t.lexeme == "StaticArray"
       _ = self.expect(TokenKind.lbracket, "expected '[' after StaticArray")
       inner = self.parse_type()
       _ = self.expect(TokenKind.comma, "expected ',' in StaticArray[T, N]")
@@ -818,9 +886,17 @@ class Parser
           end
         end
         _ = self.expect(TokenKind.rbracket, "expected ']' after generic type arguments")
-        base = ast.type_named_gen(t.lexeme, targs)
+        if qual_mod.len > 0
+          base = ast.type_named_qual_gen(qual_mod, t.lexeme, targs)
+        else
+          base = ast.type_named_gen(t.lexeme, targs)
+        end
       else
-        base = ast.type_named(t.lexeme)
+        if qual_mod.len > 0
+          base = ast.type_named_qual(qual_mod, t.lexeme)
+        else
+          base = ast.type_named(t.lexeme)
+        end
       end
     end
 
@@ -1080,10 +1156,20 @@ class Parser
     tps = self.parse_type_params()
 
     params = Array[Param].new()
+    is_var = false
     if self.cur().kind == TokenKind.lparen
       _ = self.advance()
       self.skip_newlines()
       while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
+        if self.cur().kind == TokenKind.ellipsis
+          if params.len == 0
+            self.set_err("variadic function requires at least one fixed parameter before '...'")
+          end
+          _ = self.advance()
+          is_var = true
+          self.skip_newlines()
+          break
+        end
         is_ivar = false
         pname = ""
         if self.cur().kind == TokenKind.ivar
@@ -1126,6 +1212,7 @@ class Parser
     body = self.parse_block_until_end()
     _ = self.expect(TokenKind.kw_end, "expected 'end' to close function")
     fd = FnDecl.new(name, params, ret, body, is_nogc, is_mut)
+    fd.is_variadic = is_var
     fd.type_params = tps
     fd.line = ln
     fd
@@ -1463,6 +1550,28 @@ class Parser
             _ = self.expect(TokenKind.rparen, "expected ')' after pattern bindings")
           end
           pats.push(MatchPat.new(true, ename, vname, bindings, nil))
+        elsif self.cur().kind == TokenKind.ident and self.peek(1).kind == TokenKind.dot and self.peek(2).kind == TokenKind.type_ident and self.peek(3).kind == TokenKind.dot and self.peek(4).kind == TokenKind.ident
+          qmod = self.advance().lexeme
+          _ = self.advance()
+          ename = self.advance().lexeme
+          _ = self.advance()
+          vname = self.advance().lexeme
+          bindings = Array[String].new()
+          if self.cur().kind == TokenKind.lparen
+            _ = self.advance()
+            while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
+              bindings.push(self.expect(TokenKind.ident, "expected binding name in enum pattern").lexeme)
+              if self.cur().kind == TokenKind.comma
+                _ = self.advance()
+              else
+                break
+              end
+            end
+            _ = self.expect(TokenKind.rparen, "expected ')' after pattern bindings")
+          end
+          mp_q = MatchPat.new(true, ename, vname, bindings, nil)
+          mp_q.mod_alias = qmod
+          pats.push(mp_q)
         else
           pe = self.parse_expr()
           pats.push(MatchPat.new(false, "", "", Array[String].new(), pe))
@@ -1706,13 +1815,53 @@ class Parser
     while true
       k = self.cur().kind
       ln = self.cur().line
-      if k == TokenKind.dot or k == TokenKind.safe_dot
+      if k == TokenKind.dot and expr.kind == ExprKind.ident and self.peek(1).kind == TokenKind.type_ident
+        mod_al = expr.text
+        _ = self.advance()
+        t_tok = self.advance()
+        qty = ast.type_named_qual(mod_al, t_tok.lexeme)
+        if self.cur().kind == TokenKind.lbracket and self.looks_like_type_arg_list()
+          _ = self.advance()
+          qtargs = Array[TypeRef].new()
+          while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
+            qtargs.push(self.parse_type())
+            if self.cur().kind == TokenKind.comma
+              _ = self.advance()
+            else
+              break
+            end
+          end
+          _ = self.expect(TokenKind.rbracket, "expected ']' after generic type arguments")
+          qty = ast.type_named_qual_gen(mod_al, t_tok.lexeme, qtargs)
+        end
+        if self.cur().kind == TokenKind.lbrace
+          expr = self.parse_struct_lit(qty, t_tok.line)
+        else
+          _ = self.expect(TokenKind.dot, "expected '.' after qualified type name")
+          mname_q = self.expect(TokenKind.ident, "expected static member name after '.'").lexeme
+          qtarg: TypeRef? = nil
+          if self.looks_like_type_arg_list()
+            _ = self.advance()
+            qtarg = self.parse_type()
+            _ = self.expect(TokenKind.rbracket, "expected ']' after type argument")
+          end
+          qargs = Array[Expr].new()
+          qhas_p = false
+          if self.cur().kind == TokenKind.lparen
+            qargs = self.parse_arg_list()
+            qhas_p = true
+          end
+          qtc = ast.expr_type_call(t_tok.lexeme, qty, mname_q, qtarg, qargs, qhas_p, t_tok.line)
+          qtc.mod_alias = mod_al
+          expr = qtc
+        end
+      elsif k == TokenKind.dot or k == TokenKind.safe_dot
         is_safe = (k == TokenKind.safe_dot)
         _ = self.advance()
         mname = self.expect(TokenKind.ident, "expected field or method name after '.'").lexeme
         targ: TypeRef? = nil
         targs = Array[TypeRef].new()
-        if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open or (self.peek(1).kind == TokenKind.lparen and self.peek(2).kind == TokenKind.type_ident))
+        if self.looks_like_type_arg_list()
           _ = self.advance()
           while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
             targs.push(self.parse_type())
@@ -1740,6 +1889,9 @@ class Parser
         ch = ast.expr_chain(expr, mname, is_safe, targ, args, blk, has_p, ln)
         ch.type_args = targs
         expr = ch
+      elsif k == TokenKind.lparen
+        cargs = self.parse_arg_list()
+        expr = ast.expr_indirect(expr, cargs, ln)
       elsif k == TokenKind.question
         _ = self.advance()
         expr = ast.expr_try(expr, ln)
@@ -1902,7 +2054,7 @@ class Parser
       _ = self.advance()
       call_targs = Array[TypeRef].new()
       extra_field_arg: Expr? = nil
-      if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open or (self.peek(1).kind == TokenKind.lparen and self.peek(2).kind == TokenKind.type_ident))
+      if self.looks_like_type_arg_list()
         _ = self.advance()
         while self.cur().kind != TokenKind.rbracket and self.cur().kind != TokenKind.eof and !self.has_err()
           call_targs.push(self.parse_type())
@@ -1959,10 +2111,14 @@ class Parser
       else
         _ = self.advance()
       end
+      if self.cur().kind == TokenKind.lbrace
+        lit_ty = recv_ty ?? ast.type_named(tname)
+        return self.parse_struct_lit(lit_ty, ln)
+      end
       _ = self.expect(TokenKind.dot, "expected '.' after type name")
       mname = self.expect(TokenKind.ident, "expected static member name after '.'").lexeme
       targ: TypeRef? = nil
-      if self.cur().kind == TokenKind.lbracket and ((self.peek(1).kind == TokenKind.type_ident and self.peek(2).kind != TokenKind.dot) or self.peek(1).kind == TokenKind.attr_open)
+      if self.looks_like_type_arg_list()
         _ = self.advance()
         targ = self.parse_type()
         _ = self.expect(TokenKind.rbracket, "expected ']' after type argument")

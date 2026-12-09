@@ -57,10 +57,36 @@ const g_calc_vtbl: ICalcVtbl = ICalcVtbl.new(&plugin_calc)
 | `Ptr[Void]` / `Ptr[Void]?` | `void*` | Opaque handle |
 | `@[repr(C)] struct S` | `struct S` | Preserves field declaration order and natural C alignment |
 | `@[nogc] Fn(A) -> R` | `R (*)(A)` | Raw C function pointer; `Fn` params in `extern "C"` default to raw function pointers |
+| `@[nogc] Fn(A, ...) -> R` | `R (*)(A, ...)` | Variadic raw C function pointer (requires `@[nogc]` and at least one fixed parameter) |
+| `VaList` | `va_list` | Opaque C variadic cursor (`char*` on Windows, `[1 x __va_list_tag]` on `x86_64` SysV64, 32-byte `struct.__va_list` on Linux `aarch64`) |
 | Plain literal `"fmt\n"` | `const char*` | Implicitly coerces to `.rodata` `Ptr[U8]` at compile time |
 | Dynamic `String` | `s.cstr` (`const char*`) | `O(1)` extraction of NUL-terminated base pointer while `s` stays live |
 
 All `extern "C"` functions are callable inside `@[nogc]` H functions without triggering GC checks. Value aggregates (`@[repr(C)] struct`, `union`, `String`, `Slice`, `StaticArray`, payload `enum`) follow target-aware C ABI lowering (`sysv64`, `win64`, `aapcs64`, `win32`, `sysv32`, and `arm32`).
+
+### C Variadic Function Definitions & `VaList`
+
+Top-level non-generic H functions can accept C variadic arguments with a trailing `...` parameter (requiring at least one fixed parameter before `...`; methods and generic functions cannot use `...`):
+
+```ruby
+@[nogc]
+@[export]
+def sum_i32(count: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  acc: I64 = 0
+  for _ in 0..count
+    acc += va_arg[I32](ap).to_i64
+  end
+  va_end(ap)
+  acc
+end
+```
+
+- **`VaList` & intrinsics:** Initialize a cursor with `VaList.zero()`, then use `va_start(ap)` (only valid inside a variadic `...` function on a mutable local or place), `va_arg[T](ap)`, `va_copy(dst, src)`, and `va_end(ap)`.
+- **C default argument promotions:** At direct and indirect variadic call sites, `F32` promotes to `F64`, `Bool`/`U8`/`U16` zero-extend to `I32`, `I8`/`I16` sign-extend to `I32`, and plain string literals pass as NUL-terminated C `Ptr[U8]`. Consequently, `va_arg[T](ap)` rejects `Void`, `Bool`, `I8`, `I16`, `U8`, `U16`, and `F32` (read `I32`, `U32`, or `F64` instead), as well as `String`, `Array`, `Slice`, `VaList`, and GC `class` types (`Ptr[T]` and `@[repr(C)]` structs are accepted).
+- **Target ABIs:** Windows (`x86_64`, `i686`, `aarch64`) represents `VaList` as `char*` (`Ptr`), `x86_64` SysV64 uses 24-byte `[1 x __va_list_tag]` with parameter pointer decay when passing `VaList` to helpers, and Linux `aarch64` uses 32-byte AAPCS64 `struct.__va_list` with inline register/stack `va_arg` lowering. `--backend c` / `--emit-c` lowers `VaList` and `va_*` through `<stdarg.h>`.
+- **Variadic function pointers:** `@[nogc] Fn(fixed..., ...) -> R` (optionally with `@[callconv("...")]`) represents a C variadic function pointer; `&sum_i32` yields this type and can be invoked directly or through arbitrary callable expressions (`fn_table[i](...)`, `get_cb()(...)`).
 
 ### Linking Foreign Objects & Libraries
 
@@ -74,7 +100,7 @@ Pass object files (`.o`/`.obj`), static archives (`.a`/`.lib`), assembly files (
 
 - **`--emit-c-header <path.h>`:** Emits a C11 header declaring `@[repr(C)]` structs/unions, scalar enums, scalar `const` values, non-NPO `HlOpt_*` optionals, and `extern` function prototypes (including `@[export]` aliases) matching the emitted native object symbols. GC `class` types and payload enums are omitted from the generated header.
 - **`--symbol-prefix <pfx>`:** Prefixes non-`extern`, non-`@[export]` LLVM functions and globals (aside from `main` / `__hl_user_main`) so multiple freestanding `.o`/`.obj` compilation units can link together without helper collisions.
-- **Freestanding Windows PE DLLs:** Combining `--shared --no-gc --freestanding` with a Windows MSVC target passes `/DLL /NODEFAULTLIB` to `link.exe` / `lld-link`, alongside optional `--def <file.def>`, `-e` / `--entry <sym>`, or `/NOENTRY`.
+- **Freestanding Windows PE DLLs:** Combining `--shared --no-gc --freestanding` with a Windows MSVC target passes `/DLL /NODEFAULTLIB` to `link.exe` / `lld-link`, alongside optional `--def <file.def>`, `-e` / `--entry <sym>`, or `/NOENTRY`. Under `--freestanding` on Windows targets (`x86_64`, `i686`, `aarch64`), `hlc` automatically emits a weak hidden `_fltused` symbol (`linkonce_odr hidden global i32 1`, retained via `llvm.compiler.used`) if user code does not define `_fltused`.
 
 ---
 

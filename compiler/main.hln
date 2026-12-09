@@ -273,6 +273,7 @@ end
 def detect_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
   ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
   is_cross_arch = target_triple.len > 0 and ti.arch != os.arch_name()
+  is_cross_os = target_triple.len > 0 and ti.os != os.os_name()
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
       wcands = Array[String].new()
@@ -320,7 +321,13 @@ def detect_runtime_path(h_home: String, target_triple: String, linker_opt: Strin
     end
   end
   cands = Array[String].new()
-  if is_cross_arch
+  if is_cross_arch or is_cross_os
+    cands.push("#{h_home}/libhl_runtime_#{ti.os}_#{ti.arch}.o")
+    cands.push("#{h_home}/lib/libhl_runtime_#{ti.os}_#{ti.arch}.o")
+    cands.push("#{h_home}/build/lib/libhl_runtime_#{ti.os}_#{ti.arch}.o")
+    cands.push("build/lib/libhl_runtime_#{ti.os}_#{ti.arch}.o")
+  end
+  if is_cross_arch and !is_cross_os
     cands.push("#{h_home}/libhl_runtime_#{ti.arch}.o")
     cands.push("#{h_home}/lib/libhl_runtime_#{ti.arch}.o")
     cands.push("#{h_home}/build/lib/libhl_runtime_#{ti.arch}.o")
@@ -343,6 +350,7 @@ end
 def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: String) -> String
   ti = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
   is_cross_arch = target_triple.len > 0 and ti.arch != os.arch_name()
+  is_cross_os = target_triple.len > 0 and ti.os != os.os_name()
   if is_windows_target(target_triple)
     if is_msvc_target(target_triple, linker_opt)
       wcands = Array[String].new()
@@ -386,11 +394,19 @@ def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: 
     return ""
   end
   cands = Array[String].new()
-  if is_cross_arch
+  if is_cross_arch or is_cross_os
+    cands.push("#{h_home}/libhl_runtime_nogc_#{ti.os}_#{ti.arch}.a")
+    cands.push("#{h_home}/lib/libhl_runtime_nogc_#{ti.os}_#{ti.arch}.a")
+    cands.push("#{h_home}/build/lib/libhl_runtime_nogc_#{ti.os}_#{ti.arch}.a")
+    cands.push("build/lib/libhl_runtime_nogc_#{ti.os}_#{ti.arch}.a")
+  end
+  if is_cross_arch and !is_cross_os
     cands.push("#{h_home}/libhl_runtime_nogc_#{ti.arch}.a")
     cands.push("#{h_home}/lib/libhl_runtime_nogc_#{ti.arch}.a")
     cands.push("#{h_home}/build/lib/libhl_runtime_nogc_#{ti.arch}.a")
     cands.push("build/lib/libhl_runtime_nogc_#{ti.arch}.a")
+  end
+  if is_cross_arch or is_cross_os
     i_c: Usize = 0
     while i_c < cands.len
       if os.file_exists(cands[i_c])
@@ -723,7 +739,9 @@ def link_with_gcc(
   if !freestanding_mode
     gcc_args.push("-lm")
     gcc_args.push("-lpthread")
-    gcc_args.push("-ldl")
+    if ti.os != "freebsd"
+      gcc_args.push("-ldl")
+    end
     if os.os_name() == "macos" and ti.os == "macos"
       gcc_args.push("-Wl,-no_uuid")
     end
@@ -735,7 +753,8 @@ def link_with_gcc(
     return os.run_argv(cc_opt, gcc_args)
   end
 
-  if target_triple.len > 0 and (ti.arch != host_arch or ti.os == "none")
+  host_os = os.os_name()
+  if target_triple.len > 0 and (ti.arch != host_arch or ti.os != host_os or ti.os == "none")
     if ti.arch == "aarch64" and ti.os == "linux"
       rc_a64 = os.run_argv("aarch64-linux-gnu-gcc", gcc_args)
       if rc_a64 >= 0
@@ -994,12 +1013,12 @@ def build_static_archive(obj_path: String, extra_link: Array[String], out_path: 
         if arc < 0 and target_triple.len > 0
           arc = os.run_argv("clang", ["--target=#{target_triple}", "-c", el, "-o", tobj])
         end
-      elsif target_triple.len > 0 and ti_ar.arch != host_arch
-        if ti_ar.arch == "aarch64"
+      elsif target_triple.len > 0 and (ti_ar.arch != host_arch or ti_ar.os != os.os_name())
+        if ti_ar.arch == "aarch64" and ti_ar.os == "linux"
           arc = os.run_argv("aarch64-linux-gnu-gcc", ["-c", el, "-o", tobj])
-        elsif ti_ar.arch == "arm"
+        elsif ti_ar.arch == "arm" and ti_ar.os == "linux"
           arc = os.run_argv("arm-linux-gnueabihf-gcc", ["-c", el, "-o", tobj])
-        elsif ti_ar.arch == "x86"
+        elsif ti_ar.arch == "x86" and ti_ar.os == "linux"
           arc = os.run_argv("i686-linux-gnu-gcc", ["-c", el, "-o", tobj])
         end
         if arc < 0

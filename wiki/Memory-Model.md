@@ -28,7 +28,8 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 | `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc_atomic` (scalar fields), `hl_gc_alloc_typed` (<= 64-word bitmask), or `hl_gc_alloc` (rejected under `--no-gc`) |
 | Simple `enum` | `i32` (default) | 4 bytes (or `@[repr(...)]` width) | 0-based variant tag (or explicit integer values under `@[repr(U8..Usize|I8..Isize)]`) |
 | Payload `enum` | `{ i32, ... }` | Tag + aligned payload | `i32` tag plus payload storage sized and aligned to the largest payload variant |
-| `@[nogc] Fn(...) -> R` | `ptr` | 8 bytes | Direct C-ABI function pointer |
+| `@[nogc] Fn(...) -> R` | `ptr` | 8 bytes | Direct C-ABI function pointer (optionally variadic with `...`) |
+| `VaList` | Target ABI (`ptr`, `[1 x __va_list_tag]`, or `struct.__va_list`) | 8 / 24 / 32 bytes | `ptr` (8B/4B) on Windows/macOS/32-bit; 24B `[1 x { i32, i32, ptr, ptr }]` with param pointer decay on `x86_64` SysV64; 32B `{ ptr, ptr, ptr, i32, i32 }` on Linux `aarch64` |
 | `Fn(...) -> R` | `{ ptr, ptr }` | 16 bytes | Fat closure `{ fn_ptr, env_ptr }`; `fn_ptr` takes hidden `env_ptr` as arg 0 |
 | `T?` (NPO eligible) | `ptr` | 8 bytes | Null-Pointer Optimization (`null` represents `nil`) |
 | `T?` (non-NPO) | `{ i1, T }` | `align(T) + sizeof(T)` | Explicit presence flag + inner payload |
@@ -47,7 +48,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 ### Unboxed Value `struct`
 
 - Instances are unboxed values allocated on the stack, inside registers, or embedded directly inside other aggregates, `StaticArray`s, or arenas.
-- Constructing `Vec2.new(3.0, 4.0)` performs zero heap allocation and is legal inside `@[nogc]`.
+- Constructing `Vec2.new(3.0, 4.0)`, `Vec2.zero()`, or named/partial literals `Vec2 { x: 3.0 }` / `Vec2 {}` (which zero-initialize omitted fields and fold into `const` globals when constant) performs zero heap allocation and is legal inside `@[nogc]`.
 - Adding `@[repr(C)]` guarantees C-compatible field order and padding for FFI structs.
 - **Immutability by default:** `struct` parameters and non-`mut` methods cannot assign to `@field`.
 - **In-place mutation (`mut def`):** Declaring a method `mut def scale(factor: F64) -> Void` passes `self` as a hidden `Ptr[Vec2]` pointing to the caller's storage. Calling a `mut def` method on a `const` binding or temporary rvalue (such as `Vec2.new(1.0, 2.0).scale(2.0)`) is a compile-time error.
@@ -226,7 +227,7 @@ end
 
 ## 8. `@[nogc]` Verification & Whole-Target `--no-gc` Mode
 
-Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hln` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` / `libhl_runtime_win.{a,lib}` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. When `--freestanding` (`freestanding = true` in `h.toml`) is also set, no runtime archive or libc is linked, `with_arena`, `Heap.*`, and `puts` are rejected, and bounds/slice traps emit `llvm.trap` instead of calling `abort` or `hl_bounds_check`. Inside any `@[nogc]` function, `--no-gc` build, or `--freestanding` build, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hln` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` / `libhl_runtime_win.{a,lib}` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. When `--freestanding` (`freestanding = true` in `h.toml`) is also set, no runtime archive or libc is linked, `with_arena`, `Heap.*`, and `puts` are rejected, bounds/slice traps emit `llvm.trap` instead of calling `abort` or `hl_bounds_check`, and Windows targets (`x86_64`, `i686`, `aarch64`) automatically emit a weak hidden `_fltused` symbol unless defined by user code. Built-in primitive bit methods (`.clz()`, `.ctz()`, `.popcount()`, `.bswap()`, `.bit_reverse()`, `.rotl(n)`, `.rotr(n)`) and float math methods (`.sqrt()`, `.fabs()`, `.abs()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.copysign(s)`, `.min(b)`, `.max(b)`) are `@[nogc]` and compile with zero `libm` calls under LLVM `--freestanding`. Inside any `@[nogc]` function, `--no-gc` build, or `--freestanding` build, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

@@ -261,6 +261,7 @@ class CEmitter
   cur_mod_id: I32
   cur_self_agg: CAgg?
   cur_fn_ret: TypeRef
+  cur_last_param_c: String
   scope_depth: I32
   next_id: I64
   terminated: Bool
@@ -286,6 +287,7 @@ class CEmitter
     @cur_mod_id = 0
     @cur_self_agg = nil
     @cur_fn_ret = ast.type_simple(TypeKind.void_t)
+    @cur_last_param_c = ""
     @scope_depth = 0
     @next_id = 1
     @terminated = false
@@ -610,6 +612,8 @@ class CEmitter
       "HlString"
     when .arena_t
       "HlArena *"
+    when .va_list_t
+      "va_list"
     when .array_t
       "HlArray *"
     when .slice_t
@@ -672,7 +676,7 @@ class CEmitter
       4
     when .i64_t, .u64_t, .f64_t
       8
-    when .usize_t, .isize_t, .ptr_t, .array_t, .arena_t, .fn_t, .string_t, .slice_t
+    when .usize_t, .isize_t, .ptr_t, .array_t, .arena_t, .fn_t, .string_t, .slice_t, .va_list_t
       pb
     when .static_array_t
       inn = ty.inner
@@ -744,6 +748,12 @@ class CEmitter
       8
     when .usize_t, .isize_t, .ptr_t, .array_t, .arena_t, .fn_t
       pb
+    when .va_list_t
+      sz_va = pb * 3
+      if sz_va < 8
+        return 8
+      end
+      sz_va
     when .string_t, .slice_t
       pb * 2
     when .static_array_t
@@ -840,7 +850,7 @@ class CEmitter
       "0.0"
     when .ptr_t, .array_t, .arena_t
       "NULL"
-    when .string_t, .slice_t
+    when .string_t, .slice_t, .va_list_t
       "{0}"
     when .opt_t
       inn = ty.inner
@@ -869,7 +879,7 @@ class CEmitter
 
   def type_may_hold_gc_ptr(ty: TypeRef) -> Bool
     match ty.kind
-    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t
+    when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .arena_t, .va_list_t
       false
     when .opt_t
       inn = ty.inner
@@ -2098,6 +2108,55 @@ class CEmitter
     when .type_call
       return self.emit_type_call(e)
 
+    when .struct_lit
+      ty_sl_opt = e.inferred_ty
+      if ty_sl_opt == nil
+        ty_sl_opt = e.recv_type
+      end
+      ty_sl = ty_sl_opt ?? ast.type_simple(TypeKind.i64_t)
+      ae_sl = self.find_agg_by_type(ty_sl)
+      if ae_sl != nil
+        stmp = self.fresh("_sl")
+        if e.args.len == 0
+          self.emit_line("#{ae_sl.c_sym} #{stmp} = {0};")
+        else
+          parts_sl = Array[String].new()
+          ki: Usize = 0
+          while ki < e.args.len and ki < e.field_names.len
+            fn_k = e.field_names[ki]
+            fidx_k: Usize = 0
+            got_f = false
+            while fidx_k < ae_sl.decl.fields.len
+              if ae_sl.decl.fields[fidx_k].name == fn_k
+                got_f = true
+                break
+              end
+              fidx_k += 1
+            end
+            if got_f
+              if ki > 0
+                parts_sl.push(", ")
+              end
+              fty_k = ae_sl.decl.fields[fidx_k].ty
+              fv_k = self.coerce_cval(self.emit_expr_expected(e.args[ki], fty_k), fty_k, e.line)
+              parts_sl.push(".f_#{fn_k} = #{fv_k.expr}")
+            end
+            ki += 1
+          end
+          self.emit_line("#{ae_sl.c_sym} #{stmp} = { #{ce_join_chunks(parts_sl)} };")
+        end
+        return CVal.new(stmp, ty_sl, false)
+      end
+      return self.dummy_val(ty_sl)
+
+    when .expr_call
+      cal_ex = e.lhs
+      if cal_ex != nil
+        cal_v = self.emit_expr_expected(cal_ex, nil)
+        return self.emit_fnptr_call(cal_v.expr, cal_v.ty, e.args, e.line)
+      end
+      return self.dummy_val(ast.type_simple(TypeKind.i64_t))
+
     when .chain
       return self.emit_chain(e)
 
@@ -2461,7 +2520,7 @@ class CEmitter
       ci += 1
     end
     pp = Array[String].new()
-    if fn_ty.fn_params.len == 0
+    if fn_ty.fn_params.len == 0 and !fn_ty.fn_variadic
       pp.push("void")
     else
       pi: Usize = 0
@@ -2471,6 +2530,12 @@ class CEmitter
         end
         pp.push(self.c_hdr_decl(fn_ty.fn_params[pi], ""))
         pi += 1
+      end
+      if fn_ty.fn_variadic
+        if fn_ty.fn_params.len > 0
+          pp.push(", ")
+        end
+        pp.push("...")
       end
     end
     cc_a = self.c_callconv_attr(fn_ty.fn_callconv)
@@ -2552,6 +2617,37 @@ class CEmitter
       return self.dummy_val(ast.type_simple(TypeKind.void_t))
     end
 
+    if e.aux == "va_start" and e.args.len == 1
+      ap_c = self.emit_place_lvalue(e.args[0]) ?? self.emit_expr_expected(e.args[0], nil)
+      if @cur_last_param_c.len > 0
+        self.emit_line("va_start(#{ap_c.expr}, #{@cur_last_param_c});")
+      end
+      return self.dummy_val(ast.type_simple(TypeKind.void_t))
+    end
+
+    if e.aux == "va_end" and e.args.len == 1
+      ap_c = self.emit_place_lvalue(e.args[0]) ?? self.emit_expr_expected(e.args[0], nil)
+      self.emit_line("va_end(#{ap_c.expr});")
+      return self.dummy_val(ast.type_simple(TypeKind.void_t))
+    end
+
+    if e.aux == "va_copy" and e.args.len == 2
+      dst_c = self.emit_place_lvalue(e.args[0]) ?? self.emit_expr_expected(e.args[0], nil)
+      src_c = self.emit_place_lvalue(e.args[1]) ?? self.emit_expr_expected(e.args[1], nil)
+      self.emit_line("va_copy(#{dst_c.expr}, #{src_c.expr});")
+      return self.dummy_val(ast.type_simple(TypeKind.void_t))
+    end
+
+    if e.aux == "va_arg" and e.args.len == 1
+      targ_va = e.type_arg
+      if targ_va != nil
+        ap_c = self.emit_place_lvalue(e.args[0]) ?? self.emit_expr_expected(e.args[0], nil)
+        vt = self.fresh("_va")
+        self.emit_line("#{self.c_type(targ_va)} #{vt} = va_arg(#{ap_c.expr}, #{self.c_type(targ_va)});")
+        return CVal.new(vt, targ_va, false)
+      end
+    end
+
     if e.aux == "bitcast" and e.args.len == 1
       targ = e.type_arg
       if targ != nil
@@ -2608,6 +2704,10 @@ class CEmitter
       if rty.kind == TypeKind.named_t
         target_tname = rty.name
       end
+    end
+
+    if target_tname == "VaList" and e.aux == "zero" and e.args.len == 0
+      return CVal.new("{0}", ast.type_simple(TypeKind.va_list_t), false)
     end
 
     if target_tname == "Target" and e.args.len == 0
@@ -2868,12 +2968,70 @@ class CEmitter
       end
     end
 
-    # Integer.as_ptr[T]()
-    if ast.type_is_int(recv.ty) and e.text == "as_ptr"
-      targ = e.type_arg
-      if targ != nil
-        pt = ast.type_ptr(targ)
-        return CVal.new("((#{self.c_type(pt)})(uintptr_t)(#{recv.expr}))", pt, false)
+    # Integer.as_ptr[T]() and bit intrinsics
+    if ast.type_is_int(recv.ty)
+      if e.text == "as_ptr"
+        targ = e.type_arg
+        if targ != nil
+          pt = ast.type_ptr(targ)
+          return CVal.new("((#{self.c_type(pt)})(uintptr_t)(#{recv.expr}))", pt, false)
+        end
+      end
+      bw_i = ast.type_bit_width_for(recv.ty, @target_info.ptr_bits)
+      ct_i = self.c_type(recv.ty)
+      if e.args.len == 0
+        if e.text == "clz"
+          return CVal.new("((#{ct_i})__hl_clz_u((uint64_t)(#{recv.expr}), #{bw_i}))", recv.ty, false)
+        elsif e.text == "ctz"
+          return CVal.new("((#{ct_i})__hl_ctz_u((uint64_t)(#{recv.expr}), #{bw_i}))", recv.ty, false)
+        elsif e.text == "popcount"
+          return CVal.new("((#{ct_i})__hl_popcnt_u((uint64_t)(#{recv.expr}), #{bw_i}))", recv.ty, false)
+        elsif e.text == "bswap"
+          return CVal.new("((#{ct_i})__hl_bswap_u((uint64_t)(#{recv.expr}), #{bw_i}))", recv.ty, false)
+        elsif e.text == "bit_reverse"
+          return CVal.new("((#{ct_i})__hl_bitrev_u((uint64_t)(#{recv.expr}), #{bw_i}))", recv.ty, false)
+        end
+      elsif e.args.len == 1
+        if e.text == "rotl"
+          shv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.u32_t))
+          return CVal.new("((#{ct_i})__hl_rotl_u((uint64_t)(#{recv.expr}), (uint32_t)(#{shv.expr}), #{bw_i}))", recv.ty, false)
+        elsif e.text == "rotr"
+          shv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.u32_t))
+          return CVal.new("((#{ct_i})__hl_rotr_u((uint64_t)(#{recv.expr}), (uint32_t)(#{shv.expr}), #{bw_i}))", recv.ty, false)
+        end
+      end
+    end
+
+    # Float hardware/math intrinsics
+    if ast.type_is_float(recv.ty) and !@freestanding_mode
+      is_f32 = recv.ty.kind == TypeKind.f32_t
+      sfx = ""
+      if is_f32
+        sfx = "f"
+      end
+      if e.args.len == 0
+        if e.text == "sqrt"
+          return CVal.new("sqrt#{sfx}(#{recv.expr})", recv.ty, false)
+        elsif e.text == "fabs" or e.text == "abs"
+          return CVal.new("fabs#{sfx}(#{recv.expr})", recv.ty, false)
+        elsif e.text == "floor"
+          return CVal.new("floor#{sfx}(#{recv.expr})", recv.ty, false)
+        elsif e.text == "ceil"
+          return CVal.new("ceil#{sfx}(#{recv.expr})", recv.ty, false)
+        elsif e.text == "trunc"
+          return CVal.new("trunc#{sfx}(#{recv.expr})", recv.ty, false)
+        elsif e.text == "round"
+          return CVal.new("round#{sfx}(#{recv.expr})", recv.ty, false)
+        end
+      elsif e.args.len == 1
+        bv = self.coerce_cval(self.emit_expr_expected(e.args[0], recv.ty), recv.ty, e.line)
+        if e.text == "copysign"
+          return CVal.new("copysign#{sfx}(#{recv.expr}, #{bv.expr})", recv.ty, false)
+        elsif e.text == "min"
+          return CVal.new("fmin#{sfx}(#{recv.expr}, #{bv.expr})", recv.ty, false)
+        elsif e.text == "max"
+          return CVal.new("fmax#{sfx}(#{recv.expr}, #{bv.expr})", recv.ty, false)
+        end
       end
     end
 
@@ -3395,6 +3553,7 @@ class CEmitter
     @cur_mod_id = fe.owner_mod
     @cur_self_agg = fe.owner_agg
     @cur_fn_ret = fe.ret_ty
+    @cur_last_param_c = ""
     @locals = Array[CLocal].new()
     @cleanups = Array[CCleanup].new()
     @loops = Array[CLoop].new()
@@ -3409,6 +3568,13 @@ class CEmitter
     if oa != nil
       p_offset = 1
     end
+    if fe.is_variadic
+      if fd.params.len > 0
+        @cur_last_param_c = "_p#{fd.params.len - 1 + p_offset}"
+      elsif oa != nil
+        @cur_last_param_c = "_self"
+      end
+    end
 
     # Bind parameters (and `@field` auto-assign params in initialize)
     pi: Usize = 0
@@ -3420,9 +3586,13 @@ class CEmitter
       if pr.is_ivar
         self.emit_line("_self->f_#{pr.name} = #{pname};")
       end
-      cname = self.fresh("_v") + "_#{pr.name}"
-      self.emit_line("#{self.c_type(pty)} #{cname} = #{pname};")
-      @locals.push(CLocal.new(pr.name, cname, pty, nil))
+      if pty.kind == TypeKind.va_list_t
+        @locals.push(CLocal.new(pr.name, pname, pty, nil))
+      else
+        cname = self.fresh("_v") + "_#{pr.name}"
+        self.emit_line("#{self.c_type(pty)} #{cname} = #{pname};")
+        @locals.push(CLocal.new(pr.name, cname, pty, nil))
+      end
       pi += 1
     end
 
@@ -3617,6 +3787,7 @@ class CEmitter
     # Assemble header + declarations + option wrappers + prototypes + function bodies
     hdr = Array[String].new()
     hdr.push("/* Generated C11 bootstrap snapshot emitted by hlc --emit-c */\n")
+    hdr.push("#include <stdarg.h>\n")
     hdr.push("#include <stdbool.h>\n")
     hdr.push("#include <stddef.h>\n")
     hdr.push("#include <stdint.h>\n")
@@ -3632,6 +3803,13 @@ class CEmitter
     hdr.push("typedef struct HlArray { void *data; size_t len; size_t cap; } HlArray;\n")
     hdr.push("typedef struct HlString { uint8_t *ptr; size_t len; } HlString;\n")
     hdr.push("typedef struct HlSlice { void *ptr; size_t len; } HlSlice;\n\n")
+    hdr.push("static inline uint64_t __hl_rotl_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x << k) | (x >> ((uint32_t)bits - k))) & m; }\n")
+    hdr.push("static inline uint64_t __hl_rotr_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x >> k) | (x << ((uint32_t)bits - k))) & m; }\n")
+    hdr.push("static inline uint64_t __hl_clz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int c = 0; for (int i = bits - 1; i >= 0; i--) { if ((x >> i) & 1ULL) break; c++; } return (uint64_t)c; }\n")
+    hdr.push("static inline uint64_t __hl_ctz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; if (x == 0) return (uint64_t)bits; int c = 0; while ((x & 1ULL) == 0ULL) { x >>= 1; c++; } return (uint64_t)c; }\n")
+    hdr.push("static inline uint64_t __hl_popcnt_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t c = 0; while (x) { c += x & 1ULL; x >>= 1; } return c; }\n")
+    hdr.push("static inline uint64_t __hl_bswap_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int nb = bits / 8; uint64_t r = 0; for (int i = 0; i < nb; i++) { r = (r << 8) | ((x >> (i * 8)) & 0xffULL); } return r; }\n")
+    hdr.push("static inline uint64_t __hl_bitrev_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t r = 0; for (int i = 0; i < bits; i++) { r = (r << 1) | ((x >> i) & 1ULL); } return r; }\n\n")
 
     if @freestanding_mode
       hdr.push("static inline void __hl_fs_memcpy(void *d, const void *s, size_t n) { uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s; size_t i = 0; while (i < n) { dp[i] = sp[i]; i++; } }\n")
@@ -4093,12 +4271,19 @@ class CEmitter
     hdr = Array[String].new()
     hdr.push("/* Generated by hlc --emit-c-header */\n")
     hdr.push("#pragma once\n")
-    hdr.push("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n")
+    hdr.push("#include <stdarg.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n")
     hdr.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
     hdr.push("typedef struct HlArena HlArena;\n")
     hdr.push("typedef struct HlArray { void *data; size_t len; size_t cap; } HlArray;\n")
     hdr.push("typedef struct HlString { uint8_t *ptr; size_t len; } HlString;\n")
     hdr.push("typedef struct HlSlice { void *ptr; size_t len; } HlSlice;\n\n")
+    hdr.push("static inline uint64_t __hl_rotl_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x << k) | (x >> ((uint32_t)bits - k))) & m; }\n")
+    hdr.push("static inline uint64_t __hl_rotr_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x >> k) | (x << ((uint32_t)bits - k))) & m; }\n")
+    hdr.push("static inline uint64_t __hl_clz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int c = 0; for (int i = bits - 1; i >= 0; i--) { if ((x >> i) & 1ULL) break; c++; } return (uint64_t)c; }\n")
+    hdr.push("static inline uint64_t __hl_ctz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; if (x == 0) return (uint64_t)bits; int c = 0; while ((x & 1ULL) == 0ULL) { x >>= 1; c++; } return (uint64_t)c; }\n")
+    hdr.push("static inline uint64_t __hl_popcnt_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t c = 0; while (x) { c += x & 1ULL; x >>= 1; } return c; }\n")
+    hdr.push("static inline uint64_t __hl_bswap_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int nb = bits / 8; uint64_t r = 0; for (int i = 0; i < nb; i++) { r = (r << 8) | ((x >> (i * 8)) & 0xffULL); } return r; }\n")
+    hdr.push("static inline uint64_t __hl_bitrev_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t r = 0; for (int i = 0; i < bits; i++) { r = (r << 1) | ((x >> i) & 1ULL); } return r; }\n\n")
 
     body_h = Array[String].new()
 

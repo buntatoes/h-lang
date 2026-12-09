@@ -2054,6 +2054,176 @@ EOF
 grep -Fq 'icmp ugt i64' "$TMP_DIR/i686_idx64.ll"
 grep -Fq '4294967295' "$TMP_DIR/i686_idx64.ll"
 
+# Freestanding Windows PE DLL across x86_64/i686/aarch64 with VaList, named struct lit, float/bit intrinsics, and auto _fltused
+cat << 'EOF' > "$TMP_DIR/win_fs_probe.hln"
+struct WinFsHdr
+  a: U32
+  b: U32
+end
+@[nogc]
+@[callconv("winapi")]
+@[export]
+def _DllMainCRTStartup(inst: Ptr[Void]?, reason: U32, reserved: Ptr[Void]?) -> I32
+  1
+end
+@[nogc]
+@[export]
+def win_fs_va_sum(n: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  s: I64 = 0
+  i: I32 = 0
+  while i < n
+    s += va_arg[I32](ap).to_i64
+    i += 1
+  end
+  va_end(ap)
+  s
+end
+@[nogc]
+@[export("strlen")]
+def win_fs_strlen(s: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while s[i] != 0
+    i += 1
+  end
+  i
+end
+@[nogc]
+@[export]
+def win_fs_math_probe(x: F64, y: F64) -> F64
+  a = x.floor() + x.ceil() + x.trunc() + x.round() + x.fabs()
+  b = y.abs().sqrt().copysign(x)
+  c = a.min(b) + a.max(b)
+  c + win_fs_strlen("hlc".cstr).to_f64 + win_fs_va_sum(2, 3.to_i32, 4.to_i32).to_f64 + (WinFsHdr { a: 5 }).a.to_f64 + (0x12345678.to_u32.bswap.popcount).to_f64
+end
+EOF
+"$HLC" --target x86_64-pc-windows-msvc --emit-llvm --no-gc --freestanding -O2 "$TMP_DIR/win_fs_probe.hln" -o "$TMP_DIR/win_fs_probe.ll"
+grep -q '"no-builtins"' "$TMP_DIR/win_fs_probe.ll"
+if command -v opt >/dev/null 2>&1; then
+  opt -passes='default<O2>' -S "$TMP_DIR/win_fs_probe.ll" -o "$TMP_DIR/win_fs_probe_opt.ll"
+  if grep -q 'unreachable' "$TMP_DIR/win_fs_probe_opt.ll"; then
+    echo "error: --freestanding strlen optimized to unreachable"
+    exit 1
+  fi
+fi
+for wt in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+  "$HLC" --target "$wt" --shared --no-gc --freestanding "$TMP_DIR/win_fs_probe.hln" -o "$TMP_DIR/win_fs_${wt}.dll"
+done
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+  cat << 'EOF' > "$TMP_DIR/arm64_va_probe.hln"
+@[nogc]
+def take_va_arm64(ap: VaList) -> I64
+  a = va_arg[I32](ap).to_i64
+  b = va_arg[I64](ap)
+  a * 100 + b
+end
+@[nogc]
+@[export]
+def arm64_va_probe(seed: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  ap2 = VaList.zero()
+  va_copy(ap2, ap)
+  sub = take_va_arm64(ap2)
+  va_end(ap2)
+  x = va_arg[I32](ap).to_i64
+  y = va_arg[I64](ap)
+  f = va_arg[F64](ap)
+  va_end(ap)
+  b = (0x01020304.to_u32.bswap.popcount).to_i64
+  m = (f.floor() + f.ceil() + f.trunc() + f.round() + f.fabs() + (3.0).min(7.0) + (3.0).max(7.0)).to_i64
+  seed.to_i64 + sub + x + y + b + m
+end
+EOF
+  cat << 'EOF' > "$TMP_DIR/arm64_va_host.c"
+#include <stdint.h>
+extern int64_t arm64_va_probe(int32_t seed, ...);
+int main(void) {
+  int64_t r = arm64_va_probe(5, 4, (int64_t)100, -2.5);
+  return (r == 616) ? 0 : 1;
+}
+EOF
+  "$HLC" --target aarch64-unknown-linux-gnu --no-gc --freestanding -c "$TMP_DIR/arm64_va_probe.hln" -o "$TMP_DIR/arm64_va_probe.o"
+  aarch64-linux-gnu-gcc -static "$TMP_DIR/arm64_va_host.c" "$TMP_DIR/arm64_va_probe.o" -o "$TMP_DIR/arm64_va_bin"
+  qemu-aarch64 "$TMP_DIR/arm64_va_bin"
+fi
+
+# Verify SysV64 multi-branch va_arg at -O0 (-g) and non-inlined naked asm at -O2
+cat << 'EOF' > "$TMP_DIR/sysv_va_naked_probe.hln"
+@[cfg(all(arch = "x86_64", not(os = "windows")))]
+@[callconv("naked")]
+@[nogc]
+def nk_sub(_a: I32, _b: I32) -> I32
+  asm("movl %edi, %eax\nsubl %esi, %eax\nret")
+end
+@[cfg(not(all(arch = "x86_64", not(os = "windows"))))]
+@[nogc]
+def nk_sub(a: I32, b: I32) -> I32
+  a - b
+end
+@[nogc]
+def va_branch(kind: I32, ap: VaList) -> I64
+  if kind == 1
+    va_arg[I32](ap).to_i64
+  elsif kind == 2
+    va_arg[I64](ap)
+  else
+    va_arg[F64](ap).trunc().to_i64
+  end
+end
+@[nogc]
+def va_driver(n: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  s: I64 = 0
+  i: I32 = 0
+  while i < n
+    k = va_arg[I32](ap)
+    s += va_branch(k, ap)
+    i += 1
+  end
+  va_end(ap)
+  s
+end
+def main() -> I32
+  v = va_driver(5, 1.to_i32, 11.to_i32, 2.to_i32, 200.to_i64, 3.to_i32, 9.9, 1.to_i32, 5.to_i32, 2.to_i32, 300.to_i64)
+  d = nk_sub(60.to_i32, 18.to_i32).to_i64
+  if v == 525 and d == 42
+    return 0
+  end
+  1
+end
+EOF
+"$HLC" -O2 --emit-llvm "$TMP_DIR/sysv_va_naked_probe.hln" -o "$TMP_DIR/sysv_va_naked_probe.ll"
+grep -q 'naked' "$TMP_DIR/sysv_va_naked_probe.ll"
+grep -q 'noinline' "$TMP_DIR/sysv_va_naked_probe.ll"
+"$HLC" -g "$TMP_DIR/sysv_va_naked_probe.hln" -o "$TMP_DIR/sysv_o0_bin"
+"$TMP_DIR/sysv_o0_bin"
+"$HLC" -O2 "$TMP_DIR/sysv_va_naked_probe.hln" -o "$TMP_DIR/sysv_o2_bin"
+"$TMP_DIR/sysv_o2_bin"
+
+# Verify FreeBSD x86_64/aarch64 @[cfg(os = "freebsd")] & freestanding/shared object codegen
+cat << 'EOF' > "$TMP_DIR/freebsd_probe.hln"
+@[cfg(os = "freebsd")]
+@[export("fb_probe_val")]
+@[nogc]
+def fb_probe_val() -> I32
+  77
+end
+@[cfg(not(os = "freebsd"))]
+@[export("fb_probe_val")]
+@[nogc]
+def fb_probe_val() -> I32
+  11
+end
+EOF
+for fbt in x86_64-unknown-freebsd aarch64-unknown-freebsd; do
+  "$HLC" --target "$fbt" -c --no-gc --freestanding --emit-llvm "$TMP_DIR/freebsd_probe.hln" -o "$TMP_DIR/fb_${fbt}.ll"
+  grep -q 'ret i32 77' "$TMP_DIR/fb_${fbt}.ll"
+  "$HLC" --target "$fbt" -c --no-gc --freestanding "$TMP_DIR/freebsd_probe.hln" -o "$TMP_DIR/fb_${fbt}.o"
+done
+
 echo "  ARM64/ARM32/i686/WinARM64 cross-compile, AAPCS64+SysV64 C<->H ABI interop, AArch64 GC runtime, and --freestanding passed"
 
 echo "=== 12. Optional LLVM (NO_LLVM=1) & C backend ==="

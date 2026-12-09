@@ -15,6 +15,7 @@ enum TypeKind
   f64_t
   string_t
   arena_t
+  va_list_t
   ptr_t
   array_t
   slice_t
@@ -33,6 +34,8 @@ class TypeRef
   fn_ret: TypeRef?
   fn_nogc: Bool
   fn_callconv: String
+  fn_variadic: Bool
+  mod_alias: String
   type_args: Array[TypeRef]
   resolved_mod: I32
 
@@ -46,6 +49,8 @@ class TypeRef
     @fn_nogc: Bool
   )
     @fn_callconv = ""
+    @fn_variadic = false
+    @mod_alias = ""
     @type_args = Array[TypeRef].new()
     @resolved_mod = -1
   end
@@ -67,6 +72,19 @@ end
 
 def type_named_gen(name: String, targs: Array[TypeRef]) -> TypeRef
   t = TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+  t.type_args = targs
+  t
+end
+
+def type_named_qual(mod_alias: String, name: String) -> TypeRef
+  t = TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+  t.mod_alias = mod_alias
+  t
+end
+
+def type_named_qual_gen(mod_alias: String, name: String, targs: Array[TypeRef]) -> TypeRef
+  t = TypeRef.new(TypeKind.named_t, name, nil, 0, Array[TypeRef].new(), nil, false)
+  t.mod_alias = mod_alias
   t.type_args = targs
   t
 end
@@ -104,6 +122,13 @@ def type_fn_cc(params: Array[TypeRef], ret: TypeRef, is_nogc: Bool, callconv: St
   t
 end
 
+def type_fn_full(params: Array[TypeRef], ret: TypeRef, is_nogc: Bool, callconv: String, is_variadic: Bool) -> TypeRef
+  t = TypeRef.new(TypeKind.fn_t, "", nil, 0, params, ret, is_nogc)
+  t.fn_callconv = norm_callconv(callconv)
+  t.fn_variadic = is_variadic
+  t
+end
+
 def type_opt(inner: TypeRef) -> TypeRef
   TypeRef.new(TypeKind.opt_t, "", inner, 0, Array[TypeRef].new(), nil, false)
 end
@@ -117,6 +142,9 @@ def type_eql(a: TypeRef, b: TypeRef) -> Bool
       return false
     end
     if a.resolved_mod >= 0 and b.resolved_mod >= 0 and a.resolved_mod != b.resolved_mod
+      return false
+    end
+    if (a.resolved_mod < 0 or b.resolved_mod < 0) and a.mod_alias != b.mod_alias
       return false
     end
     ti: Usize = 0
@@ -142,7 +170,7 @@ def type_eql(a: TypeRef, b: TypeRef) -> Bool
     return false
   end
   if a.kind == TypeKind.fn_t
-    if a.fn_nogc != b.fn_nogc or norm_callconv(a.fn_callconv) != norm_callconv(b.fn_callconv) or a.fn_params.len != b.fn_params.len
+    if a.fn_nogc != b.fn_nogc or a.fn_variadic != b.fn_variadic or norm_callconv(a.fn_callconv) != norm_callconv(b.fn_callconv) or a.fn_params.len != b.fn_params.len
       return false
     end
     ar = a.fn_ret
@@ -276,6 +304,8 @@ def type_mangle(t: TypeRef) -> String
     "String"
   when .arena_t
     "Arena"
+  when .va_list_t
+    "VaList"
   when .ptr_t
     inn = t.inner
     if inn != nil
@@ -319,16 +349,23 @@ def type_mangle(t: TypeRef) -> String
       s = "#{s}_#{type_mangle(t.fn_params[i])}"
       i += 1
     end
+    if t.fn_variadic
+      s = "#{s}_VA"
+    end
     r = t.fn_ret
     if r != nil
       s = "#{s}_R_#{type_mangle(r)}"
     end
     s
   when .named_t
-    if t.type_args.len == 0
-      return t.name
+    base = t.name
+    if t.mod_alias.len > 0 and t.resolved_mod < 0
+      base = "#{t.mod_alias}_#{t.name}"
     end
-    s = t.name
+    if t.type_args.len == 0
+      return base
+    end
+    s = base
     i: Usize = 0
     while i < t.type_args.len
       s = "#{s}__#{type_mangle(t.type_args[i])}"
@@ -383,6 +420,9 @@ def type_mangle_unique(t: TypeRef) -> String
       s = "#{s}_#{type_mangle_unique(t.fn_params[i])}"
       i += 1
     end
+    if t.fn_variadic
+      s = "#{s}_VA"
+    end
     r = t.fn_ret
     if r != nil
       s = "#{s}_R_#{type_mangle_unique(r)}"
@@ -392,6 +432,8 @@ def type_mangle_unique(t: TypeRef) -> String
     base = t.name
     if t.resolved_mod >= 0
       base = "m#{t.resolved_mod}_#{t.name}"
+    elsif t.mod_alias.len > 0
+      base = "#{t.mod_alias}_#{t.name}"
     end
     if t.type_args.len == 0
       return base
@@ -414,7 +456,7 @@ def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRe
   end
   if t.kind == TypeKind.named_t
     if t.type_args.len == 0
-      if t.resolved_mod < 0
+      if t.resolved_mod < 0 and t.mod_alias.len == 0
         i: Usize = 0
         while i < names.len
           if names[i] == t.name
@@ -430,6 +472,14 @@ def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRe
     while i < t.type_args.len
       new_args.push(type_subst(t.type_args[i], names, vals))
       i += 1
+    end
+    if t.mod_alias.len > 0
+      return type_named_qual_gen(t.mod_alias, t.name, new_args)
+    end
+    if t.resolved_mod >= 0
+      nt = type_named_gen(t.name, new_args)
+      nt.resolved_mod = t.resolved_mod
+      return nt
     end
     return type_named_gen(t.name, new_args)
   end
@@ -480,7 +530,7 @@ def type_subst(t: TypeRef, names: Array[String], vals: Array[TypeRef]) -> TypeRe
     if rr != nil
       nr = type_subst(rr, names, vals)
     end
-    return type_fn_cc(np, nr, t.fn_nogc, t.fn_callconv)
+    return type_fn_full(np, nr, t.fn_nogc, t.fn_callconv, t.fn_variadic)
   end
   t
 end
@@ -833,6 +883,7 @@ class FnDecl
   body: Array[Stmt]
   is_nogc: Bool
   is_mut: Bool
+  is_variadic: Bool
   is_export: Bool
   export_name: String
   export_aliases: Array[String]
@@ -845,6 +896,7 @@ class FnDecl
   line: I64
 
   def initialize(@name: String, @params: Array[Param], @ret: TypeRef, @body: Array[Stmt], @is_nogc: Bool, @is_mut: Bool)
+    @is_variadic = false
     @is_export = false
     @export_name = ""
     @export_aliases = Array[String].new()
@@ -889,6 +941,7 @@ class MatchPat
   variant_name: String
   bindings: Array[String]
   expr: Expr?
+  mod_alias: String
 
   def initialize(
     @is_enum_pat: Bool,
@@ -897,6 +950,7 @@ class MatchPat
     @bindings: Array[String],
     @expr: Expr?
   )
+    @mod_alias = ""
   end
 end
 
@@ -1003,6 +1057,7 @@ enum ExprKind
   str_lit
   str_interp
   array_lit
+  struct_lit
   ident
   ivar
   fn_ref
@@ -1012,6 +1067,7 @@ enum ExprKind
   unary
   binary
   call
+  expr_call
   type_call
   chain
   match_e
@@ -1048,6 +1104,8 @@ class Expr
   inferred_ty: TypeRef?
   resolved_sym: String
   resolved_fn_id: I32
+  mod_alias: String
+  field_names: Array[String]
   line: I64
 
   def initialize(
@@ -1081,6 +1139,8 @@ class Expr
     @inferred_ty = nil
     @resolved_sym = ""
     @resolved_fn_id = -1
+    @mod_alias = ""
+    @field_names = Array[String].new()
   end
 end
 
@@ -1154,6 +1214,17 @@ end
 
 def expr_type_call(type_name: String, recv_ty: TypeRef?, method_name: String, type_arg: TypeRef?, args: Array[Expr], has_parens: Bool, line: I64) -> Expr
   Expr.new(ExprKind.type_call, type_name, method_name, 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, args, recv_ty, type_arg, Array[MatchArm].new(), Array[Stmt].new(), false, has_parens, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+end
+
+def expr_struct_lit(ty: TypeRef, fnames: Array[String], vals: Array[Expr], line: I64) -> Expr
+  e = Expr.new(ExprKind.struct_lit, ty.name, "", 0, 0.0, false, UnaryOp.neg, BinOp.add, nil, nil, vals, ty, nil, Array[MatchArm].new(), Array[Stmt].new(), false, false, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
+  e.mod_alias = ty.mod_alias
+  e.field_names = fnames
+  e
+end
+
+def expr_indirect(callee: Expr, args: Array[Expr], line: I64) -> Expr
+  Expr.new(ExprKind.expr_call, "", "", 0, 0.0, false, UnaryOp.neg, BinOp.add, callee, nil, args, nil, nil, Array[MatchArm].new(), Array[Stmt].new(), false, true, false, nil, Array[Param].new(), nil, Array[Stmt].new(), false, line)
 end
 
 def expr_chain(recv: Expr, name: String, safe_nav: Bool, type_arg: TypeRef?, args: Array[Expr], block: DoBlock?, has_parens: Bool, line: I64) -> Expr
