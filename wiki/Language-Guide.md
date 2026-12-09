@@ -1,6 +1,6 @@
 # Language Guide
 
-**H** combines Ruby-style block syntax (`def ... end`, `do |x| ... end`) and dot-chaining with static typing, compile-time nil safety, range/collection `for .. in` loops, operator overloading, default parameter values, and AOT compilation to native code via LLVM.
+**H** combines Ruby-style block syntax (`def ... end`, `do |x| ... end`) and dot-chaining with static typing, compile-time nil safety, range/collection `for .. in` loops, operator overloading, default parameter values, and ahead-of-time compilation to native code via LLVM (or C via `--backend c` for the bootstrap subset).
 
 ---
 
@@ -45,9 +45,10 @@ is_valid = score > high_score \
 - **Integers:** Decimal (`42`, `1_000_000`, up to `18446744073709551615` for `U64`/`Usize`) and hexadecimal (`0xFF`, `0x10_20`, up to `0xFFFFFFFFFFFFFFFF`). Unannotated integer literals default to `I64`, and adapt automatically to the expected integer type in typed bindings, parameters, returns, ranges, and comparisons.
 - **Floats:** Decimal with fractional part (`3.14`, `1_000.5`). Default to `F64` and adapt to `F32` when expected.
 - **Characters:** Single-quoted ASCII byte literals (`'a'`, `'\n'`, `'\0'`, `'\\'`, `'\''`) producing `U8`.
-- **Strings:**
+- **Strings & UTF-16:**
   - Plain literals (`"hello\n"`) contain no `#{...}` interpolation, live in `.rodata`, are valid inside `@[nogc]`, and coerce implicitly to `Ptr[U8]` for C APIs.
   - Interpolated strings (`"x=#{x}, ok=#{flag}"`) evaluate embedded expressions and allocate a GC-managed `String`. Supported escape sequences: `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\0`, `\#`.
+  - `utf16("literal")` produces a compile-time NUL-terminated UTF-16LE `Slice[U16]` (or `Ptr[U16]` when expected by type) in `.rodata` and is valid inside `@[nogc]` and `const` globals.
 
 ---
 
@@ -55,8 +56,8 @@ is_valid = score > high_score \
 
 | Category | Types | Notes |
 | :--- | :--- | :--- |
-| Signed integers | `I8`, `I16`, `I32`, `I64` | Two's complement |
-| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (64-bit on Linux and Windows x86_64) |
+| Signed integers | `I8`, `I16`, `I32`, `I64`, `Isize` | Two's complement (`Isize` is pointer-width: 64-bit or 32-bit depending on target) |
+| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `Usize` | `Usize` is pointer-width (`64`-bit on `x86_64`/`aarch64`, `32`-bit on `arm`/`x86`) |
 | Floating point | `F32`, `F64` | IEEE-754 single and double precision |
 | Boolean & Void | `Bool`, `Void` | `true`, `false` |
 | Text | `String` | Immutable 16-byte `{ ptr, len }` NUL-terminated view |
@@ -67,7 +68,7 @@ is_valid = score > high_score \
 
 H does not perform silent lossy numeric conversions. Use explicit cast methods on any numeric value:
 
-- Signed: `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64`
+- Signed: `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64`, `.to_isize`
 - Unsigned: `.to_u8`, `.to_u16`, `.to_u32`, `.to_u64`, `.to_usize`
 - Floating-point: `.to_f32`, `.to_f64`
 
@@ -102,7 +103,7 @@ g_counter: I64 = 0
 | Group | Operators |
 | :--- | :--- |
 | Arithmetic | `+`, `-`, `*`, `/`, `%`, unary `-` |
-| Compound assignment | `+=`, `-=`, `*=`, `/=` |
+| Compound assignment | `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `\|=`, `^=`, `<<=`, `>>=` |
 | Bitwise | `&`, `|`, `^`, `~`, `<<`, `>>` |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
 | Logical (short-circuiting, strict `Bool`) | `and` / `&&`, `or` / `||`, `!` / `not` |
@@ -316,8 +317,8 @@ end
 ```
 
 - **Construction:** `Vec2.new(3.0, 4.0)` constructs a `struct` directly from its fields in declaration order. `Player.new("Lin", 100)` allocates on the GC heap and runs `initialize(...)` if defined (otherwise initializes fields positionally).
-- **`@field` shorthand in `initialize`:** Parameters prefixed with `@` (such as `@name: String`) automatically assign directly to the corresponding instance field before the constructor body executes.
-- **Mutation rules:** `struct` methods cannot assign to `@field` unless declared `mut def`. `class` methods receive a GC reference pointer and may mutate fields directly. See [Memory Model](Memory-Model.md) for ABI details.
+- **`@field` shorthand:** Parameters prefixed with `@` (such as `@name: String`) automatically assign directly to the corresponding instance field before the method body runs. This shorthand is valid on `class` methods (including `initialize`) and `mut def` methods of value `struct`s, and is rejected on free functions and non-`mut` `struct` methods.
+- **Mutation rules:** `struct` methods cannot assign to `@field` unless declared `mut def` (including `mut def []=`). `class` methods receive a GC reference pointer and may mutate fields directly. See [Memory Model](Memory-Model.md) for ABI details.
 
 ### Operator Overloading
 
@@ -469,7 +470,7 @@ repeat_scaled(10) do |x|
 end
 ```
 
-Functions using `yield` cannot be referenced with `&fn_name`.
+Functions using `yield` cannot be referenced with `&fn_name`, and uncalled `yield` functions/methods are still typechecked.
 
 ### First-Class Closures (`fn(...) -> R do ... end`)
 
@@ -489,15 +490,22 @@ Stateless closures whose body performs no GC operations automatically have type 
 
 ---
 
-## 8. Payload `enum`s & Exhaustive `match`
+## 8. Payload `enum`s, `@[repr(...)]` Enums & Exhaustive `match`
 
-Enums support both simple C-style discriminants and algebraic sum types with per-variant typed payloads:
+Enums support both C-ABI integer-backed discriminants and algebraic sum types with per-variant typed payloads:
 
 ```ruby
 enum Color
   red
   green
   blue
+end
+
+@[repr(U32)]
+enum Status
+  ok = 0
+  busy = 0x10
+  err_io = 0x80000005
 end
 
 enum Token
@@ -508,7 +516,8 @@ enum Token
 end
 ```
 
-Construct variants with `EnumName.variant` or `EnumName.variant(args...)`.
+- **Payloadless integer-backed enums (`@[repr(...)]`):** Attach `@[repr(U8 | I8 | U16 | I16 | U32 | I32 | U64 | I64 | Usize | Isize)]` to control the exact C-ABI backing integer width and signedness, assign explicit integer discriminants (`variant = value`), convert integers with `Status.from_raw(raw_val)`, and cast back with `.to_u32` / `.to_i64` / etc.
+- **Construction:** Construct variants with `EnumName.variant` or `EnumName.variant(args...)`.
 
 `match` works as either a statement or a value-producing expression:
 
@@ -537,7 +546,7 @@ end
 - **Enum exhaustiveness:** Matching on an `enum` without an `else` branch requires every variant to be covered exactly once. Missing or duplicate variants are compile-time errors.
 - **Shorthand & destructuring:** Use `.variant` or `EnumName.variant`, destructure payloads with `.variant(a, b)`, and ignore individual payload slots with `_` (e.g., `when .err(_)`).
 - **Multiple patterns:** A single `when` arm accepts comma-separated patterns (`when .red, .blue` or `when '+', '-'`).
-- **Primitive & `String` matching:** `match` also matches integers, `U8` character literals, and `String` values (using byte-wise `hl_str_eq_len`).
+- **Primitive, `Bool`, & `String` matching:** `match` also matches integers, `U8` character literals, `Bool`, and `String` values (using byte-wise `hl_str_eq_len`).
 
 ---
 
@@ -557,31 +566,34 @@ def work() -> Void
 end
 ```
 
-`defer` shares the compiler's scoped cleanup stack with `with_arena`, so interleaved `defer` statements and `with_arena` blocks tear down in strict reverse lexical order.
+`defer` shares the compiler's scoped cleanup stack with `with_arena`, so interleaved `defer` statements and `with_arena` blocks tear down in strict reverse lexical order. Because `defer` runs during scope unwind, `?`, `return`, `break`, and `next` are rejected inside `defer`, and flow-narrowed variables captured by an active `defer` cannot be reassigned later in that scope.
 
 ---
 
 ## 10. Modules & `import`
 
-Every `.hln` file is a module. Import other modules at the top of a file:
+Every `.hln` file is a module. Import other modules at the top of a file (optionally gated by `@[cfg(...)]`):
 
 ```ruby
 import math_a                  # alias defaults to "math_a"
 import math_b as mb            # explicit alias "mb"
 import "std/str" as str        # path import with alias
 import http                    # resolves automatically from std/http.hln or $H_HOME/std/http.hln
+
+@[cfg(windows)]
+import win_helpers
 ```
 
 ### Resolution Order
 
 For `import target`, the compiler appends `.hln` if omitted and searches in strict order:
 
-1. Explicit `[dependencies]` declared in `h.toml` (`<dep_dir>/lib.hln` -> `<dep_dir>/<name>.hln` -> `<dep_dir>/main.hln`, or `<dep_dir>/<subpath>.hln`)
+1. Explicit `[dependencies]` declared in `h.toml` (`lib.hln` -> `src/lib.hln` -> `<name>.hln` -> `src/<name>.hln` -> `main.hln` -> `src/main.hln`, or `<subpath>.hln` / `src/<subpath>.hln`)
 2. Relative to the importing file's directory (`<parent_dir>/<target>.hln`)
 3. Relative to the current working directory or absolute path (`<target>.hln`)
 4. Extra include directories supplied via `-I <dir>`
 5. Local standard library directory (`std/<target>.hln`)
-6. Installed `$H_HOME` standard library directory (`$H_HOME/std/<target>.hln` and `$H_HOME/<target>.hln`, auto-detected from `/proc/self/exe` or `$H_HOME`)
+6. Installed `$H_HOME` standard library directory (`$H_HOME/std/<target>.hln` and `$H_HOME/<target>.hln`, auto-detected from `os.exe_path()` or `$H_HOME`)
 
 Cyclic imports are detected during module loading and rejected at compile time.
 
@@ -593,18 +605,26 @@ Cyclic imports are detected during module loading and rejected at compile time.
 
 ---
 
-## 11. Low-Level Layout, Inline Assembly, & Concurrency Intrinsics
+## 11. Low-Level Layout, Conditional Compilation, Assembly, & Atomics
 
-### C-ABI `union`, `@[packed]`, `@[align(N)]`, & Layout Queries
+### C-ABI `union`, `@[packed]`, `@[align(N)]`, Symbol Attributes & Layout Queries
 
 - **`union Name ... end`:** Unboxed C-ABI untagged union where every field starts at byte offset `0`, sized to the largest field rounded up to maximum field alignment (`TypeName.zero()` zero-initializes any `struct` or `union`). Sub-byte C bitfields are not implemented.
 - **`@[packed]` & `@[align(N)]`:** `@[packed]` on a `struct` emits packed 1-byte-aligned layout with zero inter-field padding; `@[align(N)]` (power-of-two `N`) sets minimum alignment on structs or globals and pads struct size to a multiple of `N`.
+- **Section, retention, & visibility attributes:** `@[section(".name")]` places functions or globals in an explicit object section, `@[used]` retains declarations via `llvm.compiler.used`, and `@[visibility("default" | "hidden" | "protected")]` overrides symbol visibility per declaration.
 - **Compile-time layout & assertions:** `sizeof[T]() -> Usize`, `alignof[T]() -> Usize`, `offsetof[T, field]() -> Usize` (or `offsetof[T]("field")`), `static_assert(cond, "msg")`, `bitcast[Dst](val)` (compile-time equal-size check), and `field_parent_ptr[Parent](field_ptr, field) -> Ptr[Parent]`.
+
+### Conditional Compilation (`@[cfg(...)]` & `Target.*`)
+
+- **`@[cfg(...)]`:** Gates `import`, `extern`, `const`/global, `struct`/`union`/`class`, `enum`, `interface`, `def`, and top-level `static_assert` or `global_asm` declarations at load/typecheck time.
+  - Supported key-value predicates: `os = "linux"|"windows"|"macos"|"freebsd"|"none"`, `arch = "x86_64"|"aarch64"|"arm"|"x86"` (`arm64`/`amd64`/`i386`/`i686` normalized), `abi = "gnu"|"msvc"|"musl"|"gnueabihf"|"none"`, and `ptr_bits = 32|64`.
+  - Supported shorthands & combinators: `linux`, `windows`, `macos`, `freebsd`, `x86_64`, `aarch64`, `arm64`, `arm`, `x86`, `nogc`, `no_gc`, `freestanding`, custom flags passed with `--cfg <flag>`, and boolean combinators `all(...)`, `any(...)`, `not(...)`.
+- **`Target.*` introspection:** Compile-time target constants usable in `static_assert` and regular expressions: `Target.os`, `Target.arch`, `Target.abi` (`String`), `Target.ptr_bits` (`I32`), and `Target.is_windows`, `Target.is_linux`, `Target.is_64bit`, `Target.is_freestanding`, `Target.is_nogc` (`Bool`).
 
 ### LLVM Inline & Module Assembly (`asm`, `asm_intel`, `asm_pure`, `global_asm`, `naked`)
 
-- **Inline assembly:** `asm[R](template, constraints, args...)` (AT&T syntax), `asm_intel[R](...)` (Intel syntax), and `asm_pure[R](...)` (side-effect-free for optimizer CSE/DCE; omit `[R]` when returning `Void`). Multi-output constraints (e.g. `cpuid` `"={eax},={ebx},={ecx},={edx},..."`) unpack into `@[repr(C)]` structs.
-- **Module-level & naked assembly:** Top-level `global_asm("...")` appends raw target assembly to the LLVM module, and `@[callconv("naked")]` emits zero compiler prologue/epilogue (allowing only `asm` / `asm_intel` statements inside the body). Inline/module assembly and `naked` functions target LLVM only (x86_64 is what the test suite exercises) and are not lowered by `--emit-c`.
+- **Inline assembly:** `asm[R](template, constraints, args...)` (AT&T syntax on x86, standard syntax on ARM/AArch64), `asm_intel[R](...)` (Intel syntax), and `asm_pure[R](...)` (side-effect-free for optimizer CSE/DCE; omit `[R]` when returning `Void`). Multi-output constraints (e.g. `cpuid` `"={eax},={ebx},={ecx},={edx},..."`) unpack into `@[repr(C)]` structs.
+- **Module-level & naked assembly:** Top-level `global_asm("...")` appends raw target assembly to the LLVM module, and `@[callconv("naked")]` emits zero compiler prologue/epilogue (allowing only `asm` / `asm_intel` statements inside the body). Inline/module assembly and `naked` functions target LLVM only (x86_64 and AArch64 are exercised in the test suite) and are not lowered by `--emit-c` / `--backend c`.
 
 ### Volatile, Atomics, & `@[thread_local]`
 

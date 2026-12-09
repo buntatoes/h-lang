@@ -86,7 +86,12 @@
       }
       if (isDigit(c)) {
         let j = i;
-        while (j < n && (isDigit(src[j]) || src[j] === "_" || (src[j] === "." && isDigit(src[j + 1])))) j++;
+        if (c === "0" && (src[i + 1] === "x" || src[i + 1] === "X" || src[i + 1] === "b" || src[i + 1] === "B")) {
+          j += 2;
+          while (j < n && ((src[j] >= "0" && src[j] <= "9") || (src[j] >= "a" && src[j] <= "f") || (src[j] >= "A" && src[j] <= "F") || src[j] === "_")) j++;
+        } else {
+          while (j < n && (isDigit(src[j]) || src[j] === "_" || (src[j] === "." && isDigit(src[j + 1])))) j++;
+        }
         const tok = src.slice(i, j);
         out += span("hl-number", tok);
         prev = tok;
@@ -145,6 +150,12 @@
       try { document.execCommand("copy"); done(); } finally { document.body.removeChild(ta); }
     }
   }
+
+  window.HDocsUtils = {
+    highlightH: highlightH,
+    copyWithFlash: copyWithFlash,
+    esc: esc
+  };
 
   const SAMPLES = {
     vec2: {

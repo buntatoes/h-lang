@@ -1,12 +1,12 @@
 # Memory Model
 
-**H** uses its own conservative mark-and-sweep collector, `runtime/hl_gc.hln`, for `class`, `Array[T]`, and dynamically constructed `String` values. Normal executables call `hl_gc_init()` from `hl_init_args`. Marking an individual function `@[nogc]` rejects GC allocation inside that function while leaving `runtime/hl_gc.hln` linked in normal builds; passing `--no-gc` on the CLI (or `nogc = true` in `h.toml`) omits `runtime/hl_gc.hln` across the entire executable, `--shared` library, or `--static-lib` archive and rejects `class`, `Array[T]`, and GC `String` allocations across all loaded modules.
+**H** uses its own stop-the-world conservative mark-and-sweep collector (`runtime/hl_gc.hln`) for `class`, `Array[T]`, and dynamically constructed `String` values. Normal executables call `hl_gc_init()` from `hl_init_args`. The collector uses 64 KiB BIBOP slabs for small objects (`<= 256` bytes), per-thread TLAB bump and slot fast paths, atomic scalar slabs (`hl_gc_alloc_atomic`, `hl_array_new_atomic`), and 64-word field pointer bitmasks (`hl_gc_alloc_typed`), alongside conservative stack and root scanning. Marking an individual function `@[nogc]` rejects GC allocation inside that function while leaving `runtime/hl_gc.hln` linked in normal builds. Passing `--no-gc` on the CLI (or `nogc = true` in `h.toml`) omits `runtime/hl_gc.hln` across the entire executable, `--shared` library, or `--static-lib` archive and rejects `class`, `Array[T]`, and GC `String` allocations across all loaded modules. Passing `--freestanding` (`freestanding = true` in `h.toml`) implies `--no-gc`, omits libc startup and runtime archives, and rejects `with_arena`, `Heap.*`, and `puts`.
 
 ---
 
 ## 1. LLVM ABI & Memory Layout Reference
 
-The following table documents the LLVM IR representation emitted by `hlc` on 64-bit x86_64. Linux is the day-to-day target. Windows x86_64 is built on GitHub.
+The following table documents the LLVM IR representation emitted by `hlc` on 64-bit targets (`Ptr`, `Usize`, `Isize`, `String` length, and `Slice` length are `i32` / 4 bytes on 32-bit targets).
 
 | H Type | LLVM IR Type | Size (64-bit) | Storage / Semantics |
 | :--- | :--- | :--- | :--- |
@@ -14,20 +14,20 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 | `I8`, `U8` | `i8` | 1 byte | Value |
 | `I16`, `U16` | `i16` | 2 bytes | Value |
 | `I32`, `U32` | `i32` | 4 bytes | Value |
-| `I64`, `U64`, `Usize` | `i64` | 8 bytes | Value |
+| `I64`, `U64`, `Usize`, `Isize` | `i64` | 8 bytes | Value (`Usize`/`Isize` are `i32` / 4 bytes on 32-bit targets) |
 | `F32` | `float` | 4 bytes | Value |
 | `F64` | `double` | 8 bytes | Value |
 | `String` | `{ ptr, i64 }` | 16 bytes | Immutable value; `ptr` points to base of `.rodata` or an atomic `hl_gc_alloc_atomic(len + 1)` buffer |
 | `Slice[T]` | `{ ptr, i64 }` | 16 bytes | Non-owning view `{ ptr, len }` |
-| `Array[T]` | `ptr` | 8 bytes | Pointer to 24-byte GC-allocated `HlArray { data: ptr, len: i64, cap: i64 }` |
+| `Array[T]` | `ptr` | 8 bytes | Pointer to 24-byte GC-allocated `HlArray { data: ptr, len: i64, cap: i64 }` (`hl_array_new_atomic` backs scalar-only element arrays; pointers/`len`/`cap` shrink on 32-bit targets) |
 | `StaticArray[T, N]` | `[N x T]` | `N * sizeof(T)` | Inline unboxed fixed-size array |
 | `Ptr[T]` | `ptr` | 8 bytes | Non-nullable raw pointer |
 | `Arena` | `ptr` | 8 bytes | Pointer to `HlArena` bump allocator header |
 | `struct S` | `%S = type { ... }` | Sum of aligned fields | Unboxed inline value (`@[repr(C)]` preserves C field order; `@[packed]` sets 1-byte alignment; `@[align(N)]` pads size to a multiple of `N`) |
 | `union U` | `%U = type { [M x iN] }` | Largest field aligned to max field align | Unboxed C-ABI untagged overlay (all fields at byte offset `0`; no C bitfields) |
-| `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc` (rejected under `--no-gc`) |
-| Simple `enum` | `i32` | 4 bytes | 0-based variant tag |
-| Payload `enum` | `{ i32, [W x i64] }` | `8 + W * 8` bytes | `i32` tag plus 8-byte-aligned payload storage sized to largest variant |
+| `class C` | `ptr` | 8 bytes | Pointer to a `%C = type { ... }` object from `hl_gc_alloc_atomic` (scalar fields), `hl_gc_alloc_typed` (<= 64-word bitmask), or `hl_gc_alloc` (rejected under `--no-gc`) |
+| Simple `enum` | `i32` (default) | 4 bytes (or `@[repr(...)]` width) | 0-based variant tag (or explicit integer values under `@[repr(U8..Usize|I8..Isize)]`) |
+| Payload `enum` | `{ i32, ... }` | Tag + aligned payload | `i32` tag plus payload storage sized and aligned to the largest payload variant |
 | `@[nogc] Fn(...) -> R` | `ptr` | 8 bytes | Direct C-ABI function pointer |
 | `Fn(...) -> R` | `{ ptr, ptr }` | 16 bytes | Fat closure `{ fn_ptr, env_ptr }`; `fn_ptr` takes hidden `env_ptr` as arg 0 |
 | `T?` (NPO eligible) | `ptr` | 8 bytes | Null-Pointer Optimization (`null` represents `nil`) |
@@ -39,7 +39,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 
 ### Garbage-Collected `class`
 
-- Instances are allocated by `hl_gc_alloc(sizeof(C))` in `runtime/hl_gc.hln`.
+- Instances are allocated by `hl_gc_alloc_atomic`, `hl_gc_alloc_typed`, or `hl_gc_alloc` in `runtime/hl_gc.hln`.
 - Values of type `C` are 8-byte reference pointers; passing or assigning a `class` copies the pointer without cloning fields.
 - Methods always receive `self` as a pointer and may mutate `@field` directly without `mut def`.
 - Because allocating a `class` invokes the GC, `MyClass.new(...)` is rejected inside `@[nogc]` functions.
@@ -51,7 +51,7 @@ The following table documents the LLVM IR representation emitted by `hlc` on 64-
 - Adding `@[repr(C)]` guarantees C-compatible field order and padding for FFI structs.
 - **Immutability by default:** `struct` parameters and non-`mut` methods cannot assign to `@field`.
 - **In-place mutation (`mut def`):** Declaring a method `mut def scale(factor: F64) -> Void` passes `self` as a hidden `Ptr[Vec2]` pointing to the caller's storage. Calling a `mut def` method on a `const` binding or temporary rvalue (such as `Vec2.new(1.0, 2.0).scale(2.0)`) is a compile-time error.
-- **Parameter passing ABI:** Immutable `struct`, `StaticArray`, and `enum` parameters pass as LLVM aggregate values. LLVM chooses the register and stack lowering. There is no second compiler with a different struct rule.
+- **Parameter passing ABI:** C ABI aggregate lowering (`classify_abi_type` in `compiler/codegen.hln`) lowers value aggregates (`struct`, `union`, payload `enum`, `String`, `Slice`, `StaticArray`, fat `Fn`, and non-NPO optionals) according to the active target ABI (`sysv64`, `win64`, `aapcs64`, `win32`, `sysv32`, or `arm32`), with `zeroext` emitted on `Bool`.
 
 ```ruby
 @[repr(C)]
@@ -148,12 +148,12 @@ end
 
 ## 5. Manual Heap Allocation (`Heap.alloc` / `Heap.alloc_slice`) & Compile-Time `Embed`
 
-For long-lived allocations that must outlive a lexical scope without GC overhead (for example, large reusable I/O buffers or OS handles), H provides `@[nogc]` manual heap intrinsics:
+For long-lived allocations that must outlive a lexical scope without GC overhead (for example, large reusable I/O buffers or OS handles), H provides `@[nogc]` manual heap intrinsics (rejected under `--freestanding` because they call libc `malloc`/`free`):
 
-- `Heap.alloc[T]() -> Ptr[T]` — calls `hl_manual_alloc(sizeof(T))` (`calloc(1, size)`, panicking on OOM).
-- `Heap.free(ptr) -> Void` — calls `hl_manual_free(ptr)` (`free(ptr)`).
-- `Heap.alloc_slice[T](len: Usize) -> Slice[T]` — allocates `len * sizeof(T)` zero-initialized bytes off the GC heap and returns a `Slice[T]` (panicking on overflow or OOM).
-- `Heap.free_slice(sl: Slice[T]) -> Void` — frees the backing buffer of a slice obtained from `Heap.alloc_slice`.
+- `Heap.alloc[T]() -> Ptr[T]`: calls `hl_manual_alloc(sizeof(T))` (`calloc(1, size)`, panicking on OOM).
+- `Heap.free(ptr) -> Void`: calls `hl_manual_free(ptr)` (`free(ptr)`).
+- `Heap.alloc_slice[T](len: Usize) -> Slice[T]`: allocates `len * sizeof(T)` zero-initialized bytes off the GC heap and returns a `Slice[T]` (panicking on overflow or OOM).
+- `Heap.free_slice(sl: Slice[T]) -> Void`: frees the backing buffer of a slice obtained from `Heap.alloc_slice`.
 
 Pair manual allocations with `defer`:
 
@@ -226,7 +226,7 @@ end
 
 ## 8. `@[nogc]` Verification & Whole-Target `--no-gc` Mode
 
-Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hln` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. Inside any `@[nogc]` function or `--no-gc` build, the compiler rejects:
+Functions and methods annotated with `@[nogc]` are statically checked so that function does not allocate through H. In normal builds without `--no-gc`, the binary still links `runtime/hl_gc.hln` and calls `hl_gc_init()` at startup. When `--no-gc` (or `nogc = true` in `h.toml`) is enabled, `@[nogc]` is enforced across every function and global in the module graph, `class` declarations are rejected, `libhl_runtime_h.o` / `libhl_runtime_win.{a,lib}` is omitted in favor of `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols), and internal bounds/slice/manual-heap/arena helpers are synthesized on demand with internal linkage so `--no-gc --static-lib` archives stand alone without a runtime archive. When `--freestanding` (`freestanding = true` in `h.toml`) is also set, no runtime archive or libc is linked, `with_arena`, `Heap.*`, and `puts` are rejected, and bounds/slice traps emit `llvm.trap` instead of calling `abort` or `hl_bounds_check`. Inside any `@[nogc]` function, `--no-gc` build, or `--freestanding` build, the compiler rejects:
 
 1. **Calling non-`@[nogc]` H code:** Calling any H function, method, generic instantiation, or `Fn` callback not marked `@[nogc]`. (`extern "C"` declarations are always permitted in `@[nogc]`.)
 2. **Class instantiation:** Calling `ClassName.new(...)` (which invokes `hl_gc_alloc`).

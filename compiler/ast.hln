@@ -698,7 +698,7 @@ def eval_cfg(c: CfgExpr?, ti: TargetInfo) -> Bool
       end
       return false
     when .flag
-      if c.key == "nogc"
+      if c.key == "nogc" or c.key == "no_gc"
         return ti.is_nogc
       elsif c.key == "freestanding"
         return ti.is_freestanding

@@ -40,7 +40,7 @@ See [`BENCHMARKS.md`](../BENCHMARKS.md) for the full 15-workload cross-language 
 
 `benchmarks/` has three small programs. `benchmarks/run.sh` compiles them at `-O3` against `runtime/hl_gc.hln` and runs each binary once. The times below are one `CLOCK_MONOTONIC` sample. The script does not warm up, repeat, or take a median.
 
-Sieve and n-body are `@[nogc]` loops. JSON allocates classes, arrays, and strings through `runtime/hl_gc.hln` (the standalone stop-the-world conservative mark-and-sweep collector written in H), and it has no C or Ruby program next to it.
+Sieve and n-body are `@[nogc]` loops. JSON allocates classes, arrays, and strings through `runtime/hl_gc.hln` (the standalone stop-the-world conservative mark-and-sweep collector written in H), and it has no C or Ruby program next to it. The JSON time below was measured on the earlier collector before 64 KiB BIBOP slabs, per-thread TLABs, atomic scalar arrays, and field pointer bitmasks were added.
 
 ---
 
@@ -113,7 +113,7 @@ The Ruby program is MRI walking a 10-million-element `Array`. It printed 605.91 
 
 ### 3. JSON
 
-`json_bench.hln` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values. On this single run with `runtime/hl_gc.hln` it printed 194.85 ms (slower than the earlier Boehm sample because `runtime/hl_gc.hln` is a simple conservative mark-and-sweep collector without generational or thread-local arenas). There is no C or Ruby twin.
+`json_bench.hln` parses one nested object and stringifies it 20,000 times through `std/json`, which allocates `class`, `Array[T]`, and `String` values. On that earlier pre-TLAB/pre-BIBOP run of `runtime/hl_gc.hln`, it printed 194.85 ms (still a non-generational stop-the-world conservative collector). There is no C or Ruby twin.
 
 ---
 

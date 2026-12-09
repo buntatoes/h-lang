@@ -243,6 +243,21 @@ def tc_expr_diverges(e: Expr) -> Bool
 end
 
 def tc_expr_assigns_name(ex: Expr, name: String) -> Bool
+  l = ex.lhs
+  if l != nil and tc_expr_assigns_name(l, name)
+    return true
+  end
+  r = ex.rhs
+  if r != nil and tc_expr_assigns_name(r, name)
+    return true
+  end
+  i: Usize = 0
+  while i < ex.args.len
+    if tc_expr_assigns_name(ex.args[i], name)
+      return true
+    end
+    i += 1
+  end
   if ex.kind == ExprKind.match_e
     ai: Usize = 0
     while ai < ex.arms.len
@@ -596,6 +611,9 @@ class TypeChecker
   saw_gc: Bool
   loop_depth: I32
   in_yield: Bool
+  in_yield_def: Bool
+  in_defer: Bool
+  defer_narrowed_lvs: Array[TcLocal]
   active_yield: TcActiveYield?
   yield_stack: Array[String]
   no_gc_mode: Bool
@@ -627,6 +645,9 @@ class TypeChecker
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
+    @in_yield_def = false
+    @in_defer = false
+    @defer_narrowed_lvs = Array[TcLocal].new()
     @active_yield = nil
     @yield_stack = Array[String].new()
     @no_gc_mode = false
@@ -1925,9 +1946,7 @@ class TypeChecker
       fe.subst_vals = rargs
       fe.fn_id = @fns.len.to_i32
       @fns.push(fe)
-      if !uy
-        @pending_monos.push(TcPendingMono.new(ga.owner_mod, fe, md, ae, tp_names, rargs))
-      end
+      @pending_monos.push(TcPendingMono.new(ga.owner_mod, fe, md, ae, tp_names, rargs))
       j += 1
     end
 
@@ -2005,9 +2024,7 @@ class TypeChecker
     fe.subst_vals = rargs
     fe.fn_id = @fns.len.to_i32
     @fns.push(fe)
-    if !uy
-      @pending_monos.push(TcPendingMono.new(gf.owner_mod, fe, fd_c, nil, tp_names, rargs))
-    end
+    @pending_monos.push(TcPendingMono.new(gf.owner_mod, fe, fd_c, nil, tp_names, rargs))
 
     @cur_mod_id = saved_mod
     @subst_names = saved_sn
@@ -2453,8 +2470,13 @@ class TypeChecker
               self.check_assignable(vt, gv.ty, gd.line)
             end
           else
+            d0 = @diags.len
             vt = self.check_expr(iex, nil)
-            if !self.is_err_ty(vt)
+            if self.is_err_ty(vt)
+              if @diags.len == d0
+                self.add_err(gd.line, "cannot infer type of global '#{gd.name}' before its dependency is initialized")
+              end
+            else
               if vt.kind == TypeKind.void_t
                 self.add_err(gd.line, "cannot initialize global '#{gd.name}' with Void expression")
               elsif iex.kind == ExprKind.nil_lit
@@ -2489,9 +2511,7 @@ class TypeChecker
         md = ae.decl.methods[j]
         fe = self.find_fn_by_sym("#{ae.sym_name}__#{md.name}")
         if fe != nil
-          if !fe.uses_yield
-            self.check_fn_body(fe, md, ae)
-          end
+          self.check_fn_body(fe, md, ae)
         end
         j += 1
       end
@@ -2508,9 +2528,7 @@ class TypeChecker
         if fd.type_params.len == 0
           fe = self.find_fn_in_mod(m.id, fd.name)
           if fe != nil
-            if !fe.uses_yield
-              self.check_fn_body(fe, fd, nil)
-            end
+            self.check_fn_body(fe, fd, nil)
           end
         end
         fi += 1
@@ -2631,6 +2649,9 @@ class TypeChecker
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
+    @in_yield_def = fe.uses_yield
+    @in_defer = false
+    @defer_narrowed_lvs = Array[TcLocal].new()
     if owner_agg != nil
       if owner_agg.decl.is_class
         @cur_is_mut = true
@@ -2824,6 +2845,7 @@ class TypeChecker
 
   def check_stmt_list(stmts: Array[Stmt], implicit_ret: Bool) -> Bool
     saved_len = @locals.len
+    saved_dn = @defer_narrowed_lvs.len
     post_saves = Array[TcNarrowSave].new()
     terminated = false
 
@@ -2867,6 +2889,9 @@ class TypeChecker
     end
 
     self.restore_narrowings(post_saves)
+    while @defer_narrowed_lvs.len > saved_dn
+      _ = @defer_narrowed_lvs.pop
+    end
     while @locals.len > saved_len
       _ = @locals.pop
     end
@@ -3182,6 +3207,16 @@ class TypeChecker
           end
           vt = self.check_expr(ex, ex_loc.ty)
           self.check_assignable(vt, ex_loc.ty, st.line)
+          if ex_loc.narrowed != nil
+            di_d: Usize = 0
+            while di_d < @defer_narrowed_lvs.len
+              if @defer_narrowed_lvs[di_d] == ex_loc
+                self.add_err(st.line, "cannot reassign narrowed variable '#{st.name}' captured in an active 'defer'")
+                break
+              end
+              di_d += 1
+            end
+          end
           ex_loc.narrowed = nil
           ex_loc.assign_gen += 1
           return false
@@ -3504,12 +3539,23 @@ class TypeChecker
     when .defer_s
       dex = st.expr
       if dex != nil
+        prev_def = @in_defer
+        @in_defer = true
         _ = self.check_expr(dex, nil)
+        @in_defer = prev_def
       end
       false
 
     when .yield_s
       ay = @active_yield
+      if @in_yield_def and !@in_yield
+        yi_d: Usize = 0
+        while yi_d < st.args.len
+          _ = self.check_expr(st.args[yi_d], nil)
+          yi_d += 1
+        end
+        return false
+      end
       if !@in_yield or ay == nil
         self.add_err(st.line, "'yield' used outside block-accepting call")
         i: Usize = 0
@@ -3580,18 +3626,25 @@ class TypeChecker
       false
 
     when .break_s
-      if @loop_depth <= 0
+      if @in_defer
+        self.add_err(st.line, "cannot use 'break' inside 'defer'")
+      elsif @loop_depth <= 0
         self.add_err(st.line, "'break' outside loop")
       end
       true
 
     when .next_s
-      if @loop_depth <= 0
+      if @in_defer
+        self.add_err(st.line, "cannot use 'next' inside 'defer'")
+      elsif @loop_depth <= 0
         self.add_err(st.line, "'next' outside loop")
       end
       true
 
     when .return_s
+      if @in_defer
+        self.add_err(st.line, "cannot use 'return' inside 'defer'")
+      end
       ex = st.expr
       if ex != nil
         vt = self.check_expr(ex, @cur_ret)
@@ -3762,6 +3815,9 @@ class TypeChecker
       if lv != nil
         nr = lv.narrowed
         if nr != nil
+          if @in_defer
+            @defer_narrowed_lvs.push(lv)
+          end
           return nr
         end
         return lv.ty
@@ -4032,6 +4088,9 @@ class TypeChecker
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
+    @in_yield_def = false
+    @in_defer = false
+    @defer_narrowed_lvs = Array[TcLocal].new()
     @active_yield = nil
 
     ci = 0
@@ -4319,8 +4378,8 @@ class TypeChecker
             return lt
           end
           if ast.type_is_int(lt) and ast.type_is_int(rt)
-            lbw_tc = ast.type_bit_width(lt)
-            rbw_tc = ast.type_bit_width(rt)
+            lbw_tc = ast.type_bit_width_for(lt, @target_info.ptr_bits)
+            rbw_tc = ast.type_bit_width_for(rt, @target_info.ptr_bits)
             if rbw_tc > lbw_tc
               return rt
             end
@@ -4332,8 +4391,8 @@ class TypeChecker
             return @err_ty
           end
           if e.bop != BinOp.shl and e.bop != BinOp.shr
-            lbw_b = ast.type_bit_width(lt)
-            rbw_b = ast.type_bit_width(rt)
+            lbw_b = ast.type_bit_width_for(lt, @target_info.ptr_bits)
+            rbw_b = ast.type_bit_width_for(rt, @target_info.ptr_bits)
             if rbw_b > lbw_b
               return rt
             end
@@ -4534,7 +4593,11 @@ class TypeChecker
       end
       ai: Usize = 0
       while ai < args.len
-        pre_tys.push(self.check_expr(args[ai], nil))
+        if args[ai].kind == ExprKind.nil_lit
+          pre_tys.push(@err_ty)
+        else
+          pre_tys.push(self.check_expr(args[ai], nil))
+        end
         ai += 1
       end
       tp_names = Array[String].new()
@@ -4595,17 +4658,18 @@ class TypeChecker
         i: Usize = 0
         while i < pre_tys.len
           pt = pre_tys[i]
-          if !self.compatible(pt, fe.param_tys[i])
-            arg_idx_ok = false
-            aidx: Usize = i
-            if recv_ty != nil
-              if i > 0
-                aidx = i - 1
-                arg_idx_ok = true
-              end
-            else
+          arg_idx_ok = false
+          aidx: Usize = i
+          if recv_ty != nil
+            if i > 0
+              aidx = i - 1
               arg_idx_ok = true
             end
+          else
+            arg_idx_ok = true
+          end
+          is_nil_defer = arg_idx_ok and aidx < args.len and args[aidx].kind == ExprKind.nil_lit
+          if !self.compatible(pt, fe.param_tys[i]) or is_nil_defer
             if arg_idx_ok and aidx < args.len
               aex = args[aidx]
               if aex.kind == ExprKind.int_lit or aex.kind == ExprKind.char_lit or aex.kind == ExprKind.float_lit or aex.kind == ExprKind.nil_lit or aex.kind == ExprKind.unary
@@ -4678,32 +4742,36 @@ class TypeChecker
     end
   end
 
+  def check_fn_val_call(e: Expr, ct: TypeRef, aux_kind: String) -> TypeRef
+    e.aux = aux_kind
+    if self.is_err_ty(ct)
+      return @err_ty
+    end
+    if ct.kind != TypeKind.fn_t
+      self.add_err(e.line, "cannot call non-function value '#{e.text}'")
+      return @err_ty
+    end
+    if !ct.fn_nogc
+      self.mark_gc(e.line, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
+    end
+    if e.args.len != ct.fn_params.len
+      self.add_err(e.line, "wrong number of arguments to Fn callback")
+    else
+      i: Usize = 0
+      while i < e.args.len
+        at = self.check_expr(e.args[i], ct.fn_params[i])
+        self.check_assignable(at, ct.fn_params[i], e.line)
+        i += 1
+      end
+    end
+    ct.fn_ret ?? ast.type_simple(TypeKind.void_t)
+  end
+
   def check_call(e: Expr, inner_exp: TypeRef?) -> TypeRef
     lv = self.find_local(e.text)
     if lv != nil
-      e.aux = "local_fn"
       ct = lv.narrowed ?? lv.ty
-      if self.is_err_ty(ct)
-        return @err_ty
-      end
-      if ct.kind != TypeKind.fn_t
-        self.add_err(e.line, "cannot call non-function value '#{e.text}'")
-        return @err_ty
-      end
-      if !ct.fn_nogc
-        self.mark_gc(e.line, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
-      end
-      if e.args.len != ct.fn_params.len
-        self.add_err(e.line, "wrong number of arguments to Fn callback")
-      else
-        i: Usize = 0
-        while i < e.args.len
-          at = self.check_expr(e.args[i], ct.fn_params[i])
-          self.check_assignable(at, ct.fn_params[i], e.line)
-          i += 1
-        end
-      end
-      return ct.fn_ret ?? ast.type_simple(TypeKind.void_t)
+      return self.check_fn_val_call(e, ct, "local_fn")
     end
 
     if e.text == "puts"
@@ -4962,6 +5030,13 @@ class TypeChecker
     if gf2 != nil
       e.aux = "fn"
       return self.check_gen_fn_call(e, gf2, e.type_args, nil, e.args, e.block, e.line)
+    end
+
+    gv_fn = self.find_global(e.text)
+    if gv_fn != nil
+      e.resolved_sym = gv_fn.name
+      e.int_val = gv_fn.owner_mod.to_i64
+      return self.check_fn_val_call(e, gv_fn.ty, "global_fn")
     end
 
     if @diags.len == d0
@@ -5293,6 +5368,12 @@ class TypeChecker
           if mgf2 != nil
             e.aux = "mod_call"
             return self.check_gen_fn_call(e, mgf2, e.type_args, nil, e.args, e.block, e.line)
+          end
+          mgv_fn = self.find_global_in_mod(tmod, e.text)
+          if mgv_fn != nil
+            e.resolved_sym = mgv_fn.name
+            e.int_val = tmod.to_i64
+            return self.check_fn_val_call(e, mgv_fn.ty, "mod_global_fn")
           end
           self.add_err(e.line, "undefined function '#{e.text}' in module '#{rex.text}'")
           return @err_ty
@@ -6090,6 +6171,17 @@ class TypeChecker
                   if tc_expr_diverges(lex)
                     _ = self.check_expr(lex, nil)
                     el_term = true
+                  elsif lex.kind == ExprKind.match_e and !inferred
+                    nmo_e = self.check_match_full(lex, nil)
+                    if nmo_e.terminated
+                      el_term = true
+                    elsif nmo_e.ty.kind != TypeKind.void_t
+                      res_ty = nmo_e.ty
+                      inferred = true
+                      any_arm_val = true
+                    else
+                      produce = false
+                    end
                   elsif !inferred
                     vt = self.check_expr(lex, nil)
                     if vt.kind != TypeKind.void_t
@@ -6148,6 +6240,10 @@ class TypeChecker
   end
 
   def check_try_op(e: Expr) -> TypeRef
+    if @in_defer
+      self.add_err(e.line, "cannot use '?' operator inside 'defer'")
+      return @err_ty
+    end
     opd = e.lhs
     if opd == nil
       return @err_ty

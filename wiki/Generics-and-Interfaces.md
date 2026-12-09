@@ -91,7 +91,7 @@ When type arguments are omitted on a generic function call, the compiler evaluat
 - Built-in containers and wrappers: `Array[T]`, `Slice[T]`, `Ptr[T]`, `StaticArray[T, N]`, and `T?`
 - Function types: `Fn(P1, P2) -> R` (unifying parameter types and return type)
 
-If any type parameter cannot be determined from the call arguments, the compiler emits a compile-time error instructing which type parameter could not be inferred.
+If any type parameter cannot be determined from the call arguments, the compiler emits a compile-time error instructing which type parameter could not be inferred. Literal `nil` arguments are skipped during pre-unification so other arguments can bind `T`, and `nil` is typechecked against the resolved `T?` parameter afterward.
 
 ---
 
@@ -214,7 +214,7 @@ end
 
 - If the value is non-`nil`, `expr?` unwraps it to `T`.
 - If the value is `nil`, all pending `defer` and `with_arena` cleanups run in LIFO order and the enclosing function immediately returns `nil`.
-- Using `?` on `T?` inside a function that does not return an optional `U?` is a compile-time error.
+- Using `?` on `T?` inside a function that does not return an optional `U?`, or inside a `defer` block (which also forbids `break`, `next`, and `return`), is a compile-time error.
 
 ---
 
