@@ -17,15 +17,29 @@ jobs:
       - name: Install build and static LLVM dependencies
         run: |
           sudo apt-get update
+          LLD_PKG=""
           if apt-cache show llvm-20-dev >/dev/null 2>&1; then
             LLVM_PKG="llvm-20-dev"
+            if apt-cache show lld-20 >/dev/null 2>&1; then
+              LLD_PKG="lld-20"
+            elif apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           elif apt-cache show llvm-19-dev >/dev/null 2>&1; then
             LLVM_PKG="llvm-19-dev"
+            if apt-cache show lld-19 >/dev/null 2>&1; then
+              LLD_PKG="lld-19"
+            elif apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           else
             LLVM_PKG="llvm-dev"
+            if apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           fi
-          echo "Installing $LLVM_PKG"
-          sudo apt-get install -y gcc g++ "$LLVM_PKG" zlib1g-dev libzstd-dev libxml2-dev libffi-dev libtinfo-dev
+          echo "Installing $LLVM_PKG $LLD_PKG"
+          sudo apt-get install -y gcc g++ "$LLVM_PKG" $LLD_PKG zlib1g-dev libzstd-dev libxml2-dev libffi-dev libtinfo-dev
 
       - name: Bootstrap and test toolchain
         run: |
@@ -267,15 +281,29 @@ jobs:
       - name: Install build and static LLVM dependencies
         run: |
           sudo apt-get update
+          LLD_PKG=""
           if apt-cache show llvm-20-dev >/dev/null 2>&1; then
             LLVM_PKG="llvm-20-dev"
+            if apt-cache show lld-20 >/dev/null 2>&1; then
+              LLD_PKG="lld-20"
+            elif apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           elif apt-cache show llvm-19-dev >/dev/null 2>&1; then
             LLVM_PKG="llvm-19-dev"
+            if apt-cache show lld-19 >/dev/null 2>&1; then
+              LLD_PKG="lld-19"
+            elif apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           else
             LLVM_PKG="llvm-dev"
+            if apt-cache show lld >/dev/null 2>&1; then
+              LLD_PKG="lld"
+            fi
           fi
-          echo "Installing $LLVM_PKG"
-          sudo apt-get install -y gcc g++ "$LLVM_PKG" zlib1g-dev libzstd-dev libxml2-dev libffi-dev libtinfo-dev
+          echo "Installing $LLVM_PKG $LLD_PKG"
+          sudo apt-get install -y gcc g++ "$LLVM_PKG" $LLD_PKG zlib1g-dev libzstd-dev libxml2-dev libffi-dev libtinfo-dev
 
       - name: Bootstrap and test ARM64 toolchain
         run: |

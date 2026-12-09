@@ -2107,9 +2107,18 @@ if command -v opt >/dev/null 2>&1; then
     exit 1
   fi
 fi
-for wt in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
-  "$HLC" --target "$wt" --shared --no-gc --freestanding "$TMP_DIR/win_fs_probe.hln" -o "$TMP_DIR/win_fs_${wt}.dll"
+LLD_LINK_BIN=""
+for lld_cand in lld-link lld-link-23 lld-link-22 lld-link-21 lld-link-20 lld-link-19; do
+  if command -v "$lld_cand" >/dev/null 2>&1; then
+    LLD_LINK_BIN="$lld_cand"
+    break
+  fi
 done
+if [ -n "$LLD_LINK_BIN" ]; then
+  for wt in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+    "$HLC" --target "$wt" --shared --no-gc --freestanding "$TMP_DIR/win_fs_probe.hln" -o "$TMP_DIR/win_fs_${wt}.dll"
+  done
+fi
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
   cat << 'EOF' > "$TMP_DIR/arm64_va_probe.hln"
 @[nogc]
