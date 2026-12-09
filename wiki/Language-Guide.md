@@ -63,7 +63,8 @@ is_valid = score > high_score \
 | Text | `String` | Immutable 16-byte `{ ptr, len }` NUL-terminated view |
 | Collections | `Array[T]`, `Slice[T]`, `StaticArray[T, N]` | `Array[T]` is GC-backed; `Slice[T]` is `{ ptr, len }`; `StaticArray[T, N]` is inline unboxed |
 | Pointers & Allocators | `Ptr[T]`, `Arena` | Non-nullable by default (`Ptr[T]?` for nullable pointers) |
-| Function types | `Fn(A, B) -> R`, `@[nogc] Fn(A, B) -> R` | Fat closure `{ fn_ptr, env_ptr }` vs raw C function pointer |
+| Function types | `Fn(A, B) -> R`, `@[nogc] Fn(A, B) -> R`, `@[nogc] Fn(A, ...) -> R` | Fat closure `{ fn_ptr, env_ptr }` vs raw C function pointer (optionally variadic with at least one fixed parameter) |
+| Variadic cursor | `VaList` | Opaque C-ABI variadic argument list initialized via `VaList.zero()` |
 | Nullable | `T?` | Wraps any type `T`; only `T?` accepts `nil` |
 
 H does not perform silent lossy numeric conversions. Use explicit cast methods on any numeric value:
@@ -71,6 +72,14 @@ H does not perform silent lossy numeric conversions. Use explicit cast methods o
 - Signed: `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64`, `.to_isize`
 - Unsigned: `.to_u8`, `.to_u16`, `.to_u32`, `.to_u64`, `.to_usize`
 - Floating-point: `.to_f32`, `.to_f64`
+
+### Primitive Bit & Float Math Intrinsics
+
+Integer and floating-point primitives expose `@[nogc]` built-in methods (parentheses are optional on zero-argument methods):
+
+- **Integers (`I8..I64`, `U8..U64`, `Isize`, `Usize`):** `.clz()`, `.ctz()`, `.popcount()`, `.bswap()`, `.bit_reverse()`, `.rotl(n)`, `.rotr(n)` (where `n` is an integer shift amount). `0.clz()` and `0.ctz()` return the receiver's bit width, and `.bswap()` on `I8`/`U8` returns the input unchanged.
+- **Floats (`F32`, `F64`):** `.sqrt()`, `.fabs()`, `.abs()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.copysign(s)`, `.min(b)`, `.max(b)`.
+- **Freestanding lowering:** In LLVM builds, `.floor()`, `.ceil()`, `.trunc()`, and `.round()` emit LLVM hardware intrinsics on `aarch64` and SSE4.1+ `x86_64` CPUs (`--cpu` matching `v2`/`v3`/`v4`/`sse4`/`avx`/modern microarchitectures), and lower inline via IEEE-754 bit manipulation with zero `libm` calls on baseline `x86_64`, `i686`, and `arm`. `.min()` and `.max()` lower inline via `fcmp` and `select` on 32-bit `x86`. Under `--backend c`, integer bit methods emit `static inline` helpers and non-freestanding float methods emit `<math.h>` calls (float intrinsics are not emitted under `--backend c --freestanding`).
 
 ---
 
@@ -316,7 +325,8 @@ class Player
 end
 ```
 
-- **Construction:** `Vec2.new(3.0, 4.0)` constructs a `struct` directly from its fields in declaration order. `Player.new("Lin", 100)` allocates on the GC heap and runs `initialize(...)` if defined (otherwise initializes fields positionally).
+- **Construction:** `Vec2.new(3.0, 4.0)` constructs a `struct` directly from its fields in declaration order, `Vec2.zero()` zero-initializes it, and `Player.new("Lin", 100)` allocates a `class` on the GC heap and runs `initialize(...)` if defined (otherwise initializes fields positionally).
+- **Named and partial `struct` / `union` literals (`Type { field: val, ... }`):** Value `struct` and `union` types also support brace initialization in arbitrary field order (`Vec2 { y: 4.0, x: 3.0 }`), partial field lists (`Vec2 { x: 3.0 }`), and empty literals (`Vec2 {}`), zero-initializing any omitted fields. Duplicate or unknown fields are compile-time errors, `union` literals may specify at most one field, and `{ ... }` is rejected on `class` types. Module-level `const` globals fold struct literals (including padded/aligned structs, nested structs, and `StaticArray` fields) and empty `Union {}` literals at compile time; non-zero union `const` globals fall back to runtime global initialization.
 - **`@field` shorthand:** Parameters prefixed with `@` (such as `@name: String`) automatically assign directly to the corresponding instance field before the method body runs. This shorthand is valid on `class` methods (including `initialize`) and `mut def` methods of value `struct`s, and is rejected on free functions and non-`mut` `struct` methods.
 - **Mutation rules:** `struct` methods cannot assign to `@field` unless declared `mut def` (including `mut def []=`). `class` methods receive a GC reference pointer and may mutate fields directly. See [Memory Model](Memory-Model.md) for ABI details.
 
@@ -433,7 +443,7 @@ total = 10
   .add_offset(5)
 ```
 
-### Function Values (`&fn`)
+### Function Values (`&fn`) & Indirect Calls
 
 Prefix `&` produces a first-class function value without invoking the function (`&double` or `&mod_alias.fn_name`). Local `Fn` variables always require `(...)` to call, so referencing `op` by name never triggers an accidental call:
 
@@ -444,6 +454,8 @@ end
 
 res = apply_twice(10, &double)
 ```
+
+Arbitrary expressions evaluating to a function or closure type `Fn(...) -> R` (including `@[nogc]` and variadic `@[nogc] Fn(fixed..., ...) -> R` function pointers) can be called directly with `(args...)`, such as `ops[i](11, 22)`, `get_handler()(x)`, or `(&double)(5)`.
 
 Taking `&` of a `@[nogc]` function produces type `@[nogc] Fn(...) -> R` (a raw C-ABI function pointer), which coerces automatically to a general `Fn(...) -> R` when passed to a higher-order function.
 
@@ -544,7 +556,7 @@ end
 `match` rules:
 
 - **Enum exhaustiveness:** Matching on an `enum` without an `else` branch requires every variant to be covered exactly once. Missing or duplicate variants are compile-time errors.
-- **Shorthand & destructuring:** Use `.variant` or `EnumName.variant`, destructure payloads with `.variant(a, b)`, and ignore individual payload slots with `_` (e.g., `when .err(_)`).
+- **Shorthand & destructuring:** Use `.variant`, `EnumName.variant`, or module-qualified `mod.EnumName.variant`, destructure payloads with `.variant(a, b)` (or `mod.EnumName.variant(a, b)`), and ignore individual payload slots with `_` (e.g., `when .err(_)`).
 - **Multiple patterns:** A single `when` arm accepts comma-separated patterns (`when .red, .blue` or `when '+', '-'`).
 - **Primitive, `Bool`, & `String` matching:** `match` also matches integers, `U8` character literals, `Bool`, and `String` values (using byte-wise `hl_str_eq_len`).
 
@@ -600,6 +612,7 @@ Cyclic imports are detected during module loading and rejected at compile time.
 ### Visibility & Symbol Mangling
 
 - Types (`struct`, `class`, `enum`, `interface`, `union`) and functions from directly imported modules are visible unqualified unless ambiguous.
+- To avoid name collisions across imported modules, types, constructors, enum variants, and `match` patterns can be explicitly qualified by module alias: `mod.TypeName`, `mod.GenType[T]`, `mod.TypeName.zero()`, `mod.TypeName.new(...)`, `mod.TypeName { field: val, ... }`, `mod.GenType[T] { ... }`, `mod.EnumName.variant`, and `when mod.EnumName.variant`. (`@[nogc]` / `@[callconv(...)]` type attributes apply only to `Fn(...) -> R`, not `mod.Type`.)
 - Qualified calls use `alias.fn_name(...)`, qualified globals/constants use `alias.global_name`, and qualified function references use `&alias.fn_name`.
 - Non-entry module symbols are mangled as `<module_name>__<symbol>` in LLVM IR unless marked `@[export]` or `@[export("exact_name")]`, so identically named functions or types in different modules never collide at link time.
 

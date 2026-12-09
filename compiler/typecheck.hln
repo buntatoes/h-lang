@@ -608,6 +608,7 @@ class TypeChecker
   cur_agg: TcAgg?
   cur_is_mut: Bool
   cur_nogc: Bool
+  cur_variadic: Bool
   saw_gc: Bool
   loop_depth: I32
   in_yield: Bool
@@ -642,6 +643,7 @@ class TypeChecker
     @cur_agg = nil
     @cur_is_mut = false
     @cur_nogc = false
+    @cur_variadic = false
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
@@ -1711,10 +1713,53 @@ class TypeChecker
       if rr != nil
         nr = self.resolve_type(rr, line)
       end
-      ast.type_fn_cc(nps, nr, t.fn_nogc, t.fn_callconv)
+      ast.type_fn_full(nps, nr, t.fn_nogc, t.fn_callconv, t.fn_variadic)
     when .named_t
       if t.resolved_mod >= 0
         return t
+      end
+      if t.mod_alias.len > 0
+        qmid = self.find_import_alias(t.mod_alias)
+        if qmid < 0
+          self.add_err(line, "unknown module alias '#{t.mod_alias}' in qualified type '#{t.mod_alias}.#{t.name}'")
+          return @err_ty
+        end
+        if t.type_args.len > 0
+          qrargs = Array[TypeRef].new()
+          qi: Usize = 0
+          while qi < t.type_args.len
+            qrargs.push(self.resolve_type(t.type_args[qi], line))
+            qi += 1
+          end
+          qge = self.find_gen_enum_in_mod(qmid, t.name)
+          if qge != nil
+            qen = self.ensure_mono_enum(qge, qrargs, line)
+            if qen != nil
+              return ast.type_named_mod(qen.decl.name, qen.owner_mod)
+            end
+            return @err_ty
+          end
+          qga = self.find_gen_agg_in_mod(qmid, t.name)
+          if qga != nil
+            qae = self.ensure_mono_agg(qga, qrargs, line)
+            if qae != nil
+              return ast.type_named_mod(qae.decl.name, qae.owner_mod)
+            end
+            return @err_ty
+          end
+          self.add_err(line, "unknown generic type '#{t.mod_alias}.#{t.name}'")
+          return @err_ty
+        end
+        qve = self.find_enum_in_mod(qmid, t.name)
+        if qve != nil
+          return ast.type_named_mod(qve.decl.name, qve.owner_mod)
+        end
+        qva = self.find_agg_in_mod(qmid, t.name)
+        if qva != nil
+          return ast.type_named_mod(qva.decl.name, qva.owner_mod)
+        end
+        self.add_err(line, "unknown type '#{t.mod_alias}.#{t.name}'")
+        return @err_ty
       end
       if t.type_args.len > 0
         rargs = Array[TypeRef].new()
@@ -2349,6 +2394,9 @@ class TypeChecker
           j: Usize = 0
           while j < ae.decl.methods.len
             md = ae.decl.methods[j]
+            if md.is_variadic
+              self.add_err(md.line, "variadic '...' parameters are only supported on top-level functions")
+            end
             if @no_gc_mode and !is_std_m
               md.is_nogc = true
             end
@@ -2382,6 +2430,9 @@ class TypeChecker
       fi: Usize = 0
       while fi < m.fns.len
         fd = m.fns[fi]
+        if fd.type_params.len > 0 and fd.is_variadic
+          self.add_err(fd.line, "generic functions cannot have variadic '...' parameters")
+        end
         if fd.type_params.len == 0
           if @no_gc_mode and !is_std_m
             fd.is_nogc = true
@@ -2418,7 +2469,7 @@ class TypeChecker
           end
           fret = self.resolve_type(fd.ret, fd.line)
           fd.ret = fret
-          fn_new = TcFn.new(m.id, fd.name, sym, ptys, fret, false, false, false, fd.is_nogc, uy, fd, nil)
+          fn_new = TcFn.new(m.id, fd.name, sym, ptys, fret, false, fd.is_variadic, false, fd.is_nogc, uy, fd, nil)
           fn_new.is_export = fd.is_export
           fn_new.export_name = fd.export_name
           fn_new.export_aliases = fd.export_aliases
@@ -2525,6 +2576,9 @@ class TypeChecker
       fi: Usize = 0
       while fi < m.fns.len
         fd = m.fns[fi]
+        if fd.type_params.len > 0 and fd.is_variadic
+          self.add_err(fd.line, "generic functions cannot have variadic '...' parameters")
+        end
         if fd.type_params.len == 0
           fe = self.find_fn_in_mod(m.id, fd.name)
           if fe != nil
@@ -2646,6 +2700,7 @@ class TypeChecker
     @cur_agg = owner_agg
     @cur_is_mut = fd.is_mut
     @cur_nogc = fd.is_nogc
+    @cur_variadic = (owner_agg == nil and fe.is_variadic)
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
@@ -3868,7 +3923,7 @@ class TypeChecker
         if fe.callconv == "naked"
           return ast.type_fn(fe.param_tys, fe.ret_ty, true)
         end
-        return ast.type_fn_cc(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv)
+        return ast.type_fn_full(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv, fe.is_variadic)
       end
       @err_ty
 
@@ -3952,7 +4007,7 @@ class TypeChecker
               if fe.callconv == "naked"
                 return ast.type_fn(fe.param_tys, fe.ret_ty, true)
               end
-              return ast.type_fn_cc(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv)
+              return ast.type_fn_full(fe.param_tys, fe.ret_ty, fe.is_nogc, fe.callconv, fe.is_variadic)
             end
             self.add_err(e.line, "undefined variable or function '#{opd.text}' in '&' expression")
             return @err_ty
@@ -3981,7 +4036,7 @@ class TypeChecker
                     if mfe.callconv == "naked"
                       return ast.type_fn(mfe.param_tys, mfe.ret_ty, true)
                     end
-                    return ast.type_fn_cc(mfe.param_tys, mfe.ret_ty, mfe.is_nogc, mfe.callconv)
+                    return ast.type_fn_full(mfe.param_tys, mfe.ret_ty, mfe.is_nogc, mfe.callconv, mfe.is_variadic)
                   end
                   self.add_err(e.line, "undefined variable or function '#{opd.text}' in module '#{lex.text}'")
                   return @err_ty
@@ -4010,8 +4065,19 @@ class TypeChecker
     when .binary
       self.check_binary(e, inner_exp)
 
+    when .struct_lit
+      self.check_struct_lit(e)
+
     when .call
       self.check_call(e, inner_exp)
+
+    when .expr_call
+      cal_ex = e.lhs
+      if cal_ex != nil
+        cal_ty = self.check_expr(cal_ex, nil)
+        return self.check_fn_val_call(e, cal_ty, "expr_fn")
+      end
+      @err_ty
 
     when .type_call
       self.check_type_call(e)
@@ -4074,6 +4140,7 @@ class TypeChecker
     saved_agg = @cur_agg
     saved_mut = @cur_is_mut
     saved_nogc = @cur_nogc
+    saved_var = @cur_variadic
     saved_saw_gc = @saw_gc
     saved_loop = @loop_depth
     saved_iy = @in_yield
@@ -4085,6 +4152,7 @@ class TypeChecker
     @cur_is_mut = false
     cl_force_nogc = @no_gc_mode and !(@cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len and self.mod_is_std(@mods[@cur_mod_id.to_usize]))
     @cur_nogc = e.cl_nogc or cl_force_nogc
+    @cur_variadic = false
     @saw_gc = false
     @loop_depth = 0
     @in_yield = false
@@ -4116,6 +4184,7 @@ class TypeChecker
     @cur_agg = saved_agg
     @cur_is_mut = saved_mut
     @cur_nogc = saved_nogc
+    @cur_variadic = saved_var
     @saw_gc = saved_saw_gc
     @loop_depth = saved_loop
     @in_yield = saved_iy
@@ -4711,6 +4780,11 @@ class TypeChecker
       64
     when .isize_t, .usize_t, .ptr_t, .array_t, .arena_t
       pb
+    when .va_list_t
+      if @target_info.os == "windows" or @target_info.os == "macos" or @target_info.arch == "x86" or @target_info.arch == "arm"
+        return pb
+      end
+      0
     when .fn_t
       if ty.fn_nogc
         return pb
@@ -4754,7 +4828,22 @@ class TypeChecker
     if !ct.fn_nogc
       self.mark_gc(e.line, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
     end
-    if e.args.len != ct.fn_params.len
+    if ct.fn_variadic
+      if e.args.len < ct.fn_params.len
+        self.add_err(e.line, "too few arguments to variadic Fn callback")
+      else
+        i: Usize = 0
+        while i < e.args.len
+          if i < ct.fn_params.len
+            at = self.check_expr(e.args[i], ct.fn_params[i])
+            self.check_assignable(at, ct.fn_params[i], e.line)
+          else
+            _ = self.check_expr(e.args[i], nil)
+          end
+          i += 1
+        end
+      end
+    elsif e.args.len != ct.fn_params.len
       self.add_err(e.line, "wrong number of arguments to Fn callback")
     else
       i: Usize = 0
@@ -4765,6 +4854,85 @@ class TypeChecker
       end
     end
     ct.fn_ret ?? ast.type_simple(TypeKind.void_t)
+  end
+
+  def check_struct_lit(e: Expr) -> TypeRef
+    rty_raw = e.recv_type
+    if rty_raw == nil
+      return @err_ty
+    end
+    rty = self.resolve_type(rty_raw, e.line)
+    e.recv_type = rty
+    if self.is_err_ty(rty)
+      return @err_ty
+    end
+    ae = self.find_agg_by_type(rty)
+    if ae == nil
+      self.add_err(e.line, "struct literal requires a struct or union type")
+      return @err_ty
+    end
+    if ae.decl.is_class
+      self.add_err(e.line, "#{ae.decl.name} is a class; use #{ae.decl.name}.new(...) instead of '{ ... }'")
+      return @err_ty
+    end
+    if ae.decl.is_union and e.field_names.len > 1
+      self.add_err(e.line, "union '#{ae.decl.name}' literal may initialize at most one field")
+    end
+    i: Usize = 0
+    while i < e.field_names.len
+      fname = e.field_names[i]
+      j: Usize = 0
+      while j < i
+        if e.field_names[j] == fname
+          self.add_err(e.line, "duplicate field '#{fname}' in #{ae.decl.name} literal")
+          break
+        end
+        j += 1
+      end
+      fidx = self.find_field_idx(ae.decl, fname)
+      if fidx < 0
+        self.add_err(e.line, "unknown field '#{fname}' on #{ae.decl.name}")
+        if i < e.args.len
+          _ = self.check_expr(e.args[i], nil)
+        end
+      elsif i < e.args.len
+        fty = ae.decl.fields[fidx.to_usize].ty
+        vt = self.check_expr(e.args[i], fty)
+        self.check_assignable(vt, fty, e.line)
+      end
+      i += 1
+    end
+    rty
+  end
+
+  def check_va_place(ex: Expr, ctx: String, allow_param: Bool) -> Bool
+    vt = self.check_expr(ex, nil)
+    if self.is_err_ty(vt)
+      return false
+    end
+    if vt.kind != TypeKind.va_list_t
+      self.add_err(ex.line, "#{ctx} expects a VaList argument")
+      return false
+    end
+    if ex.kind == ExprKind.ident
+      lv = self.find_local(ex.text)
+      if lv != nil
+        if allow_param or !lv.is_const
+          return true
+        end
+        self.add_err(ex.line, "#{ctx} cannot initialize an immutable VaList parameter")
+        return false
+      end
+    end
+    pm = self.place_mutability(ex)
+    if pm == 0
+      self.add_err(ex.line, "#{ctx} requires a VaList variable or mutable place")
+      return false
+    elsif pm < 0 and !self.place_root_is_global(ex)
+      self.add_err(ex.line, "#{ctx} cannot mutate an immutable VaList binding")
+      return false
+    end
+    true
   end
 
   def check_call(e: Expr, inner_exp: TypeRef?) -> TypeRef
@@ -5005,6 +5173,64 @@ class TypeChecker
       return asm_ret
     end
 
+    if e.text == "va_start"
+      e.aux = "va_start"
+      if e.type_args.len != 0 or e.args.len != 1 or e.block != nil
+        self.add_err(e.line, "va_start expects va_start(ap)")
+        return ast.type_simple(TypeKind.void_t)
+      end
+      if !@cur_variadic
+        self.add_err(e.line, "va_start is only valid inside a variadic ('...') function")
+      end
+      _ = self.check_va_place(e.args[0], "va_start", false)
+      return ast.type_simple(TypeKind.void_t)
+    end
+
+    if e.text == "va_end"
+      e.aux = "va_end"
+      if e.type_args.len != 0 or e.args.len != 1 or e.block != nil
+        self.add_err(e.line, "va_end expects va_end(ap)")
+        return ast.type_simple(TypeKind.void_t)
+      end
+      _ = self.check_va_place(e.args[0], "va_end", true)
+      return ast.type_simple(TypeKind.void_t)
+    end
+
+    if e.text == "va_copy"
+      e.aux = "va_copy"
+      if e.type_args.len != 0 or e.args.len != 2 or e.block != nil
+        self.add_err(e.line, "va_copy expects va_copy(dst, src)")
+        return ast.type_simple(TypeKind.void_t)
+      end
+      _ = self.check_va_place(e.args[0], "va_copy", true)
+      _ = self.check_va_place(e.args[1], "va_copy", true)
+      return ast.type_simple(TypeKind.void_t)
+    end
+
+    if e.text == "va_arg"
+      e.aux = "va_arg"
+      if e.type_args.len != 1 or e.args.len != 1 or e.block != nil
+        self.add_err(e.line, "va_arg expects va_arg[T](ap)")
+        return @err_ty
+      end
+      va_ty = self.resolve_type(e.type_args[0], e.line)
+      e.type_arg = va_ty
+      _ = self.check_va_place(e.args[0], "va_arg", true)
+      if !self.is_err_ty(va_ty)
+        if va_ty.kind == TypeKind.void_t or va_ty.kind == TypeKind.bool_t or va_ty.kind == TypeKind.i8_t or va_ty.kind == TypeKind.i16_t or va_ty.kind == TypeKind.u8_t or va_ty.kind == TypeKind.u16_t or va_ty.kind == TypeKind.f32_t
+          self.add_err(e.line, "C variadic promotions promote F32 to F64 and sub-32-bit types to I32/U32; pass those types to va_arg[T](ap)")
+        elsif va_ty.kind == TypeKind.string_t or va_ty.kind == TypeKind.array_t or va_ty.kind == TypeKind.slice_t or va_ty.kind == TypeKind.va_list_t
+          self.add_err(e.line, "unsupported type in va_arg[T](ap); use a C scalar, Ptr, or @[repr(C)] struct")
+        elsif va_ty.kind == TypeKind.named_t
+          va_ae = self.find_agg_by_type(va_ty)
+          if va_ae != nil and va_ae.decl.is_class
+            self.add_err(e.line, "va_arg[T] cannot read GC class '#{va_ae.decl.name}'")
+          end
+        end
+      end
+      return va_ty
+    end
+
     d0 = @diags.len
     if e.type_args.len > 0
       gf = self.find_visible_gen_fn(e.text, e.line)
@@ -5087,6 +5313,13 @@ class TypeChecker
       end
       self.add_err(e.line, "unknown Target property '#{e.aux}'")
       return @err_ty
+    end
+
+    if tname == "VaList" and e.aux == "zero"
+      if e.args.len != 0
+        self.add_err(e.line, "VaList.zero() takes no arguments")
+      end
+      return ast.type_simple(TypeKind.va_list_t)
     end
 
     if tname == "Atomic"
@@ -5698,6 +5931,35 @@ class TypeChecker
           return ast.type_ptr(targ_i)
         end
       end
+      if e.type_args.len == 0 and e.args.len == 0
+        if e.text == "clz" or e.text == "ctz" or e.text == "popcount" or e.text == "bswap" or e.text == "bit_reverse"
+          return rty
+        end
+      end
+      if e.type_args.len == 0 and e.args.len == 1
+        if e.text == "rotl" or e.text == "rotr"
+          sh_t = self.check_expr(e.args[0], ast.type_simple(TypeKind.u32_t))
+          if !self.is_err_ty(sh_t) and !ast.type_is_int(sh_t)
+            self.add_err(e.line, "#{e.text} shift amount must be an integer")
+          end
+          return rty
+        end
+      end
+    end
+
+    if ast.type_is_float(rty) and e.type_args.len == 0
+      if e.args.len == 0
+        if e.text == "sqrt" or e.text == "fabs" or e.text == "abs" or e.text == "floor" or e.text == "ceil" or e.text == "trunc" or e.text == "round"
+          return rty
+        end
+      end
+      if e.args.len == 1
+        if e.text == "copysign" or e.text == "min" or e.text == "max"
+          ft_arg = self.check_expr(e.args[0], rty)
+          self.check_assignable(ft_arg, rty, e.line)
+          return rty
+        end
+      end
     end
 
     if rty.kind == TypeKind.string_t
@@ -5994,6 +6256,15 @@ class TypeChecker
           if pat.is_enum_pat
             if scrut_en != nil
               en_matches = (pat.enum_name.len == 0 or pat.enum_name == scrut_en.decl.name or (scrut_en.orig_name.len > 0 and pat.enum_name == scrut_en.orig_name))
+              if pat.mod_alias.len > 0
+                pm_id = self.find_import_alias(pat.mod_alias)
+                if pm_id < 0
+                  self.add_err(arm.line, "unknown module alias '#{pat.mod_alias}' in match pattern")
+                  en_matches = false
+                elsif pm_id != scrut_en.owner_mod
+                  en_matches = false
+                end
+              end
               if !en_matches
                 self.add_err(arm.line, "enum pattern '#{pat.enum_name}' does not match scrutinee '#{scrut_en.decl.name}'")
               end

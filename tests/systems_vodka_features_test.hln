@@ -1,0 +1,271 @@
+import "std/test" as t
+import "fixtures/qual_left" as ql
+import "fixtures/qual_right" as qr
+
+@[align(16)]
+struct VecAlign16
+  v: U64
+end
+
+struct AlignedRec
+  tag: U8
+  blk: VecAlign16
+  tail: U32
+end
+
+struct ComGuid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+union RegView
+  raw: U32
+  bytes: StaticArray[U8, 4]
+end
+
+const c_rec: AlignedRec = AlignedRec { blk: VecAlign16 { v: 42 }, tail: 9 }
+const c_empty_rec: AlignedRec = AlignedRec {}
+const c_guid: ComGuid = ComGuid {
+  data3: 0x11CE,
+  data1: 0xA1B2C3D4,
+  data4: [1, 2, 3, 4, 5, 6, 7, 8]
+}
+const c_ql_pkt: ql.Packet = ql.Packet { val: -77, tag: ql.tag_base }
+
+def consume_va_pair(ap: VaList) -> I64
+  a = va_arg[I32](ap).to_i64
+  b = va_arg[I64](ap)
+  a * 1000 + b
+end
+
+@[nogc]
+def sum_variadic(count: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  acc: I64 = 0
+  i: I32 = 0
+  while i < count
+    acc += va_arg[I32](ap).to_i64
+    i += 1
+  end
+  va_end(ap)
+  acc
+end
+
+def mixed_va_probe(tag: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  copy_ap = VaList.zero()
+  va_copy(copy_ap, ap)
+
+  first_pair = consume_va_pair(copy_ap)
+  va_end(copy_ap)
+
+  a = va_arg[I32](ap).to_i64
+  b = va_arg[I64](ap)
+  f = va_arg[F64](ap)
+  p = va_arg[Ptr[U8]](ap)
+  c0 = p[0].to_i64
+  flag = va_arg[I32](ap).to_i64
+  va_end(ap)
+
+  tag.to_i64 + first_pair + a + b + f.trunc().to_i64 + c0 + flag
+end
+
+@[nogc]
+def add_i64(a: I64, b: I64) -> I64
+  a + b
+end
+
+@[nogc]
+def mul_i64(a: I64, b: I64) -> I64
+  a * b
+end
+
+def pick_binop(sel: I32) -> @[nogc] Fn(I64, I64) -> I64
+  if sel == 0
+    return &add_i64
+  end
+  &mul_i64
+end
+
+def get_variadic_fn() -> @[nogc] Fn(I32, ...) -> I64
+  &sum_variadic
+end
+
+def score_left(m: ql.Mode) -> I64
+  match m
+  when ql.Mode.idle
+    10
+  when ql.Mode.fast
+    20
+  end
+end
+
+def score_right(m: qr.Mode) -> I64
+  match m
+  when qr.Mode.idle
+    100
+  when qr.Mode.fast
+    200
+  end
+end
+
+def test_module_qualified_types_enums_structs() -> Void
+  lp: ql.Packet = ql.Packet { val: 99, tag: 7 }
+  rp: qr.Packet = qr.Packet { payload: 55, code: -3 }
+  gp1: ql.Pair[I32, U64] = ql.Pair[I32, U64] { second: 88, first: -5 }
+  gp2: qr.Pair[U8, I32] = qr.Pair[U8, I32] { val: 44, key: 3 }
+
+  t.assert_eq_u64(lp.tag.to_u64, 7, "ql tag")
+  t.assert_eq_u64(lp.len.to_u64, 0, "ql omitted len zeroed")
+  t.assert_eq_i64(lp.val, 99, "ql val")
+  t.assert_eq_i64(rp.code.to_i64, -3, "qr code")
+  t.assert_eq_u64(rp.flags.to_u64, 0, "qr omitted flags zeroed")
+  t.assert_eq_u64(qr.read_payload(rp), 55, "qr read_payload")
+  t.assert_eq_i64(gp1.first.to_i64, -5, "ql pair first")
+  t.assert_eq_u64(gp1.second, 88, "ql pair second")
+  t.assert_eq_u64(gp2.key.to_u64, 3, "qr pair key")
+  t.assert_eq_i64(gp2.val.to_i64, 44, "qr pair val")
+  t.assert_eq_i64(score_left(ql.Mode.fast), 20, "ql enum match")
+  t.assert_eq_i64(score_right(qr.Mode.fast), 200, "qr enum match")
+  t.assert_eq_u64(ql.Mode.idle.to_u64, 1, "ql enum raw")
+  t.assert_eq_u64(qr.Mode.idle.to_u64, 10, "qr enum raw")
+  lp2 = ql.make_packet(12, 34)
+  t.assert_eq_u64(lp2.tag.to_u64, 12, "ql make_packet tag")
+  t.assert_eq_i64(lp2.val, 34, "ql make_packet val")
+end
+
+def test_named_struct_and_union_literals() -> Void
+  t.assert_eq_u64(c_rec.tag.to_u64, 0, "const padded tag zero")
+  t.assert_eq_u64(c_rec.blk.v, 42, "const padded nested blk")
+  t.assert_eq_u64(c_rec.tail.to_u64, 9, "const padded tail")
+  t.assert_eq_u64(c_empty_rec.blk.v, 0, "const empty struct blk")
+  t.assert_eq_u64(c_empty_rec.tail.to_u64, 0, "const empty struct tail")
+  t.assert_eq_u64(c_guid.data1.to_u64, 0xA1B2C3D4, "guid data1")
+  t.assert_eq_u64(c_guid.data2.to_u64, 0, "guid data2 omitted zero")
+  t.assert_eq_u64(c_guid.data3.to_u64, 0x11CE, "guid data3")
+  t.assert_eq_u64(c_guid.data4[7].to_u64, 8, "guid data4[7]")
+  t.assert_eq_u64(c_ql_pkt.tag.to_u64, 100, "qual const tag")
+  t.assert_eq_u64(c_ql_pkt.len.to_u64, 0, "qual const len zero")
+  t.assert_eq_i64(c_ql_pkt.val, -77, "qual const val")
+
+  rv = RegView { raw: 0x12345678 }
+  t.assert_eq_u64(rv.bytes[0].to_u64, 0x78, "union le byte 0")
+  t.assert_eq_u64(rv.bytes[3].to_u64, 0x12, "union le byte 3")
+end
+
+@[cfg(all(arch = "x86_64", not(os = "windows")))]
+@[callconv("naked")]
+@[nogc]
+def naked_add_probe(_a: I32, _b: I32) -> I32
+  asm("leal (%rdi,%rsi,1), %eax\nret")
+end
+
+@[cfg(not(all(arch = "x86_64", not(os = "windows"))))]
+@[nogc]
+def naked_add_probe(a: I32, b: I32) -> I32
+  a + b
+end
+
+@[nogc]
+def read_va_sum_multi(kind: I32, ap: VaList) -> I64
+  if kind == 1
+    va_arg[I32](ap).to_i64
+  elsif kind == 2
+    va_arg[I64](ap)
+  elsif kind == 3
+    va_arg[F64](ap).trunc().to_i64
+  else
+    va_arg[I32](ap).to_i64
+  end
+end
+
+@[nogc]
+def dispatch_va_modes(count: I32, ...) -> I64
+  ap = VaList.zero()
+  va_start(ap)
+  acc: I64 = 0
+  i: I32 = 0
+  while i < count
+    tag = va_arg[I32](ap)
+    acc += read_va_sum_multi(tag, ap)
+    i += 1
+  end
+  va_end(ap)
+  acc
+end
+
+def test_c_variadics_and_valist() -> Void
+  b16: I16 = -5
+  f32v: F32 = 9.75
+  total = mixed_va_probe(2, 4.to_i32, 100.to_i64, f32v, "Z", true)
+  t.assert_eq_i64(total, 2 + 4100 + 4 + 100 + 9 + 90 + 1, "mixed va_probe")
+
+  s = sum_variadic(4, 10.to_i32, 20.to_i32, 30.to_i32, b16)
+  t.assert_eq_i64(s, 55, "sum_variadic with I16 promotion")
+
+  fn_ptr: @[nogc] Fn(I32, ...) -> I64 = &sum_variadic
+  t.assert_eq_i64(fn_ptr(3, 7.to_i32, 8.to_i32, 9.to_i32), 24, "indirect variadic fn_ptr")
+
+  ov = dispatch_va_modes(5, 1.to_i32, 10.to_i32, 2.to_i32, 100.to_i64, 3.to_i32, 7.5, 1.to_i32, 20.to_i32, 2.to_i32, 300.to_i64)
+  t.assert_eq_i64(ov, 437, "branched va_arg across GP/FP regs and stack overflow")
+  t.assert_eq_i64(naked_add_probe(19.to_i32, 23.to_i32).to_i64, 42, "naked fn non-inlined call")
+end
+
+def test_arbitrary_callable_expressions() -> Void
+  ops: StaticArray[@[nogc] Fn(I64, I64) -> I64, 2] = [&add_i64, &mul_i64]
+  t.assert_eq_i64(ops[0](11, 22), 33, "ops[0] call")
+  t.assert_eq_i64(ops[1](6, 7), 42, "ops[1] call")
+  t.assert_eq_i64(pick_binop(0)(15, 5), 20, "pick_binop(0) call")
+  t.assert_eq_i64(pick_binop(1)(15, 5), 75, "pick_binop(1) call")
+  t.assert_eq_i64((&add_i64)(3, 4), 7, "(&fn) paren call")
+  t.assert_eq_i64(get_variadic_fn()(2, 19.to_i32, 23.to_i32), 42, "returned variadic fn call")
+end
+
+def test_bit_and_math_intrinsics() -> Void
+  z8: U8 = 0
+  x8: U8 = 0xB2
+  x16: U16 = 0x1234
+  x32: U32 = 0x00F00010
+  x64: U64 = 0x0102030405060708
+
+  t.assert_eq_u64(z8.clz.to_u64, 8, "u8 zero clz")
+  t.assert_eq_u64(z8.ctz.to_u64, 8, "u8 zero ctz")
+  t.assert_eq_u64(x8.popcount.to_u64, 4, "u8 popcount")
+  t.assert_eq_u64(x8.bswap.to_u64, 0xB2, "u8 bswap")
+  t.assert_eq_u64(x8.bit_reverse.to_u64, 0x4D, "u8 bit_reverse")
+  t.assert_eq_u64(x8.rotl(1).to_u64, 0x65, "u8 rotl")
+  t.assert_eq_u64(x8.rotr(1).to_u64, 0x59, "u8 rotr")
+
+  t.assert_eq_u64(x16.bswap.to_u64, 0x3412, "u16 bswap")
+  t.assert_eq_u64(x32.clz.to_u64, 8, "u32 clz")
+  t.assert_eq_u64(x32.ctz.to_u64, 4, "u32 ctz")
+  t.assert_eq_u64(x32.popcount.to_u64, 5, "u32 popcount")
+  t.assert_eq_u64((1.to_u32).rotr(1).to_u64, 0x80000000, "u32 rotr")
+  t.assert_eq_u64(x64.bswap, 0x0807060504030201, "u64 bswap")
+
+  f: F64 = -2.5
+  p: F32 = 9.0
+  t.assert(p.sqrt == 3.0.to_f32, "f32 sqrt")
+  t.assert(f.fabs == 2.5, "f64 fabs")
+  t.assert(f.abs == 2.5, "f64 abs")
+  t.assert(f.floor == -3.0, "f64 floor(-2.5)")
+  t.assert(f.ceil == -2.0, "f64 ceil(-2.5)")
+  t.assert(f.trunc == -2.0, "f64 trunc(-2.5)")
+  t.assert(f.round == -3.0, "f64 round(-2.5)")
+  t.assert((2.5).round == 3.0, "f64 round(2.5)")
+  t.assert((0.4).round == 0.0, "f64 round(0.4)")
+  t.assert((-0.6).round == -1.0, "f64 round(-0.6)")
+  t.assert((-0.5).floor == -1.0, "f64 floor(-0.5)")
+  t.assert((-0.5).ceil == 0.0, "f64 ceil(-0.5)")
+  t.assert((4.25).copysign(-1.0) == -4.25, "f64 copysign")
+  t.assert((3.0).min(7.0) == 3.0, "f64 min")
+  t.assert((3.0).max(7.0) == 7.0, "f64 max")
+
+  nan_f = (0.0) / (0.0)
+  t.assert((5.0).min(nan_f) == 5.0, "f64 min with NaN")
+  t.assert(nan_f.max(5.0) == 5.0, "f64 max with NaN")
+end

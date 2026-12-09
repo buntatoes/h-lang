@@ -1,0 +1,22 @@
+@[repr(U32)]
+enum Mode
+  idle = 1
+  fast = 2
+end
+
+struct Packet
+  tag: U32
+  len: U16
+  val: I64
+end
+
+struct Pair[A, B]
+  first: A
+  second: B
+end
+
+const tag_base: U32 = 100
+
+def make_packet(t: U32, v: I64) -> Packet
+  Packet { tag: t, val: v }
+end

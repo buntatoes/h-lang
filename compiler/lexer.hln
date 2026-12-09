@@ -367,6 +367,10 @@ class Lexer
       Token.new(TokenKind.lbracket, "[", ln, cl)
     when ']'
       Token.new(TokenKind.rbracket, "]", ln, cl)
+    when '{'
+      Token.new(TokenKind.lbrace, "{", ln, cl)
+    when '}'
+      Token.new(TokenKind.rbrace, "}", ln, cl)
     when ','
       Token.new(TokenKind.comma, ",", ln, cl)
     when ':'

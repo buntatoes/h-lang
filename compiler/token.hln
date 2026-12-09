@@ -52,6 +52,8 @@ enum TokenKind
   rparen
   lbracket
   rbracket
+  lbrace
+  rbrace
   comma
   colon
   semicolon
