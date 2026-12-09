@@ -42,33 +42,39 @@ const g_calc_vtbl: ICalcVtbl = ICalcVtbl.new(&plugin_calc)
 ### Exports, Calling Conventions, & Constant Vtable Placement
 
 - **`@[export]` / `@[export("ExactName")]`:** Disables `<mod>__` mangling on functions and globals and marks the symbol `dllexport` when targeting Windows PE (`--def <file.def>` supplies PE ordinals or aliases).
-- **`@[callconv("c" | "win64" | "sysv64" | "winapi" | "stdcall" | "vectorcall" | "naked")]`:** Supported on H functions, `extern` declarations (`extern "win64" def ...`), and `@[nogc] @[callconv("...")] Fn(...) -> R` function pointer types (distinct calling conventions do not implicitly mix).
+- **`@[callconv("c" | "win64" | "sysv64" | "winapi" | "stdcall" | "thiscall" | "vectorcall" | "naked")]`:** Supported on H functions, `extern` declarations (`extern "win64" def ...`), and `@[nogc] @[callconv("...")] Fn(...) -> R` function pointer types (distinct calling conventions do not implicitly mix).
 - **Constant globals & COM vtables:** `const` structs/arrays initialized from scalar literals, `.rodata` strings, and `&fn` function pointers fold to LLVM `constant` globals with zero `llvm.global_ctors` (landing in `.rodata` for scalar tables and `.data.rel.ro` when holding relocated pointers in PIC `.so` builds). C++ COM interfaces work directly via `@[repr(C)]` vtable structs and `field_parent_ptr`; non-COM C++ classes/templates still require `hl-bindgen-cpp`.
 
 ### ABI Rules & Type Mapping
 
 | H Type | C Equivalent | Notes |
 | :--- | :--- | :--- |
-| `I8`, `I16`, `I32`, `I64` | `int8_t`, `int16_t`, `int32_t`, `int64_t` | Exact width |
-| `U8`, `U16`, `U32`, `U64`, `Usize` | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`, `size_t` | Exact width |
+| `I8`, `I16`, `I32`, `I64`, `Isize` | `int8_t`, `int16_t`, `int32_t`, `int64_t`, `ptrdiff_t` / `ssize_t` | Exact width (`Isize` follows target pointer width) |
+| `U8`, `U16`, `U32`, `U64`, `Usize` | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`, `size_t` | Exact width (`Usize` follows target pointer width) |
 | `F32`, `F64` | `float`, `double` | IEEE-754 |
-| `Bool` | `bool` (`_Bool`) | 1-bit LLVM `i1` |
-| `Ptr[T]` / `Ptr[T]?` | `T*` (non-null / nullable) | Single 8-byte pointer (NPO for `Ptr[T]?`) |
+| `Bool` | `bool` (`_Bool`) | 1-bit LLVM `i1` with `zeroext` in C ABI parameters and returns |
+| `Ptr[T]` / `Ptr[T]?` | `T*` (non-null / nullable) | Target-sized pointer (8 bytes on 64-bit, NPO for `Ptr[T]?`) |
 | `Ptr[Void]` / `Ptr[Void]?` | `void*` | Opaque handle |
 | `@[repr(C)] struct S` | `struct S` | Preserves field declaration order and natural C alignment |
 | `@[nogc] Fn(A) -> R` | `R (*)(A)` | Raw C function pointer; `Fn` params in `extern "C"` default to raw function pointers |
 | Plain literal `"fmt\n"` | `const char*` | Implicitly coerces to `.rodata` `Ptr[U8]` at compile time |
 | Dynamic `String` | `s.cstr` (`const char*`) | `O(1)` extraction of NUL-terminated base pointer while `s` stays live |
 
-All `extern "C"` functions are callable inside `@[nogc]` H functions without triggering GC checks.
+All `extern "C"` functions are callable inside `@[nogc]` H functions without triggering GC checks. Value aggregates (`@[repr(C)] struct`, `union`, `String`, `Slice`, `StaticArray`, payload `enum`) follow target-aware C ABI lowering (`sysv64`, `win64`, `aapcs64`, `win32`, `sysv32`, and `arm32`).
 
 ### Linking Foreign Objects & Libraries
 
-Pass object files (`.o`), static archives (`.a`), library search paths (`-L<dir>`), and shared/static libraries (`-l<lib>`) directly to `hlc` (or via `libs` in `h.toml`):
+Pass object files (`.o`/`.obj`), static archives (`.a`/`.lib`), assembly files (`.s`/`.S`), library search paths (`-L<dir>`), and shared/static libraries (`-l<lib>`) directly to `hlc` (or via `libs` in `h.toml`):
 
 ```bash
 ./build/bin/hlc main.hln my_c_lib.o -L/usr/local/lib -lz -o app
 ```
+
+### Native Object Headers, Symbol Prefixing, & Freestanding DLLs
+
+- **`--emit-c-header <path.h>`:** Emits a C11 header declaring `@[repr(C)]` structs/unions, scalar enums, scalar `const` values, non-NPO `HlOpt_*` optionals, and `extern` function prototypes (including `@[export]` aliases) matching the emitted native object symbols. GC `class` types and payload enums are omitted from the generated header.
+- **`--symbol-prefix <pfx>`:** Prefixes non-`extern`, non-`@[export]` LLVM functions and globals (aside from `main` / `__hl_user_main`) so multiple freestanding `.o`/`.obj` compilation units can link together without helper collisions.
+- **Freestanding Windows PE DLLs:** Combining `--shared --no-gc --freestanding` with a Windows MSVC target passes `/DLL /NODEFAULTLIB` to `link.exe` / `lld-link`, alongside optional `--def <file.def>`, `-e` / `--entry <sym>`, or `/NOENTRY`.
 
 ---
 
@@ -163,7 +169,7 @@ H supports bidirectional native interop with **V** (`v` 0.5+) over the C ABI, te
 - `VMap` / `VMapData` / `VDenseArray` (8 / 160 / 64 bytes on 64-bit)
   - `map_len`, `map_slot_count`, `map_slot_alive`, `map_slot_key_ptr`, `map_slot_val_ptr` — live DenseArray slot inspection skipping tombstones
   - Typed lookups: `map_has_string`, `map_get_string_i64`, `map_get_string_f64`, `map_get_string_string`, `map_get_i64_i64` (linear scan over `DenseArray` slots)
-- `open_lib` / `open_lib_cstr` / `init_v_gc` — dynamic loading of V shared libraries via `std/ffi`
+- `open_lib` / `open_lib_cstr` / `init_v_gc` — dynamic loading of V shared libraries via `std/ffi` (`init_v_gc` invokes an exported `GC_init` symbol when initializing a GC-enabled V shared library)
 
 ### V Binding Generator (`hl-bindgen-v`)
 
@@ -183,7 +189,7 @@ Idiomatic V module bindings with `--emit-v-shim` (regular `pub fn`, struct metho
 ```bash
 ./build/bin/hl-bindgen-v examples/v_interop/vpkg \
   --emit-v-shim examples/v_interop/vpkg/ledger_shim.v \
-  --out-hl ledger_bind.hln
+  --out-hl examples/v_interop/ledger_bind.hln
 v -shared -o libvpkg examples/v_interop/vpkg
 ./build/bin/hlc examples/v_interop/rich_main.hln -L. -lvpkg -Wl,-rpath,. -o rich_main
 ./rich_main
