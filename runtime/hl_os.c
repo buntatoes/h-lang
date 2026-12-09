@@ -999,6 +999,8 @@ typedef struct HlGcThread {
     uintptr_t saved_xmm[32];
     size_t tlab_counts[HL_GC_TLAB_CLASSES];
     void *tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP];
+    uintptr_t tlab_bump_cur[HL_GC_TLAB_CLASSES];
+    uintptr_t tlab_bump_end[HL_GC_TLAB_CLASSES];
     HlGcTlabView tlab_view;
     int signaled;
     struct HlGcThread *next;
@@ -1006,6 +1008,7 @@ typedef struct HlGcThread {
 
 static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_os_gc_inited = 0;
+static size_t g_gc_thread_count = 0;
 static pthread_key_t g_gc_tls_key;
 static int g_gc_tls_key_ready = 0;
 static HlGcThread *g_gc_threads = NULL;
@@ -1121,8 +1124,11 @@ static HlGcThread *hl_register_thread_locked(pthread_t tid, uintptr_t lo, uintpt
     node->stack_hi = hi;
     node->tlab_view.counts = &node->tlab_counts[0];
     node->tlab_view.slots = &node->tlab_slots[0];
+    node->tlab_view.bump_cur = &node->tlab_bump_cur[0];
+    node->tlab_view.bump_end = &node->tlab_bump_end[0];
     node->next = g_gc_threads;
     g_gc_threads = node;
+    __atomic_add_fetch(&g_gc_thread_count, 1, __ATOMIC_RELAXED);
     if (pthread_equal(tid, pthread_self())) {
         t_hl_gc_self = node;
         if (g_gc_tls_key_ready) {
@@ -1144,6 +1150,7 @@ static void hl_unregister_thread_locked(pthread_t tid) {
         HlGcThread *cur = *pp;
         if (pthread_equal(cur->tid, tid)) {
             *pp = cur->next;
+            __atomic_sub_fetch(&g_gc_thread_count, 1, __ATOMIC_RELAXED);
             free(cur);
             return;
         }
@@ -1414,19 +1421,27 @@ void hl_os_gc_init(void) {
 
 static int g_gc_multithreaded = 0;
 
+void hl_os_gc_set_multithreaded(void) {
+    __atomic_store_n(&g_gc_multithreaded, 1, __ATOMIC_RELEASE);
+}
+
 void hl_os_gc_lock(void) {
-    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_ACQUIRE)) return;
     (void)pthread_mutex_lock(&g_gc_lock);
 }
 
 void hl_os_gc_unlock(void) {
-    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_gc_multithreaded, __ATOMIC_ACQUIRE)) return;
     (void)pthread_mutex_unlock(&g_gc_lock);
 }
 
 HlGcTlabView *hl_os_gc_tlab(void) {
     HlGcThread *me = t_hl_gc_self;
     return me != NULL ? &me->tlab_view : NULL;
+}
+
+size_t hl_os_gc_thread_count(void) {
+    return __atomic_load_n(&g_gc_thread_count, __ATOMIC_RELAXED);
 }
 
 void *hl_os_gc_alloc_slab(size_t size) {
@@ -1469,7 +1484,7 @@ static void hl_os_gc_scan_self(uintptr_t stack_lo, uintptr_t stack_hi, HlGcMarkF
     }
 }
 
-void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
+void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
     if (!mark_cb) return;
     hl_os_gc_init_locked();
 
@@ -1501,10 +1516,21 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     for (HlGcThread *t = g_gc_threads; t != NULL; t = t->next) {
-        mark_cb(
-            (uintptr_t)&t->tlab_slots[0],
-            (uintptr_t)&t->tlab_slots[HL_GC_TLAB_CLASSES * HL_GC_TLAB_CAP]
-        );
+        for (int c = 0; c < HL_GC_TLAB_CLASSES; c++) {
+            size_t cnt = t->tlab_counts[c];
+            if (cnt > 0) {
+                size_t lim = cnt <= HL_GC_TLAB_CAP ? cnt : HL_GC_TLAB_CAP;
+                uintptr_t sbase = (uintptr_t)&t->tlab_slots[c * HL_GC_TLAB_CAP];
+                mark_cb(sbase, sbase + lim * sizeof(void *));
+            }
+            if (bump_cb != NULL) {
+                uintptr_t bcur = t->tlab_bump_cur[c];
+                uintptr_t bend = t->tlab_bump_end[c];
+                if (bcur != 0 && bcur < bend) {
+                    bump_cb(bcur, bend);
+                }
+            }
+        }
         if (!t->signaled) continue;
         mark_cb((uintptr_t)&t->saved_regs[0], (uintptr_t)&t->saved_regs[32]);
         mark_cb((uintptr_t)&t->saved_xmm[0], (uintptr_t)&t->saved_xmm[32]);
@@ -1521,6 +1547,10 @@ void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
     }
 
     hl_os_gc_scan_self(self_node->stack_lo, self_node->stack_hi, mark_cb);
+}
+
+void hl_os_gc_stop_and_scan(HlGcMarkFn mark_cb) {
+    hl_os_gc_stop_and_scan_ex(mark_cb, NULL);
 }
 
 void hl_os_gc_resume_world(void) {

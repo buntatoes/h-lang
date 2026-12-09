@@ -1,16 +1,19 @@
 # Tooling and LSP
 
-The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner, DWARF debug support, Windows COFF targeting, `--emit-c`, and `--emit-c-header`), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a package manager (`hlpkg`), a C++ binding generator (`hl-bindgen-cpp`), a V binding generator (`hl-bindgen-v`), two standalone H applications (`hlcheck` and `hlrun`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
+The **H** toolchain ships with the `hlc` compiler CLI (including a built-in test runner, DWARF debug support, LLVM and C backends via `--backend <llvm|c>`, `--emit-c-header`, and `--freestanding`), a canonical source formatter (`hlfmt`), a zero-LLVM semantic Language Server Protocol server (`hl-lsp`), a package manager (`hlpkg`), a C++ binding generator (`hl-bindgen-cpp`), a V binding generator (`hl-bindgen-v`), two standalone H applications (`hlcheck` and `hlrun`), a standalone install script (`scripts/install.sh`), and VS Code / Neovim editor integrations under `editors/`.
 
 ---
 
 ## 1. `hlc` Compiler CLI
 
 ```text
-Usage: hlc [build|run|test] [file.hln|dir] [-g] [-c] [--shared] [--static-lib] [--no-gc]
-           [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [--target <triple>]
-           [--linker <gnu|msvc>] [-I <dir>] [--emit-llvm] [--emit-c] [--run]
-           [-l<lib>] [-L<dir>] [<extra.o|.obj|.a|.lib|.s|.S>] [--runtime <path>] [--version]
+Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline]
+           [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>]
+           [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>]
+           [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>]
+           [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c]
+           [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>]
+           [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]
 ```
 
 ### Subcommands
@@ -25,31 +28,42 @@ Usage: hlc [build|run|test] [file.hln|dir] [-g] [-c] [--shared] [--static-lib] [
 
 | Flag | Description |
 | :--- | :--- |
-| `-o <path>` | Output executable or object file path (defaults to stripping `.hln` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
+| `--backend <llvm\|c>` | Selects backend (`llvm` by default, or `c` when built with `NO_LLVM=1` / `--cfg no_llvm`) |
+| `--cfg <flag>` | Enables a custom `@[cfg(<flag>)]` conditional compilation flag |
+| `--locked`, `--offline` | Enforces `h.lock` SHA-256 verification / uses cached dependencies in `$H_PKG_CACHE` without network fetches |
+| `-o <path>` | Output executable, object, or IR path (defaults to stripping `.hln` from entry path, appending `.exe` on Windows targets, or using `name` from `h.toml`) |
 | `-c` | Emit a native object file (`.o` / `.obj`) without invoking the linker |
-| `--shared` | Emit and link a native shared library (`.so` on Linux, `.dll` on Windows; omits `main` entry trampoline and emits `.init_array` / `.CRT$XCU` `llvm.global_ctors` only when non-constant global initializers exist) |
+| `--shared` | Emit and link a native shared library (`.so` on Linux/FreeBSD, `.dylib` on macOS, `.dll` on Windows; omits `main` entry trampoline and emits `llvm.global_ctors` only when non-constant global initializers exist) |
 | `--static-lib` | Emit and archive a native static library (`.a` via `ar` / MinGW `ar`, or `.lib` via `llvm-lib` / `lib.exe`), assembling any extra `.s` / `.S` files into the archive |
 | `--no-gc` | Enforce `@[nogc]` across all functions and globals, reject `class` and GC allocations, omit `runtime/hl_gc.hln`, synthesize internal bounds/slice/manual-heap/arena helpers on demand, and link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (also settable via `nogc = true` in `h.toml`) |
+| `--freestanding` | Implies `--no-gc`, omits libc startup and runtime archives, rejects `with_arena`, `Heap.*`, and `puts`, and lowers bounds/slice traps to `llvm.trap` (also settable via `freestanding = true` in `h.toml`) |
 | `--def <file.def>` | Pass a module-definition `.def` file to MinGW or MSVC/`lld-link` when linking Windows PE DLLs (for ordinal exports or symbol aliases) |
 | `-g` | Emit basic DWARF v4 debug info (compile unit, file/line tables, subprograms, and scalar/pointer locals) via LLVM `DIBuilder` and pass `-g` to the linker; defaults optimization level to `-O0` unless `-O*` is explicitly supplied |
 | `-O0`, `-O1`, `-O2`, `-O3` | Optimization level (default `-O2`, or `-O0` when `-g` is set without an explicit `-O*`). Runs LLVM's `LLVMRunPasses` with `default<O1>`, `default<O2>`, or `default<O3>` when `opt_level > 0`, and skips IR optimization passes at `-O0` |
-| `--target <triple>` | Target triple (e.g. `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc` for Windows COFF emission) |
-| `--linker <gnu\|msvc>` | Selects linker driver (`gcc` / `x86_64-w64-mingw32-gcc` vs `lld-link` / `link.exe`) |
+| `--target <triple>` | Target triple (e.g. `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, `aarch64-linux-gnu`, `aarch64-apple-darwin`, `x86_64-unknown-freebsd`, `arm-none-eabi`) |
+| `--cpu <name>`, `-mcpu=<name>` | Target CPU passed to `LLVMCreateTargetMachine` |
+| `--pic`, `--no-pic`, `--reloc <mode>` | Overrides relocation model (`default`, `static`, `pic`, or `dynamic-no-pic`; aliases `-fPIC`, `-fno-pic`, `--static-reloc`) |
+| `--visibility <viz>`, `-fvisibility=<viz>` | Default ELF/Mach-O symbol visibility (`default`, `hidden`, or `protected`) |
+| `--symbol-prefix <pfx>` | Prefixes non-`extern`, non-`@[export]` symbols (except `main` / `__hl_user_main`) to avoid symbol clashes across linked H objects |
+| `--linker <gnu\|msvc>` | Selects linker driver (`gcc`/`clang`/MinGW vs `lld-link`/`link.exe`) |
+| `--cc <bin>` | Explicit C compiler/linker driver path |
+| `--sysroot <dir>`, `--sysroot=<dir>` | Passes `--sysroot` to GNU/Clang/cross compiler drivers |
 | `-I <dir>` / `-I<dir>` | Adds an extra module import search directory (repeatable) |
-| `--emit-llvm` | Verify the LLVM module and print unoptimized textual LLVM IR to stdout without running `LLVMRunPasses` or emitting an object file |
-| `--emit-c` | Emit a standalone ISO C11 snapshot of the checked compiler subset (used to regenerate `bootstrap/hlc_seed.c`; does not lower inline `asm`, `global_asm`, `naked` functions, cross-ABI `callconv`, or hardware atomics) |
-| `--runtime <path>` | Explicit path to the runtime object/archive (`libhl_runtime_h.o` / `libhl_runtime_nogc.a` on Linux, `libhl_runtime_win.{a,lib}` / `libhl_runtime_nogc_win.{a,lib}` on Windows) |
-| `-l<lib>`, `-L<dir>`, `-Wl,...`, `*.o`, `*.obj`, `*.a`, `*.lib`, `*.s`, `*.S` | Forwarded to the linker or archiver (Linux normal builds link `libhl_runtime_h.o -lm -lpthread -ldl`; `--no-gc` links `libhl_runtime_nogc.a` without `hl_gc`) |
-| `-V`, `--version` | Print `hlc 0.2.0` and exit `0` |
+| `--emit-llvm` | Verify the LLVM module and emit unoptimized LLVM IR (to `-o <path>` or stdout) without running `LLVMRunPasses` |
+| `--emit-c` | Emit a standalone ISO C11 snapshot of the checked compiler subset (used to regenerate `bootstrap/hlc_seed.c` and `bootstrap/hlc_seed_nollvm.c`; does not lower inline `asm`, `global_asm`, `naked` functions, cross-ABI `callconv`, or hardware atomics) |
+| `--emit-c-header <path>` | Emit a C11 `.h` header matching emitted native object symbols (omits payload enums and `class`es) |
+| `--runtime <path>` | Explicit path to the runtime object/archive (`libhl_runtime_h.o` / `libhl_runtime_nogc.a` on POSIX, `libhl_runtime_win.{a,lib}` / `libhl_runtime_nogc_win.{a,lib}` on Windows) |
+| `-l<lib>`, `-L<dir>`, `-Wl,...`, `-e`, `--entry`, `/ENTRY:...`, `*.o`, `*.obj`, `*.a`, `*.lib`, `*.s`, `*.S` | Forwarded to the linker or archiver |
+| `-V`, `--version` | Print `hlc 0.3.3` and exit `0` |
 | `-h`, `--help` | Print usage text and exit `0` |
 
-### Portable Path Resolution (`H_HOME` & `/proc/self/exe`)
+### Portable Path Resolution (`H_HOME` & `os.exe_path()`)
 
-`hlc` works from any working directory by locating `std/` and `libhl_runtime_h.o` relative to its own executable path (`/proc/self/exe` -> `<exe_dir>/../share/h` for installed binaries, `<exe_dir>/../..` for repo builds), via the `$H_HOME` environment variable, or via `-I <dir>`.
+`hlc` works from any working directory by locating `std/` and runtime archives via `$H_HOME`, `os.exe_path()` (using OS-native executable path lookup on Linux, macOS, FreeBSD, and Windows: `<exe_dir>/../share/h` for installed binaries, `<exe_dir>/../..` for repo builds), or `-I <dir>`.
 
-### Frozen Bootstrap Seed CLI Note
+### Bootstrap C Seeds
 
-`build/bin/hlc` is the H compiler. It accepts generics, interfaces, `-g`, `-c`, `-I`, `--target`, `--emit-c`, and `h.toml`. The checked-in C file `bootstrap/hlc_seed.c` exists only to build that compiler the first time.
+`build/bin/hlc` is the self-hosted H compiler. `bootstrap/hlc_seed.c` and `bootstrap/hlc_seed_nollvm.c` exist only to build the first compiler on machines without `hlc` (including zero-LLVM builds with `NO_LLVM=1` / `--no-llvm`).
 
 ---
 
@@ -77,7 +91,7 @@ gdb ./chaining_fn
 
 - Defaults to `tests` when `path` is omitted.
 - Accepts either a single `.hln` file or a directory containing `*_test.hln` files.
-- Parses each file with `Lexer` and `Parser` to collect all top-level functions matching `test_*` with zero parameters and zero type parameters.
+- Parses each file with `Lexer` and `Parser` to collect all top-level functions matching `test_*` with zero parameters, zero type parameters, and matching active `@[cfg(...)]` predicates (`--target` and `--cfg`).
 - Synthesizes a temporary H harness importing `std/test` and the test file, runs `TypeChecker` + `Codegen`, executes the compiled test binary, prints per-test `PASS` / `FAIL` and check counts, and exits `1` on failure.
 
 ```bash
@@ -112,18 +126,32 @@ hlfmt --check compiler/*.hln std/*.hln
 
 ---
 
-## 5. Zero-LLVM Semantic Language Server (`hl-lsp`)
+## 5. Package Manager (`hlpkg`)
 
-`tools/hl_lsp.hln` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing). Because `compiler/typecheck.hln` is written in pure H with **zero `libLLVM` dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hln`, `compiler/lexer.hln`, `compiler/ast.hln`, `compiler/parser.hln`, and `compiler/typecheck.hln`) while linking **zero `libLLVM`**.
+`tools/hlpkg.hln` (`hlpkg 0.3.3`) manages `h.toml` projects and `h.lock` SHA-256 dependency locks in `$H_PKG_CACHE` using pure H (`std/http`, `std/tls`, `std/hash/sha256`, `std/archive/tar`, and `std/compress/zip`):
+
+| Command | Behavior |
+| :--- | :--- |
+| `hlpkg seed [name]` | Creates `h.toml`, `src/main.hln`, and `tests/` |
+| `hlpkg pin <owner/repo@tag \| https://... \| ../path> [--name <alias>]` | Adds a dependency to `h.toml` and pins its SHA-256 checksum in `h.lock` |
+| `hlpkg sync [--locked] [--offline] [dir]` | Downloads missing archives, verifies SHA-256 hashes, and extracts `.tar.gz`/`.tgz`/`.tar`/`.zip` packages into `$H_PKG_CACHE` |
+| `hlpkg drop <name>` | Removes a dependency from `h.toml` and prunes `h.lock` |
+| `-V`, `--version` | Prints `hlpkg 0.3.3` |
+
+---
+
+## 6. Zero-LLVM Semantic Language Server (`hl-lsp`)
+
+`tools/hl_lsp.hln` (`hl-lsp`) implements a JSON-RPC 2.0 Language Server over stdio (`Content-Length` framing bounded to `64 MiB`). Because `compiler/typecheck.hln` is written in pure H with **zero `libLLVM` dependency**, `hl-lsp` imports the exact same frontend and typechecker modules as `hlc` (`compiler/token.hln`, `compiler/lexer.hln`, `compiler/ast.hln`, `compiler/parser.hln`, and `compiler/typecheck.hln`) while linking **zero `libLLVM`**.
 
 ### Current Scope & Supported Requests
 
-Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`). Go-to-definition, hover, outline symbols, and completions are currently single-file AST name lookups (not yet cross-file or expression-type-aware).
+Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`). `LspLoader` discovers `h.toml`, `src/`, and cached `h.lock` dependencies (`manifest.collect_cached_dep_dirs`), filters imports by `@[cfg]` predicates, decodes percent-encoded `file://` URIs (including `file://localhost/` and Windows drive paths), converts UTF-16 LSP character offsets into byte offsets, and returns JSON-RPC errors (`-32601` / `-32602`) for invalid requests. Go-to-definition, hover, outline symbols, and completions are currently single-file AST name lookups (not yet cross-file or expression-type-aware).
 
 | Method | Behavior |
 | :--- | :--- |
 | `initialize` | Advertises `textDocumentSync: 1` (full sync), `documentSymbolProvider`, `definitionProvider`, `hoverProvider`, `completionProvider` (trigger character `.`), and server info `hl-lsp 0.1.0` |
-| `textDocument/didOpen`, `didChange`, `didClose` | Maintains an in-memory document map (`StrMap`), loads imported modules via `LspLoader` (supporting relative paths, `std/`, and `$H_HOME/std/`), runs `TypeChecker.check_modules`, and publishes multi-diagnostic semantic/type errors alongside lexer/parser errors via `textDocument/publishDiagnostics` |
+| `textDocument/didOpen`, `didChange`, `didClose` | Maintains an in-memory document map (`StrMap`), loads imported modules via `LspLoader` (supporting relative paths, `src/`, cached `h.lock` deps, `std/`, and `$H_HOME/std/`), runs `TypeChecker.check_modules`, and publishes multi-diagnostic semantic/type errors alongside lexer/parser errors via `textDocument/publishDiagnostics` |
 | `textDocument/documentSymbol` | Returns outline symbols for `interface`, `enum`, `struct`, `class`, `Type.method`, and top-level `def` declarations in the open file |
 | `textDocument/definition` | Jumps to the declaration line of matching top-level functions, structs/classes, methods, enums, and interfaces in the open document (single-file name match) |
 | `textDocument/hover` | Displays formatted Markdown signatures (`@[nogc]`, `mut def`, generic type parameters & bounds, parameter types, return type) and field/method/variant counts for declarations in the open document |
@@ -132,7 +160,7 @@ Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`).
 
 ---
 
-## 6. Standalone Installation & Editor Integrations
+## 7. Standalone Installation & Editor Integrations
 
 ### Standalone Install (`scripts/install.sh`)
 
@@ -140,7 +168,7 @@ Diagnostics run the full multi-module typechecker (`TypeChecker.check_modules`).
 ./scripts/install.sh [--prefix=<dir>] [--no-build]
 ```
 
-Installs `hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o`, `libhl_runtime_nogc.a`, and `std/` (including `std/interop/v.hln`) to `$PREFIX/share/h/`.
+Installs `hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` to `$PREFIX/bin` (default `$HOME/.local/bin`) and installs `libhl_runtime_h.o`, `libhl_runtime_nogc.a` (if present), and `std/` (including `std/interop/`, `std/hash/`, `std/compress/`, and `std/archive/`) to `$PREFIX/share/h/`.
 
 ### VS Code (`editors/vscode/`)
 
@@ -161,7 +189,7 @@ Drop `editors/neovim/h.lua` into `~/.config/nvim/after/plugin/h.lua` (or `requir
 
 ---
 
-## 7. Binding Generators & Standalone Apps
+## 8. Binding Generators & Standalone Apps
 
 ### C++ Binding Generator (`hl-bindgen-cpp`)
 
@@ -188,21 +216,21 @@ See [Foreign Interop](Foreign-Interop.md) for details on both generators.
 
 ### Standalone Pure-H Applications (`hlcheck` & `hlrun`)
 
-- **`apps/hlcheck/` (`hlcheck`):** Recursive directory/file checker validating dangling symlinks, UTF-8 hygiene, LF line endings, trailing newlines, optional `--trailing-ws`, and `.json` syntax (`--json`).
-- **`apps/hlrun/` (`hlrun`):** Directory executable and `tasks.json` runner (`--list`, `--check`, `--capture`, `--json`) using shell-free `std/process`. Both apps link zero `libLLVM` and zero `libgc`.
+- **`apps/hlcheck/` (`hlcheck`):** Recursive directory/file checker validating dangling symlinks, UTF-8 hygiene, LF line endings, trailing newlines, optional `--trailing-ws`, `--all`, `--no-final-newline`, `--ext <exts>`, and `.json` syntax (`--json`).
+- **`apps/hlrun/` (`hlrun`):** Directory executable and `tasks.json` runner (`--list`, `--check`, `--capture`, `--json` with `--capture`, and `-- <args...>`) using shell-free `std/process`. Both apps link zero `libLLVM` and zero `libgc`.
 
 ---
 
-## 8. Makefile Targets & LLVM Detection
+## 9. Makefile Targets & LLVM Detection
 
-`scripts/bootstrap.sh` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config`. This tree is developed with LLVM 23.
+`scripts/bootstrap.sh` probes `llvm-config-23` down through `llvm-config-19`, then `llvm-config` (or builds with `NO_LLVM=1` / `--no-llvm` using `bootstrap/hlc_seed_nollvm.c` and C backend mode when LLVM is absent or disabled). This tree is developed with LLVM 23.
 
 | Command | What it does |
 | :--- | :--- |
-| `make bootstrap` | Compiles `bootstrap/hlc_seed.c`, builds `build/bin/hlc` and the tools, and checks the fixed point and the C snapshot |
+| `make bootstrap` | Compiles `bootstrap/hlc_seed.c` (or `bootstrap/hlc_seed_nollvm.c` under `NO_LLVM=1`), builds `build/bin/hlc` and the tools, and checks the fixed point and the C snapshot |
 | `make test` | Runs `scripts/test-all.sh`: H tests, examples, spec checks, and interop |
 | `make self` | Rebuilds from an existing `build/bin/hlc` |
-| `make snapshot` | Regenerates `bootstrap/hlc_seed.c` with `hlc --emit-c` |
+| `make snapshot` | Regenerates `bootstrap/hlc_seed.c` and `bootstrap/hlc_seed_nollvm.c` with `hlc --emit-c` |
 | `make windows` | Cross-builds Windows executables with MinGW |
 | `make install` | Runs `scripts/install.sh` |
 

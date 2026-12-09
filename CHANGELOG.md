@@ -2,6 +2,29 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Changed & Optimized
+- **Multi-Threaded GC & Bump-Pointer TLAB Allocator (`runtime/hl_gc.hln`, `runtime/hl_runtime.h`, `runtime/hl_os.c`, `runtime/hl_os_win32.c`):**
+  - Added an inline lock-free bump-pointer fast path in `hl_gc__alloc_small_fast` (`bump_cur`/`bump_end` cached per-thread alongside `tlab_slots`), skipping slot bit-scan/pop loops on fresh slabs during multi-threaded tree allocation.
+  - Raised `HL_GC_TLAB_CAP` (`64` -> `256`), moved slab `posix_memalign` and 64 KiB `memset` initialization out of `hl_os_gc_lock`, and issued whole-slab bump chunks once `slabs_len >= 64` (keeping 4 KiB warmup chunks below 64 slabs so small-heap workloads reclaim promptly).
+  - Updated Stop-The-World scanning (`hl_os_gc_stop_and_scan_ex`) to pass exact active TLAB counts (`tlab_cnt`) plus active `bump_cur`/`bump_end` ranges so unused TLAB/bump slots are not cleared or scanned conservatively, and bypassed redundant typed pointer bitmask application in `hl_gc_alloc_typed` when all allocated words are pointers (`(mask & full_mask) == full_mask`).
+  - Added SWAR popcount (`hl_gc__popcount64`) during sweeping, sparse-first partial-slab list ordering (deferring `>50%` full partial slabs during multi-threaded allocation), a larger recycled slab cache ceiling (`max_free_slabs = 2048` when `mt_threads > 1`) to eliminate cross-core `munmap`/`mmap` TLB-shootdown stalls, and a per-thread multi-threaded collection floor (`4 MiB * mt_threads`, clamped to `16-128 MiB`).
+- Added 16-thread allocation churn coverage in `tests/gc_test.hln` (`test_gc_16thread_tree_churn_and_bump_tlab`: `10 passed, 0 failed (81 checks)` in `gc_test.hln`; full `make self`, `make bootstrap`, `make install`, and `make test` suite passed).
+
+### Fixed
+- **Runtime, GC & TLS (`runtime/hl_gc.hln`, `runtime/hl_runtime.h`, `runtime/hl_os.c`, `runtime/hl_os_win32.c`, `runtime/hl_tls.c`):**
+  - Fixed multi-threaded TLAB refill lock/unlock ordering in `hl_gc__alloc_small_fast` / `hl_gc__alloc_small_slow` so an unfilled local TLAB slot table (`tv.counts[cls] == 0`) never stays exposed across `hl_os_gc_unlock()` before `hl_gc__new_slab()`.
+  - Synced `hl_gc_notify_multithreaded()` into the OS lock state (`hl_os_gc_set_multithreaded`) with acquire semantics in `hl_os_gc_lock()`/`hl_os_gc_unlock()`, and moved Windows TLAB snapshot capture (`hl_win_scan_thread_tlab`) in `hl_os_gc_stop_and_scan_ex` to run after `GetThreadContext()` confirms suspension.
+  - Fixed OpenSSL handshake timeout loops (`hl_ssl_should_retry`) to stop retrying on socket `EAGAIN`/`EWOULDBLOCK`/`ETIMEDOUT` instead of ignoring `SO_RCVTIMEO`, clear stale OpenSSL error queue entries before I/O calls, and report `"TLS handshake timed out"`.
+- **Compiler Frontend & Typechecker (`compiler/ast.hln`, `compiler/typecheck.hln`):**
+  - Accepted `@[cfg(no_gc)]` alongside `nogc`, recursed `tc_expr_assigns_name` through compound subexpressions in loop narrowing validation, emitted an explicit diagnostic instead of propagating `@err_ty` on cyclic/forward unannotated globals, used `type_bit_width_for` for mixed integer ops on 32-bit targets, and finished `match` `else_body` `Void`/termination parity.
+  - Rejected `?` and non-local control flow inside `defer` plus later reassignments to narrowed variables captured inside an active `defer`; deferred `nil` argument checking in generic calls until after type unification; checked uncalled `yield` functions/methods (`@in_yield_def`) and global/`mod.` `Fn(...)` value calls (`global_fn`/`mod_global_fn`).
+- **Compiler Backends (`compiler/codegen.hln`, `compiler/c_emit.hln`):**
+  - Fixed LLVM ABI lowering for SysV64 `{ F64, F32 }` eightbytes (`sysv_eb_ll_type`), `win32`/`sysv32` aggregate alignment metadata, variadic C default promotions (`F32 -> double`, sub-`I32` ints -> `i32`), masked narrow/signed typed `const` globals, aligned payload enum sizing, 32-bit pre-truncation bounds checks on 64-bit array/slice indices (`coerce_checked_index`), `mod_global` place checks, `global_fn`/`mod_global_fn` calls, `var_assign` `Void` guards, `defer` local snapshots, branch narrowing isolation, terminated-block guards in `??`/`and`/`or`/`&.` and diverging `abort`/`exit`/`hl_panic` calls.
+  - Fixed `--backend c` / `--emit-c` mixed-width integer binary promotions, `bitcast` byte-size validation, optional narrowing branch/merge isolation (`emit_raw_ident` + generation tracking), `mod_global` / `field_assign` / `Fn` value calls, `defer` local scope preservation, `HlOpt_*` `type_mangle_unique` lookup, diverging call termination, and inline `static inline` C runtime helpers for `--no-gc` and `--freestanding`.
+- **Regression Verification:** Added coverage across `tests/bugfix_regression_test.hln`, `tests/gc_test.hln`, `tests/net_url_tar_test.hln`, and `scripts/test-all.sh`.
+
 ## [0.3.3] - 2026-12-07
 
 > **Note:** Removed support for C#/F# (`.NET` / `hostfxr`), Objective-C, D, and the Zig backend/emitter due to maintainability, and pivoted to focus on optimizing H for C, C++, and V interop going forward.

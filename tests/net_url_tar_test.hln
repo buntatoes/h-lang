@@ -513,3 +513,37 @@ def test_tls_invalid_record_rejection() -> Void
     t.fail("non-tls listener err: #{e}")
   end
 end
+
+def test_tls_handshake_timeout() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "timeout listener")
+  match ln_r
+  when .ok(srv)
+    port = srv.local_port()
+    th = thread.spawn(fn() -> Void do
+      acc = srv.accept()
+      match acc
+      when .ok(peer)
+        time.sleep_ms(800)
+        peer.close()
+      when .err(_)
+      end
+    end)
+
+    t0 = time.now_ms()
+    tls_r = tls.connect("127.0.0.1", port, 120)
+    elapsed = time.now_ms() - t0
+    _ = th.join()
+    srv.close()
+
+    t.assert(result.is_err(tls_r), "tls.connect fails on handshake timeout")
+    t.assert(elapsed < 600, "tls.connect honors SO_RCVTIMEO without stalling")
+    match tls_r
+    when .err(msg)
+      t.assert(str.contains(msg, "timed out"), "tls timeout reports timed out error")
+    when .ok(_)
+    end
+  when .err(e)
+    t.fail("timeout listener err: #{e}")
+  end
+end
