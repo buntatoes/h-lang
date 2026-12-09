@@ -893,6 +893,19 @@ def link_windows_gnu(
   rc
 end
 
+def run_lld_link_any(args: Array[String]) -> I32
+  cands = ["lld-link", "lld-link-23", "lld-link-22", "lld-link-21", "lld-link-20", "lld-link-19"]
+  i: Usize = 0
+  while i < cands.len
+    rc = os.run_argv(cands[i], args)
+    if rc >= 0
+      return rc
+    end
+    i += 1
+  end
+  -1
+end
+
 def link_windows_msvc(
   obj_path: String,
   runtime_path: String,
@@ -972,12 +985,12 @@ def link_windows_msvc(
     args.push("/OUT:#{win_slashes(out_path)}")
     rc_w = os.run_argv("link.exe", args)
     if rc_w < 0
-      return os.run_argv("lld-link", args)
+      return run_lld_link_any(args)
     end
     return rc_w
   end
   args.push("/OUT:#{out_path}")
-  rc = os.run_argv("lld-link", args)
+  rc = run_lld_link_any(args)
   if rc < 0
     return os.run_argv("link.exe", args)
   end
