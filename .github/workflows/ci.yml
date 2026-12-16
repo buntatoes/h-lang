@@ -336,3 +336,28 @@ jobs:
           $hrOut = (& .\win-objs\hlrun.exe --capture --json win-objs hlcheck.exe -- apps\hlrun) -join "`n"
           Write-Host "  $hrOut"
           if ($LASTEXITCODE -ne 0 -or $hrOut -notlike '*"status":0*' -or $hrOut -notlike '*0 issue(s)*') { throw "FAIL hlrun.exe: $hrOut" }
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew LLVM
+        run: |
+          brew install llvm
+
+      - name: Cold-start C bootstrap, fixed-point, and tests on macOS with Homebrew LLVM
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" LLVM_RPATH="$LLVM_PREFIX/lib" make bootstrap
+          ./build/bin/hlc test tests/ --runtime build/lib/libhl_runtime_h.o
+          ./build/bin/hlc test apps/hlcheck/ --runtime build/lib/libhl_runtime_h.o
+          ./build/bin/hlc test apps/hlrun/ --runtime build/lib/libhl_runtime_h.o
+
+      - name: Verify standalone macOS install and self-hosted rebuild
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          ./scripts/install.sh --prefix=/tmp/hl_ci_install --no-build
+          (cd /tmp && /tmp/hl_ci_install/bin/hlc run "$GITHUB_WORKSPACE/examples/hello.hln")
+          LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" LLVM_RPATH="$LLVM_PREFIX/lib" \
+            HLC=/tmp/hl_ci_install/bin/hlc OUT_DIR=/tmp/hl_ci_self ./scripts/build-self.sh

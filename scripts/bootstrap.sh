@@ -42,14 +42,23 @@ done
 
 LLVM_CFG=""
 if [ "$NO_LLVM" != "1" ]; then
-  for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config20 llvm-config19 llvm-config \
-    /opt/homebrew/opt/llvm/bin/llvm-config /opt/homebrew/opt/llvm@20/bin/llvm-config /opt/homebrew/opt/llvm@19/bin/llvm-config \
-    /usr/local/opt/llvm/bin/llvm-config /usr/local/bin/llvm-config20 /usr/local/bin/llvm-config19; do
-    if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
-      LLVM_CFG="$cand"
-      break
-    fi
-  done
+  if [ -n "${LLVM_CONFIG:-}" ] && { command -v "$LLVM_CONFIG" >/dev/null 2>&1 || [ -x "$LLVM_CONFIG" ]; }; then
+    LLVM_CFG="$LLVM_CONFIG"
+  else
+    for cand in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 \
+      llvm-config23 llvm-config22 llvm-config21 llvm-config20 llvm-config19 llvm-config \
+      /opt/homebrew/opt/llvm/bin/llvm-config /opt/homebrew/opt/llvm@22/bin/llvm-config \
+      /opt/homebrew/opt/llvm@21/bin/llvm-config /opt/homebrew/opt/llvm@20/bin/llvm-config \
+      /opt/homebrew/opt/llvm@19/bin/llvm-config \
+      /usr/local/opt/llvm/bin/llvm-config /usr/local/opt/llvm@20/bin/llvm-config \
+      /usr/local/bin/llvm-config23 /usr/local/bin/llvm-config22 /usr/local/bin/llvm-config21 \
+      /usr/local/bin/llvm-config20 /usr/local/bin/llvm-config19; do
+      if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+        LLVM_CFG="$cand"
+        break
+      fi
+    done
+  fi
   if [ -z "$LLVM_CFG" ]; then
     echo "note: llvm-config not found; falling back to NO_LLVM=1 (C backend)" >&2
     NO_LLVM=1
@@ -60,21 +69,22 @@ LLVM_FLAGS=""
 if [ "$NO_LLVM" != "1" ]; then
   LLVM_VER="$("$LLVM_CFG" --version | cut -d. -f1)"
   LLVM_LIBDIR="$("$LLVM_CFG" --libdir)"
+  LLVM_RP="${LLVM_RPATH:-$LLVM_LIBDIR}"
   if [ "$HOST_OS" = "Darwin" ] && [ -e "$LLVM_LIBDIR/libLLVM.dylib" ]; then
-    LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
+    LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_RP -lLLVM"
   elif [ -e "$LLVM_LIBDIR/libLLVM-$LLVM_VER.so" ]; then
     LLVM_FLAGS="-lLLVM-$LLVM_VER"
     case "$LLVM_LIBDIR" in
       /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
-      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_RP $LLVM_FLAGS" ;;
     esac
   elif [ -e "$LLVM_LIBDIR/libLLVM.so" ]; then
-    LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR -lLLVM"
+    LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_RP -lLLVM"
   else
     LLVM_FLAGS="-lLLVM-$LLVM_VER"
     case "$LLVM_LIBDIR" in
       /usr/lib|/usr/lib64|/usr/lib/x86_64-linux-gnu|/usr/lib/aarch64-linux-gnu) ;;
-      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_LIBDIR $LLVM_FLAGS" ;;
+      *) LLVM_FLAGS="-L$LLVM_LIBDIR -Wl,-rpath,$LLVM_RP $LLVM_FLAGS" ;;
     esac
   fi
 fi

@@ -10,6 +10,9 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
   - Added a shared Tree-sitter grammar and query suite (`editors/tree-sitter-h/`: `grammar.js`, generated `src/parser.c`, `queries/{highlights,indents,folds,locals}.scm`, corpus tests).
   - Added Helix (`editors/helix/languages.toml`, `queries/h/*.scm`), Zed Dev Extension (`editors/zed/extension.toml`, `languages/h/*`), Emacs major mode (`editors/emacs/h-mode.el` with font-lock, indentation, Imenu, `hlc` compile error matching, `hlfmt`, and `eglot`), Sublime Text (`editors/sublime/H.sublime-syntax`, settings, comments, Symbol List), GNU nano (`editors/nano/h.nanorc`), Kate/KDE (`editors/kate/h.xml`, `lspclient.json`), Micro (`editors/micro/h.yaml`), and top-level `editors/README.md`.
   - Updated Neovim integration (`editors/neovim/h.lua`, `README.md`) to support Neovim 0.11+ `vim.lsp.config` / `vim.lsp.enable` with automatic fallback to `vim.lsp.start` and cursor-preserving `:HFormat`.
+- **macOS Homebrew Build & CI Support (`scripts/{bootstrap,build-self}.sh`, `.github/workflows/ci.yml`):**
+  - Added `LLVM_CONFIG` and `LLVM_RPATH` overrides and Homebrew LLVM 19–23 discovery in `scripts/bootstrap.sh` and `scripts/build-self.sh` so Homebrew macOS and Linux builds link against Homebrew `llvm` without shadowing the system `clang` driver.
+  - Added a `macos-arm64` (`macos-15`) Homebrew LLVM bootstrap, test, install, and self-host verification job to `.github/workflows/ci.yml`.
 
 ## [0.4.0] - 2026-12-10
 
