@@ -17,19 +17,7 @@ The language is **H**. `h-lang` is the name of this repository.
 
 H is a compiled language with Ruby-inspired syntax, compile-time `nil` safety, and flexible memory control. It compiles ahead of time through LLVM (or C with `--backend c`) and supports garbage-collected application code alongside `@[nogc]` functions, scoped arenas, `--no-gc`, and `--freestanding` builds.
 
-> [!NOTE]
-> Language syntax is frozen as of `0.4.0`. Main updates ship weekly alongside occasional pre-releases. Also, AI was used throughout development of this project.
-
-## Why H
-
-- **Readable syntax:** Clean `def ... end` blocks, string interpolation, `for ... in` loops, and dot-chaining.
-- **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?`, checked before the program runs.
-- **Memory control:** Uses an H-written garbage collector by default, with `@[nogc]` checks, scoped `with_arena` blocks, `--no-gc`, and `--freestanding` modes.
-- **Native binaries and libraries:** Builds executables, shared libraries (`--shared`), and static libraries (`--static-lib`) across Linux, Windows, macOS, and FreeBSD.
-- **Direct interop:** Calls C directly, generates C11 headers (`--emit-c-header`), and includes binding generators for C++ (`hl-bindgen-cpp`) and V (`hl-bindgen-v`).
-- **Batteries included:** Ships with the `hlc` compiler, `hlpkg` package manager, `hlfmt` formatter, `hl-lsp` language server, `hlc test` runner, and a 42-module standard library.
-
-## Quick Example
+## Preview
 
 ```ruby
 struct Vec2
@@ -47,16 +35,40 @@ struct Vec2
   end
 end
 
+def find_label(id: I32) -> String?
+  if id == 1
+    return "player"
+  end
+  nil
+end
+
 def main() -> I32
   pos = Vec2.new(3.0, 4.0) + Vec2.new(1.0, -1.0)
+  label = find_label(1) ?? "unknown"
+
   total = 0
   for i in 1..=5
     total += i
   end
-  puts("pos=(#{pos.x}, #{pos.y}) len2=#{pos.length_sq} sum=#{total}")
+
+  puts("#{label}: pos=(#{pos.x}, #{pos.y}) len2=#{pos.length_sq} sum=#{total}")
   0
 end
 ```
+
+Run it with `hlc run sample.hln` (output: `player: pos=(4, 3) len2=25 sum=15`).
+
+> [!NOTE]
+> Language syntax is frozen as of `0.4.0`. Main updates ship weekly alongside occasional pre-releases. Also, AI was used throughout development of this project.
+
+## Why H
+
+- **Readable syntax:** Clean `def ... end` blocks, string interpolation, `for ... in` loops, and dot-chaining.
+- **Compile-time `nil` safety:** Values cannot be `nil` unless their type ends in `?`, checked before the program runs.
+- **Memory control:** Uses an H-written garbage collector by default, with `@[nogc]` checks, scoped `with_arena` blocks, `--no-gc`, and `--freestanding` modes.
+- **Native binaries and libraries:** Builds executables, shared libraries (`--shared`), and static libraries (`--static-lib`) across Linux, Windows, macOS, and FreeBSD.
+- **Direct interop:** Calls C directly, generates C11 headers (`--emit-c-header`), and includes binding generators for C++ (`hl-bindgen-cpp`) and V (`hl-bindgen-v`).
+- **Batteries included:** Ships with the `hlc` compiler, `hlpkg` package manager, `hlfmt` formatter, `hl-lsp` language server, `hlc test` runner, and a 42-module standard library.
 
 ## Getting Started
 
