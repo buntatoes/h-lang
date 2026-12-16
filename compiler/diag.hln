@@ -51,6 +51,29 @@ def make_spaces(n: Usize) -> String
   out
 end
 
+def make_tildes(n: Usize) -> String
+  out = ""
+  i: Usize = 0
+  while i < n
+    out = out + "~"
+    i += 1
+  end
+  out
+end
+
+class DiagSpan
+  col: I64
+  len: I64
+  found: Bool
+
+  def initialize(@col: I64, @len: I64, @found: Bool)
+  end
+end
+
+def diag_no_span() -> DiagSpan
+  DiagSpan.new(0, 1, false)
+end
+
 def diag_contains(s: String, sub: String) -> Bool
   if sub.len == 0
     return true
@@ -352,17 +375,32 @@ def diag_help_for(src: String, src_line: String, line: I64, col: I64, kind: Stri
   if diag_contains(msg, "cannot reassign immutable binding") or diag_contains(msg, "cannot call mut method") or diag_contains(msg, "cannot mutate field on immutable struct binding")
     return "'const' bindings and function parameters cannot be reassigned; copy into a local variable ('local = param') first"
   end
-  if diag_contains(msg, "allocates on the GC heap and is forbidden in @[nogc]") or diag_contains(msg, "non-@[nogc]")
+  if diag_contains(msg, "forbidden in --freestanding mode")
+    return "'--freestanding' omits both GC and libc; use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' ('std/arena_util')"
+  end
+  if diag_contains(msg, "forbidden in --no-gc mode")
+    return "'--no-gc' omits the GC while keeping libc; use 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', or 'std/parse_nogc'"
+  end
+  if diag_contains(msg, "allocates on the GC heap and is forbidden in @[nogc]") or diag_contains(msg, "may allocate on the GC heap and is forbidden in @[nogc]") or diag_contains(msg, "non-@[nogc]")
+    if diag_contains(msg, "string interpolation")
+      return "format with 'ArenaBuf' in 'std/arena_util' inside 'with_arena', or write into a 'StaticArray[U8, N]' buffer"
+    end
+    if diag_contains(msg, "String concatenation")
+      return "use 'arena_concat(a, s1, s2)' or 'ArenaBuf' in 'std/arena_util' inside 'with_arena'"
+    end
     if diag_contains(msg, "capturing closure")
       return "mark non-capturing function values '@[nogc] Fn(...) -> R' or pass state via explicit parameters"
     end
-    if diag_contains(msg, "Array") or diag_contains(msg, "class instantiation") or diag_contains(msg, "array literal")
-      return "use stack or manual storage ('struct', 'StaticArray', caller 'Slice', or 'Ptr') inside '@[nogc]', or remove '@[nogc]'"
+    if diag_contains(msg, "Array") or diag_contains(msg, "array literal")
+      return "use 'StaticArray[T, N]' for fixed sizes, 'ArenaVec[T]' / 'a.alloc_slice[T](n)' inside 'with_arena', or 'RawVec[T]' / 'Heap.alloc_slice[T](n)' in 'std/nogc_collections'"
+    end
+    if diag_contains(msg, "class instantiation")
+      return "use a value 'struct' instead, or allocate 'a.alloc[Struct]()' in 'with_arena' / 'Heap.alloc[Struct]()'"
     end
     return "mark allocation-free callees '@[nogc]', avoid heap-allocated String formatting in '@[nogc]', or remove '@[nogc]'"
   end
-  if diag_contains(msg, "allocated in arena") or diag_contains(msg, "stack storage in 'with_arena'") or diag_contains(msg, "cannot return 'Arena' handle")
-    return "memory from 'with_arena' ends at the block boundary; copy data out (e.g. '.to_string' or caller Slice) or consume it inside the block"
+  if diag_contains(msg, "allocated in arena") or diag_contains(msg, "stack storage") or diag_contains(msg, "cannot return 'Arena' handle") or diag_contains(msg, "'Arena' handle")
+    return "memory from 'with_arena' ends at the block boundary; accept 'a: Arena' from the caller, copy data out (e.g. '.to_string' or 'Heap.alloc*'), or consume it inside the block"
   end
   if diag_contains(msg, "unsupported type in string interpolation")
     return "string interpolation '\#{...}' supports primitives and String; convert custom values before interpolating"
@@ -419,26 +457,915 @@ def diag_help_for(src: String, src_line: String, line: I64, col: I64, kind: Stri
   ""
 end
 
-def format_error(file_path: String, src: String, line: I64, col: I64, kind: String, msg: String) -> String
+def diag_find_assign_eq(s: String) -> I64
+  in_dq = false
+  in_sq = false
+  esc = false
+  paren_depth: I64 = 0
+  brack_depth: I64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+    elsif c == '\''
+      in_sq = true
+    elsif c == '('
+      paren_depth += 1
+    elsif c == ')' and paren_depth > 0
+      paren_depth -= 1
+    elsif c == '['
+      brack_depth += 1
+    elsif c == ']' and brack_depth > 0
+      brack_depth -= 1
+    elsif c == '=' and paren_depth == 0 and brack_depth == 0
+      prev_c: U8 = 0
+      if i > 0
+        prev_c = s[i - 1]
+      end
+      next_c: U8 = 0
+      if i + 1 < s.len
+        next_c = s[i + 1]
+      end
+      if prev_c != '=' and prev_c != '!' and prev_c != '<' and prev_c != '>' and next_c != '=' and next_c != '>'
+        return i.to_i64
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+def diag_find_interp_span(s: String) -> DiagSpan
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+        i += 1
+        next
+      end
+      if c == '"'
+        in_dq = false
+        i += 1
+        next
+      end
+      if c == '#' and i + 1 < s.len and s[i + 1] == '{'
+        depth: I64 = 1
+        j = i + 2
+        inner_dq = false
+        inner_esc = false
+        while j < s.len
+          jc = s[j]
+          if inner_esc
+            inner_esc = false
+            j += 1
+            next
+          end
+          if inner_dq
+            if jc == '\\'
+              inner_esc = true
+            elsif jc == '"'
+              inner_dq = false
+            end
+            j += 1
+            next
+          end
+          if jc == '"'
+            inner_dq = true
+          elsif jc == '{'
+            depth += 1
+          elsif jc == '}'
+            depth -= 1
+            if depth == 0
+              return DiagSpan.new((i + 1).to_i64, (j - i + 1).to_i64, true)
+            end
+          end
+          j += 1
+        end
+        return DiagSpan.new((i + 1).to_i64, 2, true)
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+    elsif c == '\''
+      in_sq = true
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_array_lit_span(s: String) -> DiagSpan
+  in_dq = false
+  in_sq = false
+  esc = false
+  prev_nw: U8 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      prev_nw = '"'
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      prev_nw = '\''
+      i += 1
+      next
+    end
+    if c == '['
+      is_attr = (prev_nw == '@')
+      is_sub = diag_is_ident_char(prev_nw) or prev_nw == ']' or prev_nw == ')' or prev_nw == '.'
+      if !is_attr and !is_sub
+        return DiagSpan.new((i + 1).to_i64, 1, true)
+      end
+    end
+    if c != ' ' and c != '\t' and c != '\r'
+      prev_nw = c
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_binary_plus_span(s: String) -> DiagSpan
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+    elsif c == '\''
+      in_sq = true
+    elsif c == '+'
+      prev_ok = (i == 0 or s[i - 1] != '+')
+      next_ok = (i + 1 >= s.len or (s[i + 1] != '+' and s[i + 1] != '='))
+      if prev_ok and next_ok
+        return DiagSpan.new((i + 1).to_i64, 1, true)
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_ident_from(s: String, word: String, min_idx: Usize, require_call_after: Bool) -> DiagSpan
+  if word.len == 0 or word.len > s.len
+    return diag_no_span()
+  end
+  limit = s.len - word.len
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i <= limit
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      i += 1
+      next
+    end
+    if i >= min_idx and s.slice(i, i + word.len).to_string == word
+      left_ok = (i == 0 or !diag_is_ident_char(s[i - 1]))
+      r_idx = i + word.len
+      right_ok = (r_idx >= s.len or !diag_is_ident_char(s[r_idx]))
+      if left_ok and right_ok
+        if require_call_after
+          k = r_idx
+          while k < s.len and (s[k] == ' ' or s[k] == '\t')
+            k += 1
+          end
+          if k < s.len and s[k] == '['
+            bd: I64 = 1
+            k += 1
+            while k < s.len and bd > 0
+              if s[k] == '['
+                bd += 1
+              elsif s[k] == ']'
+                bd -= 1
+              end
+              k += 1
+            end
+          end
+          if k < s.len and s[k] == '('
+            return DiagSpan.new((i + 1).to_i64, word.len.to_i64, true)
+          end
+        else
+          return DiagSpan.new((i + 1).to_i64, word.len.to_i64, true)
+        end
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_ident_span(s: String, word: String, prefer_rhs: Bool) -> DiagSpan
+  if prefer_rhs
+    eq_i = diag_find_assign_eq(s)
+    if eq_i >= 0
+      sp_r = diag_find_ident_from(s, word, (eq_i + 1).to_usize, false)
+      if sp_r.found
+        return sp_r
+      end
+    end
+  end
+  diag_find_ident_from(s, word, 0, false)
+end
+
+def diag_find_method_span(s: String, mname: String) -> DiagSpan
+  if mname.len == 0 or mname.len + 1 > s.len
+    return diag_no_span()
+  end
+  limit = s.len - mname.len
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i < limit
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      i += 1
+      next
+    end
+    if c == '.'
+      is_range = (i + 1 < s.len and s[i + 1] == '.') or (i > 0 and s[i - 1] == '.')
+      if !is_range
+        j = i + 1
+        while j < s.len and (s[j] == ' ' or s[j] == '\t')
+          j += 1
+        end
+        if j + mname.len <= s.len and s.slice(j, j + mname.len).to_string == mname
+          r_idx = j + mname.len
+          if r_idx >= s.len or !diag_is_ident_char(s[r_idx])
+            return DiagSpan.new((j + 1).to_i64, mname.len.to_i64, true)
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_static_call_span(s: String, tname: String, mname: String) -> DiagSpan
+  if tname.len == 0 or mname.len == 0 or tname.len + 1 + mname.len > s.len
+    return diag_no_span()
+  end
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i + tname.len <= s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      i += 1
+      next
+    end
+    if s.slice(i, i + tname.len).to_string == tname
+      left_ok = (i == 0 or !diag_is_ident_char(s[i - 1]))
+      k = i + tname.len
+      right_ok = (k >= s.len or !diag_is_ident_char(s[k]))
+      if left_ok and right_ok
+        if k < s.len and s[k] == '['
+          bd: I64 = 1
+          k += 1
+          while k < s.len and bd > 0
+            if s[k] == '['
+              bd += 1
+            elsif s[k] == ']'
+              bd -= 1
+            end
+            k += 1
+          end
+        end
+        if k < s.len and s[k] == '.'
+          m_start = k + 1
+          if m_start + mname.len <= s.len and s.slice(m_start, m_start + mname.len).to_string == mname
+            m_end = m_start + mname.len
+            if m_end >= s.len or !diag_is_ident_char(s[m_end])
+              return DiagSpan.new((i + 1).to_i64, (m_end - i).to_i64, true)
+            end
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_find_call_span(s: String, fname: String) -> DiagSpan
+  sp_m = diag_find_method_span(s, fname)
+  if sp_m.found
+    return sp_m
+  end
+  sp_c = diag_find_ident_from(s, fname, 0, true)
+  if sp_c.found
+    return sp_c
+  end
+  diag_find_ident_span(s, fname, true)
+end
+
+def diag_find_prefixed_ident_span(s: String, pfx: U8, name: String) -> DiagSpan
+  if name.len == 0 or name.len + 1 > s.len
+    return diag_no_span()
+  end
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i + 1 + name.len <= s.len
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      i += 1
+      next
+    end
+    if c == pfx and s.slice(i + 1, i + 1 + name.len).to_string == name
+      r_idx = i + 1 + name.len
+      if r_idx >= s.len or !diag_is_ident_char(s[r_idx])
+        return DiagSpan.new((i + 1).to_i64, (1 + name.len).to_i64, true)
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_is_op_punct(c: U8) -> Bool
+  c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '<' or c == '>' or c == '=' or c == '!' or c == '&' or c == '|' or c == '^' or c == '~' or c == '?'
+end
+
+def diag_find_op_span(s: String, op: String) -> DiagSpan
+  if op.len == 0
+    return diag_no_span()
+  end
+  if op == "[]" or op == "[]="
+    min_i: Usize = 0
+    if op == "[]"
+      eq_i = diag_find_assign_eq(s)
+      if eq_i >= 0
+        min_i = (eq_i + 1).to_usize
+      end
+    end
+    in_dq = false
+    in_sq = false
+    esc = false
+    prev_nw: U8 = 0
+    i: Usize = 0
+    while i < s.len
+      c = s[i]
+      if esc
+        esc = false
+        i += 1
+        next
+      end
+      if in_dq
+        if c == '\\'
+          esc = true
+        elsif c == '"'
+          in_dq = false
+        end
+        i += 1
+        next
+      end
+      if in_sq
+        if c == '\\'
+          esc = true
+        elsif c == '\''
+          in_sq = false
+        end
+        i += 1
+        next
+      end
+      if c == '#'
+        break
+      end
+      if c == '"'
+        in_dq = true
+      elsif c == '\''
+        in_sq = true
+      elsif i >= min_i and c == '[' and (diag_is_ident_char(prev_nw) or prev_nw == ']' or prev_nw == ')')
+        return DiagSpan.new((i + 1).to_i64, 1, true)
+      end
+      if c != ' ' and c != '\t' and c != '\r'
+        prev_nw = c
+      end
+      i += 1
+    end
+    return diag_no_span()
+  end
+
+  min_start: Usize = 0
+  if op == "?"
+    eq_q = diag_find_assign_eq(s)
+    if eq_q >= 0
+      min_start = (eq_q + 1).to_usize
+    end
+  end
+
+  if op.len > s.len
+    return diag_no_span()
+  end
+  limit = s.len - op.len
+  in_dq = false
+  in_sq = false
+  esc = false
+  i: Usize = 0
+  while i <= limit
+    c = s[i]
+    if esc
+      esc = false
+      i += 1
+      next
+    end
+    if in_dq
+      if c == '\\'
+        esc = true
+      elsif c == '"'
+        in_dq = false
+      end
+      i += 1
+      next
+    end
+    if in_sq
+      if c == '\\'
+        esc = true
+      elsif c == '\''
+        in_sq = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      break
+    end
+    if c == '"'
+      in_dq = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_sq = true
+      i += 1
+      next
+    end
+    if i >= min_start and s.slice(i, i + op.len).to_string == op
+      if op == ".*"
+        return DiagSpan.new((i + 1).to_i64, 2, true)
+      end
+      left_bad = (i > 0 and diag_is_op_punct(s[i - 1]))
+      r_idx = i + op.len
+      right_bad = (r_idx < s.len and diag_is_op_punct(s[r_idx]))
+      if op == "~" or op == "-"
+        left_bad = false
+      end
+      if op == "?"
+        left_bad = (i > 0 and (s[i - 1] == '?' or s[i - 1] == '&'))
+        right_bad = (r_idx < s.len and (s[r_idx] == '?' or s[r_idx] == '.'))
+      end
+      if !left_bad and !right_bad
+        return DiagSpan.new((i + 1).to_i64, op.len.to_i64, true)
+      end
+    end
+    i += 1
+  end
+  diag_no_span()
+end
+
+def diag_split_dot(s: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '.'
+      out.push(s.slice(0, i).to_string)
+      out.push(s.slice(i + 1, s.len).to_string)
+      return out
+    end
+    i += 1
+  end
+  out
+end
+
+def diag_extract_quoted_after(msg: String, pfx: String) -> String
+  if pfx.len >= msg.len
+    return ""
+  end
+  limit = msg.len - pfx.len
+  i: Usize = 0
+  while i <= limit
+    if msg.slice(i, i + pfx.len).to_string == pfx
+      start = i + pfx.len
+      j = start
+      while j < msg.len and msg[j] != '\''
+        j += 1
+      end
+      if j > start and j < msg.len
+        return msg.slice(start, j).to_string
+      end
+    end
+    i += 1
+  end
+  ""
+end
+
+def diag_locate_construct(src_line: String, msg: String, focus: String) -> DiagSpan
+  if focus == "interp"
+    return diag_find_interp_span(src_line)
+  elsif focus == "["
+    return diag_find_array_lit_span(src_line)
+  elsif focus == "+"
+    return diag_find_binary_plus_span(src_line)
+  elsif focus == "closure"
+    return diag_find_ident_span(src_line, "fn", true)
+  elsif diag_starts_with(focus, "static_call:")
+    rest = focus.slice(12, focus.len).to_string
+    parts = diag_split_dot(rest)
+    if parts.len == 2
+      return diag_find_static_call_span(src_line, parts[0], parts[1])
+    end
+  elsif diag_starts_with(focus, "method:")
+    mname = focus.slice(7, focus.len).to_string
+    return diag_find_method_span(src_line, mname)
+  elsif diag_starts_with(focus, "call:")
+    fname = focus.slice(5, focus.len).to_string
+    return diag_find_call_span(src_line, fname)
+  elsif diag_starts_with(focus, "kw:")
+    kw = focus.slice(3, focus.len).to_string
+    return diag_find_ident_span(src_line, kw, false)
+  elsif diag_starts_with(focus, "ident_rhs:")
+    id_r = focus.slice(10, focus.len).to_string
+    return diag_find_ident_span(src_line, id_r, true)
+  elsif diag_starts_with(focus, "ident_lhs:")
+    id_l = focus.slice(10, focus.len).to_string
+    return diag_find_ident_span(src_line, id_l, false)
+  elsif diag_starts_with(focus, "addr:")
+    an = focus.slice(5, focus.len).to_string
+    sp_a = diag_find_prefixed_ident_span(src_line, '&', an)
+    if sp_a.found
+      return sp_a
+    end
+    return diag_find_ident_span(src_line, an, true)
+  elsif diag_starts_with(focus, "ivar:")
+    ivn = focus.slice(5, focus.len).to_string
+    return diag_find_prefixed_ident_span(src_line, '@', ivn)
+  elsif diag_starts_with(focus, "op:")
+    op_s = focus.slice(3, focus.len).to_string
+    return diag_find_op_span(src_line, op_s)
+  end
+
+  if diag_contains(msg, "string interpolation")
+    return diag_find_interp_span(src_line)
+  end
+  if diag_contains(msg, "array literal allocates") or diag_contains(msg, "cannot escape into array literal")
+    return diag_find_array_lit_span(src_line)
+  end
+  if diag_contains(msg, "String concatenation")
+    return diag_find_binary_plus_span(src_line)
+  end
+  if diag_contains(msg, "Array[T].new()")
+    return diag_find_static_call_span(src_line, "Array", "new")
+  end
+  if diag_contains(msg, "Array.push")
+    return diag_find_method_span(src_line, "push")
+  end
+  if diag_contains(msg, "Slice[U8].to_string")
+    return diag_find_method_span(src_line, "to_string")
+  end
+  if diag_contains(msg, "String.from_cstr")
+    return diag_find_static_call_span(src_line, "String", "from_cstr")
+  end
+  if diag_contains(msg, "String.from_bytes")
+    return diag_find_static_call_span(src_line, "String", "from_bytes")
+  end
+  if diag_contains(msg, "capturing closure")
+    sp_fn = diag_find_ident_span(src_line, "fn", true)
+    if sp_fn.found
+      return sp_fn
+    end
+  end
+  if diag_contains(msg, "'with_arena' requires libc")
+    return diag_find_ident_span(src_line, "with_arena", false)
+  end
+  if diag_contains(msg, "'puts' requires libc")
+    return diag_find_call_span(src_line, "puts")
+  end
+  if diag_starts_with(msg, "Heap.")
+    parts_h = diag_split_dot(msg)
+    if parts_h.len == 2
+      j_h: Usize = 0
+      m_part = parts_h[1]
+      while j_h < m_part.len and diag_is_ident_char(m_part[j_h])
+        j_h += 1
+      end
+      if j_h > 0
+        return diag_find_static_call_span(src_line, "Heap", m_part.slice(0, j_h).to_string)
+      end
+    end
+  end
+  if diag_contains(msg, "GC-managed 'class' declarations")
+    return diag_find_ident_span(src_line, "class", false)
+  end
+  fn_q = diag_extract_quoted_after(msg, "non-@[nogc] function '")
+  if fn_q.len > 0
+    return diag_find_call_span(src_line, fn_q)
+  end
+  m_q = diag_extract_quoted_after(msg, "non-@[nogc] method '")
+  if m_q.len > 0
+    return diag_find_method_span(src_line, m_q)
+  end
+  im_q = diag_extract_quoted_after(msg, "non-@[nogc] interface method '")
+  if im_q.len > 0
+    return diag_find_method_span(src_line, im_q)
+  end
+  op_q = diag_extract_quoted_after(msg, "non-@[nogc] operator '")
+  if op_q.len > 0
+    return diag_find_op_span(src_line, op_q)
+  end
+  diag_no_span()
+end
+
+def format_error_detail(
+  file_path: String,
+  src: String,
+  line: I64,
+  col: I64,
+  span_len: I64,
+  focus: String,
+  kind: String,
+  msg: String,
+  notes: Array[String],
+  helps: Array[String]
+) -> String
   loc = file_path
   if loc.len == 0
     loc = "<input>"
   end
-  hdr = "#{loc}:#{line}: #{kind}: #{msg}"
-  if col > 0
-    hdr = "#{loc}:#{line}:#{col}: #{kind}: #{msg}"
+  src_line = ""
+  if src.len > 0 and line > 0
+    src_line = extract_source_line(src, line)
   end
-  if src.len == 0 or line <= 0
-    return hdr
-  end
-  src_line = extract_source_line(src, line)
-  if src_line.len == 0
-    return hdr
-  end
+
   eff_col = col
-  if eff_col <= 0
-    eff_col = first_non_ws_col(src_line)
+  eff_len = span_len
+  has_explicit_col = (col > 0)
+  if eff_col <= 0 and src_line.len > 0
+    sp = diag_locate_construct(src_line, msg, focus)
+    if sp.found and sp.col > 0
+      eff_col = sp.col
+      if eff_len <= 0
+        eff_len = sp.len
+      end
+      has_explicit_col = true
+    else
+      eff_col = first_non_ws_col(src_line)
+    end
   end
+  if eff_len <= 0
+    eff_len = 1
+  end
+
+  hdr = "#{loc}:#{line}: #{kind}: #{msg}"
+  if has_explicit_col and eff_col > 0
+    hdr = "#{loc}:#{line}:#{eff_col}: #{kind}: #{msg}"
+  end
+  if src.len == 0 or line <= 0 or src_line.len == 0
+    return hdr
+  end
+
   line_num_str = "#{line}"
   gutter_pad = make_spaces(line_num_str.len)
   caret_pad = ""
@@ -453,10 +1380,44 @@ def format_error(file_path: String, src: String, line: I64, col: I64, kind: Stri
     end
     ci += 1
   end
-  out = "#{hdr}\n  #{line_num_str} | #{src_line}\n  #{gutter_pad} | #{caret_pad}^"
-  help_msg = diag_help_for(src, src_line, line, eff_col, kind, msg)
-  if help_msg.len > 0
-    out = "#{out}\n  #{gutter_pad} = help: #{help_msg}"
+
+  max_rem: I64 = 1
+  if eff_col >= 1 and (eff_col - 1).to_usize < src_line.len
+    max_rem = (src_line.len - (eff_col - 1).to_usize).to_i64
+  end
+  if eff_len > max_rem
+    eff_len = max_rem
+  end
+  underline = "^"
+  if eff_len > 1
+    underline = "^" + make_tildes((eff_len - 1).to_usize)
+  end
+
+  out = "#{hdr}\n  #{line_num_str} | #{src_line}\n  #{gutter_pad} | #{caret_pad}#{underline}"
+  ni: Usize = 0
+  while ni < notes.len
+    if notes[ni].len > 0
+      out = "#{out}\n  #{gutter_pad} = note: #{notes[ni]}"
+    end
+    ni += 1
+  end
+  if helps.len > 0
+    hi: Usize = 0
+    while hi < helps.len
+      if helps[hi].len > 0
+        out = "#{out}\n  #{gutter_pad} = help: #{helps[hi]}"
+      end
+      hi += 1
+    end
+  else
+    help_msg = diag_help_for(src, src_line, line, eff_col, kind, msg)
+    if help_msg.len > 0
+      out = "#{out}\n  #{gutter_pad} = help: #{help_msg}"
+    end
   end
   out
+end
+
+def format_error(file_path: String, src: String, line: I64, col: I64, kind: String, msg: String) -> String
+  format_error_detail(file_path, src, line, col, 1, "", kind, msg, Array[String].new(), Array[String].new())
 end

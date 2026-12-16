@@ -5,8 +5,189 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__GNUC__) && !defined(__clang__) && defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 static int32_t g_hl_argc = 0;
 static char **g_hl_argv = NULL;
+
+/* Fallback TLAB symbols referenced by LLVM-emitted inline fast paths (g_hl_gc_mt=1 forces runtime path). */
+int32_t g_hl_gc_mt = 1;
+size_t g_hl_gc_st_counts_buf[16];
+void *g_hl_gc_st_slots_buf[4096];
+size_t g_hl_gc_st_bump_cur_buf[16];
+size_t g_hl_gc_st_bump_end_buf[16];
+
+static int32_t g_mem_prof_enabled = 0;
+static int32_t g_mem_prof_trace = 0;
+static int32_t g_mem_atexit_reg = 0;
+static int32_t g_mem_env_checked = 0;
+
+static uint64_t g_c_gc_alloc_bytes = 0;
+static uint64_t g_c_gc_alloc_count = 0;
+static uint64_t g_c_gc_live_bytes = 0;
+static uint64_t g_c_gc_total_colls = 0;
+static uint64_t g_c_gc_prof_colls = 0;
+static uint64_t g_c_gc_pause_ns_total = 0;
+static uint64_t g_c_gc_pause_ns_max = 0;
+static uint64_t g_c_gc_pause_ns_last = 0;
+
+static uint64_t g_mem_arena_rec_bytes = 0;
+static uint64_t g_mem_arena_rec_count = 0;
+static uint64_t g_mem_arena_unmatched_rec = 0;
+static uint64_t g_mem_arena_unrec_bytes = 0;
+static uint64_t g_mem_arena_unrec_count = 0;
+static uint64_t g_mem_arena_blocks = 0;
+
+static uint64_t g_mem_heap_bytes = 0;
+static uint64_t g_mem_heap_count = 0;
+static uint64_t g_mem_heap_frees = 0;
+
+static inline int32_t hl_c_atomic_load32(int32_t *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#elif defined(_WIN32)
+    return (int32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+    return *p;
+#endif
+}
+
+static inline void hl_c_atomic_store32(int32_t *p, int32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#elif defined(_WIN32)
+    (void)InterlockedExchange((volatile LONG *)p, (LONG)v);
+#else
+    *p = v;
+#endif
+}
+
+static inline int hl_c_atomic_cas32(int32_t *p, int32_t exp_v, int32_t des_v) {
+#if defined(__GNUC__) || defined(__clang__)
+    int32_t e = exp_v;
+    return __atomic_compare_exchange_n(p, &e, des_v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+#elif defined(_WIN32)
+    return InterlockedCompareExchange((volatile LONG *)p, (LONG)des_v, (LONG)exp_v) == (LONG)exp_v ? 1 : 0;
+#else
+    if (*p == exp_v) {
+        *p = des_v;
+        return 1;
+    }
+    return 0;
+#endif
+}
+
+static inline uint64_t hl_c_atomic_load64(uint64_t *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#elif defined(_WIN32)
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return *p;
+#endif
+}
+
+static inline void hl_c_atomic_store64(uint64_t *p, uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#elif defined(_WIN32)
+    (void)InterlockedExchange64((volatile LONG64 *)p, (LONG64)v);
+#else
+    *p = v;
+#endif
+}
+
+static inline uint64_t hl_c_atomic_add64(uint64_t *p, uint64_t delta) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_add(p, delta, __ATOMIC_RELAXED);
+#elif defined(_WIN32)
+    return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, (LONG64)delta);
+#else
+    uint64_t old = *p;
+    *p = old + delta;
+    return old;
+#endif
+}
+
+static inline int hl_c_atomic_cas64(uint64_t *p, uint64_t exp_v, uint64_t des_v) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint64_t e = exp_v;
+    return __atomic_compare_exchange_n(p, &e, des_v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+#elif defined(_WIN32)
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)des_v, (LONG64)exp_v) == exp_v ? 1 : 0;
+#else
+    if (*p == exp_v) {
+        *p = des_v;
+        return 1;
+    }
+    return 0;
+#endif
+}
+
+static void hl_c_fmt_compact_bytes(uint64_t bytes, char *out, size_t cap) {
+    if (bytes >= UINT64_C(1073741824)) {
+        (void)snprintf(out, cap, "%" PRIu64 "GiB", (uint64_t)(bytes / UINT64_C(1073741824)));
+    } else if (bytes >= UINT64_C(1048576)) {
+        (void)snprintf(out, cap, "%" PRIu64 "MiB", (uint64_t)(bytes / UINT64_C(1048576)));
+    } else if (bytes >= UINT64_C(1024)) {
+        (void)snprintf(out, cap, "%" PRIu64 "KiB", (uint64_t)(bytes / UINT64_C(1024)));
+    } else {
+        (void)snprintf(out, cap, "%" PRIu64 "B", bytes);
+    }
+}
+
+static void hl_c_fmt_pct(uint64_t part, uint64_t total, char *out, size_t cap) {
+    if (total == 0) {
+        (void)snprintf(out, cap, "0.0%%");
+        return;
+    }
+    uint64_t permille = 0;
+    if (part <= UINT64_MAX / UINT64_C(1000)) {
+        permille = (part * UINT64_C(1000) + total / UINT64_C(2)) / total;
+    } else {
+        uint64_t denom = total / UINT64_C(1000);
+        permille = denom > 0 ? (part / denom) : UINT64_C(1000);
+    }
+    if (permille > UINT64_C(1000)) permille = UINT64_C(1000);
+    (void)snprintf(
+        out,
+        cap,
+        "%" PRIu64 ".%" PRIu64 "%%",
+        (uint64_t)(permille / UINT64_C(10)),
+        (uint64_t)(permille % UINT64_C(10))
+    );
+}
+
+static void hl_c_atexit_dump(void) {
+    if (hl_c_atomic_load32(&g_mem_prof_enabled) != 0 || hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+        hl_mem_profile_dump_stderr();
+    }
+}
+
+static void hl_c_ensure_atexit(void) {
+    if (hl_c_atomic_cas32(&g_mem_atexit_reg, 0, 1)) {
+        (void)atexit(hl_c_atexit_dump);
+    }
+}
+
+static void hl_c_check_mem_env_once(void) {
+    if (hl_c_atomic_load32(&g_mem_env_checked) != 0) {
+        return;
+    }
+    if (hl_c_atomic_cas32(&g_mem_env_checked, 0, 1)) {
+        const char *ep = getenv("HL_MEM_PROFILE");
+        if (ep && ep[0] == '1' && ep[1] == '\0') {
+            hl_mem_profile_set_enabled(1);
+        }
+        const char *et = getenv("HL_MEM_TRACE");
+        if (et && et[0] == '1' && et[1] == '\0') {
+            hl_mem_profile_set_trace(1);
+        }
+    }
+}
 
 void hl_gc_init(void) {
 }
@@ -21,24 +202,52 @@ void hl_gc_remove_root(void *ptr) {
 }
 
 void hl_gc_collect(void) {
+    int64_t t0 = hl_time_monotonic_ns();
+    int64_t t1 = hl_time_monotonic_ns();
+    uint64_t dur = (t1 > t0) ? (uint64_t)(t1 - t0) : 1ULL;
+    uint64_t col_no = hl_c_atomic_add64(&g_c_gc_total_colls, 1ULL) + 1ULL;
+    (void)hl_c_atomic_add64(&g_c_gc_prof_colls, 1ULL);
+    (void)hl_c_atomic_add64(&g_c_gc_pause_ns_total, dur);
+    hl_c_atomic_store64(&g_c_gc_pause_ns_last, dur);
+    for (;;) {
+        uint64_t prev_max = hl_c_atomic_load64(&g_c_gc_pause_ns_max);
+        if (dur <= prev_max || hl_c_atomic_cas64(&g_c_gc_pause_ns_max, prev_max, dur)) {
+            break;
+        }
+    }
+    if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+        uint64_t hms = (dur + 5000ULL) / 10000ULL;
+        char live_s[32];
+        hl_c_fmt_compact_bytes(hl_c_atomic_load64(&g_c_gc_live_bytes), live_s, sizeof(live_s));
+        fprintf(
+            stderr,
+            "[hl-mem] gc collect #%" PRIu64 ": pause=%" PRIu64 ".%02" PRIu64 "ms live=%s reclaimed=0B\n",
+            col_no,
+            (uint64_t)(hms / UINT64_C(100)),
+            (uint64_t)(hms % UINT64_C(100)),
+            live_s
+        );
+    }
 }
 
 size_t hl_gc_live_bytes(void) {
-    return 0;
+    return (size_t)hl_c_atomic_load64(&g_c_gc_live_bytes);
 }
 
 size_t hl_gc_total_collections(void) {
-    return 0;
+    return (size_t)hl_c_atomic_load64(&g_c_gc_total_colls);
 }
 
 void hl_init(void) {
     hl_gc_init();
+    hl_c_check_mem_env_once();
 }
 
 void hl_init_args(int32_t argc, char **argv) {
     g_hl_argc = argc;
     g_hl_argv = argv;
     hl_gc_init();
+    hl_c_check_mem_env_once();
 }
 
 int32_t hl_argc(void) {
@@ -122,14 +331,22 @@ void hl_eputs(const char *msg) {
 }
 
 void *hl_gc_alloc(size_t size) {
-    void *ptr = calloc(1, size > 0 ? size : 1);
+    size_t n = size > 0 ? size : 1;
+    void *ptr = calloc(1, n);
     if (!ptr) hl_panic("out of GC memory");
+    (void)hl_c_atomic_add64(&g_c_gc_alloc_bytes, (uint64_t)n);
+    (void)hl_c_atomic_add64(&g_c_gc_alloc_count, 1ULL);
+    (void)hl_c_atomic_add64(&g_c_gc_live_bytes, (uint64_t)n);
     return ptr;
 }
 
 void *hl_gc_alloc_atomic(size_t size) {
-    void *ptr = calloc(1, size > 0 ? size : 1);
+    size_t n = size > 0 ? size : 1;
+    void *ptr = calloc(1, n);
     if (!ptr) hl_panic("out of GC atomic memory");
+    (void)hl_c_atomic_add64(&g_c_gc_alloc_bytes, (uint64_t)n);
+    (void)hl_c_atomic_add64(&g_c_gc_alloc_count, 1ULL);
+    (void)hl_c_atomic_add64(&g_c_gc_live_bytes, (uint64_t)n);
     return ptr;
 }
 
@@ -252,20 +469,221 @@ void hl_slice_check(size_t start, size_t stop, size_t len) {
     }
 }
 
+static void hl_c_retire_arena_block_bytes(size_t used) {
+    if (used == 0) return;
+    uint64_t u = (uint64_t)used;
+    for (;;) {
+        uint64_t cur = hl_c_atomic_load64(&g_mem_arena_unmatched_rec);
+        if (cur >= u) {
+            if (hl_c_atomic_cas64(&g_mem_arena_unmatched_rec, cur, cur - u)) {
+                return;
+            }
+        } else {
+            if (hl_c_atomic_cas64(&g_mem_arena_unmatched_rec, cur, 0ULL)) {
+                uint64_t rem = u - cur;
+                uint64_t old_unrec = hl_c_atomic_add64(&g_mem_arena_unrec_bytes, rem);
+                if (cur == 0ULL) {
+                    (void)hl_c_atomic_add64(&g_mem_arena_unrec_count, 1ULL);
+                }
+                if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+                    uint64_t old_tot = hl_c_atomic_load64(&g_mem_arena_rec_bytes) + old_unrec;
+                    uint64_t new_tot = old_tot + rem;
+                    if (rem >= 65536ULL || (old_tot >> 20) != (new_tot >> 20)) {
+                        char sz_s[32];
+                        char tot_s[32];
+                        hl_c_fmt_compact_bytes(rem, sz_s, sizeof(sz_s));
+                        hl_c_fmt_compact_bytes(new_tot, tot_s, sizeof(tot_s));
+                        fprintf(
+                            stderr,
+                            "[hl-mem] arena alloc: size=%s total=%s blocks=%" PRIu64 "\n",
+                            sz_s,
+                            tot_s,
+                            hl_c_atomic_load64(&g_mem_arena_blocks)
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+void hl_mem_profile_record_arena(size_t bytes, size_t count) {
+    uint64_t b = (uint64_t)bytes;
+    uint64_t c = (uint64_t)count;
+    uint64_t old_rec = hl_c_atomic_add64(&g_mem_arena_rec_bytes, b);
+    (void)hl_c_atomic_add64(&g_mem_arena_rec_count, c);
+    (void)hl_c_atomic_add64(&g_mem_arena_unmatched_rec, b);
+    if (hl_c_atomic_load32(&g_mem_prof_trace) != 0 && b > 0) {
+        uint64_t old_tot = old_rec + hl_c_atomic_load64(&g_mem_arena_unrec_bytes);
+        uint64_t new_tot = old_tot + b;
+        if (b >= 65536ULL || (old_tot >> 20) != (new_tot >> 20)) {
+            char sz_s[32];
+            char tot_s[32];
+            hl_c_fmt_compact_bytes(b, sz_s, sizeof(sz_s));
+            hl_c_fmt_compact_bytes(new_tot, tot_s, sizeof(tot_s));
+            fprintf(
+                stderr,
+                "[hl-mem] arena alloc: size=%s total=%s blocks=%" PRIu64 "\n",
+                sz_s,
+                tot_s,
+                hl_c_atomic_load64(&g_mem_arena_blocks)
+            );
+        }
+    }
+}
+
+void hl_mem_profile_record_heap_alloc(size_t bytes) {
+    uint64_t b = bytes > 0 ? (uint64_t)bytes : 1ULL;
+    uint64_t old_b = hl_c_atomic_add64(&g_mem_heap_bytes, b);
+    uint64_t old_c = hl_c_atomic_add64(&g_mem_heap_count, 1ULL);
+    if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+        uint64_t new_b = old_b + b;
+        if (b >= 65536ULL || (old_b >> 20) != (new_b >> 20)) {
+            char sz_s[32];
+            char tot_s[32];
+            hl_c_fmt_compact_bytes(b, sz_s, sizeof(sz_s));
+            hl_c_fmt_compact_bytes(new_b, tot_s, sizeof(tot_s));
+            fprintf(
+                stderr,
+                "[hl-mem] heap alloc: size=%s total=%s count=%" PRIu64 "\n",
+                sz_s,
+                tot_s,
+                (uint64_t)(old_c + UINT64_C(1))
+            );
+        }
+    }
+}
+
+void hl_mem_profile_record_heap_free(void) {
+    (void)hl_c_atomic_add64(&g_mem_heap_frees, 1ULL);
+}
+
+void hl_mem_profile_set_enabled(int32_t enabled) {
+    int32_t v = enabled != 0 ? 1 : 0;
+    hl_c_atomic_store32(&g_mem_prof_enabled, v);
+    if (v != 0) {
+        hl_c_ensure_atexit();
+    }
+}
+
+int32_t hl_mem_profile_is_enabled(void) {
+    hl_c_check_mem_env_once();
+    return hl_c_atomic_load32(&g_mem_prof_enabled);
+}
+
+void hl_mem_profile_set_trace(int32_t enabled) {
+    int32_t v = enabled != 0 ? 1 : 0;
+    hl_c_atomic_store32(&g_mem_prof_trace, v);
+    if (v != 0) {
+        hl_c_ensure_atexit();
+    }
+}
+
+int32_t hl_mem_profile_is_trace(void) {
+    hl_c_check_mem_env_once();
+    return hl_c_atomic_load32(&g_mem_prof_trace);
+}
+
+void hl_mem_stats_snapshot(HlMemStats *out) {
+    if (!out) return;
+    out->gc_alloc_bytes = hl_c_atomic_load64(&g_c_gc_alloc_bytes);
+    out->gc_alloc_count = hl_c_atomic_load64(&g_c_gc_alloc_count);
+    out->gc_live_bytes = hl_c_atomic_load64(&g_c_gc_live_bytes);
+    out->gc_collections = hl_c_atomic_load64(&g_c_gc_prof_colls);
+    out->gc_pause_ns_total = hl_c_atomic_load64(&g_c_gc_pause_ns_total);
+    out->gc_pause_ns_max = hl_c_atomic_load64(&g_c_gc_pause_ns_max);
+    out->gc_pause_ns_last = hl_c_atomic_load64(&g_c_gc_pause_ns_last);
+    out->arena_alloc_bytes = hl_c_atomic_load64(&g_mem_arena_rec_bytes) + hl_c_atomic_load64(&g_mem_arena_unrec_bytes);
+    out->arena_alloc_count = hl_c_atomic_load64(&g_mem_arena_rec_count) + hl_c_atomic_load64(&g_mem_arena_unrec_count);
+    out->arena_blocks_created = hl_c_atomic_load64(&g_mem_arena_blocks);
+    out->heap_alloc_bytes = hl_c_atomic_load64(&g_mem_heap_bytes);
+    out->heap_alloc_count = hl_c_atomic_load64(&g_mem_heap_count);
+    out->heap_free_count = hl_c_atomic_load64(&g_mem_heap_frees);
+}
+
+void hl_mem_stats_reset(void) {
+    hl_c_atomic_store64(&g_c_gc_alloc_bytes, 0ULL);
+    hl_c_atomic_store64(&g_c_gc_alloc_count, 0ULL);
+    hl_c_atomic_store64(&g_c_gc_prof_colls, 0ULL);
+    hl_c_atomic_store64(&g_c_gc_pause_ns_total, 0ULL);
+    hl_c_atomic_store64(&g_c_gc_pause_ns_max, 0ULL);
+    hl_c_atomic_store64(&g_c_gc_pause_ns_last, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_rec_bytes, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_rec_count, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_unmatched_rec, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_unrec_bytes, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_unrec_count, 0ULL);
+    hl_c_atomic_store64(&g_mem_arena_blocks, 0ULL);
+    hl_c_atomic_store64(&g_mem_heap_bytes, 0ULL);
+    hl_c_atomic_store64(&g_mem_heap_count, 0ULL);
+    hl_c_atomic_store64(&g_mem_heap_frees, 0ULL);
+}
+
+void hl_mem_profile_dump_stderr(void) {
+    HlMemStats st;
+    memset(&st, 0, sizeof(st));
+    hl_mem_stats_snapshot(&st);
+    uint64_t total_b = st.gc_alloc_bytes + st.arena_alloc_bytes + st.heap_alloc_bytes;
+    uint64_t live_heap = st.heap_alloc_count > st.heap_free_count ? (st.heap_alloc_count - st.heap_free_count) : 0ULL;
+
+    char gc_pct[16];
+    char ar_pct[16];
+    char hp_pct[16];
+    hl_c_fmt_pct(st.gc_alloc_bytes, total_b, gc_pct, sizeof(gc_pct));
+    hl_c_fmt_pct(st.arena_alloc_bytes, total_b, ar_pct, sizeof(ar_pct));
+    hl_c_fmt_pct(st.heap_alloc_bytes, total_b, hp_pct, sizeof(hp_pct));
+
+    uint64_t tot_hms = (st.gc_pause_ns_total + 5000ULL) / 10000ULL;
+    uint64_t tot_us = (st.gc_pause_ns_total + 500ULL) / 1000ULL;
+    uint64_t max_hms = (st.gc_pause_ns_max + 5000ULL) / 10000ULL;
+    uint64_t max_us = (st.gc_pause_ns_max + 500ULL) / 1000ULL;
+    uint64_t lst_hms = (st.gc_pause_ns_last + 5000ULL) / 10000ULL;
+    uint64_t lst_us = (st.gc_pause_ns_last + 500ULL) / 1000ULL;
+
+    fprintf(
+        stderr,
+        "=== H Memory Profile ===\n"
+        "  Allocation Share : GC %s | Arena %s | Heap %s (total %" PRIu64 " B)\n"
+        "  GC               : alloc %" PRIu64 " B (%" PRIu64 " objs, %s), live %" PRIu64 " B, collections %" PRIu64 "\n"
+        "  GC Pause         : total %" PRIu64 ".%02" PRIu64 " ms (%" PRIu64 " us), max %" PRIu64 ".%02" PRIu64 " ms (%" PRIu64 " us), last %" PRIu64 ".%02" PRIu64 " ms (%" PRIu64 " us)\n"
+        "  Arena            : alloc %" PRIu64 " B (%" PRIu64 " allocs, %s), blocks %" PRIu64 "\n"
+        "  Manual Heap      : alloc %" PRIu64 " B (%" PRIu64 " allocs, %s), frees %" PRIu64 ", live_blocks %" PRIu64 "\n",
+        gc_pct, ar_pct, hp_pct, total_b,
+        st.gc_alloc_bytes, st.gc_alloc_count, gc_pct, st.gc_live_bytes, st.gc_collections,
+        (uint64_t)(tot_hms / UINT64_C(100)), (uint64_t)(tot_hms % UINT64_C(100)), tot_us,
+        (uint64_t)(max_hms / UINT64_C(100)), (uint64_t)(max_hms % UINT64_C(100)), max_us,
+        (uint64_t)(lst_hms / UINT64_C(100)), (uint64_t)(lst_hms % UINT64_C(100)), lst_us,
+        st.arena_alloc_bytes, st.arena_alloc_count, ar_pct, st.arena_blocks_created,
+        st.heap_alloc_bytes, st.heap_alloc_count, hp_pct, st.heap_free_count, live_heap
+    );
+}
+
 void *hl_manual_alloc(size_t size) {
-    void *ptr = calloc(1, size > 0 ? size : 1);
+    size_t n = size > 0 ? size : 1;
+    void *ptr = calloc(1, n);
     if (!ptr) hl_panic("out of manual heap memory");
+    hl_mem_profile_record_heap_alloc(n);
     return ptr;
 }
 
 void hl_manual_free(void *ptr) {
-    free(ptr);
+    if (ptr) {
+        hl_mem_profile_record_heap_free();
+        free(ptr);
+    }
 }
 
 static HlArenaBlock *arena_new_block(HlArenaBlock *prev, size_t cap) {
     if (cap > SIZE_MAX - sizeof(HlArenaBlock)) hl_panic("arena allocation size overflow");
+    if (prev && prev->used > 0) {
+        size_t u = prev->used;
+        prev->used = 0;
+        hl_c_retire_arena_block_bytes(u);
+    }
     HlArenaBlock *blk = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + cap);
     if (!blk) hl_panic("out of arena memory");
+    (void)hl_c_atomic_add64(&g_mem_arena_blocks, 1ULL);
     blk->prev = prev;
     blk->cap = cap;
     blk->used = 0;
@@ -326,6 +744,11 @@ void hl_arena_destroy(HlArena *arena) {
     HlArenaBlock *blk = arena->current;
     while (blk) {
         HlArenaBlock *prev = blk->prev;
+        if (blk->used > 0) {
+            size_t u = blk->used;
+            blk->used = 0;
+            hl_c_retire_arena_block_bytes(u);
+        }
         if (blk != inl) {
             free(blk);
         }

@@ -1,0 +1,1943 @@
+# @[nogc]-safe generic containers (RawVec, ArenaVec, RingDeque, U64Map,
+# ArenaU64Map, BytesMap, BinaryHeap) and zero-allocation freestanding-safe
+# generic slice algorithms.
+
+@[cfg(not(freestanding))]
+priv extern "C" def c_abort() -> Void = "abort"
+
+@[repr(C)]
+priv struct RawSliceView[T]
+  ptr: Ptr[T]
+  len: Usize
+end
+
+@[nogc]
+priv def make_slice_view[T](p: Ptr[T], n: Usize) -> Slice[T]
+  bitcast[Slice[T]](RawSliceView[T].new(p, n))
+end
+
+@[nogc]
+priv def dangling_aligned_ptr[T]() -> Ptr[T]
+  al = alignof[T]()
+  if al == 0
+    al = 1
+  end
+  al.as_ptr[T]()
+end
+
+@[nogc]
+priv def empty_slice_view[T]() -> Slice[T]
+  make_slice_view[T](dangling_aligned_ptr[T](), 0)
+end
+
+@[nogc]
+priv def round_up_pow2_cap(min_cap: Usize, floor_cap: Usize) -> Usize
+  p = floor_cap
+  if p < 8
+    p = 8
+  end
+  usize_max: Usize = ~(0.to_usize)
+  half_max = (usize_max >> 1) + 1
+  while p < min_cap and p < half_max
+    p = p << 1
+  end
+  p
+end
+
+@[nogc]
+def hash_u64(k: U64) -> U64
+  c1: U64 = 13787848793156543929
+  c2: U64 = 10723151780598845931
+  x = k
+  x = (x ^ (x >> 30)) * c1
+  x = (x ^ (x >> 27)) * c2
+  x ^ (x >> 31)
+end
+
+@[nogc]
+def hash_bytes_fnv1a(s: Slice[U8]) -> U64
+  h: U64 = 14695981039346656037
+  prime: U64 = 1099511628211
+  i: Usize = 0
+  while i < s.len
+    h = (h ^ s[i].to_u64) * prime
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+def bytes_equal(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Standard @[nogc] freestanding-safe comparator and equality helpers.
+
+@[nogc]
+def cmp_i64(a: I64, b: I64) -> I32
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_u64(a: U64, b: U64) -> I32
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_i32(a: I32, b: I32) -> I32
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_u32(a: U32, b: U32) -> I32
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_u8(a: U8, b: U8) -> I32
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_f64(a: F64, b: F64) -> I32
+  # Total order placing NaNs after finite/infinite numbers so sort_slice never loops.
+  a_nan = (a != a)
+  b_nan = (b != b)
+  if a_nan and b_nan
+    return 0
+  end
+  if a_nan
+    return 1
+  end
+  if b_nan
+    return -1
+  end
+  if a < b
+    return -1
+  end
+  if a > b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def cmp_bytes(a: Slice[U8], b: Slice[U8]) -> I32
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] < b[i]
+      return -1
+    end
+    if a[i] > b[i]
+      return 1
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return -1
+  end
+  if a.len > b.len
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def eq_i64(a: I64, b: I64) -> Bool
+  a == b
+end
+
+@[nogc]
+def eq_u64(a: U64, b: U64) -> Bool
+  a == b
+end
+
+@[nogc]
+def eq_i32(a: I32, b: I32) -> Bool
+  a == b
+end
+
+@[nogc]
+def eq_u32(a: U32, b: U32) -> Bool
+  a == b
+end
+
+@[nogc]
+def eq_u8(a: U8, b: U8) -> Bool
+  a == b
+end
+
+@[nogc]
+def eq_bytes(a: Slice[U8], b: Slice[U8]) -> Bool
+  bytes_equal(a, b)
+end
+
+# Heap-backed @[nogc] growable vector.
+@[cfg(not(freestanding))]
+struct RawVec[T]
+  data: Ptr[T]?
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  def init() -> RawVec[T]
+    RawVec[T].new(nil, 0, 0)
+  end
+
+  @[nogc]
+  def with_capacity(cap: Usize) -> RawVec[T]
+    if cap == 0
+      return RawVec[T].new(nil, 0, 0)
+    end
+    sl = Heap.alloc_slice[T](cap)
+    RawVec[T].new(sl.ptr, 0, cap)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    d = @data
+    if d != nil
+      Heap.free(d)
+      @data = nil
+    end
+    @len = 0
+    @cap = 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def reserve(min_cap: Usize) -> Void
+    if min_cap <= @cap
+      return
+    end
+    usize_max: Usize = ~(0.to_usize)
+    new_cap: Usize = 8
+    if @cap > 0
+      if @cap <= (usize_max >> 1)
+        new_cap = @cap * 2
+      else
+        new_cap = usize_max
+      end
+    end
+    if new_cap < min_cap
+      new_cap = min_cap
+    end
+    ns = Heap.alloc_slice[T](new_cap)
+    nd = ns.ptr
+    od = @data
+    if od != nil
+      i: Usize = 0
+      while i < @len
+        nd[i] = od[i]
+        i += 1
+      end
+      Heap.free(od)
+    end
+    @data = nd
+    @cap = new_cap
+  end
+
+  @[nogc]
+  mut def push(val: T) -> Void
+    if @len >= @cap
+      self.reserve(@len + 1)
+    end
+    d = @data
+    if d != nil
+      d[@len] = val
+      @len += 1
+    end
+  end
+
+  @[nogc]
+  mut def pop() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      @len -= 1
+      return d[@len]
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    @len = 0
+  end
+
+  @[nogc]
+  mut def truncate(new_len: Usize) -> Void
+    if new_len < @len
+      @len = new_len
+    end
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]
+    d = @data
+    if d != nil
+      return make_slice_view[T](d, @len)
+    end
+    empty_slice_view[T]()
+  end
+
+  @[nogc]
+  mut def swap_remove(idx: Usize) -> T
+    sl = self.as_slice()
+    removed = sl[idx]
+    last = @len - 1
+    if idx != last
+      sl[idx] = sl[last]
+    end
+    @len = last
+    removed
+  end
+
+  @[nogc]
+  def get(idx: Usize) -> T
+    sl = self.as_slice()
+    sl[idx]
+  end
+
+  @[nogc]
+  def get_opt(idx: Usize) -> T?
+    if idx >= @len
+      return nil
+    end
+    d = @data
+    if d != nil
+      return d[idx]
+    end
+    nil
+  end
+
+  @[nogc]
+  def get_ptr(idx: Usize) -> Ptr[T]
+    d = @data
+    if d != nil and idx < @len
+      return &d[idx]
+    end
+    c_abort()
+    dangling_aligned_ptr[T]()
+  end
+
+  @[nogc]
+  mut def set(idx: Usize, val: T) -> Void
+    sl = self.as_slice()
+    sl[idx] = val
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def raw_vec_init[T]() -> RawVec[T]
+  RawVec[T].new(nil, 0, 0)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def raw_vec_with_capacity[T](cap: Usize) -> RawVec[T]
+  RawVec[T].zero().with_capacity(cap)
+end
+
+# Arena-backed @[nogc] growable vector requiring zero manual free.
+@[cfg(not(freestanding))]
+struct ArenaVec[T]
+  arena: Arena
+  buf: Slice[T]
+  len: Usize
+
+  @[nogc]
+  def init(a: Arena, initial_cap: Usize = 8) -> ArenaVec[T]
+    cap = initial_cap
+    if cap < 4
+      cap = 4
+    end
+    ArenaVec[T].new(a, a.alloc_slice[T](cap), 0)
+  end
+
+  @[nogc]
+  def cap() -> Usize
+    @buf.len
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def reserve(min_cap: Usize) -> Void
+    if min_cap <= @buf.len
+      return
+    end
+    usize_max: Usize = ~(0.to_usize)
+    new_cap: Usize = 8
+    if @buf.len > 0
+      if @buf.len <= (usize_max >> 1)
+        new_cap = @buf.len * 2
+      else
+        new_cap = usize_max
+      end
+    end
+    if new_cap < min_cap
+      new_cap = min_cap
+    end
+    nb = @arena.alloc_slice[T](new_cap)
+    i: Usize = 0
+    while i < @len
+      nb[i] = @buf[i]
+      i += 1
+    end
+    @buf = nb
+  end
+
+  @[nogc]
+  mut def push(val: T) -> Void
+    if @len >= @buf.len
+      self.reserve(@len + 1)
+    end
+    @buf[@len] = val
+    @len += 1
+  end
+
+  @[nogc]
+  mut def pop() -> T?
+    if @len == 0
+      return nil
+    end
+    @len -= 1
+    @buf[@len]
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    @len = 0
+  end
+
+  @[nogc]
+  mut def truncate(new_len: Usize) -> Void
+    if new_len < @len
+      @len = new_len
+    end
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]
+    @buf.slice(0, @len)
+  end
+
+  @[nogc]
+  mut def swap_remove(idx: Usize) -> T
+    sl = self.as_slice()
+    removed = sl[idx]
+    last = @len - 1
+    if idx != last
+      sl[idx] = sl[last]
+    end
+    @len = last
+    removed
+  end
+
+  @[nogc]
+  def get(idx: Usize) -> T
+    sl = self.as_slice()
+    sl[idx]
+  end
+
+  @[nogc]
+  def get_ptr(idx: Usize) -> Ptr[T]
+    if idx < @len
+      p = @buf.ptr
+      return &p[idx]
+    end
+    c_abort()
+    dangling_aligned_ptr[T]()
+  end
+
+  @[nogc]
+  mut def set(idx: Usize, val: T) -> Void
+    sl = self.as_slice()
+    sl[idx] = val
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def arena_vec_init[T](a: Arena, initial_cap: Usize = 8) -> ArenaVec[T]
+  ArenaVec[T].zero().init(a, initial_cap)
+end
+
+# Heap-backed @[nogc] power-of-two double-ended ring queue.
+@[cfg(not(freestanding))]
+struct RingDeque[T]
+  data: Ptr[T]?
+  cap: Usize
+  head: Usize
+  len: Usize
+
+  @[nogc]
+  def init() -> RingDeque[T]
+    RingDeque[T].new(nil, 0, 0, 0)
+  end
+
+  @[nogc]
+  def with_capacity(cap: Usize) -> RingDeque[T]
+    if cap == 0
+      return RingDeque[T].new(nil, 0, 0, 0)
+    end
+    actual = round_up_pow2_cap(cap, 8)
+    sl = Heap.alloc_slice[T](actual)
+    RingDeque[T].new(sl.ptr, actual, 0, 0)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    d = @data
+    if d != nil
+      Heap.free(d)
+      @data = nil
+    end
+    @cap = 0
+    @head = 0
+    @len = 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    @head = 0
+    @len = 0
+  end
+
+  @[nogc]
+  mut def reserve(min_cap: Usize) -> Void
+    if min_cap <= @cap
+      return
+    end
+    new_cap = round_up_pow2_cap(min_cap, 8)
+    if @cap > 0 and new_cap < @cap * 2
+      new_cap = @cap * 2
+    end
+    ns = Heap.alloc_slice[T](new_cap)
+    nd = ns.ptr
+    od = @data
+    if od != nil and @cap > 0
+      mask = @cap - 1
+      i: Usize = 0
+      while i < @len
+        nd[i] = od[(@head + i) & mask]
+        i += 1
+      end
+      Heap.free(od)
+    elsif od != nil
+      Heap.free(od)
+    end
+    @data = nd
+    @cap = new_cap
+    @head = 0
+  end
+
+  @[nogc]
+  mut def push_back(val: T) -> Void
+    if @len >= @cap
+      self.reserve(@len + 1)
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      idx = (@head + @len) & mask
+      d[idx] = val
+      @len += 1
+    end
+  end
+
+  @[nogc]
+  mut def push_front(val: T) -> Void
+    if @len >= @cap
+      self.reserve(@len + 1)
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      @head = (@head + @cap - 1) & mask
+      d[@head] = val
+      @len += 1
+    end
+  end
+
+  @[nogc]
+  mut def pop_front() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      val = d[@head]
+      @head = (@head + 1) & mask
+      @len -= 1
+      if @len == 0
+        @head = 0
+      end
+      return val
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def pop_back() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      tail = (@head + @len - 1) & mask
+      val = d[tail]
+      @len -= 1
+      if @len == 0
+        @head = 0
+      end
+      return val
+    end
+    nil
+  end
+
+  @[nogc]
+  def peek_front() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      return d[@head]
+    end
+    nil
+  end
+
+  @[nogc]
+  def peek_back() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      tail = (@head + @len - 1) & mask
+      return d[tail]
+    end
+    nil
+  end
+
+  @[nogc]
+  def get(idx: Usize) -> T?
+    if idx >= @len
+      return nil
+    end
+    d = @data
+    if d != nil
+      mask = @cap - 1
+      return d[(@head + idx) & mask]
+    end
+    nil
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def ring_deque_init[T]() -> RingDeque[T]
+  RingDeque[T].new(nil, 0, 0, 0)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def ring_deque_with_capacity[T](cap: Usize) -> RingDeque[T]
+  RingDeque[T].zero().with_capacity(cap)
+end
+
+# Open-addressed Heap-backed @[nogc] U64 -> V hash table with tombstone reuse.
+# Slot states: 0 = empty, 1 = occupied, 2 = tombstone.
+@[cfg(not(freestanding))]
+struct U64Map[V]
+  keys: Ptr[U64]?
+  vals: Ptr[V]?
+  states: Ptr[U8]?
+  cap: Usize
+  len: Usize
+  used: Usize
+
+  @[nogc]
+  def init() -> U64Map[V]
+    U64Map[V].new(nil, nil, nil, 0, 0, 0)
+  end
+
+  @[nogc]
+  def with_capacity(cap: Usize) -> U64Map[V]
+    if cap == 0
+      return U64Map[V].new(nil, nil, nil, 0, 0, 0)
+    end
+    actual = round_up_pow2_cap((cap * 10) / 7 + 2, 16)
+    ks = Heap.alloc_slice[U64](actual)
+    vs = Heap.alloc_slice[V](actual)
+    st = Heap.alloc_slice[U8](actual)
+    U64Map[V].new(ks.ptr, vs.ptr, st.ptr, actual, 0, 0)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    k = @keys
+    v = @vals
+    s = @states
+    if k != nil
+      Heap.free(k)
+      @keys = nil
+    end
+    if v != nil
+      Heap.free(v)
+      @vals = nil
+    end
+    if s != nil
+      Heap.free(s)
+      @states = nil
+    end
+    @cap = 0
+    @len = 0
+    @used = 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    s = @states
+    if s != nil
+      i: Usize = 0
+      while i < @cap
+        s[i] = 0
+        i += 1
+      end
+    end
+    @len = 0
+    @used = 0
+  end
+
+  @[nogc]
+  priv mut def rehash(new_cap: Usize) -> Void
+  actual = round_up_pow2_cap(new_cap, 16)
+  old_k = @keys
+  old_v = @vals
+  old_s = @states
+  old_cap = @cap
+
+  nk = Heap.alloc_slice[U64](actual)
+  nv = Heap.alloc_slice[V](actual)
+  ns = Heap.alloc_slice[U8](actual)
+  @keys = nk.ptr
+  @vals = nv.ptr
+  @states = ns.ptr
+  @cap = actual
+  @len = 0
+  @used = 0
+
+  if old_k != nil and old_v != nil and old_s != nil
+    i: Usize = 0
+    while i < old_cap
+      if old_s[i] == 1
+        _ = self.put(old_k[i], old_v[i])
+      end
+      i += 1
+    end
+  end
+
+  if old_k != nil
+    Heap.free(old_k)
+  end
+  if old_v != nil
+    Heap.free(old_v)
+  end
+  if old_s != nil
+    Heap.free(old_s)
+  end
+end
+
+@[nogc]
+priv def find_slot(key: U64) -> Isize
+  if @cap == 0
+    return -1
+  end
+  kptr = @keys
+  sptr = @states
+  if kptr == nil or sptr == nil
+    return -1
+  end
+  mask = @cap - 1
+  idx = (hash_u64(key).to_usize) & mask
+  probes: Usize = 0
+  while probes < @cap
+    st = sptr[idx]
+    if st == 0
+      return -1
+    end
+    if st == 1 and kptr[idx] == key
+      return idx.to_isize
+    end
+    idx = (idx + 1) & mask
+    probes += 1
+  end
+  -1
+end
+
+# Inserts or updates key -> val. Returns true if newly inserted, false if updated.
+@[nogc]
+mut def put(key: U64, val: V) -> Bool
+  if @cap == 0
+    self.rehash(16)
+  elsif (@used + 1) * 10 >= @cap * 7
+    if (@len + 1) * 10 >= @cap * 5
+      self.rehash(@cap * 2)
+    else
+      self.rehash(@cap)
+    end
+  end
+
+  kptr = @keys
+  vptr = @vals
+  sptr = @states
+  if kptr == nil or vptr == nil or sptr == nil
+    return false
+  end
+
+  mask = @cap - 1
+  idx = (hash_u64(key).to_usize) & mask
+  first_tomb: Isize = -1
+  while true
+    st = sptr[idx]
+    if st == 0
+      target = idx
+      if first_tomb >= 0
+        target = first_tomb.to_usize
+      else
+        @used += 1
+      end
+      kptr[target] = key
+      vptr[target] = val
+      sptr[target] = 1
+      @len += 1
+      return true
+    elsif st == 1 and kptr[idx] == key
+      vptr[idx] = val
+      return false
+    elsif st == 2 and first_tomb < 0
+      first_tomb = idx.to_isize
+    end
+    idx = (idx + 1) & mask
+  end
+  false
+end
+
+@[nogc]
+def get(key: U64) -> V?
+  slot = self.find_slot(key)
+  if slot < 0
+    return nil
+  end
+  vptr = @vals
+  if vptr != nil
+    return vptr[slot.to_usize]
+  end
+  nil
+end
+
+@[nogc]
+def get_ptr(key: U64) -> Ptr[V]?
+  slot = self.find_slot(key)
+  if slot < 0
+    return nil
+  end
+  vptr = @vals
+  if vptr != nil
+    return &vptr[slot.to_usize]
+  end
+  nil
+end
+
+@[nogc]
+def contains(key: U64) -> Bool
+  self.find_slot(key) >= 0
+end
+
+@[nogc]
+mut def remove(key: U64) -> Bool
+  slot = self.find_slot(key)
+  if slot < 0
+    return false
+  end
+  sptr = @states
+  if sptr != nil
+    sptr[slot.to_usize] = 2
+    @len -= 1
+    return true
+  end
+  false
+end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def u64_map_init[V]() -> U64Map[V]
+  U64Map[V].new(nil, nil, nil, 0, 0, 0)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def u64_map_with_capacity[V](cap: Usize) -> U64Map[V]
+  U64Map[V].zero().with_capacity(cap)
+end
+
+# Open-addressed Arena-backed @[nogc] U64 -> V hash table with tombstone reuse.
+@[cfg(not(freestanding))]
+struct ArenaU64Map[V]
+  arena: Arena
+  keys: Slice[U64]
+  vals: Slice[V]
+  states: Slice[U8]
+  len: Usize
+  used: Usize
+
+  @[nogc]
+  def init(a: Arena, initial_cap: Usize = 16) -> ArenaU64Map[V]
+    actual = round_up_pow2_cap((initial_cap * 10) / 7 + 2, 16)
+    ks = a.alloc_slice[U64](actual)
+    vs = a.alloc_slice[V](actual)
+    st = a.alloc_slice[U8](actual)
+    ArenaU64Map[V].new(a, ks, vs, st, 0, 0)
+  end
+
+  @[nogc]
+  def cap() -> Usize
+    @states.len
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    i: Usize = 0
+    while i < @states.len
+      @states[i] = 0
+      i += 1
+    end
+    @len = 0
+    @used = 0
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    self.clear()
+  end
+
+  @[nogc]
+  priv mut def rehash(new_cap: Usize) -> Void
+  actual = round_up_pow2_cap(new_cap, 16)
+  old_k = @keys
+  old_v = @vals
+  old_s = @states
+
+  @keys = @arena.alloc_slice[U64](actual)
+  @vals = @arena.alloc_slice[V](actual)
+  @states = @arena.alloc_slice[U8](actual)
+  @len = 0
+  @used = 0
+
+  i: Usize = 0
+  while i < old_s.len
+    if old_s[i] == 1
+      _ = self.put(old_k[i], old_v[i])
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+priv def find_slot(key: U64) -> Isize
+  c = @states.len
+  if c == 0
+    return -1
+  end
+  mask = c - 1
+  idx = (hash_u64(key).to_usize) & mask
+  probes: Usize = 0
+  while probes < c
+    st = @states[idx]
+    if st == 0
+      return -1
+    end
+    if st == 1 and @keys[idx] == key
+      return idx.to_isize
+    end
+    idx = (idx + 1) & mask
+    probes += 1
+  end
+  -1
+end
+
+@[nogc]
+mut def put(key: U64, val: V) -> Bool
+  c = @states.len
+  if c == 0
+    self.rehash(16)
+    c = @states.len
+  elsif (@used + 1) * 10 >= c * 7
+    if (@len + 1) * 10 >= c * 5
+      self.rehash(c * 2)
+    else
+      self.rehash(c)
+    end
+    c = @states.len
+  end
+
+  mask = c - 1
+  idx = (hash_u64(key).to_usize) & mask
+  first_tomb: Isize = -1
+  while true
+    st = @states[idx]
+    if st == 0
+      target = idx
+      if first_tomb >= 0
+        target = first_tomb.to_usize
+      else
+        @used += 1
+      end
+      @keys[target] = key
+      @vals[target] = val
+      @states[target] = 1
+      @len += 1
+      return true
+    elsif st == 1 and @keys[idx] == key
+      @vals[idx] = val
+      return false
+    elsif st == 2 and first_tomb < 0
+      first_tomb = idx.to_isize
+    end
+    idx = (idx + 1) & mask
+  end
+  false
+end
+
+@[nogc]
+def get(key: U64) -> V?
+  slot = self.find_slot(key)
+  if slot < 0
+    return nil
+  end
+  @vals[slot.to_usize]
+end
+
+@[nogc]
+def get_ptr(key: U64) -> Ptr[V]?
+  slot = self.find_slot(key)
+  if slot < 0
+    return nil
+  end
+  vp = @vals.ptr
+  &vp[slot.to_usize]
+end
+
+@[nogc]
+def contains(key: U64) -> Bool
+  self.find_slot(key) >= 0
+end
+
+@[nogc]
+mut def remove(key: U64) -> Bool
+  slot = self.find_slot(key)
+  if slot < 0
+    return false
+  end
+  @states[slot.to_usize] = 2
+  @len -= 1
+  true
+end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def arena_u64_map_init[V](a: Arena, initial_cap: Usize = 16) -> ArenaU64Map[V]
+  ArenaU64Map[V].zero().init(a, initial_cap)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+priv def clone_key_to_heap(src: Slice[U8]) -> Slice[U8]
+  if src.len == 0
+    return empty_slice_view[U8]()
+  end
+  dst = Heap.alloc_slice[U8](src.len)
+  i: Usize = 0
+  while i < src.len
+    dst[i] = src[i]
+    i += 1
+  end
+  dst
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+priv def free_owned_key(k: Slice[U8]) -> Void
+  if k.len > 0
+    Heap.free_slice(k)
+  end
+end
+
+# Open-addressed Heap-backed @[nogc] Slice[U8] -> V hash table with tombstone
+# reuse and owned heap key copies (safe across temporary stack/arena lookup slices).
+@[cfg(not(freestanding))]
+struct BytesMap[V]
+  keys: Ptr[Slice[U8]]?
+  hashes: Ptr[U64]?
+  vals: Ptr[V]?
+  states: Ptr[U8]?
+  cap: Usize
+  len: Usize
+  used: Usize
+
+  @[nogc]
+  def init() -> BytesMap[V]
+    BytesMap[V].new(nil, nil, nil, nil, 0, 0, 0)
+  end
+
+  @[nogc]
+  def with_capacity(cap: Usize) -> BytesMap[V]
+    if cap == 0
+      return BytesMap[V].new(nil, nil, nil, nil, 0, 0, 0)
+    end
+    actual = round_up_pow2_cap((cap * 10) / 7 + 2, 16)
+    ks = Heap.alloc_slice[Slice[U8]](actual)
+    hs = Heap.alloc_slice[U64](actual)
+    vs = Heap.alloc_slice[V](actual)
+    st = Heap.alloc_slice[U8](actual)
+    BytesMap[V].new(ks.ptr, hs.ptr, vs.ptr, st.ptr, actual, 0, 0)
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    kptr = @keys
+    sptr = @states
+    if kptr != nil and sptr != nil
+      i: Usize = 0
+      while i < @cap
+        if sptr[i] == 1
+          free_owned_key(kptr[i])
+          kptr[i] = empty_slice_view[U8]()
+        end
+        sptr[i] = 0
+        i += 1
+      end
+    elsif sptr != nil
+      i: Usize = 0
+      while i < @cap
+        sptr[i] = 0
+        i += 1
+      end
+    end
+    @len = 0
+    @used = 0
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    self.clear()
+    k = @keys
+    h = @hashes
+    v = @vals
+    s = @states
+    if k != nil
+      Heap.free(k)
+      @keys = nil
+    end
+    if h != nil
+      Heap.free(h)
+      @hashes = nil
+    end
+    if v != nil
+      Heap.free(v)
+      @vals = nil
+    end
+    if s != nil
+      Heap.free(s)
+      @states = nil
+    end
+    @cap = 0
+    @len = 0
+    @used = 0
+  end
+
+  @[nogc]
+  priv mut def rehash(new_cap: Usize) -> Void
+  actual = round_up_pow2_cap(new_cap, 16)
+  old_k = @keys
+  old_h = @hashes
+  old_v = @vals
+  old_s = @states
+  old_cap = @cap
+
+  nk = Heap.alloc_slice[Slice[U8]](actual)
+  nh = Heap.alloc_slice[U64](actual)
+  nv = Heap.alloc_slice[V](actual)
+  ns = Heap.alloc_slice[U8](actual)
+
+  nk_p = nk.ptr
+  nh_p = nh.ptr
+  nv_p = nv.ptr
+  ns_p = ns.ptr
+  mask = actual - 1
+  moved: Usize = 0
+
+  if old_k != nil and old_h != nil and old_v != nil and old_s != nil
+    i: Usize = 0
+    while i < old_cap
+      if old_s[i] == 1
+        hk = old_h[i]
+        idx = (hk.to_usize) & mask
+        while ns_p[idx] != 0
+          idx = (idx + 1) & mask
+        end
+        nk_p[idx] = old_k[i]
+        nh_p[idx] = hk
+        nv_p[idx] = old_v[i]
+        ns_p[idx] = 1
+        moved += 1
+      end
+      i += 1
+    end
+  end
+
+  if old_k != nil
+    Heap.free(old_k)
+  end
+  if old_h != nil
+    Heap.free(old_h)
+  end
+  if old_v != nil
+    Heap.free(old_v)
+  end
+  if old_s != nil
+    Heap.free(old_s)
+  end
+
+  @keys = nk_p
+  @hashes = nh_p
+  @vals = nv_p
+  @states = ns_p
+  @cap = actual
+  @len = moved
+  @used = moved
+end
+
+@[nogc]
+priv def find_slot(key: Slice[U8], hk: U64) -> Isize
+  if @cap == 0
+    return -1
+  end
+  kptr = @keys
+  hptr = @hashes
+  sptr = @states
+  if kptr == nil or hptr == nil or sptr == nil
+    return -1
+  end
+  mask = @cap - 1
+  idx = (hk.to_usize) & mask
+  probes: Usize = 0
+  while probes < @cap
+    st = sptr[idx]
+    if st == 0
+      return -1
+    end
+    if st == 1 and hptr[idx] == hk and bytes_equal(kptr[idx], key)
+      return idx.to_isize
+    end
+    idx = (idx + 1) & mask
+    probes += 1
+  end
+  -1
+end
+
+# Inserts or updates key -> val. Copies key bytes onto manual heap on new insert.
+# Returns true if newly inserted, false if an existing entry was replaced.
+@[nogc]
+mut def put(key: Slice[U8], val: V) -> Bool
+  if @cap == 0
+    self.rehash(16)
+  elsif (@used + 1) * 10 >= @cap * 7
+    if (@len + 1) * 10 >= @cap * 5
+      self.rehash(@cap * 2)
+    else
+      self.rehash(@cap)
+    end
+  end
+
+  kptr = @keys
+  hptr = @hashes
+  vptr = @vals
+  sptr = @states
+  if kptr == nil or hptr == nil or vptr == nil or sptr == nil
+    return false
+  end
+
+  hk = hash_bytes_fnv1a(key)
+  mask = @cap - 1
+  idx = (hk.to_usize) & mask
+  first_tomb: Isize = -1
+  while true
+    st = sptr[idx]
+    if st == 0
+      target = idx
+      if first_tomb >= 0
+        target = first_tomb.to_usize
+      else
+        @used += 1
+      end
+      kptr[target] = clone_key_to_heap(key)
+      hptr[target] = hk
+      vptr[target] = val
+      sptr[target] = 1
+      @len += 1
+      return true
+    elsif st == 1 and hptr[idx] == hk and bytes_equal(kptr[idx], key)
+      vptr[idx] = val
+      return false
+    elsif st == 2 and first_tomb < 0
+      first_tomb = idx.to_isize
+    end
+    idx = (idx + 1) & mask
+  end
+  false
+end
+
+@[nogc]
+def get(key: Slice[U8]) -> V?
+  hk = hash_bytes_fnv1a(key)
+  slot = self.find_slot(key, hk)
+  if slot < 0
+    return nil
+  end
+  vptr = @vals
+  if vptr != nil
+    return vptr[slot.to_usize]
+  end
+  nil
+end
+
+@[nogc]
+def get_ptr(key: Slice[U8]) -> Ptr[V]?
+  hk = hash_bytes_fnv1a(key)
+  slot = self.find_slot(key, hk)
+  if slot < 0
+    return nil
+  end
+  vptr = @vals
+  if vptr != nil
+    return &vptr[slot.to_usize]
+  end
+  nil
+end
+
+@[nogc]
+def contains(key: Slice[U8]) -> Bool
+  hk = hash_bytes_fnv1a(key)
+  self.find_slot(key, hk) >= 0
+end
+
+@[nogc]
+mut def remove(key: Slice[U8]) -> Bool
+  hk = hash_bytes_fnv1a(key)
+  slot = self.find_slot(key, hk)
+  if slot < 0
+    return false
+  end
+  kptr = @keys
+  sptr = @states
+  if kptr != nil and sptr != nil
+    u = slot.to_usize
+    free_owned_key(kptr[u])
+    kptr[u] = empty_slice_view[U8]()
+    sptr[u] = 2
+    @len -= 1
+    return true
+  end
+  false
+end
+
+@[nogc]
+mut def put_str(key: String, val: V) -> Bool
+  self.put(key.slice(0, key.len), val)
+end
+
+@[nogc]
+def get_str(key: String) -> V?
+  self.get(key.slice(0, key.len))
+end
+
+@[nogc]
+def contains_str(key: String) -> Bool
+  self.contains(key.slice(0, key.len))
+end
+
+@[nogc]
+mut def remove_str(key: String) -> Bool
+  self.remove(key.slice(0, key.len))
+end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def bytes_map_init[V]() -> BytesMap[V]
+  BytesMap[V].new(nil, nil, nil, nil, 0, 0, 0)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def bytes_map_with_capacity[V](cap: Usize) -> BytesMap[V]
+  BytesMap[V].zero().with_capacity(cap)
+end
+
+# Heap-backed @[nogc] binary min-heap priority queue.
+@[cfg(not(freestanding))]
+struct BinaryHeap[T]
+  data: Ptr[T]?
+  len: Usize
+  cap: Usize
+  cmp: @[nogc] Fn(T, T) -> I32
+
+  @[nogc]
+  def init(cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]
+    BinaryHeap[T].new(nil, 0, 0, cmp)
+  end
+
+  @[nogc]
+  def with_capacity(cap: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]
+    if cap == 0
+      return BinaryHeap[T].new(nil, 0, 0, cmp)
+    end
+    sl = Heap.alloc_slice[T](cap)
+    BinaryHeap[T].new(sl.ptr, 0, cap, cmp)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    d = @data
+    if d != nil
+      Heap.free(d)
+      @data = nil
+    end
+    @len = 0
+    @cap = 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    @len = 0
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]
+    d = @data
+    if d != nil
+      return make_slice_view[T](d, @len)
+    end
+    empty_slice_view[T]()
+  end
+
+  @[nogc]
+  mut def reserve(min_cap: Usize) -> Void
+    if min_cap <= @cap
+      return
+    end
+    usize_max: Usize = ~(0.to_usize)
+    new_cap: Usize = 8
+    if @cap > 0
+      if @cap <= (usize_max >> 1)
+        new_cap = @cap * 2
+      else
+        new_cap = usize_max
+      end
+    end
+    if new_cap < min_cap
+      new_cap = min_cap
+    end
+    ns = Heap.alloc_slice[T](new_cap)
+    nd = ns.ptr
+    od = @data
+    if od != nil
+      i: Usize = 0
+      while i < @len
+        nd[i] = od[i]
+        i += 1
+      end
+      Heap.free(od)
+    end
+    @data = nd
+    @cap = new_cap
+  end
+
+  @[nogc]
+  mut def push(val: T) -> Void
+    if @len >= @cap
+      self.reserve(@len + 1)
+    end
+    d = @data
+    if d != nil
+      cb = @cmp
+      idx = @len
+      d[idx] = val
+      @len += 1
+      while idx > 0
+        parent = (idx - 1) >> 1
+        if cb(d[idx], d[parent]) < 0
+          tmp = d[parent]
+          d[parent] = d[idx]
+          d[idx] = tmp
+          idx = parent
+        else
+          break
+        end
+      end
+    end
+  end
+
+  @[nogc]
+  def peek() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      return d[0]
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def pop() -> T?
+    if @len == 0
+      return nil
+    end
+    d = @data
+    if d != nil
+      cb = @cmp
+      top = d[0]
+      @len -= 1
+      if @len > 0
+        d[0] = d[@len]
+        idx: Usize = 0
+        while true
+          left = idx * 2 + 1
+          if left >= @len
+            break
+          end
+          smallest = left
+          right = left + 1
+          if right < @len and cb(d[right], d[left]) < 0
+            smallest = right
+          end
+          if cb(d[smallest], d[idx]) < 0
+            tmp = d[idx]
+            d[idx] = d[smallest]
+            d[smallest] = tmp
+            idx = smallest
+          else
+            break
+          end
+        end
+      end
+      return top
+    end
+    nil
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def binary_heap_init[T](cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]
+  BinaryHeap[T].new(nil, 0, 0, cmp)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def binary_heap_with_capacity[T](cap: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]
+  BinaryHeap[T].zero().with_capacity(cap, cmp)
+end
+
+# Zero-allocation, --freestanding-safe @[nogc] generic slice algorithms.
+
+@[nogc]
+priv def swap_at[T](s: Slice[T], i: Usize, j: Usize) -> Void
+  if i != j
+    tmp = s[i]
+    s[i] = s[j]
+    s[j] = tmp
+  end
+end
+
+@[nogc]
+priv def insertion_sort_range[T](s: Slice[T], lo: Usize, hi: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> Void
+  if hi <= lo + 1
+    return
+  end
+  i = lo + 1
+  while i < hi
+    val = s[i]
+    j = i
+    while j > lo and cmp(val, s[j - 1]) < 0
+      s[j] = s[j - 1]
+      j -= 1
+    end
+    s[j] = val
+    i += 1
+  end
+end
+
+@[nogc]
+priv def sift_down_max[T](sub: Slice[T], root_idx: Usize, count: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> Void
+  root = root_idx
+  while true
+    left = root * 2 + 1
+    if left >= count
+      break
+    end
+    largest = root
+    if cmp(sub[largest], sub[left]) < 0
+      largest = left
+    end
+    right = left + 1
+    if right < count and cmp(sub[largest], sub[right]) < 0
+      largest = right
+    end
+    if largest == root
+      break
+    end
+    swap_at[T](sub, root, largest)
+    root = largest
+  end
+end
+
+@[nogc]
+priv def heapsort_range[T](s: Slice[T], lo: Usize, hi: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> Void
+  n = hi - lo
+  if n < 2
+    return
+  end
+  sub = s.slice(lo, hi)
+  k = n >> 1
+  while k > 0
+    k -= 1
+    sift_down_max[T](sub, k, n, cmp)
+  end
+  end_idx = n
+  while end_idx > 1
+    end_idx -= 1
+    swap_at[T](sub, 0, end_idx)
+    sift_down_max[T](sub, 0, end_idx, cmp)
+  end
+end
+
+priv struct IntrosortStack
+  lo: StaticArray[Usize, 128]
+  hi: StaticArray[Usize, 128]
+  depth: StaticArray[Usize, 128]
+end
+
+# Iterative introsort: median-of-three 3-way quicksort + insertion-sort cutoff
+# + heapsort depth-limit fallback (O(N log N) worst-case, O(1) stack, zero alloc).
+@[nogc]
+def sort_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Void
+  if s.len < 2
+    return
+  end
+  if s.len <= 16
+    insertion_sort_range[T](s, 0, s.len, cmp)
+    return
+  end
+
+  max_depth: Usize = 0
+  tmp_n = s.len
+  while tmp_n > 1
+    max_depth += 2
+    tmp_n = tmp_n >> 1
+  end
+
+  stk = IntrosortStack.zero()
+  sp: Usize = 0
+
+  lo: Usize = 0
+  hi: Usize = s.len
+  depth = max_depth
+
+  while true
+    while hi - lo > 16
+      if depth == 0 or sp >= 128
+        heapsort_range[T](s, lo, hi, cmp)
+        hi = lo
+        break
+      end
+      depth -= 1
+
+      mid = lo + ((hi - lo) >> 1)
+      last = hi - 1
+      if cmp(s[mid], s[lo]) < 0
+        swap_at[T](s, lo, mid)
+      end
+      if cmp(s[last], s[lo]) < 0
+        swap_at[T](s, lo, last)
+      end
+      if cmp(s[last], s[mid]) < 0
+        swap_at[T](s, mid, last)
+      end
+      pivot = s[mid]
+
+      # 3-way Dutch National Flag partition:
+      # [lo..lt) < pivot, [lt..gt) == pivot, [gt..hi) > pivot.
+      lt = lo
+      i = lo
+      gt = hi
+      while i < gt
+        c = cmp(s[i], pivot)
+        if c < 0
+          swap_at[T](s, lt, i)
+          lt += 1
+          i += 1
+        elsif c > 0
+          gt -= 1
+          swap_at[T](s, i, gt)
+        else
+          i += 1
+        end
+      end
+
+      left_len = lt - lo
+      right_len = hi - gt
+
+      # Always push the larger side and continue immediately on the smaller side
+      # so explicit stack height stays strictly <= log2(N).
+      if left_len > right_len
+        if left_len > 1
+          stk.lo[sp] = lo
+          stk.hi[sp] = lt
+          stk.depth[sp] = depth
+          sp += 1
+        end
+        lo = gt
+      else
+        if right_len > 1
+          stk.lo[sp] = gt
+          stk.hi[sp] = hi
+          stk.depth[sp] = depth
+          sp += 1
+        end
+        hi = lt
+      end
+    end
+
+    if hi > lo + 1
+      insertion_sort_range[T](s, lo, hi, cmp)
+    end
+
+    if sp == 0
+      break
+    end
+    sp -= 1
+    lo = stk.lo[sp]
+    hi = stk.hi[sp]
+    depth = stk.depth[sp]
+  end
+end
+
+@[nogc]
+def is_sorted_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Bool
+  if s.len < 2
+    return true
+  end
+  i: Usize = 1
+  while i < s.len
+    if cmp(s[i], s[i - 1]) < 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Returns index >= 0 if needle is found, or -(insertion_point + 1) if not found.
+@[nogc]
+def binary_search_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Isize
+  lo: Usize = 0
+  hi: Usize = s.len
+  while lo < hi
+    mid = lo + ((hi - lo) >> 1)
+    c = cmp(s[mid], needle)
+    if c < 0
+      lo = mid + 1
+    elsif c > 0
+      hi = mid
+    else
+      return mid.to_isize
+    end
+  end
+  -(lo.to_isize + 1)
+end
+
+@[nogc]
+def lower_bound_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Usize
+  lo: Usize = 0
+  hi: Usize = s.len
+  while lo < hi
+    mid = lo + ((hi - lo) >> 1)
+    if cmp(s[mid], needle) < 0
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  lo
+end
+
+@[nogc]
+def reverse_slice[T](s: Slice[T]) -> Void
+  if s.len < 2
+    return
+  end
+  lo: Usize = 0
+  hi: Usize = s.len - 1
+  while lo < hi
+    swap_at[T](s, lo, hi)
+    lo += 1
+    hi -= 1
+  end
+end
+
+@[nogc]
+def fill_slice[T](s: Slice[T], val: T) -> Void
+  i: Usize = 0
+  while i < s.len
+    s[i] = val
+    i += 1
+  end
+end
+
+@[nogc]
+def copy_slice[T](dst: Slice[T], src: Slice[T]) -> Usize
+  n = dst.len
+  if src.len < n
+    n = src.len
+  end
+  if n == 0
+    return 0
+  end
+  dst_addr = dst.ptr.to_usize
+  src_addr = src.ptr.to_usize
+  esz = sizeof[T]()
+  if dst_addr > src_addr and dst_addr < src_addr + n * esz
+    k = n
+    while k > 0
+      k -= 1
+      dst[k] = src[k]
+    end
+  else
+    i: Usize = 0
+    while i < n
+      dst[i] = src[i]
+      i += 1
+    end
+  end
+  n
+end
+
+@[nogc]
+def dedup_sorted_slice[T](s: Slice[T], eq: @[nogc] Fn(T, T) -> Bool) -> Usize
+  if s.len == 0
+    return 0
+  end
+  write_idx: Usize = 1
+  read_idx: Usize = 1
+  while read_idx < s.len
+    if !eq(s[write_idx - 1], s[read_idx])
+      if write_idx != read_idx
+        s[write_idx] = s[read_idx]
+      end
+      write_idx += 1
+    end
+    read_idx += 1
+  end
+  write_idx
+end

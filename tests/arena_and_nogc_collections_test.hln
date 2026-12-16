@@ -1,0 +1,682 @@
+import "std/test" as t
+import "std/arena_util" as au
+import "std/nogc_collections" as nc
+
+@[repr(C)]
+struct FrameHeader
+  frame_id: I64
+  checksum: U64
+  tag: I32
+end
+
+struct VecItem
+  id: I64
+  weight: I64
+end
+
+struct TaskNode
+  priority: I64
+  seq: I64
+end
+
+@[nogc]
+def cmp_task_node(a: TaskNode, b: TaskNode) -> I32
+  if a.priority < b.priority
+    return -1
+  end
+  if a.priority > b.priority
+    return 1
+  end
+  if a.seq < b.seq
+    return -1
+  end
+  if a.seq > b.seq
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def eq_task_pri(a: TaskNode, b: TaskNode) -> Bool
+  a.priority == b.priority
+end
+
+@[nogc]
+def cstr_len_nogc(p: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while p[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+def slice_eq_str(s: Slice[U8], expected: String) -> Bool
+  nc.bytes_equal(s, expected.slice(0, expected.len))
+end
+
+@[nogc]
+def nogc_exercise_arena_buf(a: Arena) -> au.ArenaBuf
+  b = au.ArenaBuf.zero().init(a, 4)
+  t.assert_eq_u64(b.cap().to_u64, 8, "ArenaBuf clamps tiny initial_cap to 8")
+  b.push_byte('[')
+  b.append_str("id=")
+  b.append_i64(-42)
+  b.append_cstr(",u=")
+  b.append_u64(18446744073709551615)
+  b.append_str(",min=")
+  i64_min: I64 = -9223372036854775807 - 1
+  b.append_i64(i64_min)
+  b.append_str(",f=")
+  b.append_f64(3.14159, 4)
+  b.append_str(",carry=")
+  b.append_f64(1.999, 2)
+  b.append_str(",negf=")
+  b.append_f64(-0.06, 1)
+  b.append_str(",int_f=")
+  b.append_f64(9.6, 0)
+  b.append_str(",hex=")
+
+  raw_hex = StaticArray[U8, 4].zero()
+  raw_hex[0] = 0x00
+  raw_hex[1] = 0xDE
+  raw_hex[2] = 0xAD
+  raw_hex[3] = 0x7F
+  b.append_hex(raw_hex.as_slice)
+
+  # Verify cstr() NUL-terminates without advancing len, and subsequent writes overwrite NUL.
+  len_before = b.len
+  cp = b.cstr()
+  t.assert_eq_u64(b.len.to_u64, len_before.to_u64, "ArenaBuf.cstr preserves len")
+  t.assert_eq_u64(cstr_len_nogc(cp).to_u64, len_before.to_u64, "ArenaBuf.cstr NUL-terminated at len")
+  b.push_byte(']')
+  b
+end
+
+def test_arena_buf_nogc_and_gc_promotion() -> Void
+  promoted = ""
+  special_floats = ""
+  reused = ""
+
+  with_arena(4096) do |a|
+    b = nogc_exercise_arena_buf(a)
+    promoted = b.to_gc_string()
+
+    # Clear and reuse same ArenaBuf without reallocating from scratch
+    cap_after = b.cap()
+    b.clear()
+    t.assert_eq_u64(b.len.to_u64, 0, "ArenaBuf.clear resets len")
+    t.assert_eq_u64(b.cap().to_u64, cap_after.to_u64, "ArenaBuf.clear keeps arena slice capacity")
+    b.append_str("reused:")
+    b.append_i64(0)
+    b.push_byte(':')
+    b.append_u64(0)
+    reused = b.to_gc_string()
+
+    # Special IEEE-754 float values in @[nogc]
+    fb = au.arena_buf_init(a, 32)
+    zero_f: F64 = 0.0
+    nan_v = zero_f / zero_f
+    pos_inf = 1.0 / zero_f
+    neg_inf = -1.0 / zero_f
+    neg_zero = -0.0
+    fb.append_f64(nan_v, 2)
+    fb.push_byte('|')
+    fb.append_f64(pos_inf, 2)
+    fb.push_byte('|')
+    fb.append_f64(neg_inf, 2)
+    fb.push_byte('|')
+    fb.append_f64(neg_zero, 2)
+    special_floats = fb.to_gc_string()
+  end
+
+  t.assert_eq_str(
+    promoted,
+    "[id=-42,u=18446744073709551615,min=-9223372036854775808,f=3.1416,carry=2.00,negf=-0.1,int_f=10,hex=00dead7f]",
+    "ArenaBuf formatting and to_gc_string promotion"
+  )
+  t.assert_eq_str(reused, "reused:0:0", "ArenaBuf clear and reuse")
+  t.assert_eq_str(special_floats, "nan|inf|-inf|-0.00", "ArenaBuf special IEEE-754 floats")
+end
+
+@[nogc]
+def nogc_fixed_buf_suite() -> Void
+  storage = StaticArray[U8, 64].zero()
+  fb = au.FixedBuf.zero().from_slice(storage.as_slice)
+  t.assert_eq_u64(fb.remaining().to_u64, 64, "FixedBuf initial remaining")
+
+  t.assert(fb.push_byte('K'), "FixedBuf push_byte")
+  t.assert(fb.append_str("="), "FixedBuf append_str")
+  t.assert(fb.append_i64(-12345), "FixedBuf append_i64")
+  m = fb.mark()
+  t.assert(fb.append_str(",temp="), "FixedBuf temp append")
+  t.assert(fb.append_u64(999), "FixedBuf append_u64")
+  t.assert(slice_eq_str(fb.written(), "K=-12345,temp=999"), "FixedBuf written before rewind")
+
+  fb.rewind(m)
+  t.assert(slice_eq_str(fb.written(), "K=-12345"), "FixedBuf rewind restores mark")
+
+  # Aligned bump allocations inside the same FixedBuf
+  a1 = fb.alloc_bytes(3, 1)
+  t.assert(a1 != nil, "FixedBuf 1-byte aligned alloc")
+  a16 = fb.alloc_bytes(16, 16)
+  t.assert(a16 != nil, "FixedBuf 16-byte aligned alloc")
+  if a16 != nil
+    t.assert_eq_u64((a16.ptr.to_usize & 15).to_u64, 0, "FixedBuf 16-byte alignment satisfied")
+    j: Usize = 0
+    while j < a16.len
+      t.assert_eq_u64(a16[j].to_u64, 0, "FixedBuf alloc_bytes zero-initialized")
+      a16[j] = 0xAA
+      j += 1
+    end
+  end
+
+  # Oversized append_slice / alloc_bytes fail atomically without moving pos
+  pos_before_fail = fb.mark()
+  big = StaticArray[U8, 60].zero()
+  t.assert(!fb.append_slice(big.as_slice), "FixedBuf rejects overflowing append_slice")
+  t.assert_eq_u64(fb.mark().to_u64, pos_before_fail.to_u64, "FixedBuf pos unchanged on failed append")
+  over = fb.alloc_bytes(128, 8)
+  t.assert(over == nil, "FixedBuf rejects overflowing alloc_bytes")
+  t.assert_eq_u64(fb.mark().to_u64, pos_before_fail.to_u64, "FixedBuf pos unchanged on failed alloc")
+
+  fb.reset()
+  t.assert_eq_u64(fb.remaining().to_u64, 64, "FixedBuf reset restores full capacity")
+  t.assert_eq_u64(fb.written().len.to_u64, 0, "FixedBuf written empty after reset")
+
+  # Exact boundary fill test
+  tiny_arr = StaticArray[U8, 5].zero()
+  tb = au.fixed_buf_from_slice(tiny_arr.as_slice)
+  t.assert(tb.append_i64(-1234), "FixedBuf exact 5-byte fit")
+  t.assert_eq_u64(tb.remaining().to_u64, 0, "FixedBuf 0 remaining")
+  t.assert(!tb.push_byte('!'), "FixedBuf push_byte false when full")
+end
+
+def test_fixed_buf_freestanding_safe_ops() -> Void
+  nogc_fixed_buf_suite()
+end
+
+@[nogc]
+def nogc_ping_pong_scratch_suite() -> Void
+  scratch = au.PingPongScratch.zero().init(512)
+  defer scratch.deinit()
+
+  t.assert(scratch.is_active(), "PingPongScratch active")
+  t.assert_eq_u64(scratch.cap().to_u64, 512, "PingPongScratch capacity")
+
+  prev_hdr: Ptr[FrameHeader]? = nil
+  prev_vals: Slice[I64] = StaticArray[I64, 1].zero().as_slice.slice(0, 0)
+
+  frame: I64 = 0
+  while frame < 64
+    hdr = scratch.alloc[FrameHeader]()
+    hdr.frame_id = frame
+    hdr.checksum = (frame.to_u64 * 1315423911) ^ 0x5A5A
+    hdr.tag = (frame % 7).to_i32
+
+    vals = scratch.alloc_slice[I64](4)
+    vals[0] = frame * 10 + 1
+    vals[1] = frame * 10 + 2
+    vals[2] = frame * 10 + 3
+    vals[3] = frame * 10 + 4
+
+    raw_aligned = scratch.alloc_bytes(24, 16)
+    t.assert_eq_u64((raw_aligned.ptr.to_usize & 15).to_u64, 0, "HeapRingArena 16-byte aligned bytes")
+    raw_aligned[0] = (frame & 0xFF).to_u8
+
+    # Verify Frame N-1 allocations in back buffer are still intact while Frame N wrote to front!
+    if frame > 0
+      ph = prev_hdr
+      t.assert(ph != nil, "prev frame header exists")
+      if ph != nil
+        exp_f = frame - 1
+        t.assert_eq_i64(ph.frame_id, exp_f, "back-buffer FrameHeader.frame_id intact")
+        t.assert_eq_u64(ph.checksum, (exp_f.to_u64 * 1315423911) ^ 0x5A5A, "back-buffer FrameHeader.checksum intact")
+        t.assert_eq_i64(ph.tag.to_i64, exp_f % 7, "back-buffer FrameHeader.tag intact")
+      end
+      t.assert_eq_u64(prev_vals.len.to_u64, 4, "back-buffer slice len intact")
+      t.assert_eq_i64(prev_vals[0], (frame - 1) * 10 + 1, "back-buffer slice[0] intact")
+      t.assert_eq_i64(prev_vals[3], (frame - 1) * 10 + 4, "back-buffer slice[3] intact")
+    end
+
+    prev_hdr = hdr
+    prev_vals = vals
+    t.assert(scratch.front_used() > 0, "front_used > 0 before flip")
+    scratch.flip()
+    t.assert_eq_u64(scratch.front_used().to_u64, 0, "new front buffer O(1)-reset to 0 after flip")
+    t.assert(scratch.back_used() > 0, "previous frame moved to back buffer")
+    frame += 1
+  end
+
+  t.assert(scratch.try_alloc_bytes(1024, 8) == nil, "try_alloc_bytes returns nil when exceeding cap")
+  scratch.reset_all()
+  t.assert_eq_u64(scratch.front_used().to_u64, 0, "reset_all clears front")
+  t.assert_eq_u64(scratch.back_used().to_u64, 0, "reset_all clears back")
+end
+
+def test_heap_ring_arena_ping_pong() -> Void
+  nogc_ping_pong_scratch_suite()
+end
+
+def test_gc_arena_bridge_helpers() -> Void
+  escaped_nums = Array[I64].new()
+  escaped_joined = ""
+  escaped_concat = ""
+
+  with_arena(2048) do |a|
+    src_arr = StaticArray[I64, 4].zero()
+    src_arr[0] = 11
+    src_arr[1] = 22
+    src_arr[2] = 33
+    src_arr[3] = 44
+    copied_nums = au.copy_to_arena[I64](a, src_arr.as_slice)
+    copied_nums[2] = 330
+    t.assert_eq_i64(src_arr[2], 33, "copy_to_arena produces independent arena slice")
+    escaped_nums = au.promote_to_gc_array[I64](copied_nums)
+
+    s_bytes = au.copy_str_to_arena(a, "alpha")
+    c_ptr = au.copy_cstr_to_arena(a, "beta")
+    t.assert_eq_u64(cstr_len_nogc(c_ptr).to_u64, 4, "copy_cstr_to_arena NUL-terminated length")
+    t.assert_eq_u64(c_ptr[4].to_u64, 0, "copy_cstr_to_arena trailing NUL")
+
+    cat = au.arena_concat(a, s_bytes, "gamma".slice(0, 5))
+    escaped_concat = au.promote_to_gc_string(cat)
+
+    parts = a.alloc_slice[Slice[U8]](3)
+    parts[0] = au.copy_str_to_arena(a, "one")
+    parts[1] = au.copy_str_to_arena(a, "two")
+    parts[2] = au.copy_str_to_arena(a, "three")
+    joined = au.arena_join(a, parts, "::".slice(0, 2))
+    escaped_joined = au.promote_to_gc_string(joined)
+
+    empty_parts = a.alloc_slice[Slice[U8]](0)
+    empty_joined = au.arena_join(a, empty_parts, ",".slice(0, 1))
+    t.assert_eq_u64(empty_joined.len.to_u64, 0, "arena_join on empty parts slice")
+  end
+
+  t.assert_eq_u64(escaped_nums.len.to_u64, 4, "promoted GC array length survives arena exit")
+  t.assert_eq_i64(escaped_nums[0], 11, "promoted GC array[0]")
+  t.assert_eq_i64(escaped_nums[2], 330, "promoted GC array[2]")
+  t.assert_eq_i64(escaped_nums[3], 44, "promoted GC array[3]")
+  t.assert_eq_str(escaped_concat, "alphagamma", "arena_concat + promote_to_gc_string")
+  t.assert_eq_str(escaped_joined, "one::two::three", "arena_join + promote_to_gc_string")
+end
+
+@[nogc]
+def nogc_raw_vec_and_arena_vec_suite() -> Void
+  v = nc.RawVec[VecItem].zero().init()
+  defer v.deinit()
+  t.assert(v.is_empty(), "RawVec starts empty")
+  t.assert(v.pop() == nil, "RawVec empty pop returns nil")
+  t.assert_eq_u64(v.as_slice().len.to_u64, 0, "RawVec empty as_slice")
+
+  i: I64 = 0
+  while i < 100
+    v.push(VecItem.new(i, i * 10))
+    i += 1
+  end
+  t.assert_eq_u64(v.len.to_u64, 100, "RawVec pushed 100 items")
+  t.assert_eq_i64(v.get(50).weight, 500, "RawVec.get(50)")
+
+  # Mutate through get_ptr
+  p25 = v.get_ptr(25)
+  p25.weight = 9999
+  t.assert_eq_i64(v.get(25).weight, 9999, "RawVec.get_ptr in-place write")
+
+  v.set(10, VecItem.new(10, 777))
+  t.assert_eq_i64(v.get(10).weight, 777, "RawVec.set")
+
+  rem = v.swap_remove(10)
+  t.assert_eq_i64(rem.weight, 777, "RawVec.swap_remove returns removed item")
+  t.assert_eq_u64(v.len.to_u64, 99, "RawVec len after swap_remove")
+  t.assert_eq_i64(v.get(10).id, 99, "RawVec.swap_remove moved last element into slot")
+
+  v.truncate(5)
+  t.assert_eq_u64(v.len.to_u64, 5, "RawVec.truncate")
+  popped = v.pop()
+  t.assert(popped != nil, "RawVec.pop non-nil")
+  if popped != nil
+    t.assert_eq_i64(popped.id, 4, "RawVec.pop value")
+  end
+  v.clear()
+  t.assert_eq_u64(v.len.to_u64, 0, "RawVec.clear")
+
+  # ArenaVec inside with_arena (zero manual free)
+  with_arena(2048) do |a|
+    av = nc.ArenaVec[I64].zero().init(a, 2)
+    k: I64 = 1
+    while k <= 40
+      av.push(k * 3)
+      k += 1
+    end
+    t.assert_eq_u64(av.len.to_u64, 40, "ArenaVec grew across arena slices")
+    t.assert_eq_i64(av.get(0), 3, "ArenaVec.get(0)")
+    t.assert_eq_i64(av.get(39), 120, "ArenaVec.get(39)")
+    av.set(5, -55)
+    t.assert_eq_i64(av.as_slice()[5], -55, "ArenaVec.set + as_slice")
+    last_av = av.pop() ?? 0
+    t.assert_eq_i64(last_av, 120, "ArenaVec.pop")
+    av.clear()
+    t.assert(av.is_empty(), "ArenaVec.clear")
+  end
+end
+
+def test_raw_vec_and_arena_vec() -> Void
+  nogc_raw_vec_and_arena_vec_suite()
+end
+
+@[nogc]
+def nogc_ring_deque_suite() -> Void
+  dq = nc.RingDeque[I64].zero().with_capacity(4)
+  defer dq.deinit()
+  t.assert(dq.is_empty(), "RingDeque starts empty")
+  t.assert(dq.peek_front() == nil and dq.peek_back() == nil, "RingDeque empty peeks")
+
+  # Wrap head backwards across 0, then grow while wrapped!
+  dq.push_back(10)
+  dq.push_back(20)
+  dq.push_front(5)
+  dq.push_front(1)
+  # Logical order: [1, 5, 10, 20]
+  t.assert_eq_i64(dq.peek_front() ?? -1, 1, "RingDeque peek_front")
+  t.assert_eq_i64(dq.peek_back() ?? -1, 20, "RingDeque peek_back")
+
+  # Force capacity doubling while head > 0 (wrapped state)
+  x: I64 = 30
+  while x <= 120
+    dq.push_back(x)
+    x += 10
+  end
+  dq.push_front(0)
+  # Expected logical sequence: 0, 1, 5, 10, 20, 30..120 (15 items)
+  t.assert_eq_u64(dq.len.to_u64, 15, "RingDeque length after wrapped growth")
+  t.assert_eq_i64(dq.pop_front() ?? -1, 0, "RingDeque pop_front 0")
+  t.assert_eq_i64(dq.pop_front() ?? -1, 1, "RingDeque pop_front 1")
+  t.assert_eq_i64(dq.pop_front() ?? -1, 5, "RingDeque pop_front 5")
+  t.assert_eq_i64(dq.pop_back() ?? -1, 120, "RingDeque pop_back 120")
+  t.assert_eq_i64(dq.pop_back() ?? -1, 110, "RingDeque pop_back 110")
+
+  exp: I64 = 10
+  while !dq.is_empty()
+    got = dq.pop_front() ?? -999
+    t.assert_eq_i64(got, exp, "RingDeque FIFO order preserved across growth")
+    exp += 10
+  end
+  t.assert_eq_i64(exp, 110, "RingDeque drained all items")
+  t.assert(dq.pop_front() == nil and dq.pop_back() == nil, "RingDeque empty after drain")
+end
+
+def test_ring_deque() -> Void
+  nogc_ring_deque_suite()
+end
+
+@[nogc]
+def nogc_maps_tombstone_suite() -> Void
+  # 1. U64Map with heavy tombstone churn to verify tombstone reuse and bounded capacity
+  um = nc.U64Map[I64].zero().with_capacity(8)
+  defer um.deinit()
+
+  t.assert(um.put(42, 420), "U64Map initial insert returns true")
+  t.assert(!um.put(42, 421), "U64Map overwrite returns false")
+  t.assert_eq_i64(um.get(42) ?? -1, 421, "U64Map updated value")
+  t.assert(um.contains(42), "U64Map contains existing")
+  t.assert(!um.contains(999), "U64Map does not contain missing")
+
+  cap_after_warmup: Usize = 0
+  cycle: U64 = 0
+  while cycle < 25
+    base = cycle * 100
+    k: U64 = 0
+    while k < 12
+      _ = um.put(base + k, (base + k).to_i64 * 3)
+      k += 1
+    end
+    if cycle == 2
+      cap_after_warmup = um.cap
+    end
+    # Remove all 12 keys from this cycle so tombstones accumulate and get reused/compacted
+    rk: U64 = 0
+    while rk < 12
+      t.assert(um.remove(base + rk), "U64Map remove live key")
+      t.assert(!um.remove(base + rk), "U64Map double remove returns false")
+      rk += 1
+    end
+    cycle += 1
+  end
+  t.assert_eq_u64(um.len.to_u64, 1, "U64Map only key 42 remains after churn")
+  t.assert_eq_i64(um.get(42) ?? -1, 421, "U64Map key 42 survived tombstone compaction")
+  t.assert(um.cap <= cap_after_warmup * 2, "U64Map tombstone compaction prevented unbounded growth")
+
+  # 2. ArenaU64Map inside with_arena
+  with_arena(4096) do |a|
+    am = nc.ArenaU64Map[I64].zero().init(a, 4)
+    ak: U64 = 1
+    while ak <= 50
+      t.assert(am.put(ak * 7, ak.to_i64), "ArenaU64Map insert")
+      ak += 1
+    end
+    t.assert_eq_u64(am.len.to_u64, 50, "ArenaU64Map len 50")
+    t.assert(am.remove(14), "ArenaU64Map remove 14")
+    t.assert(!am.contains(14), "ArenaU64Map 14 removed")
+    t.assert(am.put(14, 999), "ArenaU64Map reinsert into tombstone")
+    t.assert_eq_i64(am.get(14) ?? 0, 999, "ArenaU64Map reinserted value")
+  end
+
+  # 3. BytesMap with temporary stack/arena key slices + tombstone churn + empty key
+  bm = nc.BytesMap[I64].zero().init()
+  defer bm.deinit()
+
+  t.assert(bm.put_str("", 100), "BytesMap supports 0-length empty key")
+  t.assert_eq_i64(bm.get_str("") ?? -1, 100, "BytesMap empty key lookup")
+
+  # Insert keys built inside a temporary FixedBuf, then overwrite FixedBuf to prove key ownership!
+  scratch_arr = StaticArray[U8, 32].zero()
+  fb = au.fixed_buf_from_slice(scratch_arr.as_slice)
+  ki: I64 = 0
+  while ki < 40
+    fb.reset()
+    _ = fb.append_str("key_")
+    _ = fb.append_i64(ki)
+    t.assert(bm.put(fb.written(), ki * 100), "BytesMap insert from temporary FixedBuf")
+    # Clobber scratch_arr immediately after put!
+    nc.fill_slice[U8](scratch_arr.as_slice, 0xFF)
+    ki += 1
+  end
+
+  t.assert_eq_u64(bm.len.to_u64, 41, "BytesMap len 41")
+  # Verify lookups and removals
+  vi: I64 = 0
+  while vi < 40
+    fb.reset()
+    _ = fb.append_str("key_")
+    _ = fb.append_i64(vi)
+    t.assert_eq_i64(bm.get(fb.written()) ?? -1, vi * 100, "BytesMap owned key lookup intact")
+    if (vi & 1) == 0
+      t.assert(bm.remove(fb.written()), "BytesMap remove even key")
+    end
+    vi += 1
+  end
+  t.assert_eq_u64(bm.len.to_u64, 21, "BytesMap len after removing 20 even keys")
+
+  # Re-insert into tombstones
+  ri: I64 = 0
+  while ri < 40
+    if (ri & 1) == 0
+      fb.reset()
+      _ = fb.append_str("key_")
+      _ = fb.append_i64(ri)
+      t.assert(bm.put(fb.written(), ri * 1000 + 7), "BytesMap reinsert even key")
+    end
+    ri += 1
+  end
+  t.assert_eq_u64(bm.len.to_u64, 41, "BytesMap len back to 41")
+  t.assert_eq_i64(bm.get_str("key_0") ?? -1, 7, "BytesMap key_0 updated")
+  t.assert_eq_i64(bm.get_str("key_38") ?? -1, 38007, "BytesMap key_38 updated")
+  t.assert_eq_i64(bm.get_str("key_39") ?? -1, 3900, "BytesMap odd key_39 untouched")
+end
+
+def test_nogc_hash_maps() -> Void
+  nogc_maps_tombstone_suite()
+end
+
+@[nogc]
+def nogc_binary_heap_suite() -> Void
+  bh = nc.BinaryHeap[TaskNode].zero().init(&cmp_task_node)
+  defer bh.deinit()
+
+  t.assert(bh.is_empty(), "BinaryHeap starts empty")
+  t.assert(bh.peek() == nil and bh.pop() == nil, "BinaryHeap empty peek/pop")
+
+  # Push 120 pseudo-random tasks with duplicate priorities
+  state: U64 = 88172645463325252
+  i: I64 = 0
+  while i < 120
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    pri = (state % 29).to_i64 - 14
+    bh.push(TaskNode.new(pri, 120 - i))
+    i += 1
+  end
+  t.assert_eq_u64(bh.len.to_u64, 120, "BinaryHeap len 120")
+
+  # Pop 40, push 20 more, then drain all and verify strict min-heap ordering!
+  first_node = bh.pop()
+  t.assert(first_node != nil, "BinaryHeap first pop")
+  prev = first_node ?? TaskNode.new(-999999, 0)
+  popped_cnt: I64 = 1
+  while popped_cnt < 40
+    cur_opt = bh.pop()
+    t.assert(cur_opt != nil, "BinaryHeap pop during first batch")
+    if cur_opt != nil
+      t.assert(cmp_task_node(prev, cur_opt) <= 0, "BinaryHeap monotonic batch 1")
+      prev = cur_opt
+    end
+    popped_cnt += 1
+  end
+
+  j: I64 = 0
+  while j < 20
+    bh.push(TaskNode.new(-20 + j, 500 + j))
+    j += 1
+  end
+  t.assert_eq_u64(bh.len.to_u64, 100, "BinaryHeap len 100 after refill")
+
+  top_opt = bh.peek()
+  t.assert(top_opt != nil, "BinaryHeap peek non-nil")
+  prev2 = top_opt ?? TaskNode.new(-999999, 0)
+  drained: I64 = 0
+  while !bh.is_empty()
+    cur_opt = bh.pop()
+    if cur_opt != nil
+      t.assert(cmp_task_node(prev2, cur_opt) <= 0, "BinaryHeap monotonic full drain")
+      prev2 = cur_opt
+      drained += 1
+    end
+  end
+  t.assert_eq_i64(drained, 100, "BinaryHeap drained all 100 elements")
+end
+
+def test_binary_heap() -> Void
+  nogc_binary_heap_suite()
+end
+
+@[nogc]
+def nogc_slice_algorithms_suite() -> Void
+  # 1. Empty and singleton slices
+  one = StaticArray[I64, 1].zero()
+  one[0] = 42
+  empty_sl = one.as_slice.slice(0, 0)
+  nc.sort_slice[I64](empty_sl, &nc.cmp_i64)
+  t.assert(nc.is_sorted_slice[I64](empty_sl, &nc.cmp_i64), "empty slice is sorted")
+  t.assert_eq_i64(nc.binary_search_slice[I64](empty_sl, 42, &nc.cmp_i64).to_i64, -1, "binary_search on empty slice")
+  t.assert_eq_u64(nc.dedup_sorted_slice[I64](empty_sl, &nc.eq_i64).to_u64, 0, "dedup on empty slice")
+
+  nc.sort_slice[I64](one.as_slice, &nc.cmp_i64)
+  t.assert_eq_i64(nc.binary_search_slice[I64](one.as_slice, 42, &nc.cmp_i64).to_i64, 0, "binary_search singleton hit")
+  t.assert_eq_i64(nc.binary_search_slice[I64](one.as_slice, 10, &nc.cmp_i64).to_i64, -1, "binary_search singleton before")
+  t.assert_eq_i64(nc.binary_search_slice[I64](one.as_slice, 99, &nc.cmp_i64).to_i64, -2, "binary_search singleton after")
+
+  # 2. Large pseudo-random introsort (1024 elements > 16 cutoff)
+  big = StaticArray[I64, 1024].zero()
+  rng: U64 = 0x123456789ABCDEF1
+  idx: Usize = 0
+  while idx < 1024
+    rng = rng * 6364136223846793005 + 1442695040888963407
+    big[idx] = ((rng >> 16) % 500).to_i64 - 250
+    idx += 1
+  end
+  t.assert(!nc.is_sorted_slice[I64](big.as_slice, &nc.cmp_i64), "unsorted random slice detected")
+  nc.sort_slice[I64](big.as_slice, &nc.cmp_i64)
+  t.assert(nc.is_sorted_slice[I64](big.as_slice, &nc.cmp_i64), "1024 random elements sorted by introsort")
+
+  # Reverse, then re-sort reverse-ordered array!
+  nc.reverse_slice[I64](big.as_slice)
+  t.assert(!nc.is_sorted_slice[I64](big.as_slice, &nc.cmp_i64), "reversed slice is unsorted")
+  nc.sort_slice[I64](big.as_slice, &nc.cmp_i64)
+  t.assert(nc.is_sorted_slice[I64](big.as_slice, &nc.cmp_i64), "reverse-sorted 1024 elements re-sorted")
+
+  # Pipe-organ adversarial input + all-equal input
+  organ = StaticArray[I64, 256].zero()
+  oi: Usize = 0
+  while oi < 128
+    organ[oi] = oi.to_i64
+    organ[255 - oi] = oi.to_i64
+    oi += 1
+  end
+  nc.sort_slice[I64](organ.as_slice, &nc.cmp_i64)
+  t.assert(nc.is_sorted_slice[I64](organ.as_slice, &nc.cmp_i64), "pipe-organ input sorted")
+  uniq_organ = nc.dedup_sorted_slice[I64](organ.as_slice, &nc.eq_i64)
+  t.assert_eq_u64(uniq_organ.to_u64, 128, "dedup_sorted_slice collapsed pipe-organ pairs to 128")
+  t.assert_eq_i64(organ[0], 0, "dedup first")
+  t.assert_eq_i64(organ[127], 127, "dedup last")
+
+  nc.fill_slice[I64](organ.as_slice, 77)
+  nc.sort_slice[I64](organ.as_slice, &nc.cmp_i64)
+  t.assert(nc.is_sorted_slice[I64](organ.as_slice, &nc.cmp_i64), "all-equal slice sorted")
+  t.assert_eq_u64(nc.dedup_sorted_slice[I64](organ.as_slice, &nc.eq_i64).to_u64, 1, "all-equal dedup -> 1")
+
+  # 3. binary_search_slice & lower_bound_slice exact insertion points
+  arr = StaticArray[I64, 7].zero()
+  arr[0] = 10
+  arr[1] = 20
+  arr[2] = 20
+  arr[3] = 20
+  arr[4] = 30
+  arr[5] = 40
+  arr[6] = 50
+  sl = arr.as_slice
+
+  t.assert_eq_u64(nc.lower_bound_slice[I64](sl, 20, &nc.cmp_i64).to_u64, 1, "lower_bound first duplicate index")
+  t.assert_eq_u64(nc.lower_bound_slice[I64](sl, 25, &nc.cmp_i64).to_u64, 4, "lower_bound missing middle")
+  t.assert_eq_u64(nc.lower_bound_slice[I64](sl, 5, &nc.cmp_i64).to_u64, 0, "lower_bound before start")
+  t.assert_eq_u64(nc.lower_bound_slice[I64](sl, 99, &nc.cmp_i64).to_u64, 7, "lower_bound past end")
+
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 10, &nc.cmp_i64).to_i64, 0, "binary_search 10")
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 50, &nc.cmp_i64).to_i64, 6, "binary_search 50")
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 5, &nc.cmp_i64).to_i64, -1, "binary_search < min -> -1")
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 15, &nc.cmp_i64).to_i64, -2, "binary_search between 10..20 -> -2")
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 25, &nc.cmp_i64).to_i64, -5, "binary_search between 20..30 -> -5")
+  t.assert_eq_i64(nc.binary_search_slice[I64](sl, 60, &nc.cmp_i64).to_i64, -8, "binary_search > max -> -8")
+
+  # 4. Overlap-safe copy_slice + reverse_slice
+  ov = StaticArray[I64, 6].zero()
+  oi2: Usize = 0
+  while oi2 < 6
+    ov[oi2] = (oi2 + 1).to_i64
+    oi2 += 1
+  end
+  # Forward overlapping shift: copy [0..4] ([1,2,3,4]) into [1..5] -> [1, 1, 2, 3, 4, 6]
+  copied_n = nc.copy_slice[I64](ov.as_slice.slice(1, 5), ov.as_slice.slice(0, 4))
+  t.assert_eq_u64(copied_n.to_u64, 4, "copy_slice overlap count")
+  t.assert_eq_i64(ov[0], 1, "overlap copy[0]")
+  t.assert_eq_i64(ov[1], 1, "overlap copy[1]")
+  t.assert_eq_i64(ov[2], 2, "overlap copy[2]")
+  t.assert_eq_i64(ov[3], 3, "overlap copy[3]")
+  t.assert_eq_i64(ov[4], 4, "overlap copy[4]")
+  t.assert_eq_i64(ov[5], 6, "overlap copy[5]")
+end
+
+def test_nogc_slice_algorithms() -> Void
+  nogc_slice_algorithms_suite()
+end

@@ -17,6 +17,12 @@ class RegVal
   fn_gc_mask: U64
   fn_ret_mask: U64
   fn_store_any: Bool
+  origin_line: I64
+  arena_name: String
+  arena_open_line: I64
+  via_local: String
+  stack_local_name: String
+  stack_local_decl_line: I64
 
   def initialize()
     @local_depth = 0
@@ -32,6 +38,12 @@ class RegVal
     @fn_gc_mask = 0
     @fn_ret_mask = 0
     @fn_store_any = false
+    @origin_line = 0
+    @arena_name = ""
+    @arena_open_line = 0
+    @via_local = ""
+    @stack_local_name = ""
+    @stack_local_decl_line = 0
   end
 end
 
@@ -39,10 +51,12 @@ class RegLocal
   name: String
   ty: TypeRef
   decl_depth: I64
+  decl_line: I64
   loop_depth: I64
   val: RegVal
 
   def initialize(@name: String, @ty: TypeRef, @decl_depth: I64, @val: RegVal)
+    @decl_line = 0
     @loop_depth = 0
   end
 end
@@ -50,11 +64,13 @@ end
 class RegArenaFrame
   name: String
   depth: I64
+  open_line: I64
   has_ref_store: Bool
   min_pointee_depth: I64
   outer_pointee_locals: Array[I64]
 
   def initialize(@name: String, @depth: I64)
+    @open_line = 0
     @has_ref_store = false
     @min_pointee_depth = @depth
     @outer_pointee_locals = Array[I64].new()
@@ -118,6 +134,15 @@ def reg_push_unique_i64(dst: Array[I64], v: I64) -> Void
   dst.push(v)
 end
 
+def reg_copy_provenance(dst: RegVal, src: RegVal) -> Void
+  dst.origin_line = src.origin_line
+  dst.arena_name = src.arena_name
+  dst.arena_open_line = src.arena_open_line
+  dst.via_local = src.via_local
+  dst.stack_local_name = src.stack_local_name
+  dst.stack_local_decl_line = src.stack_local_decl_line
+end
+
 def reg_clone(v: RegVal) -> RegVal
   r = RegVal.new()
   r.local_depth = v.local_depth
@@ -137,19 +162,27 @@ def reg_clone(v: RegVal) -> RegVal
   r.fn_gc_mask = v.fn_gc_mask
   r.fn_ret_mask = v.fn_ret_mask
   r.fn_store_any = v.fn_store_any
+  reg_copy_provenance(r, v)
   r
 end
 
-def reg_with_arena(depth: I64, name: String) -> RegVal
+def reg_with_arena_at(depth: I64, name: String, open_line: I64) -> RegVal
   r = RegVal.new()
   r.local_depth = depth
   r.local_name = name
   r.is_arena = true
   r.slot_depth = depth
+  r.origin_line = open_line
+  r.arena_name = name
+  r.arena_open_line = open_line
   r
 end
 
-def reg_alloc(ar: RegVal) -> RegVal
+def reg_with_arena(depth: I64, name: String) -> RegVal
+  reg_with_arena_at(depth, name, 0)
+end
+
+def reg_alloc_at(ar: RegVal, alloc_line: I64) -> RegVal
   r = RegVal.new()
   r.local_depth = ar.local_depth
   r.local_name = ar.local_name
@@ -161,7 +194,18 @@ def reg_alloc(ar: RegVal) -> RegVal
     r.slot_depth = -1
   end
   r.slot_param_mask = ar.param_mask
+  r.origin_line = alloc_line
+  if ar.arena_name.len > 0
+    r.arena_name = ar.arena_name
+  else
+    r.arena_name = ar.local_name
+  end
+  r.arena_open_line = ar.arena_open_line
   r
+end
+
+def reg_alloc(ar: RegVal) -> RegVal
+  reg_alloc_at(ar, 0)
 end
 
 def reg_from_param(idx: Usize, is_arena_handle: Bool) -> RegVal
@@ -176,12 +220,54 @@ end
 
 def reg_join(a: RegVal, b: RegVal) -> RegVal
   r = RegVal.new()
-  if a.local_depth >= b.local_depth
+  if a.local_depth > b.local_depth
     r.local_depth = a.local_depth
     r.local_name = a.local_name
-  else
+    r.origin_line = a.origin_line
+    r.arena_name = a.arena_name
+    r.arena_open_line = a.arena_open_line
+    r.via_local = a.via_local
+  elsif b.local_depth > a.local_depth
     r.local_depth = b.local_depth
     r.local_name = b.local_name
+    r.origin_line = b.origin_line
+    r.arena_name = b.arena_name
+    r.arena_open_line = b.arena_open_line
+    r.via_local = b.via_local
+  else
+    r.local_depth = a.local_depth
+    if a.local_name.len > 0
+      r.local_name = a.local_name
+    else
+      r.local_name = b.local_name
+    end
+    if a.origin_line > 0
+      r.origin_line = a.origin_line
+    else
+      r.origin_line = b.origin_line
+    end
+    if a.arena_name.len > 0
+      r.arena_name = a.arena_name
+    else
+      r.arena_name = b.arena_name
+    end
+    if a.arena_open_line > 0
+      r.arena_open_line = a.arena_open_line
+    else
+      r.arena_open_line = b.arena_open_line
+    end
+    if a.via_local.len > 0
+      r.via_local = a.via_local
+    else
+      r.via_local = b.via_local
+    end
+  end
+  if a.stack_local_name.len > 0 and (b.stack_local_name.len == 0 or a.slot_depth >= b.slot_depth)
+    r.stack_local_name = a.stack_local_name
+    r.stack_local_decl_line = a.stack_local_decl_line
+  else
+    r.stack_local_name = b.stack_local_name
+    r.stack_local_decl_line = b.stack_local_decl_line
   end
   r.param_mask = a.param_mask | b.param_mask
   r.is_arena = a.is_arena or b.is_arena
@@ -237,6 +323,7 @@ def reg_keep_ref_only(v: RegVal) -> RegVal
   r.fn_gc_mask = v.fn_gc_mask
   r.fn_ret_mask = v.fn_ret_mask
   r.fn_store_any = v.fn_store_any
+  reg_copy_provenance(r, v)
   r
 end
 

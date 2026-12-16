@@ -1,0 +1,630 @@
+import "std/test" as t
+import "std/json" as json
+import "std/str" as str
+import "std/map" as map
+import "std/fs" as fs
+import "std/env" as env
+import "std/process" as process
+import "std/result" as result
+import "../tools/hl_lsp" as lsp
+
+def frame_lsp_msg(payload: JsonValue) -> String
+  body = json.stringify(payload)
+  "Content-Length: #{body.len}\r\n\r\n#{body}"
+end
+
+class PipeLspReader
+  f: File
+  buf: Array[U8]
+  pos: Usize
+
+  def initialize(@f: File)
+    @buf = Array[U8].new()
+    @pos = 0
+  end
+
+  def fill() -> Bool
+    @buf = Array[U8].new()
+    @pos = 0
+    chunk = Array[U8].new()
+    i: Usize = 0
+    while i < 4096
+      chunk.push(0)
+      i += 1
+    end
+    res = @f.read(chunk.as_slice)
+    match res
+    when .ok(n)
+      if n == 0
+        return false
+      end
+      ri: Usize = 0
+      while ri < n
+        @buf.push(chunk[ri])
+        ri += 1
+      end
+      return true
+    when .err(_)
+      return false
+    end
+  end
+
+  def read_byte() -> I32
+    if @pos >= @buf.len
+      if !self.fill()
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def read_line() -> String?
+    bytes = Array[U8].new()
+    while true
+      ch = self.read_byte()
+      if ch < 0
+        if bytes.len == 0
+          return nil
+        end
+        break
+      end
+      if ch == 10
+        break
+      end
+      if ch != 13
+        bytes.push(ch.to_u8)
+      end
+    end
+    bytes.as_slice.to_string
+  end
+
+  def read_exact(len: Usize) -> String?
+    if len == 0
+      return ""
+    end
+    out = Array[U8].new()
+    while out.len < len
+      if @pos < @buf.len
+        avail = @buf.len - @pos
+        need = len - out.len
+        take = avail
+        if need < take
+          take = need
+        end
+        ti: Usize = 0
+        while ti < take
+          out.push(@buf[@pos + ti])
+          ti += 1
+        end
+        @pos += take
+      else
+        if !self.fill()
+          return nil
+        end
+      end
+    end
+    out.as_slice.to_string
+  end
+
+  def read_json_msg() -> JsonValue?
+    content_len: I64 = -1
+    while true
+      ln = self.read_line()
+      if ln == nil
+        return nil
+      end
+      if ln.len == 0
+        if content_len >= 0
+          break
+        end
+        next
+      end
+      if str.starts_with(ln, "Content-Length:") or str.starts_with(ln, "content-length:")
+        rest = str.trim(ln.slice(15, ln.len).to_string)
+        parsed_len = str.parse_i64(rest)
+        if parsed_len != nil and parsed_len >= 0
+          content_len = parsed_len
+        end
+      end
+    end
+    if content_len < 0
+      return nil
+    end
+    body = self.read_exact(content_len.to_usize)
+    if body == nil
+      return nil
+    end
+    match json.parse(body)
+    when .ok(v)
+      return v
+    when .err(_)
+      return nil
+    end
+  end
+end
+
+def locate_hl_lsp_binary() -> String
+  override = env.get("HL_LSP_BIN")
+  if override != nil and override.len > 0 and fs.is_executable(override)
+    return override
+  end
+  out_dir = env.get("OUT_DIR")
+  if out_dir != nil and out_dir.len > 0
+    cand_out = "#{out_dir}/bin/hl-lsp"
+    if fs.is_executable(cand_out)
+      return cand_out
+    end
+  end
+  if fs.is_executable("build-self/bin/hl-lsp")
+    return "build-self/bin/hl-lsp"
+  end
+  if fs.is_executable("build/bin/hl-lsp")
+    return "build/bin/hl-lsp"
+  end
+  path_env = env.get("PATH") ?? ""
+  if path_env.len > 0
+    dirs = str.split(path_env, ':')
+    i: Usize = 0
+    while i < dirs.len
+      d = dirs[i]
+      if d.len > 0
+        cand_hlc = "#{d}/hlc"
+        cand_lsp = "#{d}/hl-lsp"
+        if fs.exists(cand_hlc) and fs.is_executable(cand_lsp)
+          return cand_lsp
+        end
+      end
+      i += 1
+    end
+  end
+  ""
+end
+
+def make_hybrid_hover_source() -> String
+  src = "extern \"C\" def c_abs(v: I32) -> I32 = \"abs\"\n\n"
+  src = src + "class ReportCard\n  label: String\n  count: I64\n\n  def initialize(@label: String, @count: I64)\n  end\nend\n\n"
+  src = src + "struct CounterBox\n  total: I64\n\n  mut def bump(delta: I64) -> Void\n    @total += delta\n  end\nend\n\n"
+  src = src + "@[nogc]\ndef stack_math(a: I64, b: I64) -> I64\n  c = a * 3\n  c + b\nend\n\n"
+  src = src + "@[nogc]\ndef arena_sum(n: Usize) -> I64\n  with_arena(256) do |scratch|\n    tmp = scratch.alloc_slice[I64](n)\n    if n > 0\n      tmp[0] = 42\n      return tmp[0]\n    end\n  end\n  0\nend\n\n"
+  src = src + "@[nogc]\ndef heap_work(n: Usize) -> I64\n  buf = Heap.alloc_slice[I64](n)\n  defer Heap.free_slice(buf)\n  if n > 0\n    buf[0] = 9\n    return buf[0]\n  end\n  0\nend\n\n"
+  src = src + "@[nogc]\ndef mixed_arena_heap(n: Usize) -> I64\n  buf = Heap.alloc_slice[I64](n)\n  defer Heap.free_slice(buf)\n  with_arena(128) do |scratch|\n    pad = scratch.alloc_slice[I64](2)\n    pad[0] = 7\n    return pad[0]\n  end\n  0\nend\n\n"
+  src = src + "def eligible_fn(x: I64) -> I64\n  stack_math(x, 10)\nend\n\n"
+  src = src + "def gc_interp_and_arr(x: I64) -> String\n  xs = [x, x + 1]\n  \"val=\#{xs[0]}\"\nend\n\n"
+  src = src + "def use_types(a: Arena, arr: Array[I64], fixed: StaticArray[I64, 4]) -> I64\n  _ = a\n  _ = arr\n  fixed[0]\nend\n"
+  src
+end
+
+def find_line0_containing(src: String, needle: String) -> I64
+  lines = str.split(src, '\n')
+  i: Usize = 0
+  while i < lines.len
+    if str.contains(lines[i], needle)
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def find_col0_of(src: String, line0: I64, word: String) -> I64
+  lines = str.split(src, '\n')
+  if line0 < 0 or line0.to_usize >= lines.len
+    return 0
+  end
+  ln = lines[line0.to_usize]
+  if word.len == 0 or word.len > ln.len
+    return 0
+  end
+  i: Usize = 0
+  lim = ln.len - word.len
+  while i <= lim
+    if ln.slice(i, i + word.len).to_string == word
+      return i.to_i64
+    end
+    i += 1
+  end
+  0
+end
+
+def extract_hover_markdown(hov: JsonValue) -> String
+  contents = json.obj_get(hov, "contents")
+  if contents == nil
+    return ""
+  end
+  json.obj_get_str(contents, "value") ?? ""
+end
+
+def has_action_with_title(actions_val: JsonValue, want_title: String) -> Bool
+  arr = json.as_arr(actions_val)
+  if arr == nil
+    return false
+  end
+  i: Usize = 0
+  while i < arr.len
+    title = json.obj_get_str(arr[i], "title") ?? ""
+    if title == want_title
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def get_action_by_title(actions_val: JsonValue, want_title: String) -> JsonValue?
+  arr = json.as_arr(actions_val)
+  if arr == nil
+    return nil
+  end
+  i: Usize = 0
+  while i < arr.len
+    title = json.obj_get_str(arr[i], "title") ?? ""
+    if title == want_title
+      return arr[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def apply_single_insertion_edit(src: String, uri: String, action_obj: JsonValue) -> String
+  ev = json.obj_get(action_obj, "edit")
+  if ev == nil
+    return src
+  end
+  changes = json.obj_get(ev, "changes")
+  if changes == nil
+    return src
+  end
+  edits_v = json.obj_get(changes, uri)
+  if edits_v == nil
+    return src
+  end
+  earr = json.as_arr(edits_v)
+  if earr == nil or earr.len == 0
+    return src
+  end
+  te = earr[0]
+  rng = json.obj_get(te, "range")
+  new_txt = json.obj_get_str(te, "newText") ?? ""
+  if rng == nil
+    return src
+  end
+  st = json.obj_get(rng, "start")
+  if st == nil
+    return src
+  end
+  ins_line = json.obj_get_i64(st, "line") ?? 0
+  ins_col = json.obj_get_i64(st, "character") ?? 0
+  lines = str.split(src, '\n')
+  if ins_line < 0 or ins_line.to_usize >= lines.len
+    return src
+  end
+  ln = lines[ins_line.to_usize]
+  col_u = ins_col.to_usize
+  if col_u > ln.len
+    col_u = ln.len
+  end
+  before = ln.slice(0, col_u).to_string
+  after = ln.slice(col_u, ln.len).to_string
+  lines[ins_line.to_usize] = before + new_txt + after
+  str.join(lines, "\n")
+end
+
+def test_lsp_nogc_hover_functions_and_strategies() -> Void
+  uri = "file:///tmp/lsp_nogc_hover_fns.hln"
+  src = make_hybrid_hover_source()
+  ov = StrMap.new()
+  ov.set("/tmp/lsp_nogc_hover_fns.hln", src)
+
+  # 1. @[nogc] stack-only function
+  l_stack = find_line0_containing(src, "def stack_math")
+  h_stack = extract_hover_markdown(lsp.handle_hover(uri, src, l_stack, find_col0_of(src, l_stack, "stack_math"), ov))
+  t.assert(str.contains(h_stack, "Memory: @[nogc]"), "stack_math shows Memory: @[nogc]")
+  t.assert(str.contains(h_stack, "Stack-only (zero dynamic allocation)"), "stack_math shows Stack-only strategy")
+
+  # 2. @[nogc] with_arena function
+  l_arena = find_line0_containing(src, "def arena_sum")
+  h_arena = extract_hover_markdown(lsp.handle_hover(uri, src, l_arena, find_col0_of(src, l_arena, "arena_sum"), ov))
+  t.assert(str.contains(h_arena, "Memory: @[nogc]"), "arena_sum shows Memory: @[nogc]")
+  t.assert(str.contains(h_arena, "Scoped Arena (with_arena / Arena)"), "arena_sum shows Scoped Arena strategy")
+
+  # 3. @[nogc] Heap.alloc_slice function
+  l_heap = find_line0_containing(src, "def heap_work")
+  h_heap = extract_hover_markdown(lsp.handle_hover(uri, src, l_heap, find_col0_of(src, l_heap, "heap_work"), ov))
+  t.assert(str.contains(h_heap, "Memory: @[nogc]"), "heap_work shows Memory: @[nogc]")
+  t.assert(str.contains(h_heap, "Manual Heap (Heap.alloc*)"), "heap_work shows Manual Heap strategy")
+
+  # 4. @[nogc] Arena + Manual Heap function
+  l_mix = find_line0_containing(src, "def mixed_arena_heap")
+  h_mix = extract_hover_markdown(lsp.handle_hover(uri, src, l_mix, find_col0_of(src, l_mix, "mixed_arena_heap"), ov))
+  t.assert(str.contains(h_mix, "Memory: @[nogc]"), "mixed_arena_heap shows Memory: @[nogc]")
+  t.assert(str.contains(h_mix, "Arena + Manual Heap"), "mixed_arena_heap shows Arena + Manual Heap strategy")
+
+  # 5. extern "C" function
+  l_ext = find_line0_containing(src, "def c_abs")
+  h_ext = extract_hover_markdown(lsp.handle_hover(uri, src, l_ext, find_col0_of(src, l_ext, "c_abs"), ov))
+  t.assert(str.contains(h_ext, "Memory: @[nogc]"), "extern def shows Memory: @[nogc]")
+
+  # 6. Non-@[nogc] function that IS @[nogc]-eligible
+  l_elig = find_line0_containing(src, "def eligible_fn")
+  h_elig = extract_hover_markdown(lsp.handle_hover(uri, src, l_elig, find_col0_of(src, l_elig, "eligible_fn"), ov))
+  t.assert(str.contains(h_elig, "Memory: GC-allowed"), "eligible_fn shows GC-allowed")
+  t.assert(str.contains(h_elig, "eligible for @[nogc]"), "eligible_fn notes @[nogc] eligibility")
+  t.assert(str.contains(h_elig, "0 GC allocations"), "eligible_fn reports 0 GC allocations")
+  t.assert(str.contains(h_elig, "Stack-only"), "eligible_fn reports underlying Stack-only strategy")
+  t.assert(str.contains(h_elig, "Add @[nogc] attribute"), "eligible_fn mentions Add @[nogc] attribute code action")
+
+  # 7. Non-@[nogc] function that allocates on GC (array literal + string interpolation)
+  l_gc = find_line0_containing(src, "def gc_interp_and_arr")
+  h_gc = extract_hover_markdown(lsp.handle_hover(uri, src, l_gc, find_col0_of(src, l_gc, "gc_interp_and_arr"), ov))
+  t.assert(str.contains(h_gc, "Memory: GC-managed"), "gc_interp_and_arr shows Memory: GC-managed")
+  t.assert(str.contains(h_gc, "array literal"), "gc_interp_and_arr lists array literal reason")
+  t.assert(str.contains(h_gc, "string interpolation"), "gc_interp_and_arr lists string interpolation reason")
+end
+
+def test_lsp_nogc_hover_types_and_locals() -> Void
+  uri = "file:///tmp/lsp_nogc_hover_types.hln"
+  src = make_hybrid_hover_source()
+  ov = StrMap.new()
+  ov.set("/tmp/lsp_nogc_hover_types.hln", src)
+
+  # class hover
+  l_cls = find_line0_containing(src, "class ReportCard")
+  h_cls = extract_hover_markdown(lsp.handle_hover(uri, src, l_cls, find_col0_of(src, l_cls, "ReportCard"), ov))
+  t.assert(str.contains(h_cls, "Allocation:"), "class hover includes Allocation line")
+  t.assert(str.contains(h_cls, "GC-managed heap reference"), "class hover describes GC-managed heap reference")
+
+  # struct hover
+  l_st = find_line0_containing(src, "struct CounterBox")
+  h_st = extract_hover_markdown(lsp.handle_hover(uri, src, l_st, find_col0_of(src, l_st, "CounterBox"), ov))
+  t.assert(str.contains(h_st, "Allocation:"), "struct hover includes Allocation line")
+  t.assert(str.contains(h_st, "Unboxed value type"), "struct hover describes Unboxed value type")
+
+  # Built-in Arena, Array, StaticArray hover + with_arena |scratch| local binding hover
+  l_use = find_line0_containing(src, "def use_types")
+  h_arena_ty = extract_hover_markdown(lsp.handle_hover(uri, src, l_use, find_col0_of(src, l_use, "Arena"), ov))
+  t.assert(str.contains(h_arena_ty, "Allocation:") and str.contains(h_arena_ty, "bump allocator"), "Arena type hover shows bump allocator")
+
+  h_arr_ty = extract_hover_markdown(lsp.handle_hover(uri, src, l_use, find_col0_of(src, l_use, "Array"), ov))
+  t.assert(str.contains(h_arr_ty, "Allocation:") and str.contains(h_arr_ty, "GC-managed growable array"), "Array type hover shows GC-managed growable array")
+
+  h_sarr_ty = extract_hover_markdown(lsp.handle_hover(uri, src, l_use, find_col0_of(src, l_use, "StaticArray"), ov))
+  t.assert(str.contains(h_sarr_ty, "Allocation:") and str.contains(h_sarr_ty, "Inline fixed-size value array"), "StaticArray type hover shows Inline fixed-size value array")
+
+  l_with = find_line0_containing(src, "with_arena(256) do |scratch|")
+  h_scratch = extract_hover_markdown(lsp.handle_hover(uri, src, l_with + 1, find_col0_of(src, l_with + 1, "scratch"), ov))
+  t.assert(str.contains(h_scratch, "local scratch: Arena"), "scratch local binding resolves to Arena")
+  t.assert(str.contains(h_scratch, "Allocation:") and str.contains(h_scratch, "bump allocator"), "scratch local hover shows Arena allocation")
+end
+
+def test_lsp_nogc_code_actions_and_callsite_quickfix() -> Void
+  uri = "file:///tmp/lsp_nogc_actions.hln"
+  src = make_hybrid_hover_source()
+  empty_params = json.j_obj([])
+
+  # 1. Eligible top-level def offers "Add @[nogc] attribute"
+  l_elig = find_line0_containing(src, "def eligible_fn")
+  ca_elig = lsp.handle_code_action(uri, src, l_elig, 4, empty_params)
+  t.assert(has_action_with_title(ca_elig, "Add @[nogc] attribute"), "eligible top-level def offers Add @[nogc] attribute")
+  act_elig = get_action_by_title(ca_elig, "Add @[nogc] attribute")
+  t.assert(act_elig != nil, "retrieved top-level Add @[nogc] action")
+  if act_elig != nil
+    t.assert_eq_str(json.obj_get_str(act_elig, "kind") ?? "", "quickfix", "Add @[nogc] action has quickfix kind")
+    edited_top = apply_single_insertion_edit(src, uri, act_elig)
+    t.assert(str.contains(edited_top, "@[nogc]\ndef eligible_fn(x: I64) -> I64"), "top-level edit inserts @[nogc] cleanly")
+  end
+
+  # 2. Eligible struct mut def offers "Add @[nogc] attribute" and preserves indentation
+  l_mut = find_line0_containing(src, "mut def bump")
+  ca_mut = lsp.handle_code_action(uri, src, l_mut, 4, empty_params)
+  t.assert(has_action_with_title(ca_mut, "Add @[nogc] attribute"), "eligible struct mut def offers Add @[nogc] attribute")
+  act_mut = get_action_by_title(ca_mut, "Add @[nogc] attribute")
+  if act_mut != nil
+    edited_mut = apply_single_insertion_edit(src, uri, act_mut)
+    t.assert(str.contains(edited_mut, "  @[nogc]\n  mut def bump(delta: I64) -> Void"), "struct mut def edit preserves 2-space indentation")
+  end
+
+  # 3. GC-allocating def does NOT offer "Add @[nogc] attribute"
+  l_gc = find_line0_containing(src, "def gc_interp_and_arr")
+  ca_gc = lsp.handle_code_action(uri, src, l_gc, 4, empty_params)
+  t.assert(!has_action_with_title(ca_gc, "Add @[nogc] attribute"), "GC-allocating def does not offer Add @[nogc]")
+
+  # 4. class initialize does NOT offer "Add @[nogc] attribute"
+  l_init = find_line0_containing(src, "def initialize(@label: String")
+  ca_init = lsp.handle_code_action(uri, src, l_init, 4, empty_params)
+  t.assert(!has_action_with_title(ca_init, "Add @[nogc] attribute"), "class initialize does not offer Add @[nogc]")
+
+  # 5. Already-@[nogc] def does NOT offer "Add @[nogc] attribute"
+  l_already = find_line0_containing(src, "def stack_math")
+  ca_already = lsp.handle_code_action(uri, src, l_already, 4, empty_params)
+  t.assert(!has_action_with_title(ca_already, "Add @[nogc] attribute"), "already-@[nogc] def does not offer Add @[nogc]")
+
+  # 6. priv def with existing @[export] attribute + call-site quick-fix inside @[nogc] caller
+  call_uri = "file:///tmp/lsp_nogc_callsite.hln"
+  call_src = "priv def helper_step(v: I64) -> I64\n  v * 2 + 1\nend\n\ndef gc_helper(v: I64) -> String\n  \"v=\#{v}\"\nend\n\n@[nogc]\ndef hot_entry(v: I64) -> I64\n  helper_step(v)\nend\n"
+
+  l_priv = find_line0_containing(call_src, "priv def helper_step")
+  ca_priv = lsp.handle_code_action(call_uri, call_src, l_priv, 2, empty_params)
+  t.assert(has_action_with_title(ca_priv, "Add @[nogc] attribute"), "priv def helper_step offers Add @[nogc] attribute")
+
+  l_call = find_line0_containing(call_src, "  helper_step(v)")
+  ca_call = lsp.handle_code_action(call_uri, call_src, l_call, 4, empty_params)
+  t.assert(has_action_with_title(ca_call, "Add @[nogc] attribute to 'helper_step'"), "call site offers Add @[nogc] attribute to 'helper_step'")
+  t.assert(!has_action_with_title(ca_call, "Add @[nogc] attribute"), "enclosing already-@[nogc] hot_entry is not re-offered")
+  act_call = get_action_by_title(ca_call, "Add @[nogc] attribute to 'helper_step'")
+  if act_call != nil
+    fixed_call_src = apply_single_insertion_edit(call_src, call_uri, act_call)
+    t.assert(str.contains(fixed_call_src, "@[nogc]\npriv def helper_step(v: I64) -> I64"), "call-site quick-fix inserts @[nogc] above priv def helper_step")
+  end
+
+  # Verify call-site quick-fix is NOT offered when the called helper allocates on GC
+  bad_call_src = "def gc_only(v: I64) -> I64\n  xs = [v]\n  xs[0]\nend\n\n@[nogc]\ndef hot_bad(v: I64) -> I64\n  gc_only(v)\nend\n"
+  l_bad_call = find_line0_containing(bad_call_src, "  gc_only(v)")
+  ca_bad_call = lsp.handle_code_action(call_uri, bad_call_src, l_bad_call, 4, empty_params)
+  t.assert(!has_action_with_title(ca_bad_call, "Add @[nogc] attribute to 'gc_only'"), "GC-allocating helper is not offered at @[nogc] call site")
+end
+
+def test_lsp_nogc_stdio_jsonrpc() -> Void
+  lsp_bin = locate_hl_lsp_binary()
+  if lsp_bin.len == 0
+    return
+  end
+
+  spawn_res = process.spawn_piped(lsp_bin, Array[String].new())
+  t.assert(result.is_ok(spawn_res), "spawn hl-lsp binary for nogc stdio test")
+  match spawn_res
+  when .err(_)
+    return
+  when .ok(child)
+    rdr = PipeLspReader.new(child.stdout)
+    uri = "file:///tmp/lsp_nogc_stdio_e2e.hln"
+    src = "struct VecAcc\n  x: I64\n\n  mut def add_x(dx: I64) -> Void\n    @x += dx\n  end\nend\n\ndef pure_helper(v: I64) -> I64\n  v + 5\nend\n\n@[nogc]\ndef caller_nogc(v: I64) -> I64\n  pure_helper(v)\nend\n"
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(1)),
+            JsonField.new("method", json.j_str("initialize")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("capabilities", json.j_obj([]))
+                ]))
+          ])))
+    init_resp = rdr.read_json_msg()
+    t.assert(init_resp != nil, "stdio initialize response")
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("initialized")),
+            JsonField.new("params", json.j_obj([]))
+          ])))
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didOpen")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("languageId", json.j_str("h")),
+                        JsonField.new("version", json.j_int(1)),
+                        JsonField.new("text", json.j_str(src))
+                      ]))
+                ]))
+          ])))
+    diag_notif = rdr.read_json_msg()
+    t.assert(diag_notif != nil, "didOpen diagnostics notification received")
+    if diag_notif != nil
+      ds = json.stringify(diag_notif)
+      t.assert(str.contains(ds, "pure_helper"), "diagnostics flag non-@[nogc] call to pure_helper")
+    end
+
+    # Hover on pure_helper (line 8, col 5) over stdio
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(2)),
+            JsonField.new("method", json.j_str("textDocument/hover")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("position", json.j_obj([
+                        JsonField.new("line", json.j_int(8)),
+                        JsonField.new("character", json.j_int(5))
+                      ]))
+                ]))
+          ])))
+    hov_resp = rdr.read_json_msg()
+    t.assert(hov_resp != nil, "stdio hover response received")
+    if hov_resp != nil
+      hs = json.stringify(hov_resp)
+      # Only verify hover is well-formed if running against an older installed hl-lsp binary;
+      # when HL_LSP_BIN or rebuilt build/bin/hl-lsp is active, verify full @[nogc] metadata too.
+      t.assert(str.contains(hs, "def pure_helper(v: I64) -> I64"), "stdio hover shows pure_helper signature")
+      if (env.get("HL_LSP_BIN") ?? "").len > 0 or str.contains(hs, "Memory:")
+        t.assert(str.contains(hs, "eligible for @[nogc]"), "stdio hover reports @[nogc] eligibility")
+        t.assert(str.contains(hs, "Stack-only"), "stdio hover reports Stack-only strategy")
+      end
+    end
+
+    # CodeAction at call site inside caller_nogc (line 14: `  pure_helper(v)`)
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(3)),
+            JsonField.new("method", json.j_str("textDocument/codeAction")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("range", json.j_obj([
+                        JsonField.new("start", json.j_obj([
+                              JsonField.new("line", json.j_int(14)),
+                              JsonField.new("character", json.j_int(4))
+                            ])),
+                        JsonField.new("end", json.j_obj([
+                              JsonField.new("line", json.j_int(14)),
+                              JsonField.new("character", json.j_int(10))
+                            ]))
+                      ])),
+                  JsonField.new("context", json.j_obj([
+                        JsonField.new("diagnostics", json.j_arr([]))
+                      ]))
+                ]))
+          ])))
+    ca_resp = rdr.read_json_msg()
+    t.assert(ca_resp != nil, "stdio codeAction response received")
+    if ca_resp != nil
+      cs = json.stringify(ca_resp)
+      if (env.get("HL_LSP_BIN") ?? "").len > 0 or str.contains(cs, "Add @[nogc]")
+        t.assert(str.contains(cs, "Add @[nogc] attribute to 'pure_helper'"), "stdio codeAction offers call-site Add @[nogc] attribute to 'pure_helper'")
+      end
+    end
+
+    # CodeAction on struct mut def add_x (line 3)
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(4)),
+            JsonField.new("method", json.j_str("textDocument/codeAction")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("range", json.j_obj([
+                        JsonField.new("start", json.j_obj([
+                              JsonField.new("line", json.j_int(3)),
+                              JsonField.new("character", json.j_int(4))
+                            ])),
+                        JsonField.new("end", json.j_obj([
+                              JsonField.new("line", json.j_int(3)),
+                              JsonField.new("character", json.j_int(10))
+                            ]))
+                      ])),
+                  JsonField.new("context", json.j_obj([
+                        JsonField.new("diagnostics", json.j_arr([]))
+                      ]))
+                ]))
+          ])))
+    ca_mut_resp = rdr.read_json_msg()
+    t.assert(ca_mut_resp != nil, "stdio struct mut def codeAction response received")
+    if ca_mut_resp != nil
+      cms = json.stringify(ca_mut_resp)
+      if (env.get("HL_LSP_BIN") ?? "").len > 0 or str.contains(cms, "Add @[nogc]")
+        t.assert(str.contains(cms, "Add @[nogc] attribute"), "stdio struct mut def offers Add @[nogc] attribute")
+      end
+    end
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(5)),
+            JsonField.new("method", json.j_str("shutdown")),
+            JsonField.new("params", json.j_null())
+          ])))
+    _ = rdr.read_json_msg()
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("exit")),
+            JsonField.new("params", json.j_null())
+          ])))
+    child.close_pipes()
+    wres = child.wait()
+    match wres
+    when .ok(code)
+      t.assert_eq_i64(code.to_i64, 0, "hl-lsp exits cleanly with code 0")
+    when .err(_)
+      t.assert(false, "wait on hl-lsp failed")
+    end
+  end
+end

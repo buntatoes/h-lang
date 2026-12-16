@@ -509,13 +509,94 @@ Compatibility rules checked by `hlpkg memory` and `hlpkg verify`:
 
 ---
 
-## 5. Checklist Before Dropping Down
+## 5. Practical Hybrid Workflow: Measure, Inspect, and Isolate One Hot Loop
+
+In day-to-day **H** development, you rarely rewrite an entire application without the collector. Instead, measure where allocations happen, inspect candidate functions in your editor with `hl-lsp`, and move only the inner loop behind `@[nogc]` and `with_arena`.
+
+### 5.1 Runtime Memory Attribution (`--mem-profile`, `HL_MEM_PROFILE=1`, and `std/mem_profile`)
+
+Before changing any data structures, measure how many bytes land on the GC heap versus arenas and manual `Heap` allocations:
+
+```bash
+# Enable memory attribution counters at compile time
+hlc --mem-profile app.hln -o /tmp/app && /tmp/app
+
+# Or enable attribution at runtime on a normal build via environment variable
+HL_MEM_PROFILE=1 hlc run app.hln
+```
+
+To measure a specific function or request loop inside code, import `std/mem_profile`. Its core `snapshot`, `diff`, `reset`, and fixed-buffer formatting calls are `@[nogc]` and work in both default GC builds and `--no-gc` binaries:
+
+```ruby
+import mem_profile
+
+mem_profile.set_enabled(true)
+before = mem_profile.snapshot()
+run_workload()
+after = mem_profile.snapshot()
+
+delta = mem_profile.diff(before, after)
+puts(mem_profile.format_delta(delta))
+```
+
+`MemStats` and `MemDelta` break down `gc_alloc_bytes`, `gc_collections`, `gc_pause_ns_total`, `gc_pause_ns_max`, `arena_alloc_bytes`, `arena_blocks_created`, `heap_alloc_bytes`, and live `Heap` allocation counts so you can confirm that a newly marked `@[nogc]` loop drops `gc_bytes` to `0`.
+
+### 5.2 Editor Feedback with `hl-lsp` (`@[nogc]` Hover & Quick-Fix Code Actions)
+
+`hl-lsp` runs the `hlc` type and region checker directly on open buffers to expose memory behavior in the editor:
+
+- **Function and method hover (`textDocument/hover`):**
+  - On functions already marked `@[nogc]` (or `extern` declarations), hover displays `Memory: @[nogc]` and summarizes the body's static allocation strategy: `Stack-only (zero dynamic allocation)`, `Scoped Arena (with_arena / Arena)`, `Manual Heap (Heap.alloc*)`, or `Arena + Manual Heap`.
+  - On unmarked functions that perform zero GC allocations and only call `@[nogc]` or `extern` callees, hover displays `Memory: GC-allowed (eligible for @[nogc], 0 GC allocations)` along with the detected strategy and notes that the quick-fix action is available.
+  - On functions that use the collector, hover displays `Memory: GC-managed` and lists the concrete allocation reasons and line numbers (such as `string interpolation`, `array literal`, `class instantiation`, or `calls non-@[nogc] function '...'`).
+- **Type, aggregate, parameter, and local hover:** Hovering `class`, `struct`, `union`, `enum`, `Array`, `StaticArray`, `Slice`, `String`, `Arena`, `Ptr`, `Simd`, or local/parameter bindings adds an `Allocation:` line describing how the value is stored and whether it is safe in `@[nogc]` and `--freestanding` code.
+- **`"Add @[nogc] attribute"` quick-fix (`textDocument/codeAction`):**
+  - When the cursor is on a GC-free `def` or `mut def` (excluding `class` `initialize` constructors, `interface` signatures, and `extern` declarations), `hl-lsp` offers `"Add @[nogc] attribute"` and inserts `@[nogc]` above the declaration with matching indentation.
+  - When an `@[nogc]` function calls a non-`@[nogc]` helper in the same file that is itself transitively GC-free, invoking code actions on the call site offers `"Add @[nogc] attribute to '<helper>'"`.
+
+### 5.3 Runnable Hybrid Cookbook (`examples/hybrid/`)
+
+Alongside the four-tier comparison in `examples/memory_tiers/`, [`examples/hybrid/`](../examples/hybrid/README.md) provides three self-contained hybrid applications showing the "high-level GC shell + one `@[nogc]` arena hot path" architecture:
+
+1. **`examples/hybrid/01_log_analytics_arena.hln`:** High-level GC reporting shell (`class ServiceSummary`, `Array`, formatted table output) paired with a 20,000-record telemetry parser and aggregator running in 256-record `with_arena(8192)` windows with zero GC churn.
+2. **`examples/hybrid/02_http_frame_parser_hybrid.hln`:** GC route dispatcher and response renderer paired with an `@[nogc]` + `with_arena(512)` HTTP request-line, query-parameter, and header parser that keeps scratch `KvSpan` tables on the stack and promotes only matched route fields to GC `String` values.
+3. **`examples/hybrid/03_game_frame_arena_scratch.hln`:** GC scene and emitter loader (`class WorldSpec`, `Array[EmitterConfig]`) paired with a 60-tick `@[nogc]` simulation over persistent `Heap.alloc_slice` Structure-of-Arrays particle buffers and per-tick `with_arena(4096)` CSR spatial-grid scratch slices.
+
+Run all three directly with `hlc`:
+
+```bash
+hlc run examples/hybrid/01_log_analytics_arena.hln
+hlc run examples/hybrid/02_http_frame_parser_hybrid.hln
+hlc run examples/hybrid/03_game_frame_arena_scratch.hln
+```
+
+---
+
+## 6. Hybrid and `@[nogc]` Standard Library Modules
+
+When writing `@[nogc]`, `--no-gc`, or `--freestanding` code, use these zero-GC standard library modules instead of GC-allocating `Array[T]`, `std/map`, `std/str`, or `std/json` helpers:
+
+| Module | Tier Compatibility | Key Types and Functions |
+| :--- | :--- | :--- |
+| `std/mem_profile` | Tier 1, Tier 2, Tier 3 | `MemStats`, `MemDelta`, `snapshot()`, `diff()`, `reset()`, `set_enabled()`, `dump_stderr()`, `format_summary_buf()`, `format_delta_buf()` |
+| `std/arena_util` | Tier 1..3 (`FixedBuf` also Tier 4) | `FixedBuf`, `ArenaBuf`, `HeapRingArena`, `PingPongScratch`, `copy_to_arena()`, `copy_str_to_arena()`, `arena_concat()`, `arena_join()`, `promote_to_gc_string()`, `promote_to_gc_array()` |
+| `std/nogc_collections` | Tier 1..3 (slice algorithms also Tier 4) | `RawVec[T]`, `ArenaVec[T]`, `RingDeque[T]`, `U64Map[V]`, `ArenaU64Map[V]`, `BytesMap[V]`, `BinaryHeap[T]`, comparator and slice helpers |
+| `std/parse_nogc` | Tier 1..3 (slice scanners also Tier 4) | `ByteScanner`, `KvPair`, `HttpReqHead`, `ArenaJson`, `parse_u64()`, `parse_i64()`, `parse_f64()`, `parse_http_request_head()`, `parse_csv_row_into()`, `parse_json_arena()` |
+| `std/io_nogc` | Tier 1, Tier 2, Tier 3 | `NogcFile`, `SliceLineReader`, `NogcTcpStream`, `NogcTcpListener`, `NogcUdpSocket` |
+| `std/channel` | `GcChannel[T]` (Tier 1/2), `MpmcChan[T]` (Tier 1..3), `SpscRing[T]` (Tier 1..4) | Lock-free `SpscRing[T]` over caller `Slice[T]`, Vyukov `MpmcChan[T]` over `Heap` for POD values, and collector-traced `GcChannel[T]` for passing GC references across `std/thread` workers |
+| `std/concurrent` | Tier 1..3 (`OnceFlag`, `SeqLock[T]`, `AtomicCounter`, `WaitGroup` also Tier 4) | `OnceFlag`, `SeqLock[T]`, `AtomicCounter`, `WaitGroup`, `ConcurrentQueue[T]`, `ShardedU64Map[V]` |
+
+> **Important concurrency rule:** Backing buffers inside `SpscRing[T]`, `MpmcChan[T]`, `ConcurrentQueue[T]`, `ShardedU64Map[V]`, and `RawVec[T]` live outside the garbage collector's root set. Store only scalar types, POD value `struct`/`enum` types, or manually managed pointers in those containers; use `GcChannel[T]` whenever messages hold GC `String`, `class`, or `Array` references.
+
+---
+
+## 7. Checklist Before Dropping Down
 
 Run through this short list before removing the GC from a module or project:
 
-1. **Measure first.** Profile actual allocation rate and pause time before rewriting working Tier 1 code.
+1. **Measure first.** Run with `HL_MEM_PROFILE=1` (or `hlc --mem-profile` and `std/mem_profile`) to measure actual GC allocation bytes and pause time before rewriting working Tier 1 code.
 2. **Switch POD types to `struct` before dropping tiers.** Replacing small `class` types with value `struct`s often eliminates most GC pressure while keeping Tier 1 ergonomics everywhere else.
-3. **Draw a `@[nogc]` boundary before flipping `--no-gc`.** Start at Tier 2 by annotating the hot function `@[nogc]`. Keep CLI parsing, config loading, and error formatting on GC unless the entire target must be collector-free.
+3. **Draw a `@[nogc]` boundary before flipping `--no-gc`.** Start at Tier 2 by using `hl-lsp` hover and the `"Add @[nogc] attribute"` quick-fix on hot functions. Keep CLI parsing, config loading, and error formatting on GC unless the entire target must be collector-free.
 4. **Keep public APIs slice-oriented.** Accept `Slice[T]` (and write into caller-supplied `Slice[T]` or `Ptr[Out]`) instead of requiring `Array[T]`. That lets Tier 1 callers pass `arr.as_slice`, Tier 2/3 callers pass arena or `Heap` slices, and Tier 4 callers pass `StaticArray.as_slice` without changing the function signature.
 5. **Size `with_arena` intentionally.** Use `with_arena(512)` when scratch data usually fits within 512 bytes so common calls stay strictly on the stack with zero `malloc`/`free` calls.
 6. **Verify exported binaries and objects.** For `--no-gc` libraries, check with `nm` that no `hl_gc_*` symbols are referenced. For `--freestanding` objects, check `nm -u` for unexpected undefined libc symbols and verify C-ABI structs with `static_assert` and `--emit-c-header`.

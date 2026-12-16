@@ -5,6 +5,8 @@ extern "C" def hl_gc_init() -> Void = "hl_gc_init"
 extern "C" def hl_gc_alloc(sz: Usize) -> Ptr[Void] = "hl_gc_alloc"
 extern "C" def hl_gc_alloc_atomic(sz: Usize) -> Ptr[Void] = "hl_gc_alloc_atomic"
 extern "C" def hl_gc_alloc_typed(sz: Usize, mask: U64) -> Ptr[Void] = "hl_gc_alloc_typed"
+extern "C" def hl_gc_stats_snapshot(out: Ptr[U64]) -> Void = "hl_gc_stats_snapshot"
+extern "C" def hl_gc_stats_reset() -> Void = "hl_gc_stats_reset"
 extern "C" def hl_os_write_stderr(buf: Ptr[U8], n: Usize) -> Void = "hl_os_write_stderr"
 extern "C" def hl_os_write_stdout_line(buf: Ptr[U8]?, n: Usize) -> Void = "hl_os_write_stdout_line"
 extern "C" def hl_os_file_seek_end_tell(f: Ptr[Void]) -> I64 = "hl_os_file_seek_end_tell"
@@ -25,6 +27,8 @@ extern "C" def c_fclose(f: Ptr[Void]) -> I32 = "fclose"
 extern "C" def c_fread(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fread"
 extern "C" def c_fwrite(ptr: Ptr[Void], sz: Usize, nmemb: Usize, f: Ptr[Void]) -> Usize = "fwrite"
 extern "C" def c_abort() -> Void = "abort"
+extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def c_atexit(cb: @[nogc] Fn() -> Void) -> I32 = "atexit"
 
 @[repr(C)]
 struct HlArray
@@ -47,8 +51,41 @@ struct HlArena
   inline_blk: Ptr[HlArenaBlock]?
 end
 
+@[repr(C)]
+struct HlMemStats
+  gc_alloc_bytes: U64
+  gc_alloc_count: U64
+  gc_live_bytes: U64
+  gc_collections: U64
+  gc_pause_ns_total: U64
+  gc_pause_ns_max: U64
+  gc_pause_ns_last: U64
+  arena_alloc_bytes: U64
+  arena_alloc_count: U64
+  arena_blocks_created: U64
+  heap_alloc_bytes: U64
+  heap_alloc_count: U64
+  heap_free_count: U64
+end
+
 g_hl_argc: I32 = 0
 g_hl_argv: Ptr[Ptr[U8]?]? = nil
+
+g_mem_prof_enabled: I32 = 0
+g_mem_prof_trace: I32 = 0
+g_mem_atexit_reg: I32 = 0
+g_mem_env_checked: I32 = 0
+
+g_mem_arena_rec_bytes: U64 = 0
+g_mem_arena_rec_count: U64 = 0
+g_mem_arena_unmatched_rec: U64 = 0
+g_mem_arena_unrec_bytes: U64 = 0
+g_mem_arena_unrec_count: U64 = 0
+g_mem_arena_blocks: U64 = 0
+
+g_mem_heap_bytes: U64 = 0
+g_mem_heap_count: U64 = 0
+g_mem_heap_frees: U64 = 0
 
 @[nogc]
 def hl_write_stderr(s: Ptr[U8]) -> Void
@@ -71,14 +108,54 @@ def hl_panic(msg: Ptr[U8]?) -> Void
 end
 
 @[nogc]
+def hl_rt__atexit_dump() -> Void
+  if (&g_mem_prof_enabled).atomic_load(1) != 0 or (&g_mem_prof_trace).atomic_load(1) != 0
+    hl_mem_profile_dump_stderr()
+  end
+end
+
+@[nogc]
+def hl_rt__ensure_atexit() -> Void
+  if (&g_mem_atexit_reg).atomic_cas(0, 1, 4, 4)
+    _ = c_atexit(&hl_rt__atexit_dump)
+  end
+end
+
+@[nogc]
+def hl_rt__env_is_one(name: Ptr[U8]) -> Bool
+  v = c_getenv(name)
+  if v != nil
+    return v[0] == 49 and v[1] == 0
+  end
+  false
+end
+
+@[nogc]
+def hl_rt__check_mem_env_once() -> Void
+  if (&g_mem_env_checked).atomic_load(1) != 0
+    return
+  end
+  if (&g_mem_env_checked).atomic_cas(0, 1, 4, 4)
+    if hl_rt__env_is_one("HL_MEM_PROFILE")
+      hl_mem_profile_set_enabled(1)
+    end
+    if hl_rt__env_is_one("HL_MEM_TRACE")
+      hl_mem_profile_set_trace(1)
+    end
+  end
+end
+
+@[nogc]
 def hl_init() -> Void
   hl_gc_init()
+  hl_rt__check_mem_env_once()
 end
 
 @[nogc]
 def hl_init_args(argc: I32, argv: Ptr[Ptr[U8]?]?) -> Void
   g_hl_argc = argc
   g_hl_argv = argv
+  hl_rt__check_mem_env_once()
 end
 
 @[nogc]
@@ -415,6 +492,367 @@ def hl_slice_check(start: Usize, stop: Usize, len: Usize) -> Void
 end
 
 @[nogc]
+def hl_rt__buf_put_u8(buf: Ptr[U8], pos: Usize, cap: Usize, ch: U8) -> Usize
+  if pos < cap
+    buf[pos] = ch
+    return pos + 1
+  end
+  pos
+end
+
+@[nogc]
+def hl_rt__buf_put_cstr(buf: Ptr[U8], pos: Usize, cap: Usize, s: Ptr[U8]) -> Usize
+  p = pos
+  i: Usize = 0
+  while s[i] != 0 and p < cap
+    buf[p] = s[i]
+    p += 1
+    i += 1
+  end
+  p
+end
+
+@[nogc]
+def hl_rt__buf_put_u64(buf: Ptr[U8], pos: Usize, cap: Usize, val: U64) -> Usize
+  tmp = StaticArray[U8, 32].zero()
+  n = hl_rt__fmt_u64(val, tmp.as_slice.ptr)
+  p = pos
+  i: Usize = 0
+  while i < n and p < cap
+    buf[p] = tmp[i]
+    p += 1
+    i += 1
+  end
+  p
+end
+
+@[nogc]
+def hl_rt__buf_put_two_digits(buf: Ptr[U8], pos: Usize, cap: Usize, v: U64) -> Usize
+  p = pos
+  d1 = ((v / 10) % 10).to_u8
+  d0 = (v % 10).to_u8
+  p = hl_rt__buf_put_u8(buf, p, cap, 48 + d1)
+  hl_rt__buf_put_u8(buf, p, cap, 48 + d0)
+end
+
+@[nogc]
+def hl_rt__buf_put_compact_bytes(buf: Ptr[U8], pos: Usize, cap: Usize, bytes: U64) -> Usize
+  p = pos
+  if bytes >= 1073741824
+    p = hl_rt__buf_put_u64(buf, p, cap, bytes / 1073741824)
+    return hl_rt__buf_put_cstr(buf, p, cap, "GiB")
+  elsif bytes >= 1048576
+    p = hl_rt__buf_put_u64(buf, p, cap, bytes / 1048576)
+    return hl_rt__buf_put_cstr(buf, p, cap, "MiB")
+  elsif bytes >= 1024
+    p = hl_rt__buf_put_u64(buf, p, cap, bytes / 1024)
+    return hl_rt__buf_put_cstr(buf, p, cap, "KiB")
+  end
+  p = hl_rt__buf_put_u64(buf, p, cap, bytes)
+  hl_rt__buf_put_u8(buf, p, cap, 66)
+end
+
+@[nogc]
+def hl_rt__buf_put_pct(buf: Ptr[U8], pos: Usize, cap: Usize, part: U64, total: U64) -> Usize
+  p = pos
+  if total == 0
+    return hl_rt__buf_put_cstr(buf, p, cap, "0.0%")
+  end
+  u64_max: U64 = ~(0.to_u64)
+  permille: U64 = 0
+  if part <= u64_max / 1000
+    permille = (part * 1000 + total / 2) / total
+  else
+    denom = total / 1000
+    if denom > 0
+      permille = part / denom
+    else
+      permille = 1000
+    end
+  end
+  if permille > 1000
+    permille = 1000
+  end
+  p = hl_rt__buf_put_u64(buf, p, cap, permille / 10)
+  p = hl_rt__buf_put_u8(buf, p, cap, 46)
+  p = hl_rt__buf_put_u8(buf, p, cap, 48 + (permille % 10).to_u8)
+  hl_rt__buf_put_u8(buf, p, cap, 37)
+end
+
+@[nogc]
+def hl_rt__buf_put_pause_ms_us(buf: Ptr[U8], pos: Usize, cap: Usize, ns: U64) -> Usize
+  p = pos
+  hms = (ns + 5000) / 10000
+  us = (ns + 500) / 1000
+  p = hl_rt__buf_put_u64(buf, p, cap, hms / 100)
+  p = hl_rt__buf_put_u8(buf, p, cap, 46)
+  p = hl_rt__buf_put_two_digits(buf, p, cap, hms % 100)
+  p = hl_rt__buf_put_cstr(buf, p, cap, " ms (")
+  p = hl_rt__buf_put_u64(buf, p, cap, us)
+  hl_rt__buf_put_cstr(buf, p, cap, " us)")
+end
+
+@[nogc]
+def hl_rt_trace_gc_collect(coll_idx: U64, pause_ns: U64, live_bytes: U64, reclaimed_bytes: U64) -> Void
+  buf = StaticArray[U8, 256].zero()
+  bp = buf.as_slice.ptr
+  p: Usize = 0
+  hms = (pause_ns + 5000) / 10000
+  p = hl_rt__buf_put_cstr(bp, p, 256, "[hl-mem] gc collect #")
+  p = hl_rt__buf_put_u64(bp, p, 256, coll_idx)
+  p = hl_rt__buf_put_cstr(bp, p, 256, ": pause=")
+  p = hl_rt__buf_put_u64(bp, p, 256, hms / 100)
+  p = hl_rt__buf_put_u8(bp, p, 256, 46)
+  p = hl_rt__buf_put_two_digits(bp, p, 256, hms % 100)
+  p = hl_rt__buf_put_cstr(bp, p, 256, "ms live=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, live_bytes)
+  p = hl_rt__buf_put_cstr(bp, p, 256, " reclaimed=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, reclaimed_bytes)
+  p = hl_rt__buf_put_u8(bp, p, 256, 10)
+  hl_os_write_stderr(bp, p)
+end
+
+@[nogc]
+def hl_rt__trace_arena_milestone(req_b: U64, total_b: U64, blocks: U64) -> Void
+  buf = StaticArray[U8, 256].zero()
+  bp = buf.as_slice.ptr
+  p: Usize = 0
+  p = hl_rt__buf_put_cstr(bp, p, 256, "[hl-mem] arena alloc: size=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, req_b)
+  p = hl_rt__buf_put_cstr(bp, p, 256, " total=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, 256, " blocks=")
+  p = hl_rt__buf_put_u64(bp, p, 256, blocks)
+  p = hl_rt__buf_put_u8(bp, p, 256, 10)
+  hl_os_write_stderr(bp, p)
+end
+
+@[nogc]
+def hl_rt__trace_heap_milestone(req_b: U64, total_b: U64, count: U64) -> Void
+  buf = StaticArray[U8, 256].zero()
+  bp = buf.as_slice.ptr
+  p: Usize = 0
+  p = hl_rt__buf_put_cstr(bp, p, 256, "[hl-mem] heap alloc: size=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, req_b)
+  p = hl_rt__buf_put_cstr(bp, p, 256, " total=")
+  p = hl_rt__buf_put_compact_bytes(bp, p, 256, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, 256, " count=")
+  p = hl_rt__buf_put_u64(bp, p, 256, count)
+  p = hl_rt__buf_put_u8(bp, p, 256, 10)
+  hl_os_write_stderr(bp, p)
+end
+
+@[nogc]
+def hl_rt__retire_arena_block_bytes(used: Usize) -> Void
+  if used == 0
+    return
+  end
+  u = used.to_u64
+  while true
+    cur = (&g_mem_arena_unmatched_rec).atomic_load(0)
+    if cur >= u
+      if (&g_mem_arena_unmatched_rec).atomic_cas(cur, cur - u, 4, 4)
+        return
+      end
+    else
+      if (&g_mem_arena_unmatched_rec).atomic_cas(cur, 0, 4, 4)
+        rem = u - cur
+        old_unrec = (&g_mem_arena_unrec_bytes).atomic_add(rem, 0)
+        if cur == 0
+          _ = (&g_mem_arena_unrec_count).atomic_add(1, 0)
+        end
+        if (&g_mem_prof_trace).atomic_load(0) != 0
+          rec_b = (&g_mem_arena_rec_bytes).atomic_load(0)
+          old_tot = rec_b + old_unrec
+          new_tot = old_tot + rem
+          if rem >= 65536 or (old_tot >> 20) != (new_tot >> 20)
+            blks = (&g_mem_arena_blocks).atomic_load(0)
+            hl_rt__trace_arena_milestone(rem, new_tot, blks)
+          end
+        end
+        return
+      end
+    end
+  end
+end
+
+@[nogc]
+def hl_mem_profile_record_arena(bytes: Usize, count: Usize) -> Void
+  b = bytes.to_u64
+  c = count.to_u64
+  old_rec = (&g_mem_arena_rec_bytes).atomic_add(b, 0)
+  _ = (&g_mem_arena_rec_count).atomic_add(c, 0)
+  _ = (&g_mem_arena_unmatched_rec).atomic_add(b, 0)
+  if (&g_mem_prof_trace).atomic_load(0) != 0 and b > 0
+    unrec = (&g_mem_arena_unrec_bytes).atomic_load(0)
+    old_tot = old_rec + unrec
+    new_tot = old_tot + b
+    if b >= 65536 or (old_tot >> 20) != (new_tot >> 20)
+      blks = (&g_mem_arena_blocks).atomic_load(0)
+      hl_rt__trace_arena_milestone(b, new_tot, blks)
+    end
+  end
+end
+
+@[nogc]
+def hl_mem_profile_record_heap_alloc(bytes: Usize) -> Void
+  b = bytes.to_u64
+  if b == 0
+    b = 1
+  end
+  old_b = (&g_mem_heap_bytes).atomic_add(b, 0)
+  old_c = (&g_mem_heap_count).atomic_add(1, 0)
+  if (&g_mem_prof_trace).atomic_load(0) != 0
+    new_b = old_b + b
+    if b >= 65536 or (old_b >> 20) != (new_b >> 20)
+      hl_rt__trace_heap_milestone(b, new_b, old_c + 1)
+    end
+  end
+end
+
+@[nogc]
+def hl_mem_profile_record_heap_free() -> Void
+  _ = (&g_mem_heap_frees).atomic_add(1, 0)
+end
+
+@[nogc]
+def hl_mem_profile_set_enabled(enabled: I32) -> Void
+  v: I32 = 0
+  if enabled != 0
+    v = 1
+  end
+  (&g_mem_prof_enabled).atomic_store(v, 2)
+  if v != 0
+    hl_rt__ensure_atexit()
+  end
+end
+
+@[nogc]
+def hl_mem_profile_is_enabled() -> I32
+  hl_rt__check_mem_env_once()
+  (&g_mem_prof_enabled).atomic_load(1)
+end
+
+@[nogc]
+def hl_mem_profile_set_trace(enabled: I32) -> Void
+  v: I32 = 0
+  if enabled != 0
+    v = 1
+  end
+  (&g_mem_prof_trace).atomic_store(v, 2)
+  if v != 0
+    hl_rt__ensure_atexit()
+  end
+end
+
+@[nogc]
+def hl_mem_profile_is_trace() -> I32
+  hl_rt__check_mem_env_once()
+  (&g_mem_prof_trace).atomic_load(1)
+end
+
+@[nogc]
+def hl_mem_stats_snapshot(out: Ptr[HlMemStats]?) -> Void
+  if out == nil
+    return
+  end
+  if out != nil
+    hl_gc_stats_snapshot(out.as_ptr[U64]())
+    out.arena_alloc_bytes = (&g_mem_arena_rec_bytes).atomic_load(0) + (&g_mem_arena_unrec_bytes).atomic_load(0)
+    out.arena_alloc_count = (&g_mem_arena_rec_count).atomic_load(0) + (&g_mem_arena_unrec_count).atomic_load(0)
+    out.arena_blocks_created = (&g_mem_arena_blocks).atomic_load(0)
+    out.heap_alloc_bytes = (&g_mem_heap_bytes).atomic_load(0)
+    out.heap_alloc_count = (&g_mem_heap_count).atomic_load(0)
+    out.heap_free_count = (&g_mem_heap_frees).atomic_load(0)
+  end
+end
+
+@[nogc]
+def hl_mem_stats_reset() -> Void
+  hl_gc_stats_reset()
+  (&g_mem_arena_rec_bytes).atomic_store(0, 2)
+  (&g_mem_arena_rec_count).atomic_store(0, 2)
+  (&g_mem_arena_unmatched_rec).atomic_store(0, 2)
+  (&g_mem_arena_unrec_bytes).atomic_store(0, 2)
+  (&g_mem_arena_unrec_count).atomic_store(0, 2)
+  (&g_mem_arena_blocks).atomic_store(0, 2)
+  (&g_mem_heap_bytes).atomic_store(0, 2)
+  (&g_mem_heap_count).atomic_store(0, 2)
+  (&g_mem_heap_frees).atomic_store(0, 2)
+end
+
+@[nogc]
+def hl_mem_profile_dump_stderr() -> Void
+  st = HlMemStats.zero()
+  hl_mem_stats_snapshot(&st)
+  total_b = st.gc_alloc_bytes + st.arena_alloc_bytes + st.heap_alloc_bytes
+  live_heap_blks: U64 = 0
+  if st.heap_alloc_count > st.heap_free_count
+    live_heap_blks = st.heap_alloc_count - st.heap_free_count
+  end
+
+  buf = StaticArray[U8, 1024].zero()
+  bp = buf.as_slice.ptr
+  cap: Usize = 1024
+  p: Usize = 0
+
+  p = hl_rt__buf_put_cstr(bp, p, cap, "=== H Memory Profile ===\n")
+  p = hl_rt__buf_put_cstr(bp, p, cap, "  Allocation Share : GC ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.gc_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " | Arena ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.arena_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " | Heap ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.heap_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " (total ")
+  p = hl_rt__buf_put_u64(bp, p, cap, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " B)\n")
+
+  p = hl_rt__buf_put_cstr(bp, p, cap, "  GC               : alloc ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.gc_alloc_bytes)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " B (")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.gc_alloc_count)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " objs, ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.gc_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, "), live ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.gc_live_bytes)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " B, collections ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.gc_collections)
+  p = hl_rt__buf_put_u8(bp, p, cap, 10)
+
+  p = hl_rt__buf_put_cstr(bp, p, cap, "  GC Pause         : total ")
+  p = hl_rt__buf_put_pause_ms_us(bp, p, cap, st.gc_pause_ns_total)
+  p = hl_rt__buf_put_cstr(bp, p, cap, ", max ")
+  p = hl_rt__buf_put_pause_ms_us(bp, p, cap, st.gc_pause_ns_max)
+  p = hl_rt__buf_put_cstr(bp, p, cap, ", last ")
+  p = hl_rt__buf_put_pause_ms_us(bp, p, cap, st.gc_pause_ns_last)
+  p = hl_rt__buf_put_u8(bp, p, cap, 10)
+
+  p = hl_rt__buf_put_cstr(bp, p, cap, "  Arena            : alloc ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.arena_alloc_bytes)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " B (")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.arena_alloc_count)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " allocs, ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.arena_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, "), blocks ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.arena_blocks_created)
+  p = hl_rt__buf_put_u8(bp, p, cap, 10)
+
+  p = hl_rt__buf_put_cstr(bp, p, cap, "  Manual Heap      : alloc ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.heap_alloc_bytes)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " B (")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.heap_alloc_count)
+  p = hl_rt__buf_put_cstr(bp, p, cap, " allocs, ")
+  p = hl_rt__buf_put_pct(bp, p, cap, st.heap_alloc_bytes, total_b)
+  p = hl_rt__buf_put_cstr(bp, p, cap, "), frees ")
+  p = hl_rt__buf_put_u64(bp, p, cap, st.heap_free_count)
+  p = hl_rt__buf_put_cstr(bp, p, cap, ", live_blocks ")
+  p = hl_rt__buf_put_u64(bp, p, cap, live_heap_blks)
+  p = hl_rt__buf_put_u8(bp, p, cap, 10)
+
+  hl_os_write_stderr(bp, p)
+end
+
+@[nogc]
 def hl_manual_alloc(size: Usize) -> Ptr[Void]
   n = size
   if n == 0
@@ -422,6 +860,7 @@ def hl_manual_alloc(size: Usize) -> Ptr[Void]
   end
   p = c_calloc(1, n)
   if p != nil
+    hl_mem_profile_record_heap_alloc(n)
     return p
   end
   hl_panic("out of manual heap memory")
@@ -430,7 +869,10 @@ end
 
 @[nogc]
 def hl_manual_free(ptr: Ptr[Void]?) -> Void
-  c_free(ptr)
+  if ptr != nil
+    hl_mem_profile_record_heap_free()
+    c_free(ptr)
+  end
 end
 
 @[nogc]
@@ -440,8 +882,16 @@ def arena_new_block(prev: Ptr[HlArenaBlock]?, cap: Usize) -> Ptr[HlArenaBlock]
   if cap > usize_max - hdr_sz
     hl_panic("arena allocation size overflow")
   end
+  if prev != nil
+    prev_used = prev.used
+    if prev_used > 0
+      prev.used = 0
+      hl_rt__retire_arena_block_bytes(prev_used)
+    end
+  end
   raw = c_malloc(hdr_sz + cap)
   if raw != nil
+    _ = (&g_mem_arena_blocks).atomic_add(1, 0)
     blk = raw.as_ptr[HlArenaBlock]()
     blk.prev = prev
     blk.cap = cap
@@ -541,6 +991,11 @@ def hl_arena_destroy(arena: Ptr[HlArena]?) -> Void
     blk = arena.current
     while blk != nil
       prev = blk.prev
+      b_used = blk.used
+      if b_used > 0
+        blk.used = 0
+        hl_rt__retire_arena_block_bytes(b_used)
+      end
       if inl == nil or blk != inl
         c_free(blk.as_ptr[Void]())
       end

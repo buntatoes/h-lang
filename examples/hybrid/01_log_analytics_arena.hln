@@ -1,0 +1,259 @@
+# Hybrid Pattern 1: GC Reporting App + @[nogc] Arena Telemetry Inner Loop
+# Run: hlc run examples/hybrid/01_log_analytics_arena.hln
+
+import str
+
+const service_count: Usize = 4
+const total_records_target: Usize = 20000
+const arena_window_cap: Usize = 256
+
+# High-level GC domain object used by the outer reporting shell.
+class ServiceSummary
+  id: I64
+  name: String
+  requests: I64
+  errors: I64
+  p95_alerts: I64
+  total_ms: I64
+  max_ms: I64
+
+  def initialize(
+    @id: I64,
+    @name: String,
+    @requests: I64,
+    @errors: I64,
+    @p95_alerts: I64,
+    @total_ms: I64,
+    @max_ms: I64
+  )
+  end
+
+  def avg_ms() -> I64
+    if @requests == 0
+      return 0
+    end
+    @total_ms / @requests
+  end
+
+  def format_row() -> String
+    "svc=#{@name} req=#{@requests} avg_ms=#{self.avg_ms()} max_ms=#{@max_ms} alerts=#{@p95_alerts} errors=#{@errors}"
+  end
+end
+
+# Unboxed value types used inside the @[nogc] inner loop.
+struct RawRecord
+  svc_id: I64
+  status: I64
+  latency_ms: I64
+end
+
+struct ServiceBucket
+  requests: I64
+  errors: I64
+  p95_alerts: I64
+  total_ms: I64
+  max_ms: I64
+
+  @[nogc]
+  mut def add(rec: RawRecord, slow_ms: I64) -> Void
+    @requests += 1
+    @total_ms += rec.latency_ms
+    if rec.latency_ms > @max_ms
+      @max_ms = rec.latency_ms
+    end
+    if rec.status >= 500
+      @errors += 1
+    end
+    if rec.status >= 500 or rec.latency_ms >= slow_ms
+      @p95_alerts += 1
+    end
+  end
+end
+
+struct AnalyticsSnapshot
+  parsed_records: I64
+  windows_processed: I64
+  buckets: StaticArray[ServiceBucket, 4]
+end
+
+def push_ascii_digits(buf: Array[U8], val: I64) -> Void
+  if val <= 0
+    buf.push('0')
+    return
+  end
+  tmp = Array[U8].new()
+  cur = val
+  while cur > 0
+    d = (cur % 10).to_u8
+    tmp.push('0' + d)
+    cur = cur / 10
+  end
+  i = tmp.len
+  while i > 0
+    i -= 1
+    buf.push(tmp[i])
+  end
+end
+
+# Deterministic 20,000-line CSV telemetry generator in the GC outer layer.
+def build_telemetry_stream(count: Usize) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < count
+    idx = i.to_i64
+    svc_id = idx % 4
+    status: I64 = 200
+    if idx % 37 == 0
+      status = 503
+    elsif idx % 19 == 0
+      status = 429
+    end
+    latency_ms = 12 + ((idx * 31 + svc_id * 17) % 165)
+    push_ascii_digits(buf, svc_id)
+    buf.push(',')
+    push_ascii_digits(buf, status)
+    buf.push(',')
+    push_ascii_digits(buf, latency_ms)
+    buf.push('\n')
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+@[nogc]
+def parse_uint_span(bytes: Slice[U8], start: Usize, stop: Usize) -> I64?
+  if start >= stop
+    return nil
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    ch = bytes[i]
+    if ch < '0' or ch > '9'
+      return nil
+    end
+    acc = acc * 10 + (ch - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def parse_record_line(bytes: Slice[U8], start: Usize, stop: Usize) -> RawRecord?
+  c1 = stop
+  c2 = stop
+  i = start
+  while i < stop
+    if bytes[i] == ','
+      if c1 == stop
+        c1 = i
+      elsif c2 == stop
+        c2 = i
+      else
+        return nil
+      end
+    end
+    i += 1
+  end
+  if c1 == stop or c2 == stop
+    return nil
+  end
+  svc = parse_uint_span(bytes, start, c1)
+  st = parse_uint_span(bytes, c1 + 1, c2)
+  lat = parse_uint_span(bytes, c2 + 1, stop)
+  if svc == nil or st == nil or lat == nil
+    return nil
+  end
+  if svc < 0 or svc >= service_count.to_i64
+    return nil
+  end
+  RawRecord.new(svc, st, lat)
+end
+
+@[nogc]
+def fold_window(
+  batch: Slice[RawRecord],
+  count: Usize,
+  slow_ms: I64,
+  snap: Ptr[AnalyticsSnapshot]
+) -> Void
+  i: Usize = 0
+  while i < count
+    rec = batch[i]
+    sid = rec.svc_id.to_usize
+    b = snap.*.buckets[sid]
+    b.add(rec, slow_ms)
+    snap.*.buckets[sid] = b
+    snap.*.parsed_records += 1
+    i += 1
+  end
+  snap.*.windows_processed += 1
+end
+
+# Hot path: zero GC allocations across all 20,000 records.
+# Each 256-record window uses a scoped arena scratch slice that resets on block exit.
+@[nogc]
+def aggregate_telemetry_nogc(bytes: Slice[U8], slow_ms: I64) -> AnalyticsSnapshot
+  snap = AnalyticsSnapshot.zero()
+  cursor: Usize = 0
+  while cursor < bytes.len
+    with_arena(8192) do |scratch|
+      window = scratch.alloc_slice[RawRecord](arena_window_cap)
+      filled: Usize = 0
+      while cursor < bytes.len and filled < arena_window_cap
+        line_start = cursor
+        while cursor < bytes.len and bytes[cursor] != '\n'
+          cursor += 1
+        end
+        line_end = cursor
+        if cursor < bytes.len and bytes[cursor] == '\n'
+          cursor += 1
+        end
+        if line_end > line_start
+          rec = parse_record_line(bytes, line_start, line_end)
+          if rec != nil
+            window[filled] = rec
+            filled += 1
+          end
+        end
+      end
+      if filled > 0
+        fold_window(window, filled, slow_ms, &snap)
+      end
+    end
+  end
+  snap
+end
+
+def main() -> I32
+  names = ["auth", "checkout", "search", "billing"]
+  raw_stream = build_telemetry_stream(total_records_target)
+  snap = aggregate_telemetry_nogc(raw_stream.slice(0, raw_stream.len), 120)
+
+  summaries = Array[ServiceSummary].new()
+  rows = Array[String].new()
+  s: Usize = 0
+  while s < service_count
+    b = snap.buckets[s]
+    item = ServiceSummary.new(
+      s.to_i64,
+      names[s],
+      b.requests,
+      b.errors,
+      b.p95_alerts,
+      b.total_ms,
+      b.max_ms
+    )
+    summaries.push(item)
+    rows.push(item.format_row())
+    s += 1
+  end
+
+  puts("records=#{snap.parsed_records} windows=#{snap.windows_processed}")
+  puts(str.join(rows, "\n"))
+
+  if snap.parsed_records != 20000
+    return 1
+  end
+  0
+end

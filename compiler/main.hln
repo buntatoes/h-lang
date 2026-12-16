@@ -13,7 +13,367 @@ import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--mem-profile] [--mem-trace] [--incremental] [--no-cache] [--clean-cache] [--cache-dir <dir>] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+end
+
+g_exe_digest_ready: Bool = false
+g_exe_digest_ok: Bool = false
+g_exe_h0: U64 = 0
+g_exe_h1: U64 = 0
+g_exe_h2: U64 = 0
+g_exe_h3: U64 = 0
+
+class CacheHasher
+  h0: U64
+  h1: U64
+  h2: U64
+  h3: U64
+
+  def initialize(@h0: U64, @h1: U64, @h2: U64, @h3: U64)
+  end
+
+  def feed_u64(v: U64) -> Void
+    p0: U64 = 1099511628211
+    p1: U64 = 14029467366897019727
+    p2: U64 = 11400714785074694791
+    p3: U64 = 1609587929392839161
+    @h0 = (@h0 ^ v) * p0
+    @h1 = (@h1 ^ (v + 0x9e3779b97f4a7c15)) * p1
+    @h2 = (@h2 ^ ((v << 13) | (v >> 51))) * p2
+    @h3 = (@h3 ^ ((v << 31) | (v >> 33))) * p3
+  end
+
+  def feed_bool(b: Bool) -> Void
+    if b
+      self.feed_u64(1)
+    else
+      self.feed_u64(0)
+    end
+  end
+
+  def feed_str(s: String) -> Void
+    n = s.len
+    self.feed_u64(n.to_u64)
+    p = s.cstr
+    i: Usize = 0
+    while i + 8 <= n
+      w = p[i].to_u64 | (p[i + 1].to_u64 << 8) | (p[i + 2].to_u64 << 16) | (p[i + 3].to_u64 << 24) | (p[i + 4].to_u64 << 32) | (p[i + 5].to_u64 << 40) | (p[i + 6].to_u64 << 48) | (p[i + 7].to_u64 << 56)
+      self.feed_u64(w)
+      i += 8
+    end
+    if i < n
+      tail: U64 = 0
+      sh: U64 = 0
+      while i < n
+        tail = tail | (p[i].to_u64 << sh)
+        sh += 8
+        i += 1
+      end
+      self.feed_u64(tail)
+    end
+  end
+
+  def finish_hex() -> String
+    a0 = cache_avalanche64(@h0 ^ @h3)
+    a1 = cache_avalanche64(@h1 ^ @h0)
+    a2 = cache_avalanche64(@h2 ^ @h1)
+    a3 = cache_avalanche64(@h3 ^ @h2)
+    "#{u64_to_hex16(a0)}#{u64_to_hex16(a1)}#{u64_to_hex16(a2)}#{u64_to_hex16(a3)}"
+  end
+end
+
+def cache_avalanche64(x: U64) -> U64
+  z = x + 0x9e3779b97f4a7c15
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+  z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+  z ^ (z >> 31)
+end
+
+def u64_to_hex16(v: U64) -> String
+  digits = "0123456789abcdef"
+  buf = Array[U8].new()
+  i: I32 = 15
+  while i >= 0
+    nib = ((v >> (i.to_u64 * 4)) & 15).to_usize
+    buf.push(digits[nib])
+    i -= 1
+  end
+  String.from_bytes(buf.as_slice.ptr, 16)
+end
+
+def ensure_self_exe_digest() -> Bool
+  if g_exe_digest_ready
+    return g_exe_digest_ok
+  end
+  g_exe_digest_ready = true
+  ep = os.exe_path()
+  if ep.len == 0
+    return false
+  end
+  raw = os.read_file(ep)
+  if raw == nil
+    return false
+  end
+  if raw != nil
+    if raw.len == 0
+      return false
+    end
+    ch = CacheHasher.new(14695981039346656037, 0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b)
+    ch.feed_str(raw)
+    g_exe_h0 = ch.h0
+    g_exe_h1 = ch.h1
+    g_exe_h2 = ch.h2
+    g_exe_h3 = ch.h3
+    g_exe_digest_ok = true
+    return true
+  end
+  false
+end
+
+def resolve_cache_dir(cache_dir_opt: String) -> String
+  if cache_dir_opt.len > 0
+    return strip_trailing_slash(cache_dir_opt)
+  end
+  env_d = os.getenv("HL_CACHE_DIR")
+  if env_d != nil
+    if env_d.len > 0
+      return strip_trailing_slash(env_d)
+    end
+  end
+  join_temp("hlc-cache")
+end
+
+def compute_obj_cache_key(
+  backend: String,
+  entry_path: String,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  cpu_name: String,
+  reloc_mode: I32,
+  default_visibility: String,
+  symbol_prefix: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  lib_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
+  debug_info: Bool,
+  cfg_flags: Array[String],
+  opt_level: I32,
+  cc_opt: String,
+  sysroot_opt: String
+) -> String
+  mi: Usize = 0
+  while mi < mods.len
+    if str_contains(mods[mi].source, "Embed.")
+      return ""
+    end
+    mi += 1
+  end
+  if !ensure_self_exe_digest()
+    return ""
+  end
+  ch = CacheHasher.new(g_exe_h0, g_exe_h1, g_exe_h2, g_exe_h3)
+  ch.feed_str("hlc-obj-cache-v1")
+  ch.feed_str(backend)
+  ch.feed_u64(opt_level.to_u64)
+  ch.feed_bool(debug_info)
+  ch.feed_str(target_triple)
+  ch.feed_str(os.os_name())
+  ch.feed_str(os.arch_name())
+  ch.feed_str(cpu_name)
+  ch.feed_u64(reloc_mode.to_u64)
+  ch.feed_str(default_visibility)
+  ch.feed_str(symbol_prefix)
+  ch.feed_bool(no_gc_mode)
+  ch.feed_bool(freestanding_mode)
+  ch.feed_bool(lib_mode)
+  ch.feed_bool(mem_profile_mode)
+  ch.feed_bool(mem_trace_mode)
+  ch.feed_str(cc_opt)
+  ch.feed_str(sysroot_opt)
+  ch.feed_str(entry_path)
+  ch.feed_u64(cfg_flags.len.to_u64)
+  ci: Usize = 0
+  while ci < cfg_flags.len
+    ch.feed_str(cfg_flags[ci])
+    ci += 1
+  end
+  ch.feed_u64(mods.len.to_u64)
+  mi = 0
+  while mi < mods.len
+    m = mods[mi]
+    ch.feed_u64(m.id.to_u64)
+    ch.feed_bool(m.is_entry)
+    ch.feed_str(m.name)
+    ch.feed_str(m.file_path)
+    ch.feed_str(m.source)
+    mi += 1
+  end
+  ch.finish_hex()
+end
+
+def norm_flag_chars(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 65 and c <= 90
+      buf.push(c + 32)
+    elsif c != 45 and c != 95
+      buf.push(c)
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+def edit_distance_bounded(a: String, b: String) -> I32
+  m = a.len
+  n = b.len
+  if m > n + 3 or n > m + 3
+    return 99
+  end
+  prev = Array[I32].new()
+  curr = Array[I32].new()
+  j: Usize = 0
+  while j <= n
+    prev.push(j.to_i32)
+    curr.push(0)
+    j += 1
+  end
+  i: Usize = 0
+  while i < m
+    curr[0] = (i + 1).to_i32
+    j = 0
+    while j < n
+      cost: I32 = 1
+      if a[i] == b[j]
+        cost = 0
+      end
+      del_c = prev[j + 1] + 1
+      ins_c = curr[j] + 1
+      sub_c = prev[j] + cost
+      best = del_c
+      if ins_c < best
+        best = ins_c
+      end
+      if sub_c < best
+        best = sub_c
+      end
+      curr[j + 1] = best
+      j += 1
+    end
+    j = 0
+    while j <= n
+      prev[j] = curr[j]
+      j += 1
+    end
+    i += 1
+  end
+  prev[n]
+end
+
+def suggest_cli_flag(arg: String) -> String
+  eq_idx: Usize = 0
+  head = arg
+  while eq_idx < arg.len
+    if arg[eq_idx] == '='
+      head = arg.slice(0, eq_idx).to_string
+      break
+    end
+    eq_idx += 1
+  end
+  nf = norm_flag_chars(head)
+  if nf.len == 0
+    return ""
+  end
+  if nf == "nogc" or nf == "withoutgc" or nf == "disablegc"
+    return "--no-gc"
+  end
+  if nf == "nocache" or nf == "disablecache"
+    return "--no-cache"
+  end
+  if nf == "cleancache" or nf == "clearcache" or nf == "purgecache"
+    return "--clean-cache"
+  end
+  if nf == "cachedir" or nf == "cache"
+    return "--cache-dir"
+  end
+  if nf == "inc" or nf == "incr" or has_prefix(nf, "increment")
+    return "--incremental"
+  end
+  if has_prefix(nf, "memtr") or nf == "tracemem" or nf == "memorytrace"
+    return "--mem-trace"
+  end
+  if has_prefix(nf, "mem") or nf == "profilemem" or nf == "memoryprofile"
+    return "--mem-profile"
+  end
+  if has_prefix(nf, "free")
+    return "--freestanding"
+  end
+  if has_prefix(nf, "strict")
+    return "--strict-memory"
+  end
+
+  known = [
+    "--no-gc",
+    "--freestanding",
+    "--strict-memory",
+    "--mem-profile",
+    "--mem-trace",
+    "--incremental",
+    "--no-cache",
+    "--clean-cache",
+    "--cache-dir",
+    "--backend",
+    "--cfg",
+    "--locked",
+    "--offline",
+    "--shared",
+    "--static-lib",
+    "--target",
+    "--cpu",
+    "--pic",
+    "--no-pic",
+    "--reloc",
+    "--visibility",
+    "--symbol-prefix",
+    "--linker",
+    "--cc",
+    "--sysroot",
+    "--def",
+    "--emit-llvm",
+    "--emit-c",
+    "--emit-c-header",
+    "--runtime",
+    "--run",
+    "--version",
+    "--help"
+  ]
+  best_flag = ""
+  best_dist: I32 = 3
+  ki: Usize = 0
+  while ki < known.len
+    kf = known[ki]
+    kn = norm_flag_chars(kf)
+    if kn == nf
+      return kf
+    end
+    d = edit_distance_bounded(nf, kn)
+    if d < best_dist
+      best_dist = d
+      best_flag = kf
+    end
+    ki += 1
+  end
+  if best_dist <= 2
+    return best_flag
+  end
+  ""
 end
 
 @[cfg(not(no_llvm))]
@@ -1303,6 +1663,8 @@ def emit_llvm_or_obj(
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
   debug_info: Bool,
   cfg_flags: Array[String],
   emit_llvm: Bool,
@@ -1336,6 +1698,9 @@ def emit_llvm_or_obj(
   end
   if lib_mode
     cg.enable_lib_mode()
+  end
+  if mem_profile_mode
+    cg.enable_mem_profile(mem_trace_mode)
   end
   if debug_info
     cg.enable_debug()
@@ -1389,6 +1754,8 @@ def emit_llvm_or_obj(
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
   debug_info: Bool,
   cfg_flags: Array[String],
   emit_llvm: Bool,
@@ -1412,13 +1779,50 @@ def compile_checked_to_obj(
   no_gc_mode: Bool,
   freestanding_mode: Bool,
   lib_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
   debug_info: Bool,
   cfg_flags: Array[String],
   obj_out: String,
   opt_level: I32,
   cc_opt: String,
-  sysroot_opt: String
+  sysroot_opt: String,
+  cache_dir: String
 ) -> Bool
+  cache_obj = ""
+  if cache_dir.len > 0
+    ckey = compute_obj_cache_key(backend, entry_path, mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, lib_mode, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, opt_level, cc_opt, sysroot_opt)
+    if ckey.len > 0
+      ext = ".o"
+      if is_windows_target(target_triple)
+        ext = ".obj"
+      end
+      if os.os_name() == "windows"
+        cache_obj = "#{cache_dir}\\#{ckey}#{ext}"
+      else
+        cache_obj = "#{cache_dir}/#{ckey}#{ext}"
+      end
+      if os.file_exists(cache_obj)
+        hit_bytes = os.read_file(cache_obj)
+        if hit_bytes != nil
+          if hit_bytes.len > 0
+            tmp_out = "#{obj_out}.tmp.#{os.getpid()}"
+            if os.write_file(tmp_out, hit_bytes) == 0
+              if os.rename_file(tmp_out, obj_out)
+                return true
+              end
+              _ = os.remove_file(tmp_out)
+            end
+            if os.write_file(obj_out, hit_bytes) == 0
+              return true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  ok = false
   if backend == "c"
     ce = CEmitter.new()
     ce.set_target_info(tc.target_info)
@@ -1429,6 +1833,9 @@ def compile_checked_to_obj(
     end
     if lib_mode
       ce.enable_lib_mode()
+    end
+    if mem_profile_mode
+      ce.enable_mem_profile(mem_trace_mode)
     end
     c_src = ce.emit_checked(tc, mods)
     ce_err = ce.err_msg
@@ -1441,12 +1848,28 @@ def compile_checked_to_obj(
       return false
     end
     if c_src != nil
-      return compile_c_to_obj(c_src, obj_out, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, freestanding_mode, cc_opt, sysroot_opt)
+      ok = compile_c_to_obj(c_src, obj_out, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, freestanding_mode, cc_opt, sysroot_opt)
     end
-    return false
+  else
+    ok = emit_llvm_or_obj(entry_path, tc, mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, lib_mode, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, false, obj_out, opt_level)
   end
 
-  emit_llvm_or_obj(entry_path, tc, mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, lib_mode, debug_info, cfg_flags, false, obj_out, opt_level)
+  if ok and cache_obj.len > 0
+    built_bytes = os.read_file(obj_out)
+    if built_bytes != nil
+      if built_bytes.len > 0
+        if os.mkdir_all(cache_dir)
+          tmp_cache = "#{cache_obj}.tmp.#{os.getpid()}"
+          if os.write_file(tmp_cache, built_bytes) == 0
+            if !os.rename_file(tmp_cache, cache_obj)
+              _ = os.remove_file(tmp_cache)
+            end
+          end
+        end
+      end
+    end
+  end
+  ok
 end
 
 def run_test_file(
@@ -1465,6 +1888,8 @@ def run_test_file(
   symbol_prefix: String,
   no_gc_mode: Bool,
   freestanding_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
   linker_opt: String,
   backend: String,
   cfg_flags: Array[String],
@@ -1632,7 +2057,7 @@ def run_test_file(
     return false
   end
 
-  ok = compile_checked_to_obj(backend, tfile, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, false, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt)
+  ok = compile_checked_to_obj(backend, tfile, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, false, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt, "")
   _ = os.remove_file(harness_path)
   if !ok
     return false
@@ -1666,6 +2091,8 @@ def run_test_suite(
   symbol_prefix: String,
   no_gc_mode: Bool,
   freestanding_mode: Bool,
+  mem_profile_mode: Bool,
+  mem_trace_mode: Bool,
   linker_opt: String,
   backend: String,
   cfg_flags: Array[String],
@@ -1703,7 +2130,7 @@ def run_test_suite(
   failed_files: I64 = 0
   i: Usize = 0
   while i < files.len
-    if run_test_file(files[i], runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, linker_opt, backend, cfg_flags, cc_opt, sysroot_opt)
+    if run_test_file(files[i], runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, mem_profile_mode, mem_trace_mode, linker_opt, backend, cfg_flags, cc_opt, sysroot_opt)
       passed_files += 1
     else
       failed_files += 1
@@ -1757,6 +2184,12 @@ def main() -> I32
   locked_mode = false
   offline_mode = false
   strict_memory = false
+  mem_profile_mode = false
+  mem_trace_mode = false
+  incremental_explicit = false
+  no_cache_mode = false
+  clean_cache_mode = false
+  cache_dir_opt = ""
   def_file = ""
   run_after = false
   test_mode = false
@@ -1824,6 +2257,26 @@ def main() -> I32
     elsif arg == "--freestanding"
       freestanding_mode = true
       no_gc_mode = true
+    elsif arg == "--mem-profile"
+      mem_profile_mode = true
+    elsif arg == "--mem-trace"
+      mem_profile_mode = true
+      mem_trace_mode = true
+    elsif arg == "--incremental"
+      incremental_explicit = true
+    elsif arg == "--no-cache"
+      no_cache_mode = true
+    elsif arg == "--clean-cache"
+      clean_cache_mode = true
+    elsif arg == "--cache-dir"
+      if i + 1 >= n
+        os.eputs("hlc: expected directory path after '--cache-dir'")
+        return 1
+      end
+      i += 1
+      cache_dir_opt = os.argv(i)
+    elsif has_prefix(arg, "--cache-dir=") and arg.len > 12
+      cache_dir_opt = arg.slice(12, arg.len).to_string
     elsif arg == "--pic" or arg == "-fPIC" or arg == "-fpic"
       reloc_mode = 2
     elsif arg == "--no-pic" or arg == "-fno-pic" or arg == "-fno-PIC" or arg == "--static-reloc"
@@ -1957,6 +2410,13 @@ def main() -> I32
     elsif arg == "-h" or arg == "--help"
       print_usage()
       return 0
+    elsif has_prefix(arg, "-") and arg != "-"
+      os.eputs("hlc: unknown option '#{arg}'")
+      hint = suggest_cli_flag(arg)
+      if hint.len > 0
+        os.eputs("  = help: did you mean '#{hint}'?")
+      end
+      return 1
     elsif input_path.len == 0
       input_path = arg
     else
@@ -1981,6 +2441,40 @@ def main() -> I32
 
   if debug_info and !opt_explicit
     opt_level = 0
+  end
+
+  if freestanding_mode and (mem_profile_mode or mem_trace_mode)
+    os.eputs("hlc: '--freestanding' cannot be combined with '--mem-profile' or '--mem-trace' because freestanding builds omit the OS/libc runtime and profiling counters")
+    os.eputs("  = help: use '--no-gc --mem-profile' to profile Arena and Heap allocations without the GC")
+    return 1
+  end
+
+  if test_mode and freestanding_mode
+    os.eputs("hlc: 'hlc test' cannot be combined with '--freestanding' because the test runner requires OS I/O")
+    os.eputs("  = help: test freestanding modules by importing them into a host 'hlc test' file or compiling with 'hlc -c --freestanding'")
+    return 1
+  end
+
+  if run_after and emit_shared
+    os.eputs("hlc: '--shared' cannot be combined with 'run' or '--run' because shared libraries have no 'main' entry point to execute")
+    os.eputs("  = help: build the shared library without 'run'/'--run' (e.g. 'hlc --shared <file.hln>')")
+    return 1
+  end
+
+  resolved_cache_dir = resolve_cache_dir(cache_dir_opt)
+  if clean_cache_mode
+    _ = os.remove_all(resolved_cache_dir)
+    if input_path.len == 0 and !test_mode
+      return 0
+    end
+  end
+  env_inc = os.getenv("HL_INCREMENTAL")
+  env_inc_on = env_inc != nil and (env_inc == "1" or env_inc == "true")
+  env_nc = os.getenv("HL_NO_CACHE")
+  env_nc_on = env_nc != nil and (env_nc == "1" or env_nc == "true")
+  active_cache_dir = ""
+  if !no_cache_mode and !env_nc_on and (incremental_explicit or env_inc_on or cache_dir_opt.len > 0)
+    active_cache_dir = resolved_cache_dir
   end
 
   if test_mode
@@ -2042,13 +2536,24 @@ def main() -> I32
       end
     end
 
+    if freestanding_mode and (mem_profile_mode or mem_trace_mode)
+      os.eputs("hlc: '--freestanding' cannot be combined with '--mem-profile' or '--mem-trace' because freestanding builds omit the OS/libc runtime and profiling counters")
+      os.eputs("  = help: use '--no-gc --mem-profile' to profile Arena and Heap allocations without the GC")
+      return 1
+    end
+    if freestanding_mode
+      os.eputs("hlc: 'hlc test' cannot be combined with '--freestanding' because the test runner requires OS I/O")
+      os.eputs("  = help: test freestanding modules by importing them into a host 'hlc test' file or compiling with 'hlc -c --freestanding'")
+      return 1
+    end
+
     if freestanding_mode and !runtime_explicit
       runtime_path = ""
     elsif no_gc_mode and !runtime_explicit
       runtime_path = detect_nogc_runtime_path(h_home, target_triple, linker_opt)
     end
 
-    return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, linker_opt, backend, cfg_flags, cc_opt, sysroot_opt)
+    return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, mem_profile_mode, mem_trace_mode, linker_opt, backend, cfg_flags, cc_opt, sysroot_opt)
   end
 
   if input_path.len == 0 or (!has_suffix(input_path, ".hln") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
@@ -2160,13 +2665,25 @@ def main() -> I32
     runtime_path = detect_nogc_runtime_path(h_home, target_triple, linker_opt)
   end
 
+  if freestanding_mode and (mem_profile_mode or mem_trace_mode)
+    os.eputs("hlc: '--freestanding' cannot be combined with '--mem-profile' or '--mem-trace' because freestanding builds omit the OS/libc runtime and profiling counters")
+    os.eputs("  = help: use '--no-gc --mem-profile' to profile Arena and Heap allocations without the GC")
+    return 1
+  end
+
   if emit_shared and emit_static_lib
     os.eputs("hlc: '--shared' and '--static-lib' cannot be combined")
     return 1
   end
 
-  if run_after and (emit_shared or emit_static_lib or emit_obj_only)
-    os.eputs("hlc: '--run' cannot be combined with '-c', '--shared', or '--static-lib'")
+  if run_after and emit_shared
+    os.eputs("hlc: '--shared' cannot be combined with 'run' or '--run' because shared libraries have no 'main' entry point to execute")
+    os.eputs("  = help: build the shared library without 'run'/'--run' (e.g. 'hlc --shared <file.hln>')")
+    return 1
+  end
+
+  if run_after and (emit_static_lib or emit_obj_only)
+    os.eputs("hlc: '--run' cannot be combined with '-c' or '--static-lib'")
     return 1
   end
 
@@ -2202,6 +2719,9 @@ def main() -> I32
     end
     if emit_shared or emit_static_lib
       ce.enable_lib_mode()
+    end
+    if mem_profile_mode
+      ce.enable_mem_profile(mem_trace_mode)
     end
     c_src = ce.emit_checked(tc, loader.mods)
     ce_err = ce.err_msg
@@ -2251,7 +2771,7 @@ def main() -> I32
   end
 
   if emit_llvm
-    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, true, output_path, opt_level)
+    if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, true, output_path, opt_level)
       return 1
     end
     return 0
@@ -2268,7 +2788,7 @@ def main() -> I32
         obj_out = "#{strip_hl_ext(entry_path)}.o"
       end
     end
-    ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt)
+    ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt, active_cache_dir)
     if !ok_c
       return 1
     end
@@ -2279,7 +2799,7 @@ def main() -> I32
   if win_target
     obj_path = join_temp("hl_self_#{pid}.obj")
   end
-  ok = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt)
+  ok = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, obj_path, opt_level, cc_opt, sysroot_opt, active_cache_dir)
   if !ok
     return 1
   end

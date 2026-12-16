@@ -1,0 +1,329 @@
+# Hybrid Pattern 2: GC Route Dispatcher + @[nogc] Arena HTTP/KV Frame Parser
+# Run: hlc run examples/hybrid/02_http_frame_parser_hybrid.hln
+
+import str
+
+const route_none: I64 = 0
+const route_events: I64 = 1
+const route_ingest: I64 = 2
+const route_health: I64 = 3
+
+# High-level GC route handler and response builder.
+class RouteEndpoint
+  route_id: I64
+  method: String
+  path: String
+  service_tag: String
+
+  def initialize(@route_id: I64, @method: String, @path: String, @service_tag: String)
+  end
+
+  def render_response(req_id: String, user: String, limit: I64, header_count: I64) -> String
+    "200 OK [#{@service_tag}] req_id=#{req_id} user=#{user} limit=#{limit} headers=#{header_count}"
+  end
+end
+
+# Offset span into the caller's raw frame buffer (contains no arena pointers).
+struct ByteSpan
+  off: Usize
+  len: Usize
+end
+
+struct KvSpan
+  key: ByteSpan
+  val: ByteSpan
+end
+
+# Pure value summary returned out of the @[nogc] arena parser.
+struct FrameMatch
+  route_id: I64
+  header_count: I64
+  query_count: I64
+  limit_param: I64
+  req_id_span: ByteSpan
+  user_span: ByteSpan
+end
+
+@[nogc]
+def trim_ascii_span(buf: Slice[U8], start: Usize, stop: Usize) -> ByteSpan
+  a = start
+  b = stop
+  while a < b and (buf[a] == ' ' or buf[a] == '\t' or buf[a] == '\r')
+    a += 1
+  end
+  while b > a and (buf[b - 1] == ' ' or buf[b - 1] == '\t' or buf[b - 1] == '\r')
+    b -= 1
+  end
+  ByteSpan.new(a, b - a)
+end
+
+@[nogc]
+def span_eq_lit(buf: Slice[U8], sp: ByteSpan, lit: String) -> Bool
+  if sp.len != lit.len
+    return false
+  end
+  i: Usize = 0
+  while i < sp.len
+    if buf[sp.off + i] != lit[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def span_eq_ci_lit(buf: Slice[U8], sp: ByteSpan, lit: String) -> Bool
+  if sp.len != lit.len
+    return false
+  end
+  i: Usize = 0
+  while i < sp.len
+    ca = buf[sp.off + i]
+    cb = lit[i]
+    if ca >= 'A' and ca <= 'Z'
+      ca = ca + 32
+    end
+    if cb >= 'A' and cb <= 'Z'
+      cb = cb + 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def parse_span_i64(buf: Slice[U8], sp: ByteSpan, fallback: I64) -> I64
+  if sp.len == 0
+    return fallback
+  end
+  acc: I64 = 0
+  i: Usize = 0
+  while i < sp.len
+    ch = buf[sp.off + i]
+    if ch < '0' or ch > '9'
+      return fallback
+    end
+    acc = acc * 10 + (ch - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def match_route_id_nogc(buf: Slice[U8], method_sp: ByteSpan, path_sp: ByteSpan) -> I64
+  if span_eq_lit(buf, method_sp, "GET") and span_eq_lit(buf, path_sp, "/v1/events")
+    return route_events
+  end
+  if span_eq_lit(buf, method_sp, "POST") and span_eq_lit(buf, path_sp, "/v1/ingest")
+    return route_ingest
+  end
+  if span_eq_lit(buf, method_sp, "GET") and span_eq_lit(buf, path_sp, "/healthz")
+    return route_health
+  end
+  route_none
+end
+
+@[nogc]
+def parse_query_into_arena(buf: Slice[U8], qsp: ByteSpan, out_kv: Slice[KvSpan]) -> Usize
+  if qsp.len == 0
+    return 0
+  end
+  count: Usize = 0
+  pos = qsp.off
+  stop = qsp.off + qsp.len
+  while pos < stop and count < out_kv.len
+    seg_end = pos
+    while seg_end < stop and buf[seg_end] != '&'
+      seg_end += 1
+    end
+    eq_pos = pos
+    while eq_pos < seg_end and buf[eq_pos] != '='
+      eq_pos += 1
+    end
+    if eq_pos < seg_end
+      ksp = trim_ascii_span(buf, pos, eq_pos)
+      vsp = trim_ascii_span(buf, eq_pos + 1, seg_end)
+      out_kv[count] = KvSpan.new(ksp, vsp)
+      count += 1
+    end
+    pos = seg_end + 1
+  end
+  count
+end
+
+# Hot path: parses request line, query params, and headers inside a 512-byte inline stack arena.
+@[nogc]
+def parse_http_frame_nogc(frame: Slice[U8]) -> FrameMatch
+  with_arena(512) do |scratch|
+    headers = scratch.alloc_slice[KvSpan](12)
+    queries = scratch.alloc_slice[KvSpan](8)
+
+    line_end: Usize = 0
+    while line_end < frame.len and frame[line_end] != '\n'
+      line_end += 1
+    end
+    sp1: Usize = 0
+    while sp1 < line_end and frame[sp1] != ' '
+      sp1 += 1
+    end
+    sp2 = sp1 + 1
+    while sp2 < line_end and frame[sp2] != ' '
+      sp2 += 1
+    end
+    if sp1 >= line_end or sp2 > line_end
+      return FrameMatch.zero()
+    end
+
+    method_sp = trim_ascii_span(frame, 0, sp1)
+    target_sp = trim_ascii_span(frame, sp1 + 1, sp2)
+    qmark: Usize = 0
+    has_q = false
+    while qmark < target_sp.len
+      if frame[target_sp.off + qmark] == '?'
+        has_q = true
+        break
+      end
+      qmark += 1
+    end
+
+    path_sp = target_sp
+    query_sp = ByteSpan.new(0, 0)
+    if has_q
+      path_sp = ByteSpan.new(target_sp.off, qmark)
+      q_off = target_sp.off + qmark + 1
+      q_len = target_sp.len - qmark - 1
+      query_sp = ByteSpan.new(q_off, q_len)
+    end
+
+    rid = match_route_id_nogc(frame, method_sp, path_sp)
+    q_count = parse_query_into_arena(frame, query_sp, queries)
+
+    h_count: Usize = 0
+    cur = line_end + 1
+    while cur < frame.len and h_count < headers.len
+      hend = cur
+      while hend < frame.len and frame[hend] != '\n'
+        hend += 1
+      end
+      trimmed = trim_ascii_span(frame, cur, hend)
+      if trimmed.len == 0
+        break
+      end
+      colon = trimmed.off
+      tstop = trimmed.off + trimmed.len
+      while colon < tstop and frame[colon] != ':'
+        colon += 1
+      end
+      if colon < tstop
+        hk = trim_ascii_span(frame, trimmed.off, colon)
+        hv = trim_ascii_span(frame, colon + 1, tstop)
+        headers[h_count] = KvSpan.new(hk, hv)
+        h_count += 1
+      end
+      cur = hend + 1
+    end
+
+    limit_val: I64 = 25
+    user_span = ByteSpan.new(0, 0)
+    qi: Usize = 0
+    while qi < q_count
+      qkv = queries[qi]
+      if span_eq_lit(frame, qkv.key, "limit")
+        limit_val = parse_span_i64(frame, qkv.val, 25)
+      elsif span_eq_lit(frame, qkv.key, "user")
+        user_span = qkv.val
+      end
+      qi += 1
+    end
+
+    req_id_span = ByteSpan.new(0, 0)
+    hi: Usize = 0
+    while hi < h_count
+      hkv = headers[hi]
+      if span_eq_ci_lit(frame, hkv.key, "x-request-id")
+        req_id_span = hkv.val
+      elsif user_span.len == 0 and span_eq_ci_lit(frame, hkv.key, "x-user")
+        user_span = hkv.val
+      end
+      hi += 1
+    end
+
+    return FrameMatch.new(
+      rid,
+      h_count.to_i64,
+      q_count.to_i64,
+      limit_val,
+      req_id_span,
+      user_span
+    )
+  end
+  FrameMatch.zero()
+end
+
+def promote_span_or(raw: String, sp: ByteSpan, fallback: String) -> String
+  if sp.len == 0
+    return fallback
+  end
+  raw.slice(sp.off, sp.off + sp.len).to_string
+end
+
+def find_endpoint(endpoints: Array[RouteEndpoint], route_id: I64) -> RouteEndpoint?
+  i: Usize = 0
+  while i < endpoints.len
+    if endpoints[i].route_id == route_id
+      return endpoints[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def main() -> I32
+  endpoints = [
+    RouteEndpoint.new(route_events, "GET", "/v1/events", "events-read"),
+    RouteEndpoint.new(route_ingest, "POST", "/v1/ingest", "events-write")
+  ]
+
+  frames = [
+    "GET /v1/events?limit=100&user=ada HTTP/1.1\r\nHost: api.example.test\r\nX-Request-Id: req-901\r\n\r\n",
+    "GET /healthz HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
+    "POST /v1/ingest?limit=500 HTTP/1.1\r\nHost: api.example.test\r\nX-Request-Id: req-902\r\nX-User: grace\r\nContent-Length: 0\r\n\r\n",
+    "GET /unknown?debug=1 HTTP/1.1\r\nHost: api.example.test\r\n\r\n"
+  ]
+
+  responses = Array[String].new()
+  health_hits: I64 = 0
+  dropped: I64 = 0
+
+  fi: Usize = 0
+  while fi < frames.len
+    raw = frames[fi]
+    parsed = parse_http_frame_nogc(raw.slice(0, raw.len))
+    if parsed.route_id == route_health
+      health_hits += 1
+    elsif parsed.route_id == route_none
+      dropped += 1
+    else
+      ep = find_endpoint(endpoints, parsed.route_id)
+      if ep != nil
+        # Only matched application routes promote extracted byte spans to GC Strings.
+        req_id = promote_span_or(raw, parsed.req_id_span, "anon-req")
+        user = promote_span_or(raw, parsed.user_span, "system")
+        responses.push(ep.render_response(req_id, user, parsed.limit_param, parsed.header_count))
+      end
+    end
+    fi += 1
+  end
+
+  puts("matched=#{responses.len} health=#{health_hits} dropped=#{dropped}")
+  puts(str.join(responses, "\n"))
+
+  if responses.len != 2 or health_hits != 1 or dropped != 1
+    return 1
+  end
+  0
+end

@@ -1,0 +1,414 @@
+import "std/test" as t
+import "std/mem_profile" as mp
+import "std/time" as time
+import "std/env" as env
+import "std/fs" as fs
+import "std/str" as str
+import "std/process" as process
+
+extern "C" def hl_gc_collect() -> Void = "hl_gc_collect"
+
+class ProfNode
+  id: I64
+  tag: String
+
+  def initialize(@id: I64, @tag: String)
+  end
+end
+
+@[repr(C)]
+struct ProfPair
+  a: I64
+  b: I64
+end
+
+def run_gc_child_workload_and_exit() -> Void
+  keep = Array[ProfNode].new()
+  i: I64 = 0
+  while i < 120
+    keep.push(ProfNode.new(i, "child-item-#{i}"))
+    i += 1
+  end
+  j: I64 = 0
+  while j < 80
+    dead = Array[U8].new()
+    k: I64 = 0
+    while k < 1024
+      dead.push((k & 255).to_u8)
+      k += 1
+    end
+    j += 1
+  end
+  hl_gc_collect()
+
+  hbuf = Heap.alloc_slice[U8](65536)
+  hbuf[0] = 7
+  Heap.free_slice(hbuf)
+
+  with_arena(64) do |a|
+    abuf = a.alloc_slice[U8](65536)
+    abuf[0] = 9
+    mp.record_arena(65536, 1)
+  end
+
+  if keep.len == 120
+    process.exit(0)
+  end
+  process.exit(1)
+end
+
+def test_gc_alloc_and_pause_attribution() -> Void
+  child_mode = env.get("HL_MEM_TEST_CHILD")
+  if child_mode != nil and child_mode == "gc"
+    run_gc_child_workload_and_exit()
+    return
+  end
+
+  hl_gc_collect()
+  mp.reset()
+  s_init = mp.snapshot()
+  t.assert_eq_u64(s_init.gc_alloc_bytes, 0, "reset zeroes gc_alloc_bytes")
+  t.assert_eq_u64(s_init.gc_alloc_count, 0, "reset zeroes gc_alloc_count")
+  t.assert_eq_u64(s_init.gc_collections, 0, "reset zeroes gc_collections")
+  t.assert_eq_u64(s_init.gc_pause_ns_total, 0, "reset zeroes gc_pause_ns_total")
+  t.assert_eq_u64(s_init.gc_pause_ns_max, 0, "reset zeroes gc_pause_ns_max")
+  t.assert_eq_u64(s_init.gc_pause_ns_last, 0, "reset zeroes gc_pause_ns_last")
+
+  t0 = time.monotonic_ns()
+  live_nodes = Array[ProfNode].new()
+  i: I64 = 0
+  while i < 64
+    live_nodes.push(ProfNode.new(i, "node-#{i}"))
+    i += 1
+  end
+
+  # Verify inline TLAB allocations are reflected immediately without forcing a collection.
+  s_tlab = mp.snapshot()
+  t.assert(s_tlab.gc_alloc_bytes >= 2048, "snapshot accounts for consumed TLAB bytes immediately")
+  t.assert(s_tlab.gc_alloc_count >= 64, "snapshot accounts for consumed TLAB object count immediately")
+
+  # Allocate dead large & small garbage and run explicit collections.
+  r: I64 = 0
+  while r < 40
+    scratch = Array[I64].new()
+    k: I64 = 0
+    while k < 256
+      scratch.push(r + k)
+      k += 1
+    end
+    r += 1
+  end
+
+  hl_gc_collect()
+  hl_gc_collect()
+  t1 = time.monotonic_ns()
+
+  s_after = mp.snapshot()
+  t.assert(s_after.gc_alloc_bytes > s_tlab.gc_alloc_bytes, "gc_alloc_bytes grew after batch allocations")
+  t.assert(s_after.gc_collections >= 2, "gc_collections counted explicit collections")
+  t.assert(s_after.gc_pause_ns_total > 0, "gc_pause_ns_total > 0")
+  t.assert(s_after.gc_pause_ns_last > 0, "gc_pause_ns_last > 0")
+  t.assert(s_after.gc_pause_ns_max >= s_after.gc_pause_ns_last, "gc_pause_ns_max >= gc_pause_ns_last")
+  t.assert(s_after.gc_pause_ns_total >= s_after.gc_pause_ns_max, "gc_pause_ns_total >= gc_pause_ns_max")
+  t.assert(s_after.gc_live_bytes > 0, "gc_live_bytes > 0 while live_nodes retained")
+  t.assert_eq_i64(live_nodes.len.to_i64, 64, "retained live_nodes intact")
+
+  elapsed = t1 - t0
+  if elapsed <= 0
+    elapsed = 1
+  end
+  d = mp.diff(s_init, s_after, elapsed)
+  t.assert_eq_u64(d.gc_bytes, s_after.gc_alloc_bytes, "MemDelta gc_bytes matches")
+  t.assert_eq_u64(d.gc_count, s_after.gc_alloc_count, "MemDelta gc_count matches")
+  t.assert_eq_u64(d.gc_collections, s_after.gc_collections, "MemDelta gc_collections matches")
+  t.assert_eq_u64(d.gc_pause_ns, s_after.gc_pause_ns_total, "MemDelta gc_pause_ns matches")
+  t.assert(d.gc_time_fraction() > 0.0, "gc_time_fraction > 0")
+  t.assert(d.gc_byte_share() > 0.99, "pure GC window has ~1.0 gc_byte_share")
+
+  sum_txt = mp.format_summary(s_after)
+  del_txt = mp.format_delta(d)
+  t.assert(str.contains(sum_txt, "gc=") and str.contains(sum_txt, "colls="), "format_summary includes GC fields")
+  t.assert(str.contains(del_txt, "delta(elapsed=") and str.contains(del_txt, "pause=+"), "format_delta includes delta fields")
+end
+
+def test_manual_heap_exact_counters() -> Void
+  mp.reset()
+  s0 = mp.snapshot()
+  t.assert_eq_u64(s0.heap_alloc_bytes, 0, "initial heap_alloc_bytes == 0")
+  t.assert_eq_u64(s0.heap_alloc_count, 0, "initial heap_alloc_count == 0")
+  t.assert_eq_u64(s0.heap_free_count, 0, "initial heap_free_count == 0")
+
+  p1 = Heap.alloc[ProfPair]()
+  p1.a = 11
+  p1.b = 22
+  s1 = mp.snapshot()
+  t.assert_eq_u64(s1.heap_alloc_bytes, 16, "Heap.alloc[ProfPair] recorded 16 bytes")
+  t.assert_eq_u64(s1.heap_alloc_count, 1, "Heap.alloc[ProfPair] recorded count 1")
+  t.assert_eq_u64(s1.heap_free_count, 0, "no frees yet")
+  t.assert_eq_u64(s1.heap_live_count(), 1, "1 live heap block")
+
+  sl = Heap.alloc_slice[U64](32)
+  sl[0] = 99
+  sl[31] = 100
+  s2 = mp.snapshot()
+  t.assert_eq_u64(s2.heap_alloc_bytes, 272, "Heap.alloc_slice[U64](32) added 256 bytes")
+  t.assert_eq_u64(s2.heap_alloc_count, 2, "heap_alloc_count == 2")
+  t.assert_eq_u64(s2.heap_live_count(), 2, "2 live heap blocks")
+
+  Heap.free(p1)
+  s3 = mp.snapshot()
+  t.assert_eq_u64(s3.heap_free_count, 1, "Heap.free incremented heap_free_count to 1")
+  t.assert_eq_u64(s3.heap_live_count(), 1, "1 live heap block remaining")
+
+  Heap.free_slice(sl)
+  s4 = mp.snapshot()
+  t.assert_eq_u64(s4.heap_alloc_bytes, 272, "heap_alloc_bytes preserved after free")
+  t.assert_eq_u64(s4.heap_alloc_count, 2, "heap_alloc_count preserved after free")
+  t.assert_eq_u64(s4.heap_free_count, 2, "Heap.free_slice incremented heap_free_count to 2")
+  t.assert_eq_u64(s4.heap_live_count(), 0, "0 live heap blocks after all freed")
+
+  d = mp.diff(s0, s4, 5000)
+  t.assert_eq_u64(d.heap_bytes, 272, "MemDelta heap_bytes == 272")
+  t.assert_eq_u64(d.heap_count, 2, "MemDelta heap_count == 2")
+  t.assert_eq_u64(d.heap_frees, 2, "MemDelta heap_frees == 2")
+  t.assert(d.heap_byte_share() > 0.999, "pure Heap window has 1.0 heap_byte_share")
+end
+
+def test_arena_growth_and_mixed_shares() -> Void
+  mp.reset()
+  s0 = mp.snapshot()
+  t.assert_eq_u64(s0.arena_alloc_bytes, 0, "initial arena_alloc_bytes == 0")
+  t.assert_eq_u64(s0.arena_blocks_created, 0, "initial arena_blocks_created == 0")
+
+  # Exceed both 64B requested hint and 512B stack inline buffer so an overflow block is created.
+  with_arena(64) do |a|
+    big = a.alloc_slice[U8](2048)
+    big[0] = 42
+    big[2047] = 99
+    mp.record_arena(2048, 1)
+    s_in = mp.snapshot()
+    t.assert(s_in.arena_blocks_created >= 1, "overflow block created inside with_arena(64)")
+    t.assert_eq_u64(s_in.arena_alloc_bytes, 2048, "arena_alloc_bytes == 2048 inside arena")
+    t.assert_eq_u64(s_in.arena_alloc_count, 1, "arena_alloc_count == 1 inside arena")
+  end
+
+  s1 = mp.snapshot()
+  t.assert(s1.arena_blocks_created >= 1, "arena_blocks_created preserved after destroy")
+  t.assert_eq_u64(s1.arena_alloc_bytes, 2048, "arena destroy does not double-count recorded bytes")
+  t.assert_eq_u64(s1.arena_alloc_count, 1, "arena_alloc_count == 1 after destroy")
+
+  # Inline fast-path allocation recorded via mem_profile.record_arena.
+  with_arena(64) do |a|
+    small = a.alloc_slice[U8](128)
+    small[0] = 1
+    mp.record_arena(128, 2)
+  end
+
+  hp = Heap.alloc_slice[U8](2176)
+  Heap.free_slice(hp)
+
+  s2 = mp.snapshot()
+  t.assert_eq_u64(s2.arena_alloc_bytes, 2176, "cumulative arena_alloc_bytes == 2176")
+  t.assert_eq_u64(s2.arena_alloc_count, 3, "cumulative arena_alloc_count == 3")
+  t.assert_eq_u64(s2.heap_alloc_bytes, 2176, "matching heap_alloc_bytes == 2176")
+
+  d = mp.diff(s0, s2, 10000)
+  t.assert(d.arena_byte_share() > 0.49 and d.arena_byte_share() < 0.51, "50% arena share")
+  t.assert(d.heap_byte_share() > 0.49 and d.heap_byte_share() < 0.51, "50% heap share")
+  t.assert(d.gc_byte_share() < 0.01, "0% gc share")
+end
+
+def find_hlc_for_test() -> String?
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    c1 = "#{out_d}/bin/hlc"
+    if fs.is_executable(c1)
+      return c1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    c2 = "#{bld_d}/bin/hlc"
+    if fs.is_executable(c2)
+      return c2
+    end
+  end
+  hlc_e = env.get("HLC")
+  if hlc_e != nil and hlc_e.len > 0 and fs.is_executable(hlc_e)
+    return hlc_e
+  end
+  if fs.is_executable("build/bin/hlc")
+    return "build/bin/hlc"
+  end
+  if fs.is_executable("build-self/bin/hlc")
+    return "build-self/bin/hlc"
+  end
+  process.look_path("hlc")
+end
+
+def find_nogc_rt_override() -> String?
+  explicit_rt = env.get("HL_TEST_NOGC_RT")
+  if explicit_rt != nil and explicit_rt.len > 0 and fs.exists(explicit_rt)
+    return explicit_rt
+  end
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    p1 = "#{out_d}/lib/libhl_runtime_nogc.a"
+    if fs.exists(p1)
+      return p1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    p2 = "#{bld_d}/lib/libhl_runtime_nogc.a"
+    if fs.exists(p2)
+      return p2
+    end
+  end
+  if fs.exists("build/lib/libhl_runtime_nogc.a")
+    return "build/lib/libhl_runtime_nogc.a"
+  end
+  nil
+end
+
+def test_env_profile_and_trace_in_gc_and_nogc_children() -> Void
+  # Toggle programmatic flags and restore false so parent test runner exits silently.
+  mp.set_enabled(true)
+  t.assert(mp.is_enabled(), "set_enabled(true) enables profiler")
+  mp.set_enabled(false)
+  t.assert(!mp.is_enabled(), "set_enabled(false) disables profiler")
+
+  mp.set_trace(true)
+  t.assert(mp.is_trace(), "set_trace(true) enables trace")
+  mp.set_trace(false)
+  t.assert(!mp.is_trace(), "set_trace(false) disables trace")
+
+  if env.os_name() == "windows"
+    return
+  end
+
+  # 1. GC-mode child execution with HL_MEM_PROFILE=1 and HL_MEM_TRACE=1
+  self_exe = process.exe_path()
+  t.assert(self_exe.len > 0, "process.exe_path non-empty")
+  _ = env.set("HL_MEM_TEST_CHILD", "gc")
+  _ = env.set("HL_MEM_PROFILE", "1")
+  _ = env.set("HL_MEM_TRACE", "1")
+  gc_cap = process.capture(self_exe, Array[String].new())
+  _ = env.unset("HL_MEM_TEST_CHILD")
+  _ = env.unset("HL_MEM_PROFILE")
+  _ = env.unset("HL_MEM_TRACE")
+
+  match gc_cap
+  when .ok(out)
+    t.assert_eq_i64(out.status.to_i64, 0, "GC child exited 0")
+    t.assert(str.contains(out.stderr, "[hl-mem] gc collect #"), "GC child emitted GC trace record")
+    t.assert(str.contains(out.stderr, "[hl-mem] heap alloc:"), "GC child emitted heap milestone trace")
+    t.assert(str.contains(out.stderr, "[hl-mem] arena alloc:"), "GC child emitted arena milestone trace")
+    t.assert(str.contains(out.stderr, "=== H Memory Profile ==="), "GC child emitted exit profile header")
+    t.assert(str.contains(out.stderr, "Allocation Share : GC "), "GC child emitted allocation share line")
+    t.assert(str.contains(out.stderr, "GC Pause         : total "), "GC child emitted GC pause line")
+    t.assert(str.contains(out.stderr, "Arena            : alloc "), "GC child emitted arena line")
+    t.assert(str.contains(out.stderr, "Manual Heap      : alloc "), "GC child emitted manual heap line")
+  when .err(e)
+    t.fail("GC child capture failed: #{e}")
+  end
+
+  # 2. --no-gc child execution with HL_MEM_PROFILE=1 and HL_MEM_TRACE=1
+  hlc_bin = find_hlc_for_test()
+  t.assert(hlc_bin != nil, "located hlc binary for --no-gc child compile")
+  if hlc_bin == nil
+    return
+  end
+
+  td = fs.temp_dir()
+  pid = process.pid()
+  src_path = "#{td}/hl_mem_nogc_child_#{pid}.hln"
+  bin_path = "#{td}/hl_mem_nogc_child_#{pid}"
+
+  nogc_lines = [
+    "import \"std/mem_profile\" as mp",
+    "",
+    "@[nogc]",
+    "def main() -> I32",
+    "  if !mp.is_enabled() or !mp.is_trace()",
+    "    return 2",
+    "  end",
+    "  s0 = mp.snapshot()",
+    "  mp.record_arena(65536, 2)",
+    "  mp.record_heap_alloc(65536)",
+    "  mp.record_heap_free()",
+    "  s1 = mp.snapshot()",
+    "  d = mp.diff(s0, s1, 100000)",
+    "  if s1.gc_alloc_bytes != 0 or d.arena_bytes != 65536 or d.heap_bytes != 65536 or d.heap_frees != 1",
+    "    return 3",
+    "  end",
+    "  buf = StaticArray[U8, 256].zero()",
+    "  n = mp.format_summary_buf(s1, &buf[0], 256)",
+    "  if n == 0",
+    "    return 4",
+    "  end",
+    "  0",
+    "end",
+    ""
+  ]
+  nogc_src = str.join(nogc_lines, "\n")
+
+  wres = fs.write_file(src_path, nogc_src)
+  t.assert(wres, "wrote --no-gc child source")
+
+  cargs = Array[String].new()
+  cargs.push("--no-gc")
+  if fs.exists("std/mem_profile.hln")
+    cargs.push("-I")
+    cargs.push(".")
+  end
+  nogc_rt = find_nogc_rt_override()
+  if nogc_rt != nil
+    cargs.push("--runtime")
+    cargs.push(nogc_rt)
+  end
+  cargs.push(src_path)
+  cargs.push("-o")
+  cargs.push(bin_path)
+
+  comp_cap = process.capture(hlc_bin, cargs)
+  match comp_cap
+  when .ok(cout)
+    if cout.status != 0
+      _ = fs.remove(src_path)
+      t.fail("hlc --no-gc compile failed (#{cout.status}): #{cout.stderr}")
+      return
+    end
+  when .err(ce)
+    _ = fs.remove(src_path)
+    t.fail("hlc --no-gc invoke failed: #{ce}")
+    return
+  end
+
+  _ = env.set("HL_MEM_PROFILE", "1")
+  _ = env.set("HL_MEM_TRACE", "1")
+  ng_cap = process.capture(bin_path, Array[String].new())
+  _ = env.unset("HL_MEM_PROFILE")
+  _ = env.unset("HL_MEM_TRACE")
+
+  _ = fs.remove(src_path)
+  _ = fs.remove(bin_path)
+
+  match ng_cap
+  when .ok(nout)
+    t.assert_eq_i64(nout.status.to_i64, 0, "--no-gc child exited 0")
+    t.assert(str.contains(nout.stderr, "[hl-mem] arena alloc: size=64KiB"), "--no-gc child emitted arena trace")
+    t.assert(str.contains(nout.stderr, "[hl-mem] heap alloc: size=64KiB"), "--no-gc child emitted heap trace")
+    t.assert(str.contains(nout.stderr, "=== H Memory Profile ==="), "--no-gc child emitted exit profile")
+    t.assert(
+      str.contains(nout.stderr, "Allocation Share : GC 0.0% | Arena 50.0% | Heap 50.0% (total 131072 B)"),
+      "--no-gc child reported exact 0/50/50 byte attribution"
+    )
+    t.assert(
+      str.contains(nout.stderr, "Manual Heap      : alloc 65536 B (1 allocs, 50.0%), frees 1, live_blocks 0"),
+      "--no-gc child reported exact manual heap frees and 0 live_blocks"
+    )
+  when .err(ne)
+    t.fail("--no-gc child capture failed: #{ne}")
+  end
+end

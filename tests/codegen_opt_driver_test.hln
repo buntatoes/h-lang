@@ -1,0 +1,636 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/env" as env
+import "std/process" as proc
+
+extern "C" def hl_gc_collect() -> Void = "hl_gc_collect"
+
+class SmallScalarNode
+  a: I64
+  b: I64
+
+  def initialize(@a: I64, @b: I64)
+  end
+
+  def sum() -> I64
+    @a + @b
+  end
+end
+
+class MixedMaskNode
+  child: SmallScalarNode?
+  tag: Usize
+  weight: I64
+
+  def initialize(@child: SmallScalarNode?, @tag: Usize, @weight: I64)
+  end
+
+  def score() -> I64
+    base = @weight
+    nx = @child
+    if nx != nil
+      base += nx.sum()
+    end
+    base
+  end
+end
+
+struct Vec2Val
+  x: I64
+  y: I64
+
+  @[nogc]
+  def +(rhs: Vec2Val) -> Vec2Val
+    Vec2Val.new(@x + rhs.x, @y + rhs.y)
+  end
+
+  @[nogc]
+  def dot(rhs: Vec2Val) -> I64
+    (@x * rhs.x) + (@y * rhs.y)
+  end
+end
+
+interface PolyShape
+  def area() -> I64
+  mut def scale(factor: I64) -> Void
+end
+
+struct CircleVal < PolyShape
+  r: I64
+
+  def area() -> I64
+    @r * @r * 3
+  end
+
+  mut def scale(factor: I64) -> Void
+    @r *= factor
+  end
+end
+
+class RectObj < PolyShape
+  w: I64
+  h: I64
+
+  def initialize(@w: I64, @h: I64)
+  end
+
+  def area() -> I64
+    @w * @h
+  end
+
+  def scale(factor: I64) -> Void
+    @w *= factor
+  end
+end
+
+struct SquareVal < PolyShape
+  side: I64
+
+  def area() -> I64
+    @side * @side
+  end
+
+  mut def scale(factor: I64) -> Void
+    @side *= factor
+  end
+end
+
+interface TagScore
+  def tag_points() -> I64
+end
+
+enum FixedTag
+  unit_sq
+  tri4
+end
+
+def tag_points(s: FixedTag) -> I64
+  match s
+  when .unit_sq
+    1
+  when .tri4
+    6
+  end
+end
+
+interface MonoMetric
+  def measure(mult: I64) -> I64
+end
+
+struct OnlyGauge < MonoMetric
+  base: I64
+
+  def measure(mult: I64) -> I64
+    (@base * mult) + 5
+  end
+end
+
+def eval_mono_metric(m: MonoMetric, k: I64) -> I64
+  m.measure(k)
+end
+
+def overwrite_poly_via_ptr(slot: Ptr[PolyShape], replacement: PolyShape) -> Void
+  slot.* = replacement
+end
+
+def sum_poly_shapes(items: Array[PolyShape]) -> I64
+  acc: I64 = 0
+  i: Usize = 0
+  while i < items.len
+    acc += items[i].area()
+    i += 1
+  end
+  acc
+end
+
+def locate_hlc_bin() -> String
+  from_env = env.get("HLC")
+  if from_env != nil
+    if from_env.len > 0 and fs.exists(from_env)
+      return from_env
+    end
+  end
+  if Target.is_windows
+    if fs.exists("build-self/bin/hlc.exe")
+      return "build-self/bin/hlc.exe"
+    end
+    if fs.exists("build/bin/hlc.exe")
+      return "build/bin/hlc.exe"
+    end
+    lp_w = proc.look_path("hlc.exe")
+    if lp_w != nil
+      return lp_w
+    end
+  else
+    if fs.exists("build-self/bin/hlc")
+      return "build-self/bin/hlc"
+    end
+    if fs.exists("build/bin/hlc")
+      return "build/bin/hlc"
+    end
+    lp = proc.look_path("hlc")
+    if lp != nil
+      return lp
+    end
+  end
+  ""
+end
+
+def count_obj_entries(dir_path: String) -> Usize
+  res = fs.list_names(dir_path)
+  match res
+  when .ok(names)
+    cnt: Usize = 0
+    i: Usize = 0
+    while i < names.len
+      nm = names[i]
+      if str.ends_with(nm, ".o") or str.ends_with(nm, ".obj")
+        cnt += 1
+      end
+      i += 1
+    end
+    return cnt
+  when .err(_)
+    return 0
+  end
+end
+
+def first_obj_entry(dir_path: String) -> String
+  res = fs.list_names(dir_path)
+  match res
+  when .ok(names)
+    i: Usize = 0
+    while i < names.len
+      nm = names[i]
+      if str.ends_with(nm, ".o") or str.ends_with(nm, ".obj")
+        return "#{dir_path}/#{nm}"
+      end
+      i += 1
+    end
+    return ""
+  when .err(_)
+    return ""
+  end
+end
+
+def test_tlab_fast_paths_and_arena_alignment() -> Void
+  live = Array[MixedMaskNode].new()
+  empty_vecs = Array[Array[I64]].new()
+  i: I64 = 0
+  while i < 200
+    leaf = SmallScalarNode.new(i, i + 1)
+    node = MixedMaskNode.new(leaf, (i.to_usize * 2654435761) | 1, 10)
+    if (i % 5) == 0
+      live.push(node)
+    end
+    ev: Array[I64] = []
+    t.assert_eq(ev.len.to_i64, 0, "empty array literal len 0")
+    t.assert_eq(ev.cap.to_i64, 0, "empty array literal cap 0")
+    ev2 = Array[I64].new()
+    t.assert_eq(ev2.len.to_i64, 0, "empty Array.new len 0")
+    if (i % 17) == 0
+      ev2.push(i)
+      empty_vecs.push(ev2)
+    end
+    i += 1
+  end
+
+  hl_gc_collect()
+
+  t.assert_eq(live.len.to_i64, 40, "retained typed nodes across GC")
+  t.assert_eq(live[0].score(), 11, "first retained node score")
+  t.assert_eq(live[39].score(), 401, "last retained node score")
+  t.assert_eq(empty_vecs[2][0], 34, "pushed empty-fast-path array element survives GC")
+
+  # Heap closure environment + arena power-of-two aligned fast allocations
+  captured_bias: I64 = 19
+  mk_adder = fn(step: I64) -> Fn(I64) -> I64 do
+    return fn(x: I64) -> I64 do
+      x + step + captured_bias
+    end
+  end
+  f7 = mk_adder(7)
+  hl_gc_collect()
+  t.assert_eq(f7(16), 42, "heap closure env via TLAB survives GC")
+
+  with_arena(256) do |a|
+    b0 = a.alloc[U8]()
+    b0.* = 7
+    p64 = a.alloc[U64]()
+    p64.* = 99
+    sl = a.alloc_slice[I32](12)
+    sl[11] = 1234
+    t.assert_eq((p64.to_usize & 7).to_i64, 0, "arena 8-byte alignment mask")
+    t.assert_eq(b0.*.to_i64 + p64.*.to_i64 + sl[11].to_i64, 1340, "arena fast path values")
+  end
+end
+
+def test_inlining_and_interface_devirtualization_semantics() -> Void
+  v1 = Vec2Val.new(3, 4)
+  v2 = Vec2Val.new(5, 6)
+  v3 = v1 + v2
+  t.assert_eq(v3.dot(Vec2Val.new(2, 1)), 26, "operator overload + method chain")
+
+  # 1. Unmutated local interface binding (boxed struct vs pointer vs class)
+  c_val = CircleVal.new(4)
+  s_boxed: PolyShape = c_val
+  t.assert_eq(s_boxed.area(), 48, "devirt boxed struct read")
+  s_boxed.scale(2)
+  t.assert_eq(s_boxed.area(), 192, "devirt boxed struct mut")
+  t.assert_eq(c_val.r, 4, "boxed struct leaves original value untouched")
+
+  s_ptr: PolyShape = &c_val
+  s_ptr.scale(3)
+  t.assert_eq(s_ptr.area(), 432, "devirt ptr struct mutates original")
+  t.assert_eq(c_val.r, 12, "original struct updated through ptr interface")
+
+  # 2. Straight-line reassignment updates concrete target safely
+  s_re: PolyShape = RectObj.new(5, 7)
+  t.assert_eq(s_re.area(), 35, "initial concrete class target")
+  s_re = SquareVal.new(3)
+  t.assert_eq(s_re.area(), 9, "reassigned concrete struct target")
+
+  ts_loc: TagScore = FixedTag.tri4
+  t.assert_eq(ts_loc.tag_points(), 6, "enum interface devirt dispatch")
+
+  # 3. Branch reassignment invalidates concrete assumption at merge
+  pick_rect = true
+  s_br: PolyShape = CircleVal.new(2)
+  if pick_rect
+    s_br = RectObj.new(9, 4)
+  end
+  t.assert_eq(s_br.area(), 36, "branch-reassigned interface dispatches dynamically")
+
+  # 4. Loop reassignment invalidates concrete assumption before loop header
+  s_lp: PolyShape = CircleVal.new(2)
+  iter: I64 = 0
+  acc_lp: I64 = 0
+  while iter < 2
+    acc_lp += s_lp.area()
+    s_lp = RectObj.new(5, 5)
+    iter += 1
+  end
+  t.assert_eq(acc_lp, 37, "loop-reassigned interface dispatches Circle(12) then Rect(25)")
+
+  # 5. Address-taken interface local invalidates concrete assumption
+  s_addr: PolyShape = CircleVal.new(3)
+  overwrite_poly_via_ptr(&s_addr, RectObj.new(8, 7))
+  t.assert_eq(s_addr.area(), 56, "address-taken interface local dispatches mutated value")
+
+  # 6. Heterogeneous polymorphic array keeps full vtable dispatch
+  shapes = Array[PolyShape].new()
+  shapes.push(CircleVal.new(2))
+  shapes.push(RectObj.new(3, 5))
+  shapes.push(SquareVal.new(1))
+  t.assert_eq(sum_poly_shapes(shapes), 28, "polymorphic array dynamic dispatch")
+
+  # 7. Whole-program monomorphic interface devirtualization across parameter boundary
+  g = OnlyGauge.new(10)
+  t.assert_eq(eval_mono_metric(g, 3), 35, "whole-program single-implementor devirt")
+end
+
+def test_llvm_ir_optimizations_and_mem_profile_contract() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_cg_opt_ir_#{proc.c_getpid()}"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create temp workspace for IR test")
+  defer fs.remove_all(ws)
+
+  ir_prog = "#{ws}/probe.hln"
+  ir_out = "#{ws}/probe.ll"
+  c_out = "#{ws}/probe.c"
+  mp_ir_out = "#{ws}/probe_mp.ll"
+  nogc_prog = "#{ws}/probe_nogc.hln"
+  nogc_mp_ir = "#{ws}/probe_nogc_mp.ll"
+  nogc_mp_c = "#{ws}/probe_nogc_mp.c"
+
+  src = ""
+  src = src + "interface SingleOp\n  def run_op(x: I64) -> I64\nend\n"
+  src = src + "struct OnlyWorker < SingleOp\n  k: I64\n  def run_op(x: I64) -> I64\n    (@k * x) + 1\n  end\nend\n"
+  src = src + "interface DualOp\n  def calc() -> I64\nend\n"
+  src = src + "class AlphaBox < DualOp\n  v: I64\n  def initialize(@v: I64)\n  end\n  def calc() -> I64\n    @v + 10\n  end\nend\n"
+  src = src + "class BetaBox < DualOp\n  v: I64\n  def initialize(@v: I64)\n  end\n  def calc() -> I64\n    @v * 2\n  end\nend\n"
+  src = src + "struct PairNum\n  a: I64\n  def +(b: PairNum) -> PairNum\n    PairNum.new(@a + b.a)\n  end\nend\n"
+  src = src + "@[weak]\ndef weak_helper(x: I64) -> I64\n  x + 1\nend\n"
+  src = src + "def call_single(s: SingleOp, v: I64) -> I64\n  s.run_op(v)\nend\n"
+  src = src + "def call_dual_poly(d: DualOp) -> I64\n  d.calc()\nend\n"
+  src = src + "def call_dual_known(x: I64) -> I64\n  d: DualOp = AlphaBox.new(x)\n  d.calc()\nend\n"
+  src = src + "def main() -> I32\n"
+  src = src + "  xs = Array[I64].new()\n"
+  src = src + "  xs.push(9)\n"
+  src = src + "  y = xs[0]\n"
+  src = src + "  p = PairNum.new(y) + PairNum.new(3)\n"
+  src = src + "  s = \"hello\"\n"
+  src = src + "  same = (s == \"hello\")\n"
+  src = src + "  acc: I64 = 0\n"
+  src = src + "  with_arena(128) do |ar|\n"
+  src = src + "    slot = ar.alloc[I64]()\n"
+  src = src + "    slot.* = p.a\n"
+  src = src + "    acc = slot.*\n"
+  src = src + "  end\n"
+  src = src + "  if same\n"
+  src = src + "    acc += call_single(OnlyWorker.new(2), 4)\n"
+  src = src + "  end\n"
+  src = src + "  acc += call_dual_known(5) + call_dual_poly(BetaBox.new(3)) + weak_helper(1)\n"
+  src = src + "  if acc == 999999\n    return 1\n  end\n"
+  src = src + "  0\n"
+  src = src + "end\n"
+
+  t.assert(fs.write_file(ir_prog, src), "write IR probe program")
+
+  r_ir = proc.capture(hlc, ["--emit-llvm", "-O2", ir_prog, "-o", ir_out])
+  match r_ir
+  when .ok(out)
+    t.assert_eq(out.status.to_i64, 0, "hlc --emit-llvm -O2 succeeds")
+  when .err(msg)
+    t.assert(false, msg)
+    return
+  end
+
+  ir_txt = fs.read_file(ir_out) ?? ""
+  t.assert(ir_txt.len > 0, "non-empty emitted LLVM IR")
+  t.assert(str.contains(ir_txt, "!\"branch_weights\", i32 2000, i32 1"), "likely branch_weights metadata present")
+  t.assert(str.contains(ir_txt, "!\"branch_weights\", i32 1, i32 2000"), "unlikely branch_weights metadata present")
+  t.assert(str.contains(ir_txt, "hl_bounds_check"), "bounds check slow helper declared")
+  t.assert(str.contains(ir_txt, "cold") and str.contains(ir_txt, "noreturn"), "cold and noreturn trap attributes present")
+  t.assert(str.contains(ir_txt, "inlinehint"), "inlinehint attached to small helpers/operators")
+  t.assert(str.contains(ir_txt, "__hl_fast_gc_small_c") or str.contains(ir_txt, "__hl_fast_gc_typed_c"), "inline TLAB fast-path helper emitted")
+  t.assert(str.contains(ir_txt, "g_hl_gc_st_bump_cur_buf"), "inline TLAB bump pointer accessed")
+  t.assert(str.contains(ir_txt, "readonly"), "readonly attribute on string comparison/length runtime decls")
+  t.assert(str.contains(ir_txt, "noalias"), "noalias return attribute on fresh allocation helpers")
+  t.assert(!str.contains(ir_txt, "hl_mem_profile_"), "zero hl_mem_profile_* references when --mem-profile is off")
+
+  # Verify concrete devirtualization in call_dual_known and call_single vs dynamic dispatch in call_dual_poly
+  t.assert(str.contains(ir_txt, "call i64 @OnlyWorker__run_op"), "monomorphic SingleOp devirtualized to direct call")
+  t.assert(str.contains(ir_txt, "call i64 @AlphaBox__calc"), "concrete local DualOp devirtualized to AlphaBox__calc")
+  t.assert(str.contains(ir_txt, "%ifn = load ptr"), "polymorphic DualOp parameter retains dynamic vtable load")
+
+  # Verify default --emit-c also emits zero hl_mem_profile_* references
+  c_prog = "#{ws}/probe_c.hln"
+  c_src_h = "def main() -> I32\n  xs = Array[I64].new()\n  xs.push(4)\n  with_arena(64) do |ar|\n    p = ar.alloc[I64]()\n    p.* = xs[0]\n  end\n  0\nend\n"
+  t.assert(fs.write_file(c_prog, c_src_h), "write C backend probe")
+  r_c = proc.capture(hlc, ["--emit-c", c_prog, "-o", c_out])
+  match r_c
+  when .ok(out_c)
+    t.assert_eq(out_c.status.to_i64, 0, "hlc --emit-c succeeds")
+  when .err(msg_c)
+    t.assert(false, msg_c)
+    return
+  end
+  c_txt = fs.read_file(c_out) ?? ""
+  t.assert(!str.contains(c_txt, "hl_mem_profile_"), "zero hl_mem_profile_* references in default C output")
+
+  # Verify --mem-profile --emit-llvm wires profiler hooks and disables inline TLAB bypass
+  r_mp = proc.capture(hlc, ["--mem-profile", "--emit-llvm", ir_prog, "-o", mp_ir_out])
+  match r_mp
+  when .ok(out_mp)
+    t.assert_eq(out_mp.status.to_i64, 0, "hlc --mem-profile --emit-llvm succeeds")
+  when .err(msg_mp)
+    t.assert(false, msg_mp)
+    return
+  end
+  mp_ir = fs.read_file(mp_ir_out) ?? ""
+  t.assert(str.contains(mp_ir, "hl_mem_profile_set_enabled"), "mem-profile enables profiler in main")
+  t.assert(str.contains(mp_ir, "hl_mem_profile_record_arena"), "mem-profile records inline arena fast-path allocations")
+  t.assert(!str.contains(mp_ir, "__hl_fast_gc_small_c"), "mem-profile routes GC allocations through runtime counters")
+
+  # Verify --no-gc --mem-trace --emit-llvm and --emit-c wire heap + arena + trace hooks
+  ng_src = "@[nogc]\ndef main() -> I32\n  p = Heap.alloc[I64]()\n  p.* = 7\n  Heap.free(p)\n  with_arena(64) do |a|\n    q = a.alloc[I64]()\n    q.* = 3\n  end\n  0\nend\n"
+  t.assert(fs.write_file(nogc_prog, ng_src), "write nogc probe program")
+
+  r_ng_ir = proc.capture(hlc, ["--no-gc", "--mem-trace", "--emit-llvm", nogc_prog, "-o", nogc_mp_ir])
+  match r_ng_ir
+  when .ok(out_ng)
+    t.assert_eq(out_ng.status.to_i64, 0, "hlc --no-gc --mem-trace --emit-llvm succeeds")
+  when .err(msg_ng)
+    t.assert(false, msg_ng)
+    return
+  end
+  ng_ir = fs.read_file(nogc_mp_ir) ?? ""
+  t.assert(str.contains(ng_ir, "hl_mem_profile_set_enabled"), "nogc mem-trace enables profiler")
+  t.assert(str.contains(ng_ir, "hl_mem_profile_set_trace"), "nogc mem-trace enables trace mode")
+  t.assert(str.contains(ng_ir, "hl_mem_profile_record_heap_alloc"), "nogc mem-trace records Heap.alloc")
+  t.assert(str.contains(ng_ir, "hl_mem_profile_record_heap_free"), "nogc mem-trace records Heap.free")
+  t.assert(str.contains(ng_ir, "hl_mem_profile_record_arena"), "nogc mem-trace records arena alloc")
+
+  r_ng_c = proc.capture(hlc, ["--no-gc", "--mem-trace", "--emit-c", nogc_prog, "-o", nogc_mp_c])
+  match r_ng_c
+  when .ok(out_ngc)
+    t.assert_eq(out_ngc.status.to_i64, 0, "hlc --no-gc --mem-trace --emit-c succeeds")
+  when .err(msg_ngc)
+    t.assert(false, msg_ngc)
+    return
+  end
+  ng_c = fs.read_file(nogc_mp_c) ?? ""
+  t.assert(str.contains(ng_c, "hl_mem_profile_set_enabled(1);"), "C emit nogc enables profiler")
+  t.assert(str.contains(ng_c, "hl_mem_profile_set_trace(1);"), "C emit nogc enables trace")
+  t.assert(str.contains(ng_c, "hl_mem_profile_record_heap_alloc"), "C emit nogc records Heap.alloc")
+  t.assert(str.contains(ng_c, "hl_mem_profile_record_arena"), "C emit nogc records arena alloc")
+end
+
+def test_incremental_build_cache_hit_and_invalidation() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary for cache test")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_inc_cache_#{proc.c_getpid()}"
+  cdir = "#{ws}/cache"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create incremental workspace")
+  defer fs.remove_all(ws)
+
+  app_src = "#{ws}/app.hln"
+  obj1 = "#{ws}/app1.o"
+  obj2 = "#{ws}/app2.o"
+  obj3 = "#{ws}/app3.o"
+
+  t.assert(fs.write_file(app_src, "def compute_val() -> I32\n  17\nend\n"), "write v1 source")
+
+  # 1. Cold build populates cache entry
+  r1 = proc.capture(hlc, ["--incremental", "--cache-dir", cdir, "-c", app_src, "-o", obj1])
+  match r1
+  when .ok(o1)
+    t.assert_eq(o1.status.to_i64, 0, "cold incremental compile succeeds")
+  when .err(e1)
+    t.assert(false, e1)
+    return
+  end
+  t.assert_eq(count_obj_entries(cdir).to_i64, 1, "cache dir contains 1 object after cold compile")
+  cached_entry = first_obj_entry(cdir)
+  t.assert(cached_entry.len > 0, "located cached object path")
+  orig_cached = fs.read_file(cached_entry) ?? ""
+  t.assert(orig_cached.len > 0, "cached object is non-empty")
+
+  # 2. Replace cached entry bytes temporarily to prove warm compile serves directly from cache
+  sentinel = "HLC_CACHE_HIT_SENTINEL"
+  t.assert(fs.write_file(cached_entry, sentinel), "write cache hit sentinel")
+  r2 = proc.capture(hlc, ["--incremental", "--cache-dir", cdir, "-c", app_src, "-o", obj2])
+  match r2
+  when .ok(o2)
+    t.assert_eq(o2.status.to_i64, 0, "warm incremental compile succeeds")
+  when .err(e2)
+    t.assert(false, e2)
+    return
+  end
+  hit_out = fs.read_file(obj2) ?? ""
+  t.assert_eq_str(hit_out, sentinel, "warm build served directly from content-addressed cache")
+  t.assert(fs.write_file(cached_entry, orig_cached), "restore valid cached object")
+
+  # 3. Editing source invalidates cache key and produces a second distinct entry
+  t.assert(fs.write_file(app_src, "def compute_val() -> I32\n  29\nend\n"), "write v2 edited source")
+  r3 = proc.capture(hlc, ["--incremental", "--cache-dir", cdir, "-c", app_src, "-o", obj3])
+  match r3
+  when .ok(o3)
+    t.assert_eq(o3.status.to_i64, 0, "edited incremental compile succeeds")
+  when .err(e3)
+    t.assert(false, e3)
+    return
+  end
+  t.assert_eq(count_obj_entries(cdir).to_i64, 2, "source edit invalidated key and stored second object")
+  rebuilt_out = fs.read_file(obj3) ?? ""
+  t.assert(rebuilt_out != sentinel and rebuilt_out.len > 0, "invalidated build produced fresh object")
+
+  # 4. --clean-cache purges cache directory cleanly
+  rclean = proc.capture(hlc, ["--clean-cache", "--cache-dir", cdir])
+  match rclean
+  when .ok(oc)
+    t.assert_eq(oc.status.to_i64, 0, "--clean-cache exits 0")
+  when .err(ec)
+    t.assert(false, ec)
+    return
+  end
+  t.assert(!fs.exists(cdir), "--clean-cache removed cache directory")
+end
+
+def test_cli_flag_diagnostics_and_typo_suggestions() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary for CLI diagnostics test")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_cli_diag_#{proc.c_getpid()}"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create CLI diag temp dir")
+  defer fs.remove_all(ws)
+
+  dummy = "#{ws}/min.hln"
+  t.assert(fs.write_file(dummy, "@[nogc]\ndef main() -> I32\n  0\nend\n"), "write dummy file")
+
+  # 1. --freestanding + --mem-profile
+  r_fs_mp = proc.capture(hlc, ["--freestanding", "--mem-profile", dummy])
+  match r_fs_mp
+  when .ok(o1)
+    t.assert(o1.status != 0, "--freestanding --mem-profile rejected")
+    t.assert(str.contains(o1.stderr, "cannot be combined"), "explains freestanding + mem-profile conflict")
+    t.assert(str.contains(o1.stderr, "--no-gc --mem-profile"), "suggests --no-gc --mem-profile")
+  when .err(e1)
+    t.assert(false, e1)
+  end
+
+  # 2. hlc test + --freestanding
+  r_fs_test = proc.capture(hlc, ["test", "--freestanding", dummy])
+  match r_fs_test
+  when .ok(o2)
+    t.assert(o2.status != 0, "hlc test --freestanding rejected")
+    t.assert(str.contains(o2.stderr, "hlc test"), "mentions hlc test in diagnostic")
+    t.assert(str.contains(o2.stderr, "hlc -c --freestanding"), "suggests host test or -c --freestanding")
+  when .err(e2)
+    t.assert(false, e2)
+  end
+
+  # 3. --shared + run
+  r_sh_run = proc.capture(hlc, ["run", "--shared", dummy])
+  match r_sh_run
+  when .ok(o3)
+    t.assert(o3.status != 0, "hlc run --shared rejected")
+    t.assert(str.contains(o3.stderr, "no 'main' entry point"), "explains shared library has no main entry point")
+  when .err(e3)
+    t.assert(false, e3)
+  end
+
+  # 4. Flag typo suggestions
+  r_t1 = proc.capture(hlc, ["--nogc", dummy])
+  match r_t1
+  when .ok(ot1)
+    t.assert(ot1.status != 0, "--nogc rejected")
+    t.assert(str.contains(ot1.stderr, "did you mean '--no-gc'?"), "suggests --no-gc for --nogc")
+  when .err(et1)
+    t.assert(false, et1)
+  end
+
+  r_t2 = proc.capture(hlc, ["--freestand", dummy])
+  match r_t2
+  when .ok(ot2)
+    t.assert(ot2.status != 0, "--freestand rejected")
+    t.assert(str.contains(ot2.stderr, "did you mean '--freestanding'?"), "suggests --freestanding")
+  when .err(et2)
+    t.assert(false, et2)
+  end
+
+  r_t3 = proc.capture(hlc, ["--strict-mem", dummy])
+  match r_t3
+  when .ok(ot3)
+    t.assert(ot3.status != 0, "--strict-mem rejected")
+    t.assert(str.contains(ot3.stderr, "did you mean '--strict-memory'?"), "suggests --strict-memory")
+  when .err(et3)
+    t.assert(false, et3)
+  end
+
+  r_t4 = proc.capture(hlc, ["--memprofile", dummy])
+  match r_t4
+  when .ok(ot4)
+    t.assert(ot4.status != 0, "--memprofile rejected")
+    t.assert(str.contains(ot4.stderr, "did you mean '--mem-profile'?"), "suggests --mem-profile")
+  when .err(et4)
+    t.assert(false, et4)
+  end
+end

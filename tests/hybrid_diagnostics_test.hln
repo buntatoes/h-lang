@@ -1,0 +1,839 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/env" as env
+import "std/process" as proc
+
+def clean_ws(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def join_lines(lines: Array[String]) -> String
+  str.join(lines, "\n") + "\n"
+end
+
+def locate_hlc_bin() -> String
+  from_env = env.get("HLC")
+  if from_env != nil
+    if from_env.len > 0 and fs.exists(from_env)
+      return from_env
+    end
+  end
+  exe_sfx = ""
+  if Target.is_windows
+    exe_sfx = ".exe"
+  end
+  out_dir = env.get("OUT_DIR")
+  if out_dir != nil and out_dir.len > 0
+    cand_out = "#{out_dir}/bin/hlc#{exe_sfx}"
+    if fs.exists(cand_out)
+      return cand_out
+    end
+  end
+  build_dir = env.get("BUILD_DIR")
+  if build_dir != nil and build_dir.len > 0
+    cand_bd = "#{build_dir}/bin/hlc#{exe_sfx}"
+    if fs.exists(cand_bd)
+      return cand_bd
+    end
+  end
+  if fs.exists("build-self/bin/hlc#{exe_sfx}")
+    return "build-self/bin/hlc#{exe_sfx}"
+  end
+  if fs.exists("build/bin/hlc#{exe_sfx}")
+    return "build/bin/hlc#{exe_sfx}"
+  end
+  lp = proc.look_path("hlc#{exe_sfx}")
+  if lp != nil
+    return lp
+  end
+  ""
+end
+
+def compile_snippet(hlc: String, ws: String, slug: String, extra_flags: Array[String], code: String) -> proc.ProcessOutput
+  src_path = "#{ws}/#{slug}.hln"
+  obj_path = "#{ws}/#{slug}.o"
+  t.assert(fs.write_file(src_path, code), "write snippet #{slug}")
+  argv = Array[String].new()
+  i: Usize = 0
+  while i < extra_flags.len
+    argv.push(extra_flags[i])
+    i += 1
+  end
+  argv.push("-c")
+  argv.push(src_path)
+  argv.push("-o")
+  argv.push(obj_path)
+  res = proc.capture(hlc, argv)
+  match res
+  when .ok(out)
+    return out
+  when .err(msg)
+    t.assert(false, "failed to invoke hlc for #{slug}: #{msg}")
+    return proc.ProcessOutput.new(1, "", msg)
+  end
+end
+
+def combined_diag(out: proc.ProcessOutput) -> String
+  if out.stderr.len > 0 and out.stdout.len > 0
+    return "#{out.stderr}\n#{out.stdout}"
+  elsif out.stderr.len > 0
+    return out.stderr
+  end
+  out.stdout
+end
+
+def assert_caret_under(diag_text: String, expected_token: String, label: String) -> Void
+  lines = str.split(diag_text, '\n')
+  li: Usize = 0
+  while li + 1 < lines.len
+    cur = lines[li]
+    nxt = lines[li + 1]
+    p_cur = str.index_of(cur, " | ")
+    p_nxt = str.index_of(nxt, " | ")
+    if p_cur != nil and p_nxt != nil
+      if p_nxt == p_cur
+        caret_pos = str.index_of(nxt, "^")
+        if caret_pos != nil
+          if caret_pos > p_nxt
+            start = caret_pos
+            stop = start + 1
+            while stop < nxt.len and nxt[stop] == '~'
+              stop += 1
+            end
+            if stop <= cur.len
+              actual_tok = cur.slice(start, stop).to_string
+              t.assert_eq_str(actual_tok, expected_token, "#{label}: caret underlines exact token")
+              return
+            end
+          end
+        end
+      end
+    end
+    li += 1
+  end
+  t.assert(false, "#{label}: missing caret underline in diagnostic:\n#{diag_text}")
+end
+
+def test_nogc_caret_spans_and_actionable_guidance() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_hybrid_diag_nogc_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create nogc diag temp dir")
+  defer clean_ws(ws)
+
+  no_flags = Array[String].new()
+
+  # 1. String interpolation inside @[nogc]
+  out_interp = compile_snippet(
+    hlc,
+    ws,
+    "nogc_interp",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def fmt_val(x: I64) -> Void",
+      "  msg = \"val=\#{x}!\"",
+      "  _ = msg",
+      "end"
+    ])
+  )
+  t.assert(out_interp.status != 0, "nogc string interpolation rejected")
+  d_interp = combined_diag(out_interp)
+  t.assert(str.contains(d_interp, ":3:14: error: string interpolation allocates on the GC heap and is forbidden in @[nogc]"), "interp line:col header")
+  assert_caret_under(d_interp, "\#{x}", "nogc string interpolation")
+  t.assert(str.contains(d_interp, "= note:"), "interp includes = note:")
+  t.assert(str.contains(d_interp, "= help:") and str.contains(d_interp, "ArenaBuf") and str.contains(d_interp, "std/arena_util") and str.contains(d_interp, "StaticArray[U8, N]"), "interp help mentions ArenaBuf and StaticArray")
+
+  # 2. String concatenation inside @[nogc]
+  out_concat = compile_snippet(
+    hlc,
+    ws,
+    "nogc_concat",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def join_two(a: String, b: String) -> Void",
+      "  s = a + b",
+      "  _ = s",
+      "end"
+    ])
+  )
+  t.assert(out_concat.status != 0, "nogc string concat rejected")
+  d_concat = combined_diag(out_concat)
+  t.assert(str.contains(d_concat, ":3:9: error: String concatenation allocates on the GC heap and is forbidden in @[nogc]"), "concat line:col header")
+  assert_caret_under(d_concat, "+", "nogc string concat")
+  t.assert(str.contains(d_concat, "arena_concat") and str.contains(d_concat, "std/arena_util"), "concat help mentions arena_concat in std/arena_util")
+
+  # 3. Array literal and Array[T].new() inside @[nogc]
+  out_arr = compile_snippet(
+    hlc,
+    ws,
+    "nogc_arr_lit",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def build_items() -> Void",
+      "  xs = [10, 20, 30]",
+      "  _ = xs",
+      "end"
+    ])
+  )
+  t.assert(out_arr.status != 0, "nogc array literal rejected")
+  d_arr = combined_diag(out_arr)
+  t.assert(str.contains(d_arr, ":3:8: error: array literal allocates on the GC heap and is forbidden in @[nogc]"), "array lit line:col header")
+  assert_caret_under(d_arr, "[", "nogc array literal")
+  t.assert(str.contains(d_arr, "StaticArray[T, N]") and str.contains(d_arr, "ArenaVec[T]") and str.contains(d_arr, "RawVec[T]") and str.contains(d_arr, "std/nogc_collections"), "array lit help mentions StaticArray, ArenaVec, RawVec")
+
+  out_arr_new = compile_snippet(
+    hlc,
+    ws,
+    "nogc_arr_new",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def build_vec() -> Void",
+      "  xs = Array[I64].new()",
+      "  _ = xs",
+      "end"
+    ])
+  )
+  t.assert(out_arr_new.status != 0, "nogc Array.new rejected")
+  d_arr_new = combined_diag(out_arr_new)
+  t.assert(str.contains(d_arr_new, ":3:8: error: Array[T].new() allocates on the GC heap and is forbidden in @[nogc]"), "Array.new line:col header")
+  assert_caret_under(d_arr_new, "Array[I64].new", "nogc Array[I64].new")
+  t.assert(str.contains(d_arr_new, "StaticArray[T, N]") and str.contains(d_arr_new, "ArenaVec[T]"), "Array.new help")
+
+  # 4. GC class instantiation inside @[nogc]
+  out_cls = compile_snippet(
+    hlc,
+    ws,
+    "nogc_class_new",
+    no_flags,
+    join_lines([
+      "class PacketBox",
+      "  id: I64",
+      "  def initialize(@id: I64)",
+      "  end",
+      "end",
+      "@[nogc]",
+      "def make_pkt() -> Void",
+      "  p = PacketBox.new(42)",
+      "  _ = p",
+      "end"
+    ])
+  )
+  t.assert(out_cls.status != 0, "nogc class instantiation rejected")
+  d_cls = combined_diag(out_cls)
+  t.assert(str.contains(d_cls, ":8:7: error: class instantiation allocates on the GC heap and is forbidden in @[nogc]"), "class.new line:col header")
+  assert_caret_under(d_cls, "PacketBox.new", "nogc class instantiation")
+  t.assert(str.contains(d_cls, "struct") and str.contains(d_cls, "a.alloc") and str.contains(d_cls, "Heap.alloc"), "class.new help suggests struct and Arena/Heap alloc")
+
+  # 5. Value-to-Interface boxing inside @[nogc]
+  out_box = compile_snippet(
+    hlc,
+    ws,
+    "nogc_iface_box",
+    no_flags,
+    join_lines([
+      "interface Stepper",
+      "  @[nogc]",
+      "  def step() -> I64",
+      "end",
+      "struct CounterStep < Stepper",
+      "  v: I64",
+      "  @[nogc]",
+      "  def step() -> I64",
+      "    @v + 1",
+      "  end",
+      "end",
+      "@[nogc]",
+      "def run_step(c: CounterStep) -> I64",
+      "  s: Stepper = c",
+      "  s.step()",
+      "end"
+    ])
+  )
+  t.assert(out_box.status != 0, "nogc value-to-Interface boxing rejected")
+  d_box = combined_diag(out_box)
+  t.assert(str.contains(d_box, ":14:16: error: converting value type 'CounterStep' to interface 'Stepper' allocates a GC box and is forbidden in @[nogc]"), "iface box line:col")
+  assert_caret_under(d_box, "c", "nogc value-to-Interface boxing")
+  t.assert(str.contains(d_box, "&val") and str.contains(d_box, "zero-allocation"), "iface box help preserves &val guidance")
+
+  # 6. Escaping stack-allocated capturing closure inside @[nogc]
+  out_clo = compile_snippet(
+    hlc,
+    ws,
+    "nogc_closure_esc",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def make_adder(k: I64) -> Fn(I64) -> I64",
+      "  return fn(x: I64) -> I64 do",
+      "    x + k",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_clo.status != 0, "nogc escaping closure rejected")
+  d_clo = combined_diag(out_clo)
+  t.assert(str.contains(d_clo, "cannot return stack-allocated capturing closure from function"), "escaping closure primary message")
+  assert_caret_under(d_clo, "fn", "nogc closure literal")
+  t.assert(str.contains(d_clo, "created at line 3") and str.contains(d_clo, "= help:"), "escaping closure includes creation line note and help")
+
+  # 7. Calling non-@[nogc] function that performs NO GC ops (defined AFTER caller)
+  out_pure_callee = compile_snippet(
+    hlc,
+    ws,
+    "nogc_pure_callee",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def fast_math(x: I64) -> I64",
+      "  res = helper_double(x)",
+      "  res + 1",
+      "end",
+      "",
+      "def helper_double(v: I64) -> I64",
+      "  v * 2",
+      "end"
+    ])
+  )
+  t.assert(out_pure_callee.status != 0, "calling unmarked non-nogc function rejected")
+  d_pure = combined_diag(out_pure_callee)
+  t.assert(str.contains(d_pure, ":3:9: error: @[nogc] function cannot call non-@[nogc] function 'helper_double'"), "pure callee line:col header")
+  assert_caret_under(d_pure, "helper_double", "nogc pure callee call")
+  t.assert(str.contains(d_pure, "function 'helper_double' (defined at line 7) performs no GC allocations; add '@[nogc]' above 'def helper_double'"), "pure callee help advises adding @[nogc] with exact line")
+
+  # 8. Calling non-@[nogc] function that DOES allocate on the GC heap
+  out_gc_callee = compile_snippet(
+    hlc,
+    ws,
+    "nogc_gc_callee",
+    no_flags,
+    join_lines([
+      "def render_label(n: I64) -> String",
+      "  \"item-\#{n}\"",
+      "end",
+      "",
+      "@[nogc]",
+      "def check_label(n: I64) -> Void",
+      "  _ = render_label(n)",
+      "end"
+    ])
+  )
+  t.assert(out_gc_callee.status != 0, "calling GC-allocating function from @[nogc] rejected")
+  d_gcc = combined_diag(out_gc_callee)
+  t.assert(str.contains(d_gcc, ":7:7: error: @[nogc] function cannot call non-@[nogc] function 'render_label'"), "gc callee line:col header")
+  assert_caret_under(d_gcc, "render_label", "nogc GC callee call")
+  t.assert(str.contains(d_gcc, "= note: 'render_label' (line 1) allocates on the GC heap at line 2 (string interpolation)"), "gc callee note pinpoints inner GC line and reason")
+  t.assert(str.contains(d_gcc, "= help:") and str.contains(d_gcc, "Arena") and str.contains(d_gcc, "Slice"), "gc callee help suggests Arena or Slice buffer")
+
+  # 9. Calling non-@[nogc] mut method that performs NO GC allocations
+  out_mut_meth = compile_snippet(
+    hlc,
+    ws,
+    "nogc_pure_mut_method",
+    no_flags,
+    join_lines([
+      "struct Tally",
+      "  n: I64",
+      "  mut def bump() -> Void",
+      "    @n += 1",
+      "  end",
+      "end",
+      "@[nogc]",
+      "def step_tally() -> I64",
+      "  tc = Tally.new(0)",
+      "  tc.bump()",
+      "  tc.n",
+      "end"
+    ])
+  )
+  t.assert(out_mut_meth.status != 0, "calling unmarked non-nogc mut method rejected")
+  d_mm = combined_diag(out_mut_meth)
+  assert_caret_under(d_mm, "bump", "nogc pure mut method span")
+  t.assert(str.contains(d_mm, "method 'bump' (defined at line 3) performs no GC allocations; add '@[nogc]' above 'mut def bump'"), "pure mut method help advises @[nogc] above mut def")
+
+  # 10. Calling non-@[nogc] overloaded operator '+' (display name '+' instead of '__op_add')
+  out_op_pure = compile_snippet(
+    hlc,
+    ws,
+    "nogc_pure_operator",
+    no_flags,
+    join_lines([
+      "struct Pair2",
+      "  x: I64",
+      "  def +(rhs: Pair2) -> Pair2",
+      "    Pair2.new(@x + rhs.x)",
+      "  end",
+      "end",
+      "@[nogc]",
+      "def sum_pair(a: Pair2, b: Pair2) -> Pair2",
+      "  a + b",
+      "end"
+    ])
+  )
+  t.assert(out_op_pure.status != 0, "calling unmarked non-nogc operator rejected")
+  d_opp = combined_diag(out_op_pure)
+  assert_caret_under(d_opp, "+", "nogc overloaded operator '+' span")
+  t.assert(str.contains(d_opp, "method '+' (defined at line 3) performs no GC allocations; add '@[nogc]' above 'def +'"), "pure operator help advises adding @[nogc] above def +")
+end
+
+def test_region_arena_escape_provenance_notes_and_helps() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_hybrid_diag_reg_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create region diag temp dir")
+  defer clean_ws(ws)
+
+  no_flags = Array[String].new()
+
+  # 1. Returning arena pointer from function
+  out_ret = compile_snippet(
+    hlc,
+    ws,
+    "reg_ret_escape",
+    no_flags,
+    join_lines([
+      "def leak_ptr() -> Ptr[I64]",
+      "  with_arena(256) do |ar|",
+      "    slot = ar.alloc[I64]()",
+      "    slot.* = 99",
+      "    return slot",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_ret.status != 0, "returning arena pointer rejected")
+  d_ret = combined_diag(out_ret)
+  t.assert(str.contains(d_ret, "cannot return value allocated in arena 'ar' outside its 'with_arena' block"), "return escape primary msg preserved")
+  assert_caret_under(d_ret, "slot", "return arena pointer")
+  t.assert(str.contains(d_ret, "allocated at line 3 in arena 'ar' (opened at line 2)"), "return escape note reports alloc line and arena open line")
+  t.assert(str.contains(d_ret, "a: Arena") and str.contains(d_ret, "Heap.alloc"), "return escape help suggests caller Arena or Heap.alloc")
+
+  # 2. Propagating arena error payload via '?'
+  out_try = compile_snippet(
+    hlc,
+    ws,
+    "reg_try_escape",
+    no_flags,
+    join_lines([
+      "enum Outcome",
+      "  ok(I64)",
+      "  err(Slice[U8])",
+      "end",
+      "def fail_with_buf(a: Arena) -> Outcome",
+      "  b = a.alloc_slice[U8](8)",
+      "  Outcome.err(b)",
+      "end",
+      "def run_op() -> Outcome",
+      "  with_arena(128) do |ar|",
+      "    v = fail_with_buf(ar)?",
+      "    return Outcome.ok(v)",
+      "  end",
+      "  Outcome.ok(0)",
+      "end"
+    ])
+  )
+  t.assert(out_try.status != 0, "'?' propagation of arena error rejected")
+  d_try = combined_diag(out_try)
+  t.assert(str.contains(d_try, "cannot propagate value allocated in arena 'ar' outside its 'with_arena' block via '?'"), "try escape primary msg preserved")
+  assert_caret_under(d_try, "?", "try propagation arena escape")
+  t.assert(str.contains(d_try, "arena 'ar' (opened at line 10)"), "try escape note reports arena open line")
+  t.assert(str.contains(d_try, "= help:"), "try escape includes concrete help")
+
+  # 3. Outer variable escape
+  out_outer = compile_snippet(
+    hlc,
+    ws,
+    "reg_outer_var",
+    no_flags,
+    join_lines([
+      "def escape_outer() -> Void",
+      "  saved: Ptr[I64]? = nil",
+      "  with_arena(128) do |ar|",
+      "    p = ar.alloc[I64]()",
+      "    saved = p",
+      "  end",
+      "  _ = saved",
+      "end"
+    ])
+  )
+  t.assert(out_outer.status != 0, "outer variable arena escape rejected")
+  d_outer = combined_diag(out_outer)
+  t.assert(str.contains(d_outer, "value allocated in arena 'ar' cannot outlive its 'with_arena' block via 'saved'"), "outer escape primary msg preserved")
+  assert_caret_under(d_outer, "p", "outer variable arena escape")
+  t.assert(str.contains(d_outer, "allocated at line 4 in arena 'ar' (opened at line 3)"), "outer escape note reports alloc line and arena open line")
+  t.assert(str.contains(d_outer, "outer variable 'saved' (declared at line 2)"), "outer escape note reports outer local decl line")
+  t.assert(str.contains(d_outer, "= help:"), "outer escape includes concrete help")
+
+  # 4. Escaping into Array.push and global variable
+  out_push = compile_snippet(
+    hlc,
+    ws,
+    "reg_array_push",
+    no_flags,
+    join_lines([
+      "def push_escape() -> Void",
+      "  items = Array[Slice[U8]].new()",
+      "  with_arena(128) do |ar|",
+      "    buf = ar.alloc_slice[U8](16)",
+      "    items.push(buf)",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_push.status != 0, "Array.push arena escape rejected")
+  d_push = combined_diag(out_push)
+  t.assert(str.contains(d_push, "value allocated in arena 'ar' cannot escape into Array.push"), "Array.push primary msg preserved")
+  assert_caret_under(d_push, "buf", "Array.push arena escape")
+  t.assert(str.contains(d_push, "allocated at line 4 in arena 'ar' (opened at line 3)"), "Array.push note reports provenance")
+  t.assert(str.contains(d_push, "ArenaVec[T]") and str.contains(d_push, "RawVec[T]"), "Array.push help suggests ArenaVec and RawVec")
+
+  out_glob = compile_snippet(
+    hlc,
+    ws,
+    "reg_global_esc",
+    no_flags,
+    join_lines([
+      "g_slot: Ptr[I64]? = nil",
+      "def store_global() -> Void",
+      "  with_arena(64) do |ar|",
+      "    p = ar.alloc[I64]()",
+      "    g_slot = p",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_glob.status != 0, "global arena escape rejected")
+  d_glob = combined_diag(out_glob)
+  t.assert(str.contains(d_glob, "value allocated in arena 'ar' cannot escape into global 'g_slot'"), "global escape primary msg preserved")
+  assert_caret_under(d_glob, "p", "global arena escape")
+  t.assert(str.contains(d_glob, "allocated at line 4 in arena 'ar' (opened at line 3)"), "global escape note reports provenance")
+  t.assert(str.contains(d_glob, "Heap.alloc"), "global escape help suggests Heap.alloc")
+
+  # 5. Heap.free on arena allocation
+  out_hfree = compile_snippet(
+    hlc,
+    ws,
+    "reg_heap_free",
+    no_flags,
+    join_lines([
+      "def bad_free() -> Void",
+      "  with_arena(64) do |ar|",
+      "    p = ar.alloc[I64]()",
+      "    Heap.free(p)",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_hfree.status != 0, "Heap.free on arena pointer rejected")
+  d_hfree = combined_diag(out_hfree)
+  t.assert(str.contains(d_hfree, "cannot pass value allocated in arena 'ar' to 'Heap.free' (arena memory is freed automatically)"), "Heap.free primary msg preserved")
+  assert_caret_under(d_hfree, "Heap.free", "Heap.free on arena pointer")
+  t.assert(str.contains(d_hfree, "allocated at line 3 in arena 'ar' (opened at line 2)"), "Heap.free note reports provenance")
+
+  # 6. Inner arena stored into outer arena storage
+  out_nested = compile_snippet(
+    hlc,
+    ws,
+    "reg_nested_arena",
+    no_flags,
+    join_lines([
+      "struct Holder",
+      "  ptr: Ptr[I64]?",
+      "end",
+      "def nested_arenas() -> Void",
+      "  with_arena(256) do |outer|",
+      "    h = outer.alloc[Holder]()",
+      "    with_arena(128) do |inner|",
+      "      q = inner.alloc[I64]()",
+      "      h.ptr = q",
+      "    end",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_nested.status != 0, "inner arena stored into outer arena rejected")
+  d_nested = combined_diag(out_nested)
+  t.assert(str.contains(d_nested, "value from inner arena 'inner' cannot outlive outer storage (field '.ptr')"), "nested arena primary msg preserved")
+  assert_caret_under(d_nested, "q", "inner arena stored in outer field")
+  t.assert(str.contains(d_nested, "allocated at line 8 in arena 'inner' (opened at line 7)"), "nested arena note reports inner provenance")
+  t.assert(str.contains(d_nested, "arena 'outer' (opened at line 5)"), "nested arena note reports outer arena open line")
+  t.assert(str.contains(d_nested, "outer arena 'outer'"), "nested arena help suggests allocating from outer arena")
+
+  # 7. Stack address escaping with_arena
+  out_stack = compile_snippet(
+    hlc,
+    ws,
+    "reg_stack_addr",
+    no_flags,
+    join_lines([
+      "def stack_escape() -> Void",
+      "  ext_ptr: Ptr[I64]? = nil",
+      "  with_arena(64) do |ar|",
+      "    _ = ar",
+      "    local_num: I64 = 77",
+      "    ext_ptr = &local_num",
+      "  end",
+      "  _ = ext_ptr",
+      "end"
+    ])
+  )
+  t.assert(out_stack.status != 0, "stack address escape rejected")
+  d_stack = combined_diag(out_stack)
+  t.assert(str.contains(d_stack, "pointer or slice referencing stack storage cannot outlive its 'with_arena' block via 'ext_ptr'"), "stack escape primary msg preserved")
+  assert_caret_under(d_stack, "&local_num", "stack address escape")
+  t.assert(str.contains(d_stack, "local 'local_num' (declared at line 5)") and str.contains(d_stack, "taken at line 6"), "stack escape note reports local decl line and ref line")
+  t.assert(str.contains(d_stack, "outer variable 'ext_ptr' (declared at line 2)"), "stack escape note reports outer local decl line")
+
+  # 8. Parameter storage escape and returning 'Arena' handle
+  out_param = compile_snippet(
+    hlc,
+    ws,
+    "reg_param_store",
+    no_flags,
+    join_lines([
+      "def write_param(dst: Ptr[Ptr[I64]?]) -> Void",
+      "  with_arena(64) do |ar|",
+      "    val_p = ar.alloc[I64]()",
+      "    dst.* = val_p",
+      "  end",
+      "end"
+    ])
+  )
+  t.assert(out_param.status != 0, "parameter storage arena escape rejected")
+  d_param = combined_diag(out_param)
+  t.assert(str.contains(d_param, "value allocated in arena 'ar' cannot escape into parameter storage"), "param escape primary msg preserved")
+  assert_caret_under(d_param, "val_p", "parameter storage escape span")
+  t.assert(str.contains(d_param, "allocated at line 3 in arena 'ar' (opened at line 2)"), "param escape provenance note")
+  t.assert(str.contains(d_param, "a: Arena") and str.contains(d_param, "Heap.alloc"), "param escape help")
+
+  out_ar_cls = compile_snippet(
+    hlc,
+    ws,
+    "reg_class_arena_field",
+    no_flags,
+    join_lines([
+      "class BadHolder",
+      "  ar: Arena",
+      "end"
+    ])
+  )
+  t.assert(out_ar_cls.status != 0, "GC class with Arena field rejected")
+  d_ar_cls = combined_diag(out_ar_cls)
+  t.assert(str.contains(d_ar_cls, "GC class 'BadHolder' cannot contain 'Arena' field 'ar'"), "GC class Arena field primary msg preserved")
+  assert_caret_under(d_ar_cls, "BadHolder", "GC class Arena field span")
+  t.assert(str.contains(d_ar_cls, "= note:") and str.contains(d_ar_cls, "struct"), "GC class Arena field note and help")
+end
+
+def test_nogc_and_freestanding_mode_mismatch_diagnostics() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_hybrid_diag_modes_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create mode diag temp dir")
+  defer clean_ws(ws)
+
+  nogc_flags = ["--no-gc"]
+  fs_flags = ["--freestanding"]
+
+  # 1. --no-gc mode: class declaration
+  out_ng_cls = compile_snippet(
+    hlc,
+    ws,
+    "mode_ng_class",
+    nogc_flags,
+    join_lines([
+      "class Widget",
+      "  x: I64",
+      "  def initialize(@x: I64)",
+      "  end",
+      "end",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_ng_cls.status != 0, "--no-gc rejects class declaration")
+  d_ng_cls = combined_diag(out_ng_cls)
+  t.assert(str.contains(d_ng_cls, "forbidden in --no-gc mode"), "--no-gc class primary msg preserved")
+  assert_caret_under(d_ng_cls, "class", "--no-gc class keyword")
+  t.assert(str.contains(d_ng_cls, "'--no-gc' omits the garbage collector while keeping libc"), "--no-gc tier note")
+  t.assert(str.contains(d_ng_cls, "std/arena_util") and str.contains(d_ng_cls, "std/nogc_collections") and str.contains(d_ng_cls, "std/io_nogc") and str.contains(d_ng_cls, "std/parse_nogc"), "--no-gc note lists nogc stdlib modules")
+
+  # 2. --no-gc mode: Array literal, string interpolation, string concat, and GC stdlib function call
+  out_ng_ops = compile_snippet(
+    hlc,
+    ws,
+    "mode_ng_ops",
+    nogc_flags,
+    join_lines([
+      "def check_ops(x: I64, a: String, b: String) -> Void",
+      "  arr = [1, 2, 3]",
+      "  s1 = \"x=\#{x}\"",
+      "  s2 = a + b",
+      "  _ = arr",
+      "  _ = s1",
+      "  _ = s2",
+      "end",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_ng_ops.status != 0, "--no-gc rejects array lit, interp, and concat")
+  d_ng_ops = combined_diag(out_ng_ops)
+  t.assert(str.contains(d_ng_ops, "array literal allocates on the GC heap and is forbidden in --no-gc mode"), "--no-gc array lit msg")
+  t.assert(str.contains(d_ng_ops, "string interpolation allocates on the GC heap and is forbidden in --no-gc mode"), "--no-gc interp msg")
+  t.assert(str.contains(d_ng_ops, "String concatenation allocates on the GC heap and is forbidden in --no-gc mode"), "--no-gc concat msg")
+  t.assert(str.contains(d_ng_ops, "ArenaVec[T]") and str.contains(d_ng_ops, "ArenaBuf") and str.contains(d_ng_ops, "arena_concat"), "--no-gc ops helps")
+
+  out_ng_std = compile_snippet(
+    hlc,
+    ws,
+    "mode_ng_stdlib",
+    nogc_flags,
+    join_lines([
+      "import \"std/str\" as str",
+      "def main() -> I32",
+      "  s = str.to_upper(\"abc\")",
+      "  _ = s",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_ng_std.status != 0, "--no-gc rejects GC stdlib call")
+  d_ng_std = combined_diag(out_ng_std)
+  t.assert(str.contains(d_ng_std, "forbidden in --no-gc mode"), "--no-gc stdlib call primary msg preserved")
+  assert_caret_under(d_ng_std, "to_upper", "--no-gc stdlib call method span")
+  t.assert(str.contains(d_ng_std, "'--no-gc' omits the garbage collector while keeping libc"), "--no-gc stdlib tier note")
+
+  # 3. --freestanding mode: with_arena
+  out_fs_arena = compile_snippet(
+    hlc,
+    ws,
+    "mode_fs_arena",
+    fs_flags,
+    join_lines([
+      "def entry() -> I32",
+      "  with_arena(64) do |a|",
+      "    _ = a",
+      "  end",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_fs_arena.status != 0, "--freestanding rejects with_arena")
+  d_fs_arena = combined_diag(out_fs_arena)
+  t.assert(str.contains(d_fs_arena, "'with_arena' requires libc") and str.contains(d_fs_arena, "forbidden in --freestanding mode"), "--freestanding with_arena primary msg preserved")
+  assert_caret_under(d_fs_arena, "with_arena", "--freestanding with_arena span")
+  t.assert(str.contains(d_fs_arena, "'--freestanding' omits both the garbage collector and libc"), "--freestanding tier note")
+  t.assert(str.contains(d_fs_arena, "StaticArray[T, N]") and str.contains(d_fs_arena, "FixedBuf"), "--freestanding with_arena help mentions StaticArray and FixedBuf")
+
+  # 4. --freestanding mode: Heap.alloc
+  out_fs_heap = compile_snippet(
+    hlc,
+    ws,
+    "mode_fs_heap",
+    fs_flags,
+    join_lines([
+      "def entry() -> I32",
+      "  p = Heap.alloc[I64]()",
+      "  _ = p",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_fs_heap.status != 0, "--freestanding rejects Heap.alloc")
+  d_fs_heap = combined_diag(out_fs_heap)
+  t.assert(str.contains(d_fs_heap, "Heap.alloc requires libc malloc/free and is forbidden in --freestanding mode"), "--freestanding Heap.alloc primary msg preserved")
+  assert_caret_under(d_fs_heap, "Heap.alloc", "--freestanding Heap.alloc span")
+  t.assert(str.contains(d_fs_heap, "'--freestanding' omits both the garbage collector and libc"), "--freestanding Heap.alloc tier note")
+  t.assert(str.contains(d_fs_heap, "FixedBuf"), "--freestanding Heap.alloc help mentions FixedBuf")
+
+  # 5. --freestanding mode: puts
+  out_fs_puts = compile_snippet(
+    hlc,
+    ws,
+    "mode_fs_puts",
+    fs_flags,
+    join_lines([
+      "def entry() -> I32",
+      "  puts(\"boot\")",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_fs_puts.status != 0, "--freestanding rejects puts")
+  d_fs_puts = combined_diag(out_fs_puts)
+  t.assert(str.contains(d_fs_puts, "'puts' requires libc") and str.contains(d_fs_puts, "forbidden in --freestanding mode"), "--freestanding puts primary msg preserved")
+  assert_caret_under(d_fs_puts, "puts", "--freestanding puts span")
+  t.assert(str.contains(d_fs_puts, "'--freestanding' omits both the garbage collector and libc"), "--freestanding puts tier note")
+
+  # 6. --freestanding mode: hosted OS/libc stdlib call
+  out_fs_std = compile_snippet(
+    hlc,
+    ws,
+    "mode_fs_stdlib",
+    fs_flags,
+    join_lines([
+      "import \"std/fs\" as fs",
+      "def entry() -> I32",
+      "  if fs.exists(\"kernel.bin\")",
+      "    return 1",
+      "  end",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_fs_std.status != 0, "--freestanding rejects hosted std/fs call")
+  d_fs_std = combined_diag(out_fs_std)
+  t.assert(str.contains(d_fs_std, "forbidden in --freestanding mode"), "--freestanding hosted stdlib primary msg")
+  assert_caret_under(d_fs_std, "exists", "--freestanding std/fs.exists span")
+  t.assert(str.contains(d_fs_std, "'--freestanding' omits both the garbage collector and libc"), "--freestanding hosted stdlib tier note")
+  t.assert(str.contains(d_fs_std, "StaticArray[T, N]") and str.contains(d_fs_std, "Simd[T, N]") and str.contains(d_fs_std, "FixedBuf"), "--freestanding hosted stdlib help")
+
+  # 7. --freestanding positive check: user extern "C" and FixedBuf from std/arena_util remain allowed
+  out_fs_ok = compile_snippet(
+    hlc,
+    ws,
+    "mode_fs_valid",
+    fs_flags,
+    join_lines([
+      "import \"std/arena_util\" as au",
+      "extern \"C\" def uart_putc(b: U8) -> Void",
+      "struct Scratch32",
+      "  raw: StaticArray[U8, 32]",
+      "end",
+      "@[export(\"kmain\")]",
+      "def kmain() -> I32",
+      "  sc = Scratch32.zero()",
+      "  fb = au.fixed_buf_from_slice(sc.raw.as_slice())",
+      "  _ = fb.append_str(\"ok=\")",
+      "  _ = fb.append_i64(7)",
+      "  s = fb.written()",
+      "  if s.len > 0",
+      "    uart_putc(s[0])",
+      "  end",
+      "  s.len.to_i32",
+      "end"
+    ])
+  )
+  t.assert_eq(out_fs_ok.status.to_i64, 0, "--freestanding permits FixedBuf from std/arena_util and user extern C")
+end

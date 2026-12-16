@@ -1467,11 +1467,1351 @@ def handle_definition(uri: String, text: String, line0: I64, col0: I64, overlay:
   json.j_null()
 end
 
-def find_hover_in_mod(m: ModuleAst, word: String) -> String
+class LspNogcProbe
+  is_eligible: Bool
+  has_gc: Bool
+  gc_reasons: Array[String]
+  strategy: String
+
+  def initialize(@is_eligible: Bool, @has_gc: Bool, @gc_reasons: Array[String], @strategy: String)
+  end
+end
+
+def add_unique_str_lsp(arr: Array[String], s: String) -> Void
+  if s.len == 0
+    return
+  end
+  i: Usize = 0
+  while i < arr.len
+    if arr[i] == s
+      return
+    end
+    i += 1
+  end
+  arr.push(s)
+end
+
+def type_is_arena_ref_lsp(t: TypeRef?) -> Bool
+  if t == nil
+    return false
+  end
+  if t.kind == TypeKind.arena_t
+    return true
+  end
+  if t.kind == TypeKind.named_t and t.name == "Arena"
+    return true
+  end
+  if t.kind == TypeKind.ptr_t or t.kind == TypeKind.opt_t
+    return type_is_arena_ref_lsp(t.inner)
+  end
+  false
+end
+
+def expr_uses_arena_lsp(e: Expr?) -> Bool
+  if e == nil
+    return false
+  end
+  if e.kind == ExprKind.chain
+    if e.text == "alloc" or e.text == "alloc_slice" or e.text == "alloc_bytes"
+      recv = e.lhs
+      if recv != nil
+        if type_is_arena_ref_lsp(recv.inferred_ty)
+          return true
+        end
+      end
+    end
+  end
+  if expr_uses_arena_lsp(e.lhs) or expr_uses_arena_lsp(e.rhs)
+    return true
+  end
+  i: Usize = 0
+  while i < e.args.len
+    if expr_uses_arena_lsp(e.args[i])
+      return true
+    end
+    i += 1
+  end
+  ai: Usize = 0
+  while ai < e.arms.len
+    if stmts_use_arena_lsp(e.arms[ai].body)
+      return true
+    end
+    ai += 1
+  end
+  if stmts_use_arena_lsp(e.else_body)
+    return true
+  end
+  blk = e.block
+  if blk != nil
+    if stmts_use_arena_lsp(blk.body)
+      return true
+    end
+  end
+  if e.kind == ExprKind.closure
+    if stmts_use_arena_lsp(e.cl_body)
+      return true
+    end
+  end
+  false
+end
+
+def stmts_use_arena_lsp(stmts: Array[Stmt]) -> Bool
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if st.kind == StmtKind.with_arena_s
+      return true
+    end
+    if expr_uses_arena_lsp(st.target) or expr_uses_arena_lsp(st.index_expr) or expr_uses_arena_lsp(st.expr)
+      return true
+    end
+    ai: Usize = 0
+    while ai < st.args.len
+      if expr_uses_arena_lsp(st.args[ai])
+        return true
+      end
+      ai += 1
+    end
+    if stmts_use_arena_lsp(st.then_body) or stmts_use_arena_lsp(st.else_body)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def fn_uses_arena_lsp(fd: FnDecl) -> Bool
+  pi: Usize = 0
+  while pi < fd.params.len
+    if type_is_arena_ref_lsp(fd.params[pi].ty)
+      return true
+    end
+    if expr_uses_arena_lsp(fd.params[pi].default_val)
+      return true
+    end
+    pi += 1
+  end
+  stmts_use_arena_lsp(fd.body)
+end
+
+def expr_uses_heap_lsp(e: Expr?) -> Bool
+  if e == nil
+    return false
+  end
+  if e.kind == ExprKind.type_call and e.text == "Heap"
+    return true
+  end
+  if expr_uses_heap_lsp(e.lhs) or expr_uses_heap_lsp(e.rhs)
+    return true
+  end
+  i: Usize = 0
+  while i < e.args.len
+    if expr_uses_heap_lsp(e.args[i])
+      return true
+    end
+    i += 1
+  end
+  ai: Usize = 0
+  while ai < e.arms.len
+    if stmts_use_heap_lsp(e.arms[ai].body)
+      return true
+    end
+    ai += 1
+  end
+  if stmts_use_heap_lsp(e.else_body)
+    return true
+  end
+  blk = e.block
+  if blk != nil
+    if stmts_use_heap_lsp(blk.body)
+      return true
+    end
+  end
+  if e.kind == ExprKind.closure
+    if stmts_use_heap_lsp(e.cl_body)
+      return true
+    end
+  end
+  false
+end
+
+def stmts_use_heap_lsp(stmts: Array[Stmt]) -> Bool
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if expr_uses_heap_lsp(st.target) or expr_uses_heap_lsp(st.index_expr) or expr_uses_heap_lsp(st.expr)
+      return true
+    end
+    ai: Usize = 0
+    while ai < st.args.len
+      if expr_uses_heap_lsp(st.args[ai])
+        return true
+      end
+      ai += 1
+    end
+    if stmts_use_heap_lsp(st.then_body) or stmts_use_heap_lsp(st.else_body)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def fn_uses_heap_lsp(fd: FnDecl) -> Bool
+  pi: Usize = 0
+  while pi < fd.params.len
+    if expr_uses_heap_lsp(fd.params[pi].default_val)
+      return true
+    end
+    pi += 1
+  end
+  stmts_use_heap_lsp(fd.body)
+end
+
+def format_nogc_strategy_lsp(uses_arena: Bool, uses_heap: Bool) -> String
+  if uses_arena and uses_heap
+    return "Arena + Manual Heap"
+  end
+  if uses_arena
+    return "Scoped Arena (with_arena / Arena)"
+  end
+  if uses_heap
+    return "Manual Heap (Heap.alloc*)"
+  end
+  "Stack-only (zero dynamic allocation)"
+end
+
+def format_gc_strategy_lsp(uses_arena: Bool, uses_heap: Bool) -> String
+  if uses_arena and uses_heap
+    return "GC heap + Arena + Manual Heap"
+  end
+  if uses_arena
+    return "GC heap + Scoped Arena"
+  end
+  if uses_heap
+    return "GC heap + Manual Heap"
+  end
+  "GC heap"
+end
+
+def clean_mangled_sym_lsp(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    if i + 1 < s.len and s[i] == '_' and s[i + 1] == '_'
+      out.push('.')
+      i += 2
+    else
+      out.push(s[i])
+      i += 1
+    end
+  end
+  out.as_slice.to_string
+end
+
+def summarize_gc_diag_reason_lsp(msg: String, line: I64) -> String
+  if str.starts_with(msg, "string interpolation ")
+    return "string interpolation (line #{line})"
+  end
+  if str.starts_with(msg, "String concatenation ")
+    return "string concatenation (line #{line})"
+  end
+  if str.starts_with(msg, "array literal ")
+    return "array literal (line #{line})"
+  end
+  if str.starts_with(msg, "Array[T].new() ")
+    return "Array.new (line #{line})"
+  end
+  if str.starts_with(msg, "Array.push ")
+    return "Array.push (line #{line})"
+  end
+  if str.starts_with(msg, "class instantiation ")
+    return "class instantiation (line #{line})"
+  end
+  if str.starts_with(msg, "Slice[U8].to_string ")
+    return "Slice.to_string (line #{line})"
+  end
+  if str.starts_with(msg, "String.from_cstr ")
+    return "String.from_cstr (line #{line})"
+  end
+  if str.starts_with(msg, "String.from_bytes ")
+    return "String.from_bytes (line #{line})"
+  end
+  if str.starts_with(msg, "converting value type ")
+    return "value-to-interface boxing (line #{line})"
+  end
+  if str.starts_with(msg, "capturing closure ")
+    return "heap-escaping closure (line #{line})"
+  end
+  call_pref = "@[nogc] function cannot call non-@[nogc] "
+  if str.starts_with(msg, call_pref)
+    rest = clean_mangled_sym_lsp(msg.slice(call_pref.len, msg.len).to_string)
+    return "calls non-@[nogc] #{rest} (line #{line})"
+  end
+  if str.starts_with(msg, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
+    return "invokes non-@[nogc] Fn callback (line #{line})"
+  end
+  if str.starts_with(msg, "@[nogc] function requires a GC-free callback argument")
+    return "passes GC-allocating callback (line #{line})"
+  end
+  if str.starts_with(msg, "@[nogc] function cannot convert '?' error ")
+    return "'?' error conversion via non-@[nogc] function (line #{line})"
+  end
+  ""
+end
+
+def max_expr_line_lsp(e: Expr?, cur: I64) -> I64
+  if e == nil
+    return cur
+  end
+  best = cur
+  if e.line > best
+    best = e.line
+  end
+  best = max_expr_line_lsp(e.lhs, best)
+  best = max_expr_line_lsp(e.rhs, best)
+  i: Usize = 0
+  while i < e.args.len
+    best = max_expr_line_lsp(e.args[i], best)
+    i += 1
+  end
+  ai: Usize = 0
+  while ai < e.arms.len
+    if e.arms[ai].line > best
+      best = e.arms[ai].line
+    end
+    best = max_stmts_line_lsp(e.arms[ai].body, best)
+    ai += 1
+  end
+  best = max_stmts_line_lsp(e.else_body, best)
+  blk = e.block
+  if blk != nil
+    if blk.line > best
+      best = blk.line
+    end
+    best = max_stmts_line_lsp(blk.body, best)
+  end
+  if e.kind == ExprKind.closure
+    best = max_stmts_line_lsp(e.cl_body, best)
+  end
+  best
+end
+
+def max_stmts_line_lsp(stmts: Array[Stmt], cur: I64) -> I64
+  best = cur
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if st.line > best
+      best = st.line
+    end
+    best = max_expr_line_lsp(st.target, best)
+    best = max_expr_line_lsp(st.index_expr, best)
+    best = max_expr_line_lsp(st.expr, best)
+    ai: Usize = 0
+    while ai < st.args.len
+      best = max_expr_line_lsp(st.args[ai], best)
+      ai += 1
+    end
+    best = max_stmts_line_lsp(st.then_body, best)
+    best = max_stmts_line_lsp(st.else_body, best)
+    i += 1
+  end
+  best
+end
+
+def find_fn_header_start_line1_lsp(lines: Array[String], def_line1: I64) -> I64
+  if def_line1 <= 1 or lines.len == 0
+    return def_line1
+  end
+  cur = def_line1
+  while cur > 1
+    prev_idx = (cur - 2).to_usize
+    if prev_idx >= lines.len
+      break
+    end
+    tr = str.trim(lines[prev_idx])
+    if str.starts_with(tr, "@[") or tr == "priv" or tr == "mut" or tr == "priv mut"
+      cur -= 1
+    else
+      break
+    end
+  end
+  cur
+end
+
+def find_fn_end_line1_lsp(pdoc: ProjDoc?, fd: FnDecl, lines: Array[String]) -> I64
+  if pdoc != nil
+    ni: Usize = 0
+    while ni < pdoc.nodes.len
+      nd = pdoc.nodes[ni]
+      if (nd.kind == "fn" or nd.kind == "method") and nd.name == fd.name and nd.line.to_i64 == fd.line
+        if nd.end_line.to_i64 >= fd.line
+          return nd.end_line.to_i64
+        end
+      end
+      ni += 1
+    end
+  end
+  last = max_stmts_line_lsp(fd.body, fd.line)
+  li = last.to_usize
+  while li < lines.len
+    tr = str.trim(lines[li])
+    if tr == "end" or str.starts_with(tr, "end ") or str.starts_with(tr, "end#")
+      return li.to_i64 + 1
+    end
+    li += 1
+  end
+  last
+end
+
+def fn_has_proj_hole_lsp(pdoc: ProjDoc?, start_line1: I64, end_line1: I64) -> Bool
+  if pdoc == nil
+    return false
+  end
+  if pdoc.hole_count <= 0
+    return false
+  end
+  ni: Usize = 0
+  while ni < pdoc.nodes.len
+    nd = pdoc.nodes[ni]
+    if nd.is_hole
+      nl = nd.line.to_i64
+      if nl >= start_line1 and nl <= end_line1
+        return true
+      end
+    end
+    ni += 1
+  end
+  false
+end
+
+def tc_has_matching_diag_lsp(diags: Array[TcDiag], fpath_canon: String, line: I64, msg: String) -> Bool
+  i: Usize = 0
+  while i < diags.len
+    d = diags[i]
+    if canon_path_lsp(d.file_path) == fpath_canon and d.line == line and d.msg == msg
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def mod_agg_is_class_lsp(m: ModuleAst, name: String) -> Bool
+  i: Usize = 0
+  while i < m.aggs.len
+    if m.aggs[i].name == name
+      return m.aggs[i].is_class
+    end
+    i += 1
+  end
+  false
+end
+
+def mod_fn_known_nogc_lsp(m: ModuleAst, name: String, self_name: String) -> Bool
+  if name == self_name
+    return true
+  end
+  if name == "sizeof" or name == "alignof" or name == "offsetof" or name == "field_parent_ptr" or name == "puts" or name == "asm" or name == "asm_intel" or name == "hl_panic"
+    return true
+  end
+  i: Usize = 0
+  while i < m.fns.len
+    if m.fns[i].name == name
+      return m.fns[i].is_nogc
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.externs.len
+    if m.externs[i].name == name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def ast_scan_expr_gc_lsp(m: ModuleAst, self_fn_name: String, e: Expr?, reasons: Array[String], strict_unknown: Bool) -> Bool
+  if e == nil
+    return true
+  end
+  ok = true
+  if e.kind == ExprKind.str_interp
+    add_unique_str_lsp(reasons, "string interpolation (line #{e.line})")
+    ok = false
+  elsif e.kind == ExprKind.array_lit
+    add_unique_str_lsp(reasons, "array literal (line #{e.line})")
+    ok = false
+  elsif e.kind == ExprKind.type_call
+    if e.text == "Array" and e.aux == "new"
+      add_unique_str_lsp(reasons, "Array.new (line #{e.line})")
+      ok = false
+    elsif e.text == "String" and (e.aux == "from_cstr" or e.aux == "from_bytes")
+      add_unique_str_lsp(reasons, "String.#{e.aux} (line #{e.line})")
+      ok = false
+    elsif e.aux == "new" and mod_agg_is_class_lsp(m, e.text)
+      add_unique_str_lsp(reasons, "class instantiation (line #{e.line})")
+      ok = false
+    elsif strict_unknown and e.text != "Heap" and e.text != "StaticArray" and e.text != "Simd" and e.text != "Ptr" and e.text != "Slice" and e.aux != "zero"
+      ok = false
+    end
+  elsif e.kind == ExprKind.chain
+    if e.text == "to_string"
+      add_unique_str_lsp(reasons, "to_string allocation (line #{e.line})")
+      ok = false
+    elsif e.text == "push"
+      add_unique_str_lsp(reasons, "Array.push (line #{e.line})")
+      ok = false
+    elsif strict_unknown
+      ok = false
+    end
+  elsif e.kind == ExprKind.call
+    if !mod_fn_known_nogc_lsp(m, e.text, self_fn_name)
+      if strict_unknown
+        ok = false
+      end
+    end
+  elsif e.kind == ExprKind.expr_call
+    if strict_unknown
+      ok = false
+    end
+  end
+  if !ast_scan_expr_gc_lsp(m, self_fn_name, e.lhs, reasons, strict_unknown)
+    ok = false
+  end
+  if !ast_scan_expr_gc_lsp(m, self_fn_name, e.rhs, reasons, strict_unknown)
+    ok = false
+  end
+  i: Usize = 0
+  while i < e.args.len
+    if !ast_scan_expr_gc_lsp(m, self_fn_name, e.args[i], reasons, strict_unknown)
+      ok = false
+    end
+    i += 1
+  end
+  ai: Usize = 0
+  while ai < e.arms.len
+    if !ast_scan_stmts_gc_lsp(m, self_fn_name, e.arms[ai].body, reasons, strict_unknown)
+      ok = false
+    end
+    ai += 1
+  end
+  if !ast_scan_stmts_gc_lsp(m, self_fn_name, e.else_body, reasons, strict_unknown)
+    ok = false
+  end
+  blk = e.block
+  if blk != nil
+    if !ast_scan_stmts_gc_lsp(m, self_fn_name, blk.body, reasons, strict_unknown)
+      ok = false
+    end
+  end
+  if e.kind == ExprKind.closure
+    if !ast_scan_stmts_gc_lsp(m, self_fn_name, e.cl_body, reasons, strict_unknown)
+      ok = false
+    end
+  end
+  ok
+end
+
+def ast_scan_stmts_gc_lsp(m: ModuleAst, self_fn_name: String, stmts: Array[Stmt], reasons: Array[String], strict_unknown: Bool) -> Bool
+  ok = true
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if !ast_scan_expr_gc_lsp(m, self_fn_name, st.target, reasons, strict_unknown)
+      ok = false
+    end
+    if !ast_scan_expr_gc_lsp(m, self_fn_name, st.index_expr, reasons, strict_unknown)
+      ok = false
+    end
+    if !ast_scan_expr_gc_lsp(m, self_fn_name, st.expr, reasons, strict_unknown)
+      ok = false
+    end
+    ai: Usize = 0
+    while ai < st.args.len
+      if !ast_scan_expr_gc_lsp(m, self_fn_name, st.args[ai], reasons, strict_unknown)
+        ok = false
+      end
+      ai += 1
+    end
+    if !ast_scan_stmts_gc_lsp(m, self_fn_name, st.then_body, reasons, strict_unknown)
+      ok = false
+    end
+    if !ast_scan_stmts_gc_lsp(m, self_fn_name, st.else_body, reasons, strict_unknown)
+      ok = false
+    end
+    i += 1
+  end
+  ok
+end
+
+def analyze_fn_nogc_with_base_lsp(
+  uri: String,
+  text: String,
+  overlay: StrMap,
+  target_mod: ModuleAst,
+  owner_agg: AggDecl?,
+  fd: FnDecl,
+  pdoc: ProjDoc?,
+  ldr_base: LspLoader,
+  tc_base: TypeChecker?
+) -> LspNogcProbe
+  uses_arena = fn_uses_arena_lsp(fd)
+  uses_heap = fn_uses_heap_lsp(fd)
+  base_strat = format_nogc_strategy_lsp(uses_arena, uses_heap)
+  reasons = Array[String].new()
+
+  if fd.is_nogc
+    return LspNogcProbe.new(false, false, reasons, base_strat)
+  end
+  if owner_agg != nil
+    if owner_agg.is_class and fd.name == "initialize"
+      reasons.push("class constructor allocates instance on GC heap")
+      return LspNogcProbe.new(false, true, reasons, format_gc_strategy_lsp(uses_arena, uses_heap))
+    end
+  end
+
+  mod_lines = str.split(target_mod.source, '\n')
+  hdr_start1 = find_fn_header_start_line1_lsp(mod_lines, fd.line)
+  end_line1 = find_fn_end_line1_lsp(pdoc, fd, mod_lines)
+  has_hole = fn_has_proj_hole_lsp(pdoc, hdr_start1, end_line1)
+
+  if !ldr_base.ok or tc_base == nil
+    _ = ast_scan_stmts_gc_lsp(target_mod, fd.name, fd.body, reasons, false)
+    has_gc_fb = reasons.len > 0
+    strat_fb = base_strat
+    if has_gc_fb
+      strat_fb = format_gc_strategy_lsp(uses_arena, uses_heap)
+    end
+    return LspNogcProbe.new(false, has_gc_fb, reasons, strat_fb)
+  end
+
+  ldr_probe = load_lsp_context(uri, text, overlay)
+  if !ldr_probe.ok
+    return LspNogcProbe.new(false, false, reasons, base_strat)
+  end
+
+  target_canon = canon_path_lsp(target_mod.file_path)
+  probe_mod: ModuleAst? = nil
+  mi: Usize = 0
+  while mi < ldr_probe.mods.len
+    if canon_path_lsp(ldr_probe.mods[mi].file_path) == target_canon
+      probe_mod = ldr_probe.mods[mi]
+      break
+    end
+    mi += 1
+  end
+  if probe_mod == nil
+    return LspNogcProbe.new(false, false, reasons, base_strat)
+  end
+
+  cand: FnDecl? = nil
+  probe_agg: AggDecl? = nil
+  if owner_agg != nil
+    ai: Usize = 0
+    while ai < probe_mod.aggs.len
+      if probe_mod.aggs[ai].name == owner_agg.name
+        pa = probe_mod.aggs[ai]
+        probe_agg = pa
+        mdi: Usize = 0
+        while mdi < pa.methods.len
+          if pa.methods[mdi].name == fd.name and pa.methods[mdi].line == fd.line
+            cand = pa.methods[mdi]
+            break
+          end
+          mdi += 1
+        end
+        break
+      end
+      ai += 1
+    end
+  else
+    fi: Usize = 0
+    while fi < probe_mod.fns.len
+      if probe_mod.fns[fi].name == fd.name and probe_mod.fns[fi].line == fd.line
+        cand = probe_mod.fns[fi]
+        break
+      end
+      fi += 1
+    end
+  end
+
+  if cand == nil
+    return LspNogcProbe.new(false, false, reasons, base_strat)
+  end
+
+  cand.is_nogc = true
+  tc_probe = TypeChecker.new()
+  tc_probe.check_modules(ldr_probe.mods)
+
+  uses_arena_p = uses_arena or fn_uses_arena_lsp(cand)
+  uses_heap_p = uses_heap or fn_uses_heap_lsp(cand)
+  base_strat = format_nogc_strategy_lsp(uses_arena_p, uses_heap_p)
+
+  has_err_in_fn = false
+  has_new_diag = false
+  di: Usize = 0
+  while di < tc_probe.diags.len
+    d = tc_probe.diags[di]
+    d_canon = canon_path_lsp(d.file_path)
+    was_in_base = tc_has_matching_diag_lsp(tc_base.diags, d_canon, d.line, d.msg)
+    if !was_in_base
+      has_new_diag = true
+    end
+    if d_canon == target_canon and d.line >= hdr_start1 and d.line <= end_line1
+      has_err_in_fn = true
+      rs = summarize_gc_diag_reason_lsp(d.msg, d.line)
+      if rs.len > 0
+        add_unique_str_lsp(reasons, rs)
+      elsif !was_in_base
+        add_unique_str_lsp(reasons, "#{d.msg} (line #{d.line})")
+      end
+    elsif !was_in_base
+      rs_ext = summarize_gc_diag_reason_lsp(d.msg, d.line)
+      if rs_ext.len > 0
+        add_unique_str_lsp(reasons, rs_ext)
+      end
+    end
+    di += 1
+  end
+
+  is_generic = cand.type_params.len > 0
+  if probe_agg != nil and probe_agg.type_params.len > 0
+    is_generic = true
+  end
+  was_instantiated = !is_generic
+  if is_generic
+    pmi: Usize = 0
+    while pmi < tc_probe.pending_monos.len
+      pm_item = tc_probe.pending_monos[pmi]
+      if pm_item.owner_mod == probe_mod.id and pm_item.fd.line == cand.line
+        was_instantiated = true
+        break
+      end
+      pmi += 1
+    end
+  end
+
+  generic_ast_ok = true
+  if is_generic and !was_instantiated
+    generic_ast_ok = ast_scan_stmts_gc_lsp(probe_mod, cand.name, cand.body, reasons, true)
+  end
+
+  is_eligible = !has_hole and !has_err_in_fn and !has_new_diag and reasons.len == 0 and generic_ast_ok
+  has_gc = reasons.len > 0
+  final_strat = base_strat
+  if has_gc
+    final_strat = format_gc_strategy_lsp(uses_arena_p, uses_heap_p)
+  end
+  LspNogcProbe.new(is_eligible, has_gc, reasons, final_strat)
+end
+
+def find_mod_for_type_lsp(ldr: LspLoader, cur_mod: ModuleAst?, t: TypeRef) -> ModuleAst?
+  if t.resolved_mod >= 0 and t.resolved_mod.to_usize < ldr.mods.len
+    return ldr.mods[t.resolved_mod.to_usize]
+  end
+  if t.mod_alias.len > 0 and cur_mod != nil
+    ii: Usize = 0
+    while ii < cur_mod.imports.len
+      if import_alias_name(cur_mod.imports[ii]) == t.mod_alias and ii < cur_mod.import_ids.len
+        cid = cur_mod.import_ids[ii]
+        if cid >= 0 and cid.to_usize < ldr.mods.len
+          return ldr.mods[cid.to_usize]
+        end
+      end
+      ii += 1
+    end
+  end
+  cur_mod
+end
+
+def describe_agg_allocation_lsp(ad: AggDecl) -> String
+  if ad.is_class
+    return "GC-managed heap reference (requires GC; forbidden in @[nogc] and --freestanding)"
+  end
+  if ad.is_union
+    return "Unboxed untagged value union (@[nogc] and --freestanding safe)"
+  end
+  "Unboxed value type (@[nogc] and --freestanding safe)"
+end
+
+def describe_type_allocation_lsp(t: TypeRef?, ldr: LspLoader, cur_mod: ModuleAst?, depth: I32) -> String
+  if t == nil or depth > 6
+    return "Unboxed scalar/Void (@[nogc] and --freestanding safe)"
+  end
+  match t.kind
+  when .void_t, .bool_t, .i8_t, .i16_t, .i32_t, .i64_t, .isize_t, .u8_t, .u16_t, .u32_t, .u64_t, .usize_t, .f32_t, .f64_t, .va_list_t
+    "Unboxed scalar value (zero heap allocation; @[nogc] and --freestanding safe)"
+  when .string_t
+    "UTF-8 fat-pointer slice { ptr, len } (.rodata literals are @[nogc] and --freestanding safe; dynamic interpolation/concat allocates on GC heap)"
+  when .arena_t
+    "Lexically scoped bump allocator (O(1) bump, bulk freed at with_arena exit; @[nogc] safe, requires libc)"
+  when .ptr_t
+    "Raw typed pointer (zero allocation; @[nogc] and --freestanding safe)"
+  when .array_t
+    "GC-managed growable array (use StaticArray, ArenaVec, or RawVec in @[nogc])"
+  when .slice_t
+    "Non-owning fat-pointer view { ptr, len } (zero allocation; @[nogc] and --freestanding safe)"
+  when .static_array_t
+    "Inline fixed-size value array (zero heap allocation; @[nogc] and --freestanding safe)"
+  when .simd_t
+    "Unboxed hardware SIMD vector value (zero heap allocation; @[nogc] and --freestanding safe)"
+  when .iface_t
+    "Fat-pointer interface pair { data_ptr, vtable_ptr } (pass '&val' in @[nogc] and --freestanding to avoid GC boxing)"
+  when .fn_t
+    if t.fn_nogc
+      return "@[nogc] function pointer (@[nogc] and --freestanding safe)"
+    end
+    "Closure / function fat-pointer pair (non-escaping stack closure in @[nogc]; escaping captures allocate on GC heap)"
+  when .opt_t
+    inner_desc = describe_type_allocation_lsp(t.inner, ldr, cur_mod, depth + 1)
+    "Optional wrapper: #{inner_desc}"
+  when .named_t
+    if t.name == "Arena"
+      return "Lexically scoped bump allocator (O(1) bump, bulk freed at with_arena exit; @[nogc] safe, requires libc)"
+    end
+    tm = find_mod_for_type_lsp(ldr, cur_mod, t)
+    if tm != nil
+      ai: Usize = 0
+      while ai < tm.aggs.len
+        if tm.aggs[ai].name == t.name
+          return describe_agg_allocation_lsp(tm.aggs[ai])
+        end
+        ai += 1
+      end
+      ei: Usize = 0
+      while ei < tm.enums.len
+        if tm.enums[ei].name == t.name
+          return "Unboxed tagged value enum (@[nogc] and --freestanding safe)"
+        end
+        ei += 1
+      end
+      ifi: Usize = 0
+      while ifi < tm.interfaces.len
+        if tm.interfaces[ifi].name == t.name
+          return "Fat-pointer interface pair { data_ptr, vtable_ptr } (pass '&val' in @[nogc] and --freestanding to avoid GC boxing)"
+        end
+        ifi += 1
+      end
+      tai: Usize = 0
+      while tai < tm.type_aliases.len
+        if tm.type_aliases[tai].name == t.name
+          return describe_type_allocation_lsp(tm.type_aliases[tai].target, ldr, tm, depth + 1)
+        end
+        tai += 1
+      end
+    end
+    mi: Usize = 0
+    while mi < ldr.mods.len
+      sm = ldr.mods[mi]
+      ai2: Usize = 0
+      while ai2 < sm.aggs.len
+        if sm.aggs[ai2].name == t.name
+          return describe_agg_allocation_lsp(sm.aggs[ai2])
+        end
+        ai2 += 1
+      end
+      ei2: Usize = 0
+      while ei2 < sm.enums.len
+        if sm.enums[ei2].name == t.name
+          return "Unboxed tagged value enum (@[nogc] and --freestanding safe)"
+        end
+        ei2 += 1
+      end
+      ifi2: Usize = 0
+      while ifi2 < sm.interfaces.len
+        if sm.interfaces[ifi2].name == t.name
+          return "Fat-pointer interface pair { data_ptr, vtable_ptr } (pass '&val' in @[nogc] and --freestanding to avoid GC boxing)"
+        end
+        ifi2 += 1
+      end
+      mi += 1
+    end
+    "Value or generic type parameter"
+  end
+end
+
+def builtin_type_hover_card_lsp(word: String) -> String
+  if word == "Array"
+    return "```h\ntype Array[T]\n```\nAllocation: GC-managed growable array (use StaticArray, ArenaVec, or RawVec in @[nogc])"
+  elsif word == "StaticArray"
+    return "```h\ntype StaticArray[T, N]\n```\nAllocation: Inline fixed-size value array (zero heap allocation; @[nogc] and --freestanding safe)"
+  elsif word == "Slice"
+    return "```h\ntype Slice[T]\n```\nAllocation: Non-owning fat-pointer view { ptr, len } (zero allocation; @[nogc] and --freestanding safe)"
+  elsif word == "String"
+    return "```h\ntype String\n```\nAllocation: UTF-8 fat-pointer slice { ptr, len } (.rodata literals are @[nogc] and --freestanding safe; dynamic interpolation/concat allocates on GC heap)"
+  elsif word == "Arena"
+    return "```h\ntype Arena\n```\nAllocation: Lexically scoped bump allocator (O(1) bump, bulk freed at with_arena exit; @[nogc] safe, requires libc)"
+  elsif word == "Ptr"
+    return "```h\ntype Ptr[T]\n```\nAllocation: Raw typed pointer (zero allocation; @[nogc] and --freestanding safe)"
+  elsif word == "Simd"
+    return "```h\ntype Simd[T, N]\n```\nAllocation: Unboxed hardware SIMD vector value (zero heap allocation; @[nogc] and --freestanding safe)"
+  elsif word == "I8" or word == "I16" or word == "I32" or word == "I64" or word == "Isize" or word == "U8" or word == "U16" or word == "U32" or word == "U64" or word == "Usize" or word == "F32" or word == "F64" or word == "Bool" or word == "Void" or word == "VaList"
+    return "```h\ntype #{word}\n```\nAllocation: Unboxed scalar value (zero heap allocation; @[nogc] and --freestanding safe)"
+  end
+  ""
+end
+
+def format_fn_hover_card_lsp(
+  uri: String,
+  text: String,
+  overlay: StrMap,
+  target_mod: ModuleAst,
+  owner_agg: AggDecl?,
+  fd: FnDecl,
+  pdoc: ProjDoc?,
+  ldr_base: LspLoader,
+  tc_base: TypeChecker?
+) -> String
+  sig = format_fn_sig(fd)
+  if owner_agg != nil
+    sig = "#{owner_agg.name}.#{sig}"
+  end
+  uses_arena = fn_uses_arena_lsp(fd)
+  uses_heap = fn_uses_heap_lsp(fd)
+  base_strat = format_nogc_strategy_lsp(uses_arena, uses_heap)
+  if fd.is_nogc
+    return "```h\n#{sig}\n```\nMemory: @[nogc]\nStrategy: #{base_strat}"
+  end
+  if owner_agg != nil and owner_agg.is_class and fd.name == "initialize"
+    return "```h\n#{sig}\n```\nMemory: GC-managed (class constructor)\nStrategy: GC heap (class instantiation allocates on GC heap)"
+  end
+  probe = analyze_fn_nogc_with_base_lsp(uri, text, overlay, target_mod, owner_agg, fd, pdoc, ldr_base, tc_base)
+  if probe.is_eligible
+    return "```h\n#{sig}\n```\nMemory: GC-allowed (eligible for @[nogc], 0 GC allocations)\nStrategy: #{probe.strategy}\nQuick Fix: \"Add @[nogc] attribute\" code action available"
+  end
+  if probe.has_gc
+    return "```h\n#{sig}\n```\nMemory: GC-managed\nStrategy: #{probe.strategy}\nGC allocations: #{str.join(probe.gc_reasons, "; ")}"
+  end
+  "```h\n#{sig}\n```\nMemory: GC-allowed\nStrategy: #{base_strat}"
+end
+
+def format_iface_method_sig_lsp(iface_name: String, ms: InterfaceMethodSig) -> String
+  pre = "def "
+  if ms.is_mut
+    pre = "mut def "
+  end
+  if ms.is_nogc
+    pre = "@[nogc] " + pre
+  end
+  ps = Array[String].new()
+  pi: Usize = 0
+  while pi < ms.params.len
+    p = ms.params[pi]
+    pt = p.ty
+    if pt != nil
+      ps.push("#{p.name}: #{format_type_lsp(pt)}")
+    else
+      ps.push(p.name)
+    end
+    pi += 1
+  end
+  "#{iface_name}.#{pre}#{ms.name}(#{str.join(ps, ", ")}) -> #{format_type_lsp(ms.ret)}"
+end
+
+def word_prefix_byte_at_pos_lsp(src: String, line0: I64, col0: I64) -> U8
+  lines = str.split(src, '\n')
+  if line0 < 0 or line0.to_usize >= lines.len or col0 < 0
+    return 0
+  end
+  ln = lines[line0.to_usize]
+  if ln.len == 0
+    return 0
+  end
+  pos = utf16_col_to_byte_offset(ln, col0)
+  if pos >= ln.len
+    pos = ln.len - 1
+  end
+  if !is_word_byte(ln[pos]) and pos > 0 and is_word_byte(ln[pos - 1])
+    pos -= 1
+  end
+  if !is_word_byte(ln[pos])
+    return 0
+  end
+  start = pos
+  while start > 0 and is_word_byte(ln[start - 1])
+    start -= 1
+  end
+  if start == 0
+    return 0
+  end
+  ln[start - 1]
+end
+
+def find_ident_expr_ty_in_expr_lsp(e: Expr?, name: String, line1: I64) -> TypeRef?
+  if e == nil
+    return nil
+  end
+  if e.kind == ExprKind.ident and e.text == name and e.inferred_ty != nil
+    if line1 <= 0 or e.line == line1
+      return e.inferred_ty
+    end
+  end
+  if e.kind == ExprKind.closure
+    cpi: Usize = 0
+    while cpi < e.cl_params.len
+      if e.cl_params[cpi].name == name and e.cl_params[cpi].ty != nil
+        return e.cl_params[cpi].ty
+      end
+      cpi += 1
+    end
+    ct = find_local_ty_in_stmts_lsp(e.cl_body, name, line1)
+    if ct != nil
+      return ct
+    end
+  end
+  lt = find_ident_expr_ty_in_expr_lsp(e.lhs, name, line1)
+  if lt != nil
+    return lt
+  end
+  rt = find_ident_expr_ty_in_expr_lsp(e.rhs, name, line1)
+  if rt != nil
+    return rt
+  end
+  i: Usize = 0
+  while i < e.args.len
+    at = find_ident_expr_ty_in_expr_lsp(e.args[i], name, line1)
+    if at != nil
+      return at
+    end
+    i += 1
+  end
+  ai: Usize = 0
+  while ai < e.arms.len
+    mt = find_local_ty_in_stmts_lsp(e.arms[ai].body, name, line1)
+    if mt != nil
+      return mt
+    end
+    ai += 1
+  end
+  et = find_local_ty_in_stmts_lsp(e.else_body, name, line1)
+  if et != nil
+    return et
+  end
+  blk = e.block
+  if blk != nil
+    bt = find_local_ty_in_stmts_lsp(blk.body, name, line1)
+    if bt != nil
+      return bt
+    end
+  end
+  nil
+end
+
+def find_local_ty_in_stmts_lsp(stmts: Array[Stmt], name: String, line1: I64) -> TypeRef?
+  found: TypeRef? = nil
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if st.kind == StmtKind.with_arena_s and st.name == name and st.line <= line1
+      found = ast.type_simple(TypeKind.arena_t)
+    elsif st.kind == StmtKind.var_assign and st.name == name and st.line <= line1
+      ann = st.type_ann
+      if ann != nil
+        found = ann
+      else
+        vex = st.expr
+        if vex != nil and vex.inferred_ty != nil
+          found = vex.inferred_ty
+        end
+      end
+    elsif st.kind == StmtKind.for_s and st.name == name and st.line <= line1
+      iex = st.expr
+      if iex != nil
+        if iex.kind == ExprKind.range_e
+          found = ast.type_simple(TypeKind.i64_t)
+        else
+          ity = iex.inferred_ty
+          if ity != nil and (ity.kind == TypeKind.array_t or ity.kind == TypeKind.slice_t or ity.kind == TypeKind.static_array_t)
+            found = ity.inner
+          end
+        end
+      end
+    end
+    sub_then = find_local_ty_in_stmts_lsp(st.then_body, name, line1)
+    if sub_then != nil
+      found = sub_then
+    end
+    sub_else = find_local_ty_in_stmts_lsp(st.else_body, name, line1)
+    if sub_else != nil
+      found = sub_else
+    end
+    id_t = find_ident_expr_ty_in_expr_lsp(st.expr, name, line1)
+    if id_t != nil and found == nil
+      found = id_t
+    end
+    id_tg = find_ident_expr_ty_in_expr_lsp(st.target, name, line1)
+    if id_tg != nil and found == nil
+      found = id_tg
+    end
+    id_ix = find_ident_expr_ty_in_expr_lsp(st.index_expr, name, line1)
+    if id_ix != nil and found == nil
+      found = id_ix
+    end
+    ai: Usize = 0
+    while ai < st.args.len
+      id_a = find_ident_expr_ty_in_expr_lsp(st.args[ai], name, line1)
+      if id_a != nil and found == nil
+        found = id_a
+      end
+      ai += 1
+    end
+    i += 1
+  end
+  found
+end
+
+def mod_has_top_symbol_lsp(m: ModuleAst, word: String) -> Bool
   i: Usize = 0
   while i < m.fns.len
     if m.fns[i].name == word
-      return format_fn_sig(m.fns[i])
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.globals.len
+    if m.globals[i].name == word
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.externs.len
+    if m.externs[i].name == word
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.aggs.len
+    if m.aggs[i].name == word
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.enums.len
+    if m.enums[i].name == word
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.interfaces.len
+    if m.interfaces[i].name == word
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < m.type_aliases.len
+    if m.type_aliases[i].name == word
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def resolve_enclosing_binding_ty_lsp(
+  entry_m: ModuleAst,
+  pdoc: ProjDoc?,
+  lines: Array[String],
+  line1: I64,
+  name: String
+) -> TypeRef?
+  fi: Usize = 0
+  while fi < entry_m.fns.len
+    fd = entry_m.fns[fi]
+    hs = find_fn_header_start_line1_lsp(lines, fd.line)
+    fe = find_fn_end_line1_lsp(pdoc, fd, lines)
+    if line1 >= hs and line1 <= fe
+      pi: Usize = 0
+      while pi < fd.params.len
+        if fd.params[pi].name == name
+          return fd.params[pi].ty
+        end
+        pi += 1
+      end
+      return find_local_ty_in_stmts_lsp(fd.body, name, line1)
+    end
+    fi += 1
+  end
+  ai: Usize = 0
+  while ai < entry_m.aggs.len
+    ad = entry_m.aggs[ai]
+    mi: Usize = 0
+    while mi < ad.methods.len
+      md = ad.methods[mi]
+      hs = find_fn_header_start_line1_lsp(lines, md.line)
+      fe = find_fn_end_line1_lsp(pdoc, md, lines)
+      if line1 >= hs and line1 <= fe
+        if name == "self"
+          return ast.type_named_mod(ad.name, entry_m.id)
+        end
+        pi: Usize = 0
+        while pi < md.params.len
+          if md.params[pi].name == name
+            return md.params[pi].ty
+          end
+          pi += 1
+        end
+        return find_local_ty_in_stmts_lsp(md.body, name, line1)
+      end
+      mi += 1
+    end
+    ai += 1
+  end
+  nil
+end
+
+def find_enclosing_local_hover_lsp(
+  uri: String,
+  text: String,
+  overlay: StrMap,
+  entry_m: ModuleAst,
+  pdoc: ProjDoc?,
+  ldr: LspLoader,
+  tc_base: TypeChecker?,
+  lines: Array[String],
+  line1: I64,
+  word: String,
+  prefix_ch: U8
+) -> String
+  ai: Usize = 0
+  while ai < entry_m.aggs.len
+    ad = entry_m.aggs[ai]
+    if ad.line == line1 and ad.name == word
+      kw = "struct"
+      if ad.is_class
+        kw = "class"
+      elsif ad.is_union
+        kw = "union"
+      end
+      return "```h\n#{kw} #{ad.name} (#{ad.fields.len} fields, #{ad.methods.len} methods)\n```\nAllocation: #{describe_agg_allocation_lsp(ad)}"
+    end
+    mi: Usize = 0
+    while mi < ad.methods.len
+      md = ad.methods[mi]
+      hs = find_fn_header_start_line1_lsp(lines, md.line)
+      fe = find_fn_end_line1_lsp(pdoc, md, lines)
+      if line1 >= hs and line1 <= fe
+        if line1 == md.line and word == md.name and prefix_ch != '@'
+          return format_fn_hover_card_lsp(uri, text, overlay, entry_m, ad, md, pdoc, ldr, tc_base)
+        end
+        if prefix_ch == '@'
+          fdi: Usize = 0
+          while fdi < ad.fields.len
+            if ad.fields[fdi].name == word
+              fty = ad.fields[fdi].ty
+              return "```h\n#{ad.name}.@#{word}: #{format_type_lsp(fty)}\n```\nAllocation: #{describe_type_allocation_lsp(fty, ldr, entry_m, 0)}"
+            end
+            fdi += 1
+          end
+        end
+        if prefix_ch != '.'
+          if word == "self"
+            sty = ast.type_named_mod(ad.name, entry_m.id)
+            return "```h\nself: #{ad.name}\n```\nAllocation: #{describe_type_allocation_lsp(sty, ldr, entry_m, 0)}"
+          end
+          pi: Usize = 0
+          while pi < md.params.len
+            if md.params[pi].name == word
+              pty = md.params[pi].ty
+              return "```h\nparam #{word}: #{format_type_lsp(pty)}\n```\nAllocation: #{describe_type_allocation_lsp(pty, ldr, entry_m, 0)}"
+            end
+            pi += 1
+          end
+          if !mod_has_top_symbol_lsp(entry_m, word)
+            lty = find_local_ty_in_stmts_lsp(md.body, word, line1)
+            if lty != nil
+              return "```h\nlocal #{word}: #{format_type_lsp(lty)}\n```\nAllocation: #{describe_type_allocation_lsp(lty, ldr, entry_m, 0)}"
+            end
+          end
+        end
+      end
+      mi += 1
+    end
+    ai += 1
+  end
+
+  fi: Usize = 0
+  while fi < entry_m.fns.len
+    fd = entry_m.fns[fi]
+    hs = find_fn_header_start_line1_lsp(lines, fd.line)
+    fe = find_fn_end_line1_lsp(pdoc, fd, lines)
+    if line1 >= hs and line1 <= fe
+      if line1 == fd.line and word == fd.name
+        return format_fn_hover_card_lsp(uri, text, overlay, entry_m, nil, fd, pdoc, ldr, tc_base)
+      end
+      if prefix_ch != '.'
+        pi: Usize = 0
+        while pi < fd.params.len
+          if fd.params[pi].name == word
+            pty = fd.params[pi].ty
+            return "```h\nparam #{word}: #{format_type_lsp(pty)}\n```\nAllocation: #{describe_type_allocation_lsp(pty, ldr, entry_m, 0)}"
+          end
+          pi += 1
+        end
+        if !mod_has_top_symbol_lsp(entry_m, word)
+          lty = find_local_ty_in_stmts_lsp(fd.body, word, line1)
+          if lty != nil
+            return "```h\nlocal #{word}: #{format_type_lsp(lty)}\n```\nAllocation: #{describe_type_allocation_lsp(lty, ldr, entry_m, 0)}"
+          end
+        end
+      end
+    end
+    fi += 1
+  end
+  ""
+end
+
+def find_hover_on_agg_member_lsp(
+  uri: String,
+  text: String,
+  overlay: StrMap,
+  m: ModuleAst,
+  ad: AggDecl,
+  word: String,
+  ldr: LspLoader,
+  tc_base: TypeChecker?
+) -> String
+  pdoc = proj.proj_load(m.source, m.file_path)
+  mi: Usize = 0
+  while mi < ad.methods.len
+    if ad.methods[mi].name == word
+      return format_fn_hover_card_lsp(uri, text, overlay, m, ad, ad.methods[mi], pdoc, ldr, tc_base)
+    end
+    mi += 1
+  end
+  fi: Usize = 0
+  while fi < ad.fields.len
+    if ad.fields[fi].name == word
+      fty = ad.fields[fi].ty
+      return "```h\n#{ad.name}.#{ad.fields[fi].name}: #{format_type_lsp(fty)}\n```\nAllocation: #{describe_type_allocation_lsp(fty, ldr, m, 0)}"
+    end
+    fi += 1
+  end
+  ""
+end
+
+def find_hover_card_in_mod_lsp(
+  uri: String,
+  text: String,
+  overlay: StrMap,
+  m: ModuleAst,
+  word: String,
+  ldr: LspLoader,
+  tc_base: TypeChecker?
+) -> String
+  pdoc = proj.proj_load(m.source, m.file_path)
+  i: Usize = 0
+  while i < m.fns.len
+    if m.fns[i].name == word
+      return format_fn_hover_card_lsp(uri, text, overlay, m, nil, m.fns[i], pdoc, ldr, tc_base)
     end
     i += 1
   end
@@ -1483,7 +2823,7 @@ def find_hover_in_mod(m: ModuleAst, word: String) -> String
       if gd.is_const
         kw = "const"
       end
-      return "#{kw} #{gd.name}: #{format_type_lsp(gd.ty)}"
+      return "```h\n#{kw} #{gd.name}: #{format_type_lsp(gd.ty)}\n```\nAllocation: #{describe_type_allocation_lsp(gd.ty, ldr, m, 0)}"
     end
     i += 1
   end
@@ -1498,7 +2838,8 @@ def find_hover_in_mod(m: ModuleAst, word: String) -> String
         ps.push("#{p.name}: #{format_type_lsp(p.ty)}")
         pi += 1
       end
-      return "extern def #{ex.name}(#{str.join(ps, ", ")}) -> #{format_type_lsp(ex.ret)}"
+      sig = "extern def #{ex.name}(#{str.join(ps, ", ")}) -> #{format_type_lsp(ex.ret)}"
+      return "```h\n#{sig}\n```\nMemory: @[nogc] (extern FFI)\nStrategy: Foreign ABI call (zero H GC allocation)"
     end
     i += 1
   end
@@ -1509,22 +2850,14 @@ def find_hover_in_mod(m: ModuleAst, word: String) -> String
       kw = "struct"
       if ad.is_class
         kw = "class"
+      elsif ad.is_union
+        kw = "union"
       end
-      return "#{kw} #{ad.name} (#{ad.fields.len} fields, #{ad.methods.len} methods)"
+      return "```h\n#{kw} #{ad.name} (#{ad.fields.len} fields, #{ad.methods.len} methods)\n```\nAllocation: #{describe_agg_allocation_lsp(ad)}"
     end
-    mi: Usize = 0
-    while mi < ad.methods.len
-      if ad.methods[mi].name == word
-        return "#{ad.name}.#{format_fn_sig(ad.methods[mi])}"
-      end
-      mi += 1
-    end
-    fi: Usize = 0
-    while fi < ad.fields.len
-      if ad.fields[fi].name == word
-        return "#{ad.name}.#{ad.fields[fi].name}: #{format_type_lsp(ad.fields[fi].ty)}"
-      end
-      fi += 1
+    mem_card = find_hover_on_agg_member_lsp(uri, text, overlay, m, ad, word, ldr, tc_base)
+    if mem_card.len > 0
+      return mem_card
     end
     i += 1
   end
@@ -1532,12 +2865,12 @@ def find_hover_in_mod(m: ModuleAst, word: String) -> String
   while i < m.enums.len
     ed = m.enums[i]
     if ed.name == word
-      return "enum #{ed.name} (#{ed.variants.len} variants)"
+      return "```h\nenum #{ed.name} (#{ed.variants.len} variants)\n```\nAllocation: Unboxed tagged value enum (@[nogc] and --freestanding safe)"
     end
     vi: Usize = 0
     while vi < ed.variants.len
       if ed.variants[vi].name == word
-        return "enum #{ed.name}.#{ed.variants[vi].name}"
+        return "```h\nenum #{ed.name}.#{ed.variants[vi].name}\n```\nAllocation: Unboxed tagged value enum variant (@[nogc] and --freestanding safe)"
       end
       vi += 1
     end
@@ -1545,15 +2878,29 @@ def find_hover_in_mod(m: ModuleAst, word: String) -> String
   end
   i = 0
   while i < m.interfaces.len
-    if m.interfaces[i].name == word
-      return "interface #{m.interfaces[i].name} (#{m.interfaces[i].methods.len} methods)"
+    id_d = m.interfaces[i]
+    if id_d.name == word
+      return "```h\ninterface #{id_d.name} (#{id_d.methods.len} methods)\n```\nAllocation: Fat-pointer interface pair { data_ptr, vtable_ptr } (pass '&val' in @[nogc] and --freestanding to avoid GC boxing)"
+    end
+    imi: Usize = 0
+    while imi < id_d.methods.len
+      ms = id_d.methods[imi]
+      if ms.name == word
+        isig = format_iface_method_sig_lsp(id_d.name, ms)
+        if ms.is_nogc
+          return "```h\n#{isig}\n```\nMemory: @[nogc] (interface method contract)"
+        end
+        return "```h\n#{isig}\n```\nMemory: GC-allowed (interface method contract)"
+      end
+      imi += 1
     end
     i += 1
   end
   i = 0
   while i < m.type_aliases.len
-    if m.type_aliases[i].name == word
-      return "type #{m.type_aliases[i].name} = #{ast.type_mangle(m.type_aliases[i].target)}"
+    tad = m.type_aliases[i]
+    if tad.name == word
+      return "```h\ntype #{tad.name} = #{format_type_lsp(tad.target)}\n```\nAllocation: #{describe_type_allocation_lsp(tad.target, ldr, m, 0)}"
     end
     i += 1
   end
@@ -1567,46 +2914,123 @@ def handle_hover(uri: String, text: String, line0: I64, col0: I64, overlay: StrM
   end
   ldr = load_lsp_context(uri, text, overlay)
   if ldr.mods.len == 0
+    bcard = builtin_type_hover_card_lsp(word)
+    if bcard.len > 0
+      return json.j_obj([
+          JsonField.new("contents", json.j_obj([
+                JsonField.new("kind", json.j_str("markdown")),
+                JsonField.new("value", json.j_str(bcard))
+              ]))
+        ])
+    end
     return json.j_null()
   end
-  info = ""
-  entry_m = find_entry_mod(ldr, uri_to_path(uri))
+
+  tc_base: TypeChecker? = nil
+  if ldr.ok
+    tc_run = TypeChecker.new()
+    tc_run.check_modules(ldr.mods)
+    tc_base = tc_run
+  end
+
+  fpath = canon_path_lsp(uri_to_path(uri))
+  entry_m = find_entry_mod(ldr, fpath)
+  lines = str.split(text, '\n')
+  line1 = line0 + 1
+  prefix_ch = word_prefix_byte_at_pos_lsp(text, line0, col0)
   lhs = dot_lhs_at_position(text, line0, col0)
+  card = ""
+
   if lhs.len > 0 and entry_m != nil
     ii: Usize = 0
     while ii < entry_m.imports.len
       if import_alias_name(entry_m.imports[ii]) == lhs and ii < entry_m.import_ids.len
         cid = entry_m.import_ids[ii]
         if cid >= 0 and cid.to_usize < ldr.mods.len
-          info = find_hover_in_mod(ldr.mods[cid.to_usize], word)
-          if info.len > 0
+          card = find_hover_card_in_mod_lsp(uri, text, overlay, ldr.mods[cid.to_usize], word, ldr, tc_base)
+          if card.len > 0
             break
           end
         end
       end
       ii += 1
     end
+    if card.len == 0
+      mi_t: Usize = 0
+      while mi_t < ldr.mods.len
+        tm_t = ldr.mods[mi_t]
+        ai_t: Usize = 0
+        while ai_t < tm_t.aggs.len
+          if tm_t.aggs[ai_t].name == lhs
+            card = find_hover_on_agg_member_lsp(uri, text, overlay, tm_t, tm_t.aggs[ai_t], word, ldr, tc_base)
+            if card.len > 0
+              break
+            end
+          end
+          ai_t += 1
+        end
+        if card.len > 0
+          break
+        end
+        mi_t += 1
+      end
+    end
+    if card.len == 0
+      epdoc_lhs = proj.proj_load(text, fpath)
+      recv_ty = resolve_enclosing_binding_ty_lsp(entry_m, epdoc_lhs, lines, line1, lhs)
+      if recv_ty != nil
+        unwrapped = recv_ty
+        while unwrapped.kind == TypeKind.ptr_t or unwrapped.kind == TypeKind.opt_t
+          inn = unwrapped.inner
+          if inn == nil
+            break
+          end
+          unwrapped = inn
+        end
+        if unwrapped.kind == TypeKind.named_t
+          rm = find_mod_for_type_lsp(ldr, entry_m, unwrapped)
+          if rm != nil
+            rai: Usize = 0
+            while rai < rm.aggs.len
+              if rm.aggs[rai].name == unwrapped.name
+                card = find_hover_on_agg_member_lsp(uri, text, overlay, rm, rm.aggs[rai], word, ldr, tc_base)
+                break
+              end
+              rai += 1
+            end
+          end
+        end
+      end
+    end
   end
-  if info.len == 0 and entry_m != nil
-    info = find_hover_in_mod(entry_m, word)
+
+  if card.len == 0 and entry_m != nil
+    epdoc = proj.proj_load(text, fpath)
+    card = find_enclosing_local_hover_lsp(uri, text, overlay, entry_m, epdoc, ldr, tc_base, lines, line1, word, prefix_ch)
   end
-  if info.len == 0
+  if card.len == 0 and entry_m != nil
+    card = find_hover_card_in_mod_lsp(uri, text, overlay, entry_m, word, ldr, tc_base)
+  end
+  if card.len == 0
+    card = builtin_type_hover_card_lsp(word)
+  end
+  if card.len == 0
     mi: Usize = ldr.mods.len
     while mi > 0
       mi -= 1
-      info = find_hover_in_mod(ldr.mods[mi], word)
-      if info.len > 0
+      card = find_hover_card_in_mod_lsp(uri, text, overlay, ldr.mods[mi], word, ldr, tc_base)
+      if card.len > 0
         break
       end
     end
   end
-  if info.len == 0
+  if card.len == 0
     return json.j_null()
   end
   json.j_obj([
       JsonField.new("contents", json.j_obj([
             JsonField.new("kind", json.j_str("markdown")),
-            JsonField.new("value", json.j_str("```h\n#{info}\n```"))
+            JsonField.new("value", json.j_str(card))
           ]))
     ])
 end
@@ -1922,7 +3346,278 @@ def code_action_kind_allowed(params: JsonValue, action_kind: String) -> Bool
   false
 end
 
-def handle_code_action(uri: String, text: String, line0: I64, col0: I64, params: JsonValue) -> JsonValue
+def leading_indent_lsp(ln: String) -> String
+  i: Usize = 0
+  while i < ln.len and (ln[i] == ' ' or ln[i] == '\t')
+    i += 1
+  end
+  ln.slice(0, i).to_string
+end
+
+def find_nogc_insert_line0_lsp(lines: Array[String], def_line1: I64) -> I64
+  l0 = def_line1 - 1
+  if l0 < 0
+    return 0
+  end
+  while l0 > 0 and (l0 - 1).to_usize < lines.len
+    prev_tr = str.trim(lines[(l0 - 1).to_usize])
+    if prev_tr == "priv" or prev_tr == "mut" or prev_tr == "priv mut"
+      l0 -= 1
+    else
+      break
+    end
+  end
+  l0
+end
+
+def make_add_nogc_workspace_edit_lsp(uri: String, lines: Array[String], def_line1: I64) -> JsonValue
+  ins_line0 = find_nogc_insert_line0_lsp(lines, def_line1)
+  indent = ""
+  if ins_line0 >= 0 and ins_line0.to_usize < lines.len
+    indent = leading_indent_lsp(lines[ins_line0.to_usize])
+  end
+  indent_col0: I64 = 0
+  if ins_line0 >= 0 and ins_line0.to_usize < lines.len
+    indent_col0 = byte_offset_to_utf16_col(lines[ins_line0.to_usize], indent.len.to_i64)
+  end
+  tedit = json.j_obj([
+      JsonField.new("range", make_span_range(ins_line0, indent_col0, ins_line0, indent_col0)),
+      JsonField.new("newText", json.j_str("@[nogc]\n#{indent}"))
+    ])
+  json.j_obj([
+      JsonField.new("changes", json.j_obj([
+            JsonField.new(uri, json.j_arr([tedit]))
+          ]))
+    ])
+end
+
+def extract_non_nogc_callee_from_diag_lsp(msg: String) -> String
+  fn_pref = "@[nogc] function cannot call non-@[nogc] function '"
+  if str.starts_with(msg, fn_pref) and msg.len > fn_pref.len + 1
+    rest = msg.slice(fn_pref.len, msg.len).to_string
+    if rest[rest.len - 1] == '\''
+      return rest.slice(0, rest.len - 1).to_string
+    end
+  end
+  m_pref = "@[nogc] function cannot call non-@[nogc] method '"
+  if str.starts_with(msg, m_pref) and msg.len > m_pref.len + 1
+    rest = msg.slice(m_pref.len, msg.len).to_string
+    if rest[rest.len - 1] == '\''
+      return rest.slice(0, rest.len - 1).to_string
+    end
+  end
+  ""
+end
+
+def append_nogc_quickfixes_lsp(
+  out: Array[JsonValue],
+  uri: String,
+  text: String,
+  fpath: String,
+  lines: Array[String],
+  line0: I64,
+  params: JsonValue,
+  doc: ProjDoc,
+  overlay: StrMap
+) -> Void
+  req_sline0 = line0
+  if req_sline0 < 0
+    req_sline0 = 0
+  end
+  req_eline0 = req_sline0
+  rng = json.obj_get(params, "range")
+  if rng != nil
+    st = json.obj_get(rng, "start")
+    if st != nil
+      req_sline0 = json.obj_get_i64(st, "line") ?? req_sline0
+    end
+    en = json.obj_get(rng, "end")
+    if en != nil
+      req_eline0 = json.obj_get_i64(en, "line") ?? req_sline0
+    end
+  end
+  if req_eline0 < req_sline0
+    req_eline0 = req_sline0
+  end
+  req_sline1 = req_sline0 + 1
+  req_eline1 = req_eline0 + 1
+
+  ldr_base = load_lsp_context(uri, text, overlay)
+  if !ldr_base.ok or ldr_base.mods.len == 0
+    return
+  end
+  entry_m = find_entry_mod(ldr_base, fpath)
+  if entry_m == nil
+    return
+  end
+  tc_base = TypeChecker.new()
+  tc_base.check_modules(ldr_base.mods)
+
+  emitted_lines = Array[I64].new()
+  cand_fns = Array[FnDecl].new()
+  cand_aggs = Array[AggDecl?].new()
+
+  fi: Usize = 0
+  while fi < entry_m.fns.len
+    fd = entry_m.fns[fi]
+    if !fd.is_nogc
+      hs = find_fn_header_start_line1_lsp(lines, fd.line)
+      fe = find_fn_end_line1_lsp(doc, fd, lines)
+      if req_sline1 <= fe and req_eline1 >= hs
+        probe = analyze_fn_nogc_with_base_lsp(uri, text, overlay, entry_m, nil, fd, doc, ldr_base, tc_base)
+        if probe.is_eligible
+          cand_fns.push(fd)
+          cand_aggs.push(nil)
+        end
+      end
+    end
+    fi += 1
+  end
+
+  ai: Usize = 0
+  while ai < entry_m.aggs.len
+    ad = entry_m.aggs[ai]
+    mi: Usize = 0
+    while mi < ad.methods.len
+      md = ad.methods[mi]
+      skip_ctor = ad.is_class and md.name == "initialize"
+      if !md.is_nogc and !skip_ctor
+        hs = find_fn_header_start_line1_lsp(lines, md.line)
+        fe = find_fn_end_line1_lsp(doc, md, lines)
+        if req_sline1 <= fe and req_eline1 >= hs
+          probe = analyze_fn_nogc_with_base_lsp(uri, text, overlay, entry_m, ad, md, doc, ldr_base, tc_base)
+          if probe.is_eligible
+            cand_fns.push(md)
+            cand_aggs.push(ad)
+          end
+        end
+      end
+      mi += 1
+    end
+    ai += 1
+  end
+
+  ci: Usize = 0
+  while ci < cand_fns.len
+    cfd = cand_fns[ci]
+    cagg = cand_aggs[ci]
+    title = "Add @[nogc] attribute"
+    if cand_fns.len > 1
+      if cagg != nil
+        title = "Add @[nogc] attribute to '#{cagg.name}.#{cfd.name}'"
+      else
+        title = "Add @[nogc] attribute to '#{cfd.name}'"
+      end
+    end
+    ws_edit = make_add_nogc_workspace_edit_lsp(uri, lines, cfd.line)
+    out.push(json.j_obj([
+          JsonField.new("title", json.j_str(title)),
+          JsonField.new("kind", json.j_str("quickfix")),
+          JsonField.new("edit", ws_edit)
+        ]))
+    emitted_lines.push(cfd.line)
+    ci += 1
+  end
+
+  diag_msgs = Array[String].new()
+  tdi: Usize = 0
+  while tdi < tc_base.diags.len
+    td = tc_base.diags[tdi]
+    if canon_path_lsp(td.file_path) == fpath and td.line >= req_sline1 and td.line <= req_eline1
+      add_unique_str_lsp(diag_msgs, td.msg)
+    end
+    tdi += 1
+  end
+  ctx = json.obj_get(params, "context")
+  if ctx != nil
+    cd_val = json.obj_get(ctx, "diagnostics")
+    if cd_val != nil
+      cd_arr = json.as_arr(cd_val)
+      if cd_arr != nil
+        cdi: Usize = 0
+        while cdi < cd_arr.len
+          cm = json.obj_get_str(cd_arr[cdi], "message") ?? ""
+          if cm.len > 0
+            add_unique_str_lsp(diag_msgs, cm)
+          end
+          cdi += 1
+        end
+      end
+    end
+  end
+
+  dmi: Usize = 0
+  while dmi < diag_msgs.len
+    callee = extract_non_nogc_callee_from_diag_lsp(diag_msgs[dmi])
+    if callee.len > 0
+      target_fd: FnDecl? = nil
+      target_agg: AggDecl? = nil
+      target_label = callee
+      sfi: Usize = 0
+      while sfi < entry_m.fns.len
+        if entry_m.fns[sfi].name == callee and !entry_m.fns[sfi].is_nogc
+          target_fd = entry_m.fns[sfi]
+          target_label = entry_m.fns[sfi].name
+          break
+        end
+        sfi += 1
+      end
+      if target_fd == nil
+        match_count: I32 = 0
+        sai: Usize = 0
+        while sai < entry_m.aggs.len
+          sad = entry_m.aggs[sai]
+          smi: Usize = 0
+          while smi < sad.methods.len
+            smd = sad.methods[smi]
+            skip_c = sad.is_class and smd.name == "initialize"
+            if !smd.is_nogc and !skip_c
+              mangled = "#{sad.name}__#{smd.name}"
+              if smd.name == callee or mangled == callee
+                target_fd = smd
+                target_agg = sad
+                target_label = smd.name
+                match_count += 1
+              end
+            end
+            smi += 1
+          end
+          sai += 1
+        end
+        if match_count > 1
+          target_fd = nil
+          target_agg = nil
+        end
+      end
+      if target_fd != nil
+        already_emitted = false
+        eli: Usize = 0
+        while eli < emitted_lines.len
+          if emitted_lines[eli] == target_fd.line
+            already_emitted = true
+            break
+          end
+          eli += 1
+        end
+        if !already_emitted
+          tprobe = analyze_fn_nogc_with_base_lsp(uri, text, overlay, entry_m, target_agg, target_fd, doc, ldr_base, tc_base)
+          if tprobe.is_eligible
+            ws_edit = make_add_nogc_workspace_edit_lsp(uri, lines, target_fd.line)
+            out.push(json.j_obj([
+                  JsonField.new("title", json.j_str("Add @[nogc] attribute to '#{target_label}'")),
+                  JsonField.new("kind", json.j_str("quickfix")),
+                  JsonField.new("edit", ws_edit)
+                ]))
+            emitted_lines.push(target_fd.line)
+          end
+        end
+      end
+    end
+    dmi += 1
+  end
+end
+
+def handle_code_action_with_overlay(uri: String, text: String, line0: I64, col0: I64, params: JsonValue, overlay: StrMap) -> JsonValue
   out = Array[JsonValue].new()
   allow_refactor = code_action_kind_allowed(params, "refactor.rewrite")
   allow_quickfix = code_action_kind_allowed(params, "quickfix")
@@ -1996,7 +3691,19 @@ def handle_code_action(uri: String, text: String, line0: I64, col0: I64, params:
     ca_err_skip: I32 = 0
     _ = ca_err_skip
   end
+  if allow_quickfix
+    append_nogc_quickfixes_lsp(out, uri, text, fpath, lines, line0, params, doc, overlay)
+  end
   json.j_arr(out)
+end
+
+def handle_code_action(uri: String, text: String, line0: I64, col0: I64, params: JsonValue) -> JsonValue
+  ov = StrMap.new()
+  fpath = canon_path_lsp(uri_to_path(uri))
+  if fpath.len > 0
+    ov.set(fpath, text)
+  end
+  handle_code_action_with_overlay(uri, text, line0, col0, params, ov)
 end
 
 def handle_projectional_view(uri: String, text: String, mode: String, show_ids: Bool) -> JsonValue
@@ -2317,7 +4024,7 @@ def main() -> I32
                 end
               end
               txt = resolve_doc_text(docs, uri)
-              send_response(id_opt, handle_code_action(uri, txt, line0, col0, params_opt))
+              send_response(id_opt, handle_code_action_with_overlay(uri, txt, line0, col0, params_opt, doc_paths))
             else
               send_error_response(id_opt, -32602, "missing textDocument param")
             end

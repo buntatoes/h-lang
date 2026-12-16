@@ -234,6 +234,10 @@ def ce_is_header_extern(sym: String) -> Bool
   sym == "printf" or sym == "memcpy" or sym == "memset" or sym == "memcmp" or sym == "malloc" or sym == "calloc" or sym == "free" or sym == "strlen" or sym == "puts" or sym == "abort"
 end
 
+def ce_is_mem_profile_sym(sym: String) -> Bool
+  sym == "hl_mem_profile_set_enabled" or sym == "hl_mem_profile_set_trace" or sym == "hl_mem_profile_record_arena" or sym == "hl_mem_profile_record_heap_alloc" or sym == "hl_mem_profile_record_heap_free" or sym == "hl_mem_profile_dump_stderr"
+end
+
 def ce_is_runtime_preamble_sym(sym: String) -> Bool
   sym == "hl_init_args" or sym == "hl_gc_alloc" or sym == "hl_gc_alloc_atomic" or sym == "hl_gc_alloc_typed" or sym == "hl_gc_add_root" or sym == "hl_gc_add_thread_root" or sym == "hl_gc_register_tls_roots_fn" or sym == "hl_array_new" or sym == "hl_array_new_atomic" or sym == "hl_array_push_slot" or sym == "hl_array_push_slot_atomic" or sym == "hl_array_pop_slot" or sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_str_concat_len" or sym == "hl_str_eq_len" or sym == "hl_i64_to_str_len" or sym == "hl_u64_to_str_len" or sym == "hl_f64_to_str_len" or sym == "hl_bool_to_str_len" or sym == "hl_cstr_len" or sym == "hl_str_from_bytes" or sym == "hl_puts" or sym == "hl_puts_len"
 end
@@ -275,6 +279,8 @@ class CEmitter
   no_gc_mode: Bool
   freestanding_mode: Bool
   lib_mode: Bool
+  mem_profile_mode: Bool
+  mem_trace_mode: Bool
   target_info: TargetInfo
   err_msg: String?
 
@@ -302,6 +308,8 @@ class CEmitter
     @no_gc_mode = false
     @freestanding_mode = false
     @lib_mode = false
+    @mem_profile_mode = false
+    @mem_trace_mode = false
     @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
     @err_msg = nil
   end
@@ -320,6 +328,13 @@ class CEmitter
 
   def enable_lib_mode() -> Void
     @lib_mode = true
+  end
+
+  def enable_mem_profile(trace: Bool) -> Void
+    @mem_profile_mode = true
+    if trace
+      @mem_trace_mode = true
+    end
   end
 
   def set_target_info(ti: TargetInfo) -> Void
@@ -2921,6 +2936,44 @@ class CEmitter
       return CVal.new("{0}", ast.type_simple(TypeKind.va_list_t), false)
     end
 
+    if target_tname == "Heap" and !@freestanding_mode
+      alloc_fn_c = "hl_manual_alloc"
+      free_fn_c = "hl_manual_free"
+      if @no_gc_mode
+        alloc_fn_c = "__hl_nogc_manual_alloc"
+        free_fn_c = "__hl_nogc_manual_free"
+      end
+      if e.aux == "alloc"
+        targ_h = e.type_arg
+        if targ_h != nil
+          ct_h = self.c_type(targ_h)
+          ptmp_h = self.fresh("_hp")
+          self.emit_line("#{ct_h} *#{ptmp_h} = (#{ct_h} *)#{alloc_fn_c}(sizeof(#{ct_h}));")
+          return CVal.new(ptmp_h, ast.type_ptr(targ_h), false)
+        end
+      elsif e.aux == "alloc_slice" and e.args.len == 1
+        targ_hs = e.type_arg
+        if targ_hs != nil
+          ct_hs = self.c_type(targ_hs)
+          lv_hs = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t))
+          lc_hs = self.coerce_cval(lv_hs, ast.type_simple(TypeKind.usize_t), e.line)
+          ntmp_hs = self.fresh("_hn")
+          stmp_hs = self.fresh("_hs")
+          self.emit_line("size_t #{ntmp_hs} = (size_t)(#{lc_hs.expr});")
+          self.emit_line("HlSlice #{stmp_hs} = { #{alloc_fn_c}(__hl_checked_mul_sz(#{ntmp_hs}, sizeof(#{ct_hs}))), #{ntmp_hs} };")
+          return CVal.new(stmp_hs, ast.type_slice(targ_hs), false)
+        end
+      elsif e.aux == "free" and e.args.len == 1
+        pv_hf = self.emit_expr_expected(e.args[0], nil)
+        self.emit_line("#{free_fn_c}((void *)(#{pv_hf.expr}));")
+        return CVal.new("0", ast.type_simple(TypeKind.void_t), false)
+      elsif e.aux == "free_slice" and e.args.len == 1
+        sv_hf = self.emit_expr_expected(e.args[0], nil)
+        self.emit_line("#{free_fn_c}((#{sv_hf.expr}).ptr);")
+        return CVal.new("0", ast.type_simple(TypeKind.void_t), false)
+      end
+    end
+
     if target_tname == "Target" and e.args.len == 0
       if e.aux == "arch"
         return CVal.new("((HlString){ (uint8_t *)#{ce_escape_cstr(@target_info.arch)}, #{@target_info.arch.len}ULL })", ast.type_simple(TypeKind.string_t), false)
@@ -3149,14 +3202,22 @@ class CEmitter
         if e.text == "alloc" and e.args.len == 0
           pt = self.fresh("_ap")
           self.emit_line("#{ct} *#{pt} = (#{ct} *)hl_arena_alloc(#{recv.expr}, sizeof(#{ct}), _Alignof(#{ct}));")
+          if @mem_profile_mode and !@no_gc_mode
+            self.emit_line("hl_mem_profile_record_arena(sizeof(#{ct}), 1);")
+          end
           return CVal.new(pt, ast.type_ptr(targ), false)
         end
         if e.text == "alloc_slice" and e.args.len == 1
           cv = self.emit_expr_expected(e.args[0], ast.type_simple(TypeKind.usize_t))
           cn = self.fresh("_an")
+          cb = self.fresh("_ab")
           sl = self.fresh("_asl")
           self.emit_line("size_t #{cn} = #{self.ce_checked_usize_expr(cv, e.line)};")
-          self.emit_line("HlSlice #{sl} = { hl_arena_alloc(#{recv.expr}, __hl_checked_mul_sz(#{cn}, sizeof(#{ct})), _Alignof(#{ct})), #{cn} };")
+          self.emit_line("size_t #{cb} = __hl_checked_mul_sz(#{cn}, sizeof(#{ct}));")
+          self.emit_line("HlSlice #{sl} = { hl_arena_alloc(#{recv.expr}, #{cb}, _Alignof(#{ct})), #{cn} };")
+          if @mem_profile_mode and !@no_gc_mode
+            self.emit_line("hl_mem_profile_record_arena(#{cb}, 1);")
+          end
           return CVal.new(sl, ast.type_slice(targ), false)
         end
       end
@@ -3974,6 +4035,12 @@ class CEmitter
       else
         self.emit_line("(void)argc; (void)argv;")
       end
+      if @mem_profile_mode and !@freestanding_mode
+        self.emit_line("hl_mem_profile_set_enabled(1);")
+        if @mem_trace_mode
+          self.emit_line("hl_mem_profile_set_trace(1);")
+        end
+      end
       has_tls_gc_roots = false
       rgi: Usize = 0
       while rgi < @globals.len
@@ -4100,6 +4167,14 @@ class CEmitter
       hdr.push("static inline bool hl_str_eq_len(uint8_t *a_ptr, size_t a_len, uint8_t *b_ptr, size_t b_len) { if (a_len != b_len) return false; size_t i = 0; while (i < a_len) { if (a_ptr[i] != b_ptr[i]) return false; i++; } return true; }\n\n")
     elsif @no_gc_mode
       hdr.push("extern void hl_nogc_set_args(int32_t argc, char **argv);\n")
+      if @mem_profile_mode
+        hdr.push("extern void hl_mem_profile_set_enabled(int32_t enabled);\n")
+        hdr.push("extern void hl_mem_profile_set_trace(int32_t enabled);\n")
+        hdr.push("extern void hl_mem_profile_record_arena(size_t bytes, size_t count);\n")
+        hdr.push("extern void hl_mem_profile_record_heap_alloc(size_t bytes);\n")
+        hdr.push("extern void hl_mem_profile_record_heap_free(void);\n")
+        hdr.push("extern void hl_mem_profile_dump_stderr(void);\n")
+      end
       hdr.push("static inline void hl_bounds_check(size_t index, size_t len) { if (index >= len) abort(); }\n")
       hdr.push("static inline void hl_slice_check(size_t start, size_t stop, size_t len) { if (start > stop || stop > len) abort(); }\n")
       hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || (!is_signed && v > (uint64_t)SIZE_MAX) || (is_signed && (int64_t)v > (int64_t)SIZE_MAX)) hl_bounds_check(0, 0); return (size_t)v; }\n")
@@ -4108,13 +4183,32 @@ class CEmitter
       hdr.push("static inline bool hl_str_eq_len(uint8_t *a_ptr, size_t a_len, uint8_t *b_ptr, size_t b_len) { if (a_len != b_len) return false; size_t i = 0; while (i < a_len) { if (a_ptr[i] != b_ptr[i]) return false; i++; } return true; }\n")
       hdr.push("static inline int32_t hl_puts(uint8_t *cstr) { if (!cstr) return 0; return (int32_t)puts((const char *)cstr); }\n")
       hdr.push("static inline int32_t hl_puts_len(uint8_t *ptr, size_t len) { if (ptr && len > 0) fwrite(ptr, 1, len, stdout); fputc('\\n', stdout); return 0; }\n")
+      if @mem_profile_mode
+        hdr.push("static inline void *__hl_nogc_manual_alloc(size_t size) { size_t sz = size == 0 ? 1 : size; void *p = calloc(1, sz); if (!p) abort(); hl_mem_profile_record_heap_alloc(sz); return p; }\n")
+        hdr.push("static inline void __hl_nogc_manual_free(void *p) { if (p) { hl_mem_profile_record_heap_free(); free(p); } }\n")
+      else
+        hdr.push("static inline void *__hl_nogc_manual_alloc(size_t size) { size_t sz = size == 0 ? 1 : size; void *p = calloc(1, sz); if (!p) abort(); return p; }\n")
+        hdr.push("static inline void __hl_nogc_manual_free(void *p) { free(p); }\n")
+      end
       hdr.push("typedef struct HlArenaBlock { struct HlArenaBlock *prev; size_t cap; size_t used; } HlArenaBlock;\n")
       hdr.push("struct HlArena { HlArenaBlock *current; size_t default_block_size; HlArenaBlock *inline_blk; };\n")
       hdr.push("typedef struct HlArenaInline512 { HlArenaBlock blk; size_t data[512 / sizeof(size_t)]; } HlArenaInline512;\n")
       hdr.push("static inline HlArena *hl_arena_create(size_t initial_cap) { size_t cap = initial_cap < 256 ? 4096 : initial_cap; if (cap > SIZE_MAX - sizeof(HlArenaBlock)) abort(); HlArena *a = (HlArena *)malloc(sizeof(HlArena)); if (!a) abort(); HlArenaBlock *b = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + cap); if (!b) abort(); b->prev = NULL; b->cap = cap; b->used = 0; a->current = b; a->default_block_size = cap; a->inline_blk = NULL; return a; }\n")
-      hdr.push("static inline void *hl_arena_alloc(HlArena *arena, size_t size, size_t align) { size_t sz = size == 0 ? 1 : size; size_t al = align == 0 ? 8 : align; HlArenaBlock *b = arena->current; size_t base = (size_t)((uint8_t *)b + sizeof(HlArenaBlock)); size_t cur = base + b->used; size_t rem_al = cur & (al - 1); size_t pad = rem_al == 0 ? 0 : (al - rem_al); size_t avail = b->used <= b->cap ? (b->cap - b->used) : 0; if (pad <= avail && sz <= avail - pad) { size_t aligned = cur + pad; b->used = b->used + pad + sz; memset((void *)aligned, 0, sz); return (void *)aligned; } if (sz > SIZE_MAX - al) abort(); size_t need = sz + al; size_t def_cap = arena->default_block_size < 256 ? 256 : arena->default_block_size; size_t next_cap = need > def_cap ? need : def_cap; if (def_cap <= 524288) { arena->default_block_size = def_cap * 2; } else if (def_cap < 1048576) { arena->default_block_size = 1048576; } if (next_cap > SIZE_MAX - sizeof(HlArenaBlock)) abort(); HlArenaBlock *nb = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + next_cap); if (!nb) abort(); nb->prev = b; nb->cap = next_cap; nb->used = 0; arena->current = nb; base = (size_t)((uint8_t *)nb + sizeof(HlArenaBlock)); size_t rem2 = base & (al - 1); size_t pad2 = rem2 == 0 ? 0 : (al - rem2); if (pad2 > next_cap || sz > next_cap - pad2) abort(); size_t aligned = base + pad2; nb->used = pad2 + sz; memset((void *)aligned, 0, sz); return (void *)aligned; }\n")
+      if @mem_profile_mode
+        hdr.push("static inline void *hl_arena_alloc(HlArena *arena, size_t size, size_t align) { size_t sz = size == 0 ? 1 : size; size_t al = align == 0 ? 8 : align; HlArenaBlock *b = arena->current; size_t base = (size_t)((uint8_t *)b + sizeof(HlArenaBlock)); size_t cur = base + b->used; size_t rem_al = cur & (al - 1); size_t pad = rem_al == 0 ? 0 : (al - rem_al); size_t avail = b->used <= b->cap ? (b->cap - b->used) : 0; if (pad <= avail && sz <= avail - pad) { size_t aligned = cur + pad; b->used = b->used + pad + sz; memset((void *)aligned, 0, sz); hl_mem_profile_record_arena(sz, 1); return (void *)aligned; } if (sz > SIZE_MAX - al) abort(); size_t need = sz + al; size_t def_cap = arena->default_block_size < 256 ? 256 : arena->default_block_size; size_t next_cap = need > def_cap ? need : def_cap; if (def_cap <= 524288) { arena->default_block_size = def_cap * 2; } else if (def_cap < 1048576) { arena->default_block_size = 1048576; } if (next_cap > SIZE_MAX - sizeof(HlArenaBlock)) abort(); HlArenaBlock *nb = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + next_cap); if (!nb) abort(); nb->prev = b; nb->cap = next_cap; nb->used = 0; arena->current = nb; base = (size_t)((uint8_t *)nb + sizeof(HlArenaBlock)); size_t rem2 = base & (al - 1); size_t pad2 = rem2 == 0 ? 0 : (al - rem2); if (pad2 > next_cap || sz > next_cap - pad2) abort(); size_t aligned = base + pad2; nb->used = pad2 + sz; memset((void *)aligned, 0, sz); hl_mem_profile_record_arena(sz, 1); return (void *)aligned; }\n")
+      else
+        hdr.push("static inline void *hl_arena_alloc(HlArena *arena, size_t size, size_t align) { size_t sz = size == 0 ? 1 : size; size_t al = align == 0 ? 8 : align; HlArenaBlock *b = arena->current; size_t base = (size_t)((uint8_t *)b + sizeof(HlArenaBlock)); size_t cur = base + b->used; size_t rem_al = cur & (al - 1); size_t pad = rem_al == 0 ? 0 : (al - rem_al); size_t avail = b->used <= b->cap ? (b->cap - b->used) : 0; if (pad <= avail && sz <= avail - pad) { size_t aligned = cur + pad; b->used = b->used + pad + sz; memset((void *)aligned, 0, sz); return (void *)aligned; } if (sz > SIZE_MAX - al) abort(); size_t need = sz + al; size_t def_cap = arena->default_block_size < 256 ? 256 : arena->default_block_size; size_t next_cap = need > def_cap ? need : def_cap; if (def_cap <= 524288) { arena->default_block_size = def_cap * 2; } else if (def_cap < 1048576) { arena->default_block_size = 1048576; } if (next_cap > SIZE_MAX - sizeof(HlArenaBlock)) abort(); HlArenaBlock *nb = (HlArenaBlock *)malloc(sizeof(HlArenaBlock) + next_cap); if (!nb) abort(); nb->prev = b; nb->cap = next_cap; nb->used = 0; arena->current = nb; base = (size_t)((uint8_t *)nb + sizeof(HlArenaBlock)); size_t rem2 = base & (al - 1); size_t pad2 = rem2 == 0 ? 0 : (al - rem2); if (pad2 > next_cap || sz > next_cap - pad2) abort(); size_t aligned = base + pad2; nb->used = pad2 + sz; memset((void *)aligned, 0, sz); return (void *)aligned; }\n")
+      end
       hdr.push("static inline void hl_arena_destroy(HlArena *arena) { if (!arena) return; HlArenaBlock *inl = arena->inline_blk; HlArenaBlock *b = arena->current; while (b) { HlArenaBlock *p = b->prev; if (b != inl) free(b); b = p; } if (!inl) free(arena); }\n\n")
     else
+      if @mem_profile_mode
+        hdr.push("extern void hl_mem_profile_set_enabled(int32_t enabled);\n")
+        hdr.push("extern void hl_mem_profile_set_trace(int32_t enabled);\n")
+        hdr.push("extern void hl_mem_profile_record_arena(size_t bytes, size_t count);\n")
+        hdr.push("extern void hl_mem_profile_record_heap_alloc(size_t bytes);\n")
+        hdr.push("extern void hl_mem_profile_record_heap_free(void);\n")
+        hdr.push("extern void hl_mem_profile_dump_stderr(void);\n")
+      end
       hdr.push("typedef struct HlArenaBlock { struct HlArenaBlock *prev; size_t cap; size_t used; } HlArenaBlock;\n")
       hdr.push("struct HlArena { HlArenaBlock *current; size_t default_block_size; HlArenaBlock *inline_blk; };\n")
       hdr.push("typedef struct HlArenaInline512 { HlArenaBlock blk; size_t data[512 / sizeof(size_t)]; } HlArenaInline512;\n")
@@ -4125,6 +4219,8 @@ class CEmitter
       hdr.push("extern void hl_gc_add_root(void *ptr, size_t size);\n")
       hdr.push("extern void hl_gc_add_thread_root(void *ptr, size_t size);\n")
       hdr.push("extern void hl_gc_register_tls_roots_fn(void (*cb)(void));\n")
+      hdr.push("extern void *hl_manual_alloc(size_t size);\n")
+      hdr.push("extern void hl_manual_free(void *ptr);\n")
       hdr.push("extern HlArray *hl_array_new(size_t elem_size, size_t init_len);\n")
       hdr.push("extern HlArray *hl_array_new_atomic(size_t elem_size, size_t init_len);\n")
       hdr.push("extern void *hl_array_push_slot(HlArray *arr, size_t elem_size);\n")
@@ -4230,7 +4326,9 @@ class CEmitter
     while fi < @fns.len
       fe = @fns[fi]
       if fe.is_extern
-        if !ce_is_header_extern(fe.sym_name) and !ce_is_runtime_preamble_sym(fe.sym_name)
+        skip_mp = @mem_profile_mode and ce_is_mem_profile_sym(fe.sym_name)
+        skip_man = !@no_gc_mode and !@freestanding_mode and (fe.sym_name == "hl_manual_alloc" or fe.sym_name == "hl_manual_free")
+        if !ce_is_header_extern(fe.sym_name) and !ce_is_runtime_preamble_sym(fe.sym_name) and !skip_mp and !skip_man
           dup = false
           si: Usize = 0
           while si < seen_ext.len

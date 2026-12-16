@@ -1,0 +1,676 @@
+# Concurrent channels for @[nogc], --no-gc, --freestanding, and GC workloads.
+#
+# Memory model and GC safety selection guide:
+# - SpscRing[T]: Lock-free bounded single-producer single-consumer ring buffer.
+#   Operates over a caller-provided Slice[T] (usable in --freestanding, --no-gc,
+#   and @[nogc]) or a manual Heap allocation. Backing memory is not scanned by
+#   the H garbage collector; use for scalar values, POD structs, and raw pointers.
+# - MpmcChan[T]: Lock-free bounded multi-producer multi-consumer Vyukov atomic
+#   sequence ring with close() and adaptive spin/sleep blocking. Backing slots
+#   are allocated on Heap (not scanned by the H garbage collector) and require
+#   zero OS mutexes, so MpmcChan[T] links and runs in both GC mode and --no-gc.
+#   Use for scalar values, POD structs, and manually-managed pointers.
+# - GcChannel[T]: Bounded multi-producer multi-consumer channel backed by a
+#   GC-managed Array[T?] slot buffer and OS mutex + condition variables. Every
+#   in-flight String, class instance, or Array[U] remains traced by the H
+#   garbage collector until consumed, and consumed slots are cleared to nil.
+#   Use when passing GC references across std/thread workers.
+
+import sync
+
+const priv_chan_close_bit: Usize = (1.to_usize << (Target.ptr_bits.to_usize - 1))
+const priv_chan_pos_mask: Usize = priv_chan_close_bit - 1
+
+@[cfg(not(freestanding))]
+priv extern "C" def hl_time_sleep_ms(ms: I64) -> Void = "hl_time_sleep_ms"
+
+@[cfg(not(nogc))]
+priv extern "C" def hl_mutex_new() -> Ptr[Void] = "hl_mutex_new"
+@[cfg(not(nogc))]
+priv extern "C" def hl_mutex_lock(mtx: Ptr[Void]?) -> Void = "hl_mutex_lock"
+@[cfg(not(nogc))]
+priv extern "C" def hl_mutex_unlock(mtx: Ptr[Void]?) -> Void = "hl_mutex_unlock"
+@[cfg(not(nogc))]
+priv extern "C" def hl_mutex_destroy(mtx: Ptr[Void]?) -> Void = "hl_mutex_destroy"
+@[cfg(not(nogc))]
+priv extern "C" def hl_cond_new() -> Ptr[Void] = "hl_cond_new"
+@[cfg(not(nogc))]
+priv extern "C" def hl_cond_wait(cv: Ptr[Void]?, mtx: Ptr[Void]?) -> Void = "hl_cond_wait"
+@[cfg(not(nogc))]
+priv extern "C" def hl_cond_signal(cv: Ptr[Void]?) -> Void = "hl_cond_signal"
+@[cfg(not(nogc))]
+priv extern "C" def hl_cond_broadcast(cv: Ptr[Void]?) -> Void = "hl_cond_broadcast"
+@[cfg(not(nogc))]
+priv extern "C" def hl_cond_destroy(cv: Ptr[Void]?) -> Void = "hl_cond_destroy"
+
+@[nogc]
+priv def round_up_pow2(req: Usize) -> Usize
+  p: Usize = 2
+  while p < req
+    next_p = p << 1
+    if next_p <= p or next_p >= priv_chan_close_bit
+      break
+    end
+    p = next_p
+  end
+  p
+end
+
+@[nogc]
+priv def floor_pow2(n: Usize) -> Usize
+  if n == 0
+    return 0
+  end
+  p: Usize = 1
+  while true
+    next_p = p << 1
+    if next_p <= p or next_p > n or next_p >= priv_chan_close_bit
+      break
+    end
+    p = next_p
+  end
+  p
+end
+
+@[cfg(freestanding)]
+@[nogc]
+priv def chan_backoff(_spins: U32) -> Void
+  Atomic.pause()
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+priv def chan_backoff(spins: U32) -> Void
+  if spins < 64
+    Atomic.pause()
+  elsif spins < 128
+    Atomic.pause()
+    Atomic.pause()
+    Atomic.pause()
+    Atomic.pause()
+  else
+    hl_time_sleep_ms(1)
+  end
+end
+
+enum ChanSendStatus
+  sent
+  full
+  closed
+end
+
+enum ChanRecvResult[T]
+  item(T)
+  empty
+  closed
+end
+
+@[align(64)]
+struct SpscRing[T]
+  buf: Slice[T]
+  cap: Usize
+  mask: Usize
+  heap_owned: Bool
+  pad0: StaticArray[U8, 64]
+  head: Usize
+  tail_cache: Usize
+  pad1: StaticArray[U8, 64]
+  tail: Usize
+  head_cache: Usize
+  pad2: StaticArray[U8, 48]
+
+  @[nogc]
+  mut def init_from_slice(backing: Slice[T]) -> Void
+    c = floor_pow2(backing.len)
+    @buf = backing
+    @cap = c
+    if c > 0
+      @mask = c - 1
+    else
+      @mask = 0
+    end
+    @heap_owned = false
+    @tail_cache = 0
+    @head_cache = 0
+    (&self.head).atomic_store(0, sync.ord_release)
+    (&self.tail).atomic_store(0, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def from_slice(backing: Slice[T]) -> Void
+    self.init_from_slice(backing)
+  end
+
+  @[cfg(not(freestanding))]
+  @[nogc]
+  mut def init_with_capacity(cap: Usize) -> Void
+    if @heap_owned and @buf.len > 0
+      Heap.free_slice(@buf)
+    end
+    c = round_up_pow2(cap)
+    @buf = Heap.alloc_slice[T](c)
+    @cap = c
+    @mask = c - 1
+    @heap_owned = true
+    @tail_cache = 0
+    @head_cache = 0
+    (&self.head).atomic_store(0, sync.ord_release)
+    (&self.tail).atomic_store(0, sync.ord_release)
+  end
+
+  @[cfg(not(freestanding))]
+  @[nogc]
+  mut def with_capacity(cap: Usize) -> Void
+    self.init_with_capacity(cap)
+  end
+
+  @[cfg(not(freestanding))]
+  @[nogc]
+  mut def init(cap: Usize) -> Void
+    self.init_with_capacity(cap)
+  end
+
+  @[cfg(not(freestanding))]
+  @[nogc]
+  mut def deinit() -> Void
+    if @heap_owned and @buf.len > 0
+      Heap.free_slice(@buf)
+    end
+    @cap = 0
+    @mask = 0
+    @heap_owned = false
+    @tail_cache = 0
+    @head_cache = 0
+    (&self.head).atomic_store(0, sync.ord_release)
+    (&self.tail).atomic_store(0, sync.ord_release)
+  end
+
+  @[cfg(freestanding)]
+  @[nogc]
+  mut def deinit() -> Void
+    @cap = 0
+    @mask = 0
+    @heap_owned = false
+    @tail_cache = 0
+    @head_cache = 0
+    (&self.head).atomic_store(0, sync.ord_release)
+    (&self.tail).atomic_store(0, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def capacity() -> Usize
+    @cap
+  end
+
+  @[nogc]
+  mut def len_approx() -> Usize
+    if @cap == 0
+      return 0
+    end
+    h = (&self.head).atomic_load(sync.ord_acquire)
+    t = (&self.tail).atomic_load(sync.ord_acquire)
+    diff = h - t
+    if diff > @cap
+      if diff > priv_chan_close_bit
+        return 0
+      end
+      return @cap
+    end
+    diff
+  end
+
+  @[nogc]
+  mut def is_empty() -> Bool
+    if @cap == 0
+      return true
+    end
+    h = (&self.head).atomic_load(sync.ord_acquire)
+    t = (&self.tail).atomic_load(sync.ord_acquire)
+    h == t
+  end
+
+  @[nogc]
+  mut def is_full() -> Bool
+    if @cap == 0
+      return true
+    end
+    h = (&self.head).atomic_load(sync.ord_acquire)
+    t = (&self.tail).atomic_load(sync.ord_acquire)
+    diff = h - t
+    diff >= @cap and diff <= priv_chan_close_bit
+  end
+
+  @[nogc]
+  mut def try_send(val: T) -> Bool
+    if @cap == 0
+      return false
+    end
+    h = (&self.head).atomic_load(sync.ord_monotonic)
+    if h - @tail_cache >= @cap
+      @tail_cache = (&self.tail).atomic_load(sync.ord_acquire)
+      if h - @tail_cache >= @cap
+        return false
+      end
+    end
+    @buf[h & @mask] = val
+    (&self.head).atomic_store(h + 1, sync.ord_release)
+    true
+  end
+
+  @[nogc]
+  mut def try_recv() -> T?
+    if @cap == 0
+      return nil
+    end
+    t = (&self.tail).atomic_load(sync.ord_monotonic)
+    if t == @head_cache
+      @head_cache = (&self.head).atomic_load(sync.ord_acquire)
+      if t == @head_cache
+        return nil
+      end
+    end
+    val = @buf[t & @mask]
+    (&self.tail).atomic_store(t + 1, sync.ord_release)
+    val
+  end
+end
+
+@[nogc]
+def spsc_from_slice[T](backing: Slice[T]) -> SpscRing[T]
+  r = SpscRing[T].zero()
+  r.init_from_slice(backing)
+  r
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def spsc_with_capacity[T](cap: Usize) -> SpscRing[T]
+  r = SpscRing[T].zero()
+  r.init_with_capacity(cap)
+  r
+end
+
+struct ChanSlot[T]
+  seq: Usize
+  val: T
+end
+
+@[cfg(not(freestanding))]
+@[align(64)]
+struct MpmcChan[T]
+  slots: Slice[ChanSlot[T]]
+  cap: Usize
+  mask: Usize
+  heap_owned: Bool
+  pad0: StaticArray[U8, 64]
+  head: Usize
+  pad1: StaticArray[U8, 56]
+  tail: Usize
+  pad2: StaticArray[U8, 56]
+  closed: I32
+  pad3: StaticArray[U8, 60]
+
+  @[nogc]
+  mut def init(cap: Usize) -> Void
+    if @heap_owned and @slots.len > 0
+      Heap.free_slice(@slots)
+    end
+    c = round_up_pow2(cap)
+    sl = Heap.alloc_slice[ChanSlot[T]](c)
+    i: Usize = 0
+    while i < c
+      (&sl[i].seq).atomic_store(i, sync.ord_monotonic)
+      i += 1
+    end
+    @slots = sl
+    @cap = c
+    @mask = c - 1
+    @heap_owned = true
+    (&self.head).atomic_store(0, sync.ord_release)
+    (&self.tail).atomic_store(0, sync.ord_release)
+    (&self.closed).atomic_store(0, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def with_capacity(cap: Usize) -> Void
+    self.init(cap)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    if @heap_owned and @slots.len > 0
+      Heap.free_slice(@slots)
+    end
+    @cap = 0
+    @mask = 0
+    @heap_owned = false
+    (&self.closed).atomic_store(1, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def capacity() -> Usize
+    @cap
+  end
+
+  @[nogc]
+  mut def close() -> Void
+    (&self.closed).atomic_store(1, sync.ord_release)
+    _ = (&self.head).atomic_or(priv_chan_close_bit, sync.ord_acq_rel)
+  end
+
+  @[nogc]
+  mut def is_closed() -> Bool
+    if @cap == 0
+      return true
+    end
+    if (&self.closed).atomic_load(sync.ord_acquire) != 0
+      return true
+    end
+    ((&self.head).atomic_load(sync.ord_acquire) & priv_chan_close_bit) != 0
+  end
+
+  @[nogc]
+  mut def len_approx() -> Usize
+    if @cap == 0
+      return 0
+    end
+    h = (&self.head).atomic_load(sync.ord_acquire) & priv_chan_pos_mask
+    t = (&self.tail).atomic_load(sync.ord_acquire)
+    if h <= t
+      return 0
+    end
+    d = h - t
+    if d > @cap
+      return @cap
+    end
+    d
+  end
+
+  @[nogc]
+  mut def try_send(val: T) -> ChanSendStatus
+    if @cap == 0
+      return ChanSendStatus.closed
+    end
+    if (&self.closed).atomic_load(sync.ord_acquire) != 0
+      return ChanSendStatus.closed
+    end
+    while true
+      h_raw = (&self.head).atomic_load(sync.ord_monotonic)
+      if (h_raw & priv_chan_close_bit) != 0
+        return ChanSendStatus.closed
+      end
+      pos = h_raw
+      slot_p = &@slots[pos & @mask]
+      seq = (&slot_p.seq).atomic_load(sync.ord_acquire)
+      diff = seq.to_isize - pos.to_isize
+      if diff == 0
+        if (&self.head).atomic_cas(pos, pos + 1, sync.ord_acq_rel, sync.ord_monotonic)
+          slot_p.val = val
+          (&slot_p.seq).atomic_store(pos + 1, sync.ord_release)
+          return ChanSendStatus.sent
+        end
+      elsif diff < 0
+        if ((&self.head).atomic_load(sync.ord_acquire) & priv_chan_close_bit) != 0
+          return ChanSendStatus.closed
+        end
+        return ChanSendStatus.full
+      else
+        Atomic.pause()
+      end
+    end
+    ChanSendStatus.closed
+  end
+
+  @[nogc]
+  mut def try_recv() -> ChanRecvResult[T]
+    if @cap == 0
+      return ChanRecvResult[T].closed
+    end
+    while true
+      pos = (&self.tail).atomic_load(sync.ord_monotonic)
+      slot_p = &@slots[pos & @mask]
+      seq = (&slot_p.seq).atomic_load(sync.ord_acquire)
+      diff = seq.to_isize - (pos + 1).to_isize
+      if diff == 0
+        if (&self.tail).atomic_cas(pos, pos + 1, sync.ord_acq_rel, sync.ord_monotonic)
+          out = slot_p.val
+          (&slot_p.seq).atomic_store(pos + @cap, sync.ord_release)
+          return ChanRecvResult[T].item(out)
+        end
+      elsif diff < 0
+        h_raw = (&self.head).atomic_load(sync.ord_acquire)
+        t_now = (&self.tail).atomic_load(sync.ord_acquire)
+        if t_now != pos
+          Atomic.pause()
+        else
+          h_pos = h_raw & priv_chan_pos_mask
+          is_cl = (h_raw & priv_chan_close_bit) != 0
+          if pos == h_pos
+            if is_cl
+              return ChanRecvResult[T].closed
+            end
+            return ChanRecvResult[T].empty
+          end
+          # An active sender already claimed slot `pos` (pos < h_pos) and is
+          # completing its store. If closed, spin briefly so draining never sees
+          # a spurious empty or premature closed result.
+          if is_cl
+            Atomic.pause()
+          else
+            return ChanRecvResult[T].empty
+          end
+        end
+      else
+        Atomic.pause()
+      end
+    end
+    ChanRecvResult[T].closed
+  end
+
+  @[nogc]
+  mut def send(val: T) -> Bool
+    spins: U32 = 0
+    while true
+      st = self.try_send(val)
+      match st
+      when .sent
+        return true
+      when .closed
+        return false
+      when .full
+        chan_backoff(spins)
+        spins += 1
+      end
+    end
+    false
+  end
+
+  @[nogc]
+  mut def recv() -> T?
+    spins: U32 = 0
+    while true
+      res = self.try_recv()
+      match res
+      when .item(v)
+        return v
+      when .closed
+        return nil
+      when .empty
+        chan_backoff(spins)
+        spins += 1
+      end
+    end
+    nil
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def mpmc_with_capacity[T](cap: Usize) -> MpmcChan[T]
+  ch = MpmcChan[T].zero()
+  ch.init(cap)
+  ch
+end
+
+@[cfg(not(nogc))]
+class GcChannel[T]
+  mtx: Ptr[Void]?
+  not_empty: Ptr[Void]?
+  not_full: Ptr[Void]?
+  slots: Array[T?]
+  cap: Usize
+  head: Usize
+  tail: Usize
+  count: Usize
+  closed: Bool
+
+  def initialize(cap: Usize = 64)
+    actual_cap = cap
+    if actual_cap == 0
+      actual_cap = 1
+    end
+    @mtx = hl_mutex_new()
+    @not_empty = hl_cond_new()
+    @not_full = hl_cond_new()
+    @slots = Array[T?].new()
+    i: Usize = 0
+    while i < actual_cap
+      @slots.push(nil)
+      i += 1
+    end
+    @cap = actual_cap
+    @head = 0
+    @tail = 0
+    @count = 0
+    @closed = false
+  end
+
+  def capacity() -> Usize
+    @cap
+  end
+
+  def len() -> Usize
+    hl_mutex_lock(@mtx)
+    n = @count
+    hl_mutex_unlock(@mtx)
+    n
+  end
+
+  def is_closed() -> Bool
+    hl_mutex_lock(@mtx)
+    c = @closed
+    hl_mutex_unlock(@mtx)
+    c
+  end
+
+  def try_send(val: T) -> Bool
+    hl_mutex_lock(@mtx)
+    if @closed or @count >= @cap
+      hl_mutex_unlock(@mtx)
+      return false
+    end
+    @slots[@head] = val
+    @head += 1
+    if @head >= @cap
+      @head = 0
+    end
+    @count += 1
+    hl_cond_signal(@not_empty)
+    hl_mutex_unlock(@mtx)
+    true
+  end
+
+  def send(val: T) -> Bool
+    hl_mutex_lock(@mtx)
+    while @count >= @cap and !@closed
+      hl_cond_wait(@not_full, @mtx)
+    end
+    if @closed
+      hl_mutex_unlock(@mtx)
+      return false
+    end
+    @slots[@head] = val
+    @head += 1
+    if @head >= @cap
+      @head = 0
+    end
+    @count += 1
+    hl_cond_signal(@not_empty)
+    hl_mutex_unlock(@mtx)
+    true
+  end
+
+  def try_recv() -> T?
+    hl_mutex_lock(@mtx)
+    if @count == 0
+      hl_mutex_unlock(@mtx)
+      return nil
+    end
+    item = @slots[@tail]
+    @slots[@tail] = nil
+    @tail += 1
+    if @tail >= @cap
+      @tail = 0
+    end
+    @count -= 1
+    hl_cond_signal(@not_full)
+    hl_mutex_unlock(@mtx)
+    item
+  end
+
+  def recv() -> T?
+    hl_mutex_lock(@mtx)
+    while @count == 0 and !@closed
+      hl_cond_wait(@not_empty, @mtx)
+    end
+    if @count > 0
+      item = @slots[@tail]
+      @slots[@tail] = nil
+      @tail += 1
+      if @tail >= @cap
+        @tail = 0
+      end
+      @count -= 1
+      hl_cond_signal(@not_full)
+      hl_mutex_unlock(@mtx)
+      return item
+    end
+    hl_mutex_unlock(@mtx)
+    nil
+  end
+
+  def close() -> Void
+    hl_mutex_lock(@mtx)
+    @closed = true
+    hl_cond_broadcast(@not_empty)
+    hl_cond_broadcast(@not_full)
+    hl_mutex_unlock(@mtx)
+  end
+
+  def destroy() -> Void
+    ne = @not_empty
+    if ne != nil
+      @not_empty = nil
+      hl_cond_destroy(ne)
+    end
+    nf = @not_full
+    if nf != nil
+      @not_full = nil
+      hl_cond_destroy(nf)
+    end
+    m = @mtx
+    if m != nil
+      @mtx = nil
+      hl_mutex_destroy(m)
+    end
+  end
+
+  def deinit() -> Void
+    self.destroy()
+  end
+end
+
+@[cfg(not(nogc))]
+def gc_channel_with_capacity[T](cap: Usize) -> GcChannel[T]
+  GcChannel[T].new(cap)
+end

@@ -1,0 +1,386 @@
+# Runtime memory attribution counters, GC pause profiling, and allocation tracing.
+# All core snapshot, delta, and control functions are @[nogc] and work in both
+# default GC mode and --no-gc builds.
+
+@[repr(C)]
+struct MemStats
+  gc_alloc_bytes: U64
+  gc_alloc_count: U64
+  gc_live_bytes: U64
+  gc_collections: U64
+  gc_pause_ns_total: U64
+  gc_pause_ns_max: U64
+  gc_pause_ns_last: U64
+  arena_alloc_bytes: U64
+  arena_alloc_count: U64
+  arena_blocks_created: U64
+  heap_alloc_bytes: U64
+  heap_alloc_count: U64
+  heap_free_count: U64
+
+  @[nogc]
+  def total_alloc_bytes() -> U64
+    @gc_alloc_bytes + @arena_alloc_bytes + @heap_alloc_bytes
+  end
+
+  @[nogc]
+  def heap_live_count() -> U64
+    if @heap_alloc_count > @heap_free_count
+      return @heap_alloc_count - @heap_free_count
+    end
+    0
+  end
+
+  @[nogc]
+  def gc_byte_share() -> F64
+    tot = @gc_alloc_bytes + @arena_alloc_bytes + @heap_alloc_bytes
+    if tot == 0
+      return 0.0
+    end
+    @gc_alloc_bytes.to_f64 / tot.to_f64
+  end
+
+  @[nogc]
+  def arena_byte_share() -> F64
+    tot = @gc_alloc_bytes + @arena_alloc_bytes + @heap_alloc_bytes
+    if tot == 0
+      return 0.0
+    end
+    @arena_alloc_bytes.to_f64 / tot.to_f64
+  end
+
+  @[nogc]
+  def heap_byte_share() -> F64
+    tot = @gc_alloc_bytes + @arena_alloc_bytes + @heap_alloc_bytes
+    if tot == 0
+      return 0.0
+    end
+    @heap_alloc_bytes.to_f64 / tot.to_f64
+  end
+end
+
+@[repr(C)]
+struct MemDelta
+  gc_bytes: U64
+  gc_count: U64
+  gc_collections: U64
+  gc_pause_ns: U64
+  arena_bytes: U64
+  arena_count: U64
+  arena_blocks: U64
+  heap_bytes: U64
+  heap_count: U64
+  heap_frees: U64
+  elapsed_ns: I64
+
+  @[nogc]
+  def total_bytes() -> U64
+    @gc_bytes + @arena_bytes + @heap_bytes
+  end
+
+  @[nogc]
+  def gc_time_fraction() -> F64
+    if @elapsed_ns <= 0
+      return 0.0
+    end
+    @gc_pause_ns.to_f64 / @elapsed_ns.to_f64
+  end
+
+  @[nogc]
+  def gc_byte_share() -> F64
+    tot = @gc_bytes + @arena_bytes + @heap_bytes
+    if tot == 0
+      return 0.0
+    end
+    @gc_bytes.to_f64 / tot.to_f64
+  end
+
+  @[nogc]
+  def arena_byte_share() -> F64
+    tot = @gc_bytes + @arena_bytes + @heap_bytes
+    if tot == 0
+      return 0.0
+    end
+    @arena_bytes.to_f64 / tot.to_f64
+  end
+
+  @[nogc]
+  def heap_byte_share() -> F64
+    tot = @gc_bytes + @arena_bytes + @heap_bytes
+    if tot == 0
+      return 0.0
+    end
+    @heap_bytes.to_f64 / tot.to_f64
+  end
+end
+
+static_assert(sizeof[MemStats]() == 104, "MemStats must match 104-byte HlMemStats C ABI")
+static_assert(sizeof[MemDelta]() == 88, "MemDelta must match 88-byte C ABI layout")
+
+priv extern "C" def c_mem_stats_snapshot(out: Ptr[MemStats]) -> Void = "hl_mem_stats_snapshot"
+priv extern "C" def c_mem_stats_reset() -> Void = "hl_mem_stats_reset"
+priv extern "C" def c_mem_profile_set_enabled(enabled: I32) -> Void = "hl_mem_profile_set_enabled"
+priv extern "C" def c_mem_profile_is_enabled() -> I32 = "hl_mem_profile_is_enabled"
+priv extern "C" def c_mem_profile_set_trace(enabled: I32) -> Void = "hl_mem_profile_set_trace"
+priv extern "C" def c_mem_profile_is_trace() -> I32 = "hl_mem_profile_is_trace"
+priv extern "C" def c_mem_profile_record_arena(bytes: Usize, count: Usize) -> Void = "hl_mem_profile_record_arena"
+priv extern "C" def c_mem_profile_record_heap_alloc(bytes: Usize) -> Void = "hl_mem_profile_record_heap_alloc"
+priv extern "C" def c_mem_profile_record_heap_free() -> Void = "hl_mem_profile_record_heap_free"
+priv extern "C" def c_mem_profile_dump_stderr() -> Void = "hl_mem_profile_dump_stderr"
+
+@[nogc]
+priv def sat_sub_u64(after_v: U64, before_v: U64) -> U64
+  if after_v >= before_v
+    return after_v - before_v
+  end
+  0
+end
+
+@[nogc]
+def snapshot() -> MemStats
+  out = MemStats.zero()
+  c_mem_stats_snapshot(&out)
+  out
+end
+
+@[nogc]
+def reset() -> Void
+  c_mem_stats_reset()
+end
+
+@[nogc]
+def diff(before: MemStats, after: MemStats, elapsed_ns: I64 = 0) -> MemDelta
+  MemDelta.new(
+    sat_sub_u64(after.gc_alloc_bytes, before.gc_alloc_bytes),
+    sat_sub_u64(after.gc_alloc_count, before.gc_alloc_count),
+    sat_sub_u64(after.gc_collections, before.gc_collections),
+    sat_sub_u64(after.gc_pause_ns_total, before.gc_pause_ns_total),
+    sat_sub_u64(after.arena_alloc_bytes, before.arena_alloc_bytes),
+    sat_sub_u64(after.arena_alloc_count, before.arena_alloc_count),
+    sat_sub_u64(after.arena_blocks_created, before.arena_blocks_created),
+    sat_sub_u64(after.heap_alloc_bytes, before.heap_alloc_bytes),
+    sat_sub_u64(after.heap_alloc_count, before.heap_alloc_count),
+    sat_sub_u64(after.heap_free_count, before.heap_free_count),
+    elapsed_ns
+  )
+end
+
+@[nogc]
+def set_enabled(on: Bool) -> Void
+  if on
+    c_mem_profile_set_enabled(1)
+  else
+    c_mem_profile_set_enabled(0)
+  end
+end
+
+@[nogc]
+def is_enabled() -> Bool
+  c_mem_profile_is_enabled() != 0
+end
+
+@[nogc]
+def set_trace(on: Bool) -> Void
+  if on
+    c_mem_profile_set_trace(1)
+  else
+    c_mem_profile_set_trace(0)
+  end
+end
+
+@[nogc]
+def is_trace() -> Bool
+  c_mem_profile_is_trace() != 0
+end
+
+@[nogc]
+def dump_stderr() -> Void
+  c_mem_profile_dump_stderr()
+end
+
+@[nogc]
+def record_arena(bytes: Usize, count: Usize = 1) -> Void
+  c_mem_profile_record_arena(bytes, count)
+end
+
+@[nogc]
+def record_heap_alloc(bytes: Usize) -> Void
+  c_mem_profile_record_heap_alloc(bytes)
+end
+
+@[nogc]
+def record_heap_free() -> Void
+  c_mem_profile_record_heap_free()
+end
+
+@[nogc]
+priv def buf_put_u8(buf: Ptr[U8], pos: Usize, cap: Usize, b: U8) -> Usize
+  if pos < cap
+    buf[pos] = b
+    return pos + 1
+  end
+  pos
+end
+
+@[nogc]
+priv def buf_put_str(buf: Ptr[U8], pos: Usize, cap: Usize, s: String) -> Usize
+  p = pos
+  i: Usize = 0
+  while i < s.len and p < cap
+    buf[p] = s[i]
+    p += 1
+    i += 1
+  end
+  p
+end
+
+@[nogc]
+priv def buf_put_u64(buf: Ptr[U8], pos: Usize, cap: Usize, val: U64) -> Usize
+  if val == 0
+    return buf_put_u8(buf, pos, cap, '0')
+  end
+  tmp = StaticArray[U8, 32].zero()
+  n: Usize = 0
+  v = val
+  while v > 0 and n < 32
+    tmp[n] = '0' + (v % 10).to_u8
+    n += 1
+    v /= 10
+  end
+  p = pos
+  while n > 0 and p < cap
+    n -= 1
+    buf[p] = tmp[n]
+    p += 1
+  end
+  p
+end
+
+@[nogc]
+priv def buf_put_i64(buf: Ptr[U8], pos: Usize, cap: Usize, val: I64) -> Usize
+  p = pos
+  if val < 0
+    p = buf_put_u8(buf, p, cap, '-')
+    mag: U64 = (-(val + 1)).to_u64 + 1
+    return buf_put_u64(buf, p, cap, mag)
+  end
+  buf_put_u64(buf, p, cap, val.to_u64)
+end
+
+@[nogc]
+priv def buf_put_pct(buf: Ptr[U8], pos: Usize, cap: Usize, part: U64, total: U64) -> Usize
+  if total == 0
+    return buf_put_str(buf, pos, cap, "0.0%")
+  end
+  u64_max: U64 = ~(0.to_u64)
+  permille: U64 = 0
+  if part <= u64_max / 1000
+    permille = (part * 1000 + total / 2) / total
+  else
+    denom = total / 1000
+    if denom > 0
+      permille = part / denom
+    else
+      permille = 1000
+    end
+  end
+  if permille > 1000
+    permille = 1000
+  end
+  p = buf_put_u64(buf, pos, cap, permille / 10)
+  p = buf_put_u8(buf, p, cap, '.')
+  p = buf_put_u8(buf, p, cap, '0' + (permille % 10).to_u8)
+  buf_put_u8(buf, p, cap, '%')
+end
+
+@[nogc]
+def format_summary_buf(s: MemStats, out: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  tot = s.total_alloc_bytes()
+  p: Usize = 0
+  p = buf_put_str(out, p, cap, "gc=")
+  p = buf_put_u64(out, p, cap, s.gc_alloc_bytes)
+  p = buf_put_str(out, p, cap, "B/")
+  p = buf_put_u64(out, p, cap, s.gc_alloc_count)
+  p = buf_put_str(out, p, cap, "objs(")
+  p = buf_put_pct(out, p, cap, s.gc_alloc_bytes, tot)
+  p = buf_put_str(out, p, cap, ",live=")
+  p = buf_put_u64(out, p, cap, s.gc_live_bytes)
+  p = buf_put_str(out, p, cap, "B,colls=")
+  p = buf_put_u64(out, p, cap, s.gc_collections)
+  p = buf_put_str(out, p, cap, ",pause=")
+  p = buf_put_u64(out, p, cap, s.gc_pause_ns_total)
+  p = buf_put_str(out, p, cap, "ns) arena=")
+  p = buf_put_u64(out, p, cap, s.arena_alloc_bytes)
+  p = buf_put_str(out, p, cap, "B/")
+  p = buf_put_u64(out, p, cap, s.arena_alloc_count)
+  p = buf_put_str(out, p, cap, "allocs(")
+  p = buf_put_pct(out, p, cap, s.arena_alloc_bytes, tot)
+  p = buf_put_str(out, p, cap, ",blocks=")
+  p = buf_put_u64(out, p, cap, s.arena_blocks_created)
+  p = buf_put_str(out, p, cap, ") heap=")
+  p = buf_put_u64(out, p, cap, s.heap_alloc_bytes)
+  p = buf_put_str(out, p, cap, "B/")
+  p = buf_put_u64(out, p, cap, s.heap_alloc_count)
+  p = buf_put_str(out, p, cap, "allocs(")
+  p = buf_put_pct(out, p, cap, s.heap_alloc_bytes, tot)
+  p = buf_put_str(out, p, cap, ",frees=")
+  p = buf_put_u64(out, p, cap, s.heap_free_count)
+  p = buf_put_str(out, p, cap, ",live=")
+  p = buf_put_u64(out, p, cap, s.heap_live_count())
+  buf_put_u8(out, p, cap, ')')
+end
+
+@[nogc]
+def format_delta_buf(d: MemDelta, out: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  tot = d.total_bytes()
+  p: Usize = 0
+  p = buf_put_str(out, p, cap, "delta(elapsed=")
+  p = buf_put_i64(out, p, cap, d.elapsed_ns)
+  p = buf_put_str(out, p, cap, "ns) gc=+")
+  p = buf_put_u64(out, p, cap, d.gc_bytes)
+  p = buf_put_str(out, p, cap, "B/+")
+  p = buf_put_u64(out, p, cap, d.gc_count)
+  p = buf_put_str(out, p, cap, "objs(")
+  p = buf_put_pct(out, p, cap, d.gc_bytes, tot)
+  p = buf_put_str(out, p, cap, ",colls=+")
+  p = buf_put_u64(out, p, cap, d.gc_collections)
+  p = buf_put_str(out, p, cap, ",pause=+")
+  p = buf_put_u64(out, p, cap, d.gc_pause_ns)
+  p = buf_put_str(out, p, cap, "ns) arena=+")
+  p = buf_put_u64(out, p, cap, d.arena_bytes)
+  p = buf_put_str(out, p, cap, "B/+")
+  p = buf_put_u64(out, p, cap, d.arena_count)
+  p = buf_put_str(out, p, cap, "allocs(")
+  p = buf_put_pct(out, p, cap, d.arena_bytes, tot)
+  p = buf_put_str(out, p, cap, ",blocks=+")
+  p = buf_put_u64(out, p, cap, d.arena_blocks)
+  p = buf_put_str(out, p, cap, ") heap=+")
+  p = buf_put_u64(out, p, cap, d.heap_bytes)
+  p = buf_put_str(out, p, cap, "B/+")
+  p = buf_put_u64(out, p, cap, d.heap_count)
+  p = buf_put_str(out, p, cap, "allocs(")
+  p = buf_put_pct(out, p, cap, d.heap_bytes, tot)
+  p = buf_put_str(out, p, cap, ",frees=+")
+  p = buf_put_u64(out, p, cap, d.heap_frees)
+  buf_put_u8(out, p, cap, ')')
+end
+
+@[cfg(all(not(nogc), not(freestanding)))]
+def format_summary(s: MemStats) -> String
+  buf = StaticArray[U8, 512].zero()
+  n = format_summary_buf(s, &buf[0], 512)
+  String.from_bytes(&buf[0], n)
+end
+
+@[cfg(all(not(nogc), not(freestanding)))]
+def format_delta(d: MemDelta) -> String
+  buf = StaticArray[U8, 512].zero()
+  n = format_delta_buf(d, &buf[0], 512)
+  String.from_bytes(&buf[0], n)
+end

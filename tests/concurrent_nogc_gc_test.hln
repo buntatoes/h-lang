@@ -1,0 +1,849 @@
+import "std/test" as t
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/time" as time
+import "std/channel" as chan
+import "std/concurrent" as conc
+
+extern "C" def hl_gc_collect() -> Void = "hl_gc_collect"
+extern "C" def hl_gc_live_bytes() -> Usize = "hl_gc_live_bytes"
+extern "C" def hl_gc_total_collections() -> Usize = "hl_gc_total_collections"
+
+static_assert(offsetof[chan.SpscRing[I64], tail]() - offsetof[chan.SpscRing[I64], head]() >= 64, "SpscRing head and tail must be cache-line separated")
+static_assert(offsetof[chan.MpmcChan[I64], tail]() - offsetof[chan.MpmcChan[I64], head]() >= 64, "MpmcChan head and tail must be cache-line separated")
+static_assert(offsetof[chan.MpmcChan[I64], closed]() - offsetof[chan.MpmcChan[I64], tail]() >= 64, "MpmcChan tail and closed must be cache-line separated")
+
+class GcEnvelope
+  id: I64
+  tag: String
+  items: Array[I64]
+
+  def initialize(@id: I64, @tag: String, @items: Array[I64])
+  end
+end
+
+struct TelemetrySnap
+  tick: I64
+  x: I64
+  y: I64
+  checksum: I64
+end
+
+g_once_calls: AtomicI64 = AtomicI64.zero()
+g_once_payload: AtomicI64 = AtomicI64.zero()
+
+@[nogc]
+def once_heavy_init() -> Void
+  _ = (&g_once_calls).fetch_add(1)
+  time.sleep_ms(2)
+  (&g_once_payload).store_release(987654321)
+end
+
+@[nogc]
+def nogc_spsc_producer_loop(ring_p: Ptr[chan.SpscRing[I64]], count: I64) -> Void
+  i: I64 = 1
+  while i <= count
+    while !ring_p.try_send(i)
+      sync.cpu_pause()
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def nogc_spsc_consumer_loop(ring_p: Ptr[chan.SpscRing[I64]], count: I64, order_ok_p: Ptr[AtomicI32]) -> I64
+  sum: I64 = 0
+  expected: I64 = 1
+  while expected <= count
+    got = ring_p.try_recv()
+    if got != nil
+      if got != expected
+        order_ok_p.store(0)
+      end
+      sum += got
+      expected += 1
+    else
+      sync.cpu_pause()
+    end
+  end
+  sum
+end
+
+def test_spsc_ring_slice_and_heap_50k() -> Void
+  # 1. Slice-backed SpscRing[I64] single-thread edge cases + 50,000-item threaded FIFO stress
+  small_backing = StaticArray[I64, 4].zero()
+  small_ring = chan.spsc_from_slice[I64](small_backing.as_slice)
+  t.assert_eq_i64(small_ring.capacity().to_i64, 4, "slice spsc capacity 4")
+  t.assert(small_ring.is_empty(), "slice spsc initially empty")
+  t.assert(!small_ring.is_full(), "slice spsc initially not full")
+  t.assert(small_ring.try_send(10), "slice spsc send 1")
+  t.assert(small_ring.try_send(20), "slice spsc send 2")
+  t.assert(small_ring.try_send(30), "slice spsc send 3")
+  t.assert(small_ring.try_send(40), "slice spsc send 4")
+  t.assert(small_ring.is_full(), "slice spsc full at 4 items")
+  t.assert(!small_ring.try_send(50), "slice spsc rejects when full")
+  t.assert_eq_i64(small_ring.len_approx().to_i64, 4, "slice spsc len_approx 4")
+  t.assert_eq_i64(small_ring.try_recv() ?? -1, 10, "slice spsc FIFO 10")
+  t.assert_eq_i64(small_ring.try_recv() ?? -1, 20, "slice spsc FIFO 20")
+  t.assert_eq_i64(small_ring.try_recv() ?? -1, 30, "slice spsc FIFO 30")
+  t.assert_eq_i64(small_ring.try_recv() ?? -1, 40, "slice spsc FIFO 40")
+  t.assert(small_ring.try_recv() == nil, "slice spsc empty returns nil")
+  t.assert(small_ring.is_empty(), "slice spsc empty after drain")
+
+  const total_items: I64 = 50000
+  const expected_sum: I64 = 1250025000
+
+  backing = StaticArray[I64, 512].zero()
+  slice_ring = chan.spsc_from_slice[I64](backing.as_slice)
+  sr_p = &slice_ring
+  order_ok1 = AtomicI32.new(1)
+  order_ok1_p = &order_ok1
+  sum1 = AtomicI64.zero()
+  sum1_p = &sum1
+
+  prod1 = thread.spawn(fn() -> Void do
+    nogc_spsc_producer_loop(sr_p, total_items)
+  end)
+  cons1 = thread.spawn(fn() -> Void do
+    s = nogc_spsc_consumer_loop(sr_p, total_items, order_ok1_p)
+    sum1_p.store(s)
+  end)
+
+  t.assert(prod1.join(), "slice spsc producer joined")
+  t.assert(cons1.join(), "slice spsc consumer joined")
+  t.assert_eq_i64(order_ok1.load().to_i64, 1, "slice spsc exact FIFO order over 50,000 items")
+  t.assert_eq_i64(sum1.load(), expected_sum, "slice spsc exact sum over 50,000 items")
+  t.assert(slice_ring.is_empty(), "slice spsc drained")
+  slice_ring.deinit()
+
+  # 2. Heap-backed SpscRing[I64] across producer/consumer threads over 50,000 items
+  heap_ring = chan.spsc_with_capacity[I64](256)
+  defer heap_ring.deinit()
+  t.assert_eq_i64(heap_ring.capacity().to_i64, 256, "heap spsc power-of-two capacity")
+  hr_p = &heap_ring
+  order_ok2 = AtomicI32.new(1)
+  order_ok2_p = &order_ok2
+  sum2 = AtomicI64.zero()
+  sum2_p = &sum2
+
+  prod2 = thread.spawn(fn() -> Void do
+    nogc_spsc_producer_loop(hr_p, total_items)
+  end)
+  cons2 = thread.spawn(fn() -> Void do
+    s = nogc_spsc_consumer_loop(hr_p, total_items, order_ok2_p)
+    sum2_p.store(s)
+  end)
+
+  t.assert(prod2.join(), "heap spsc producer joined")
+  t.assert(cons2.join(), "heap spsc consumer joined")
+  t.assert_eq_i64(order_ok2.load().to_i64, 1, "heap spsc exact FIFO order over 50,000 items")
+  t.assert_eq_i64(sum2.load(), expected_sum, "heap spsc exact sum over 50,000 items")
+  t.assert(heap_ring.is_empty(), "heap spsc drained")
+end
+
+def test_mpmc_chan_4x4_stress_and_close_drain() -> Void
+  # Direct non-blocking status test first
+  mini = chan.mpmc_with_capacity[I64](2)
+  t.assert_eq_i64(mini.capacity().to_i64, 2, "mini mpmc cap 2")
+  t.assert(mini.try_send(11) == chan.ChanSendStatus.sent, "mini mpmc send 11")
+  t.assert(mini.try_send(22) == chan.ChanSendStatus.sent, "mini mpmc send 22")
+  t.assert(mini.try_send(33) == chan.ChanSendStatus.full, "mini mpmc full")
+  mini.close()
+  t.assert(mini.is_closed(), "mini mpmc reports closed")
+  t.assert(mini.try_send(44) == chan.ChanSendStatus.closed, "mini mpmc try_send after close")
+  t.assert(!mini.send(55), "mini mpmc send after close returns false")
+
+  match mini.try_recv()
+  when .item(v)
+    t.assert_eq_i64(v, 11, "mini mpmc drain 11 after close")
+  else
+    t.fail("expected item 11")
+  end
+  t.assert_eq_i64(mini.recv() ?? -1, 22, "mini mpmc recv 22 after close")
+  match mini.try_recv()
+  when .closed
+    t.assert(true, "mini mpmc try_recv closed once drained")
+  else
+    t.fail("expected closed after drain")
+  end
+  t.assert(mini.recv() == nil, "mini mpmc recv nil once closed and drained")
+  mini.deinit()
+
+  # 4 producers x 4 consumers x 10,000 items = 40,000 items through bounded 128-slot ring
+  const num_producers: I64 = 4
+  const num_consumers: I64 = 4
+  const per_producer: I64 = 10000
+  const total_msgs: I64 = 40000
+  const expected_total_sum: I64 = 800020000
+
+  ch = chan.mpmc_with_capacity[I64](128)
+  defer ch.deinit()
+  ch_p = &ch
+
+  seen = Heap.alloc_slice[AtomicI32]((total_msgs + 1).to_usize)
+  defer Heap.free_slice(seen)
+  seen_p = seen.ptr
+
+  recv_count = conc.atomic_counter_new(0)
+  recv_count_p = &recv_count
+  recv_sum = conc.atomic_counter_new(0)
+  recv_sum_p = &recv_sum
+  dup_or_oob = AtomicI32.new(0)
+  dup_p = &dup_or_oob
+
+  prod_wg = conc.wait_group_new()
+  prod_wg.add(num_producers)
+  prod_wg_p = &prod_wg
+
+  producers = Array[Thread].new()
+  p: I64 = 0
+  while p < num_producers
+    pid = p
+    producers.push(thread.spawn(fn() -> Void do
+      base = pid * per_producer
+      i: I64 = 1
+      while i <= per_producer
+        ok = ch_p.send(base + i)
+        if !ok
+          dup_p.store(1)
+        end
+        i += 1
+      end
+      prod_wg_p.done()
+    end))
+    p += 1
+  end
+
+  consumers = Array[Thread].new()
+  c: I64 = 0
+  while c < num_consumers
+    consumers.push(thread.spawn(fn() -> Void do
+      local_cnt: I64 = 0
+      local_sum: I64 = 0
+      while true
+        v_opt = ch_p.recv()
+        if v_opt == nil
+          break
+        end
+        v = v_opt
+        if v < 1 or v > total_msgs
+          dup_p.store(2)
+        else
+          prev = (&seen_p[v.to_usize]).fetch_add(1)
+          if prev != 0
+            dup_p.store(3)
+          end
+        end
+        local_cnt += 1
+        local_sum += v
+      end
+      _ = recv_count_p.add(local_cnt)
+      _ = recv_sum_p.add(local_sum)
+    end))
+    c += 1
+  end
+
+  # Wait for all producers, then close channel while consumers drain remaining items
+  prod_wg.wait()
+  ch.close()
+
+  pi: Usize = 0
+  while pi < producers.len
+    t.assert(producers[pi].join(), "mpmc producer joined")
+    pi += 1
+  end
+  ci: Usize = 0
+  while ci < consumers.len
+    t.assert(consumers[ci].join(), "mpmc consumer joined")
+    ci += 1
+  end
+
+  t.assert_eq_i64(dup_or_oob.load().to_i64, 0, "zero duplicate or out-of-range MpmcChan items")
+  t.assert_eq_i64(recv_count.load(), total_msgs, "exact 40,000 MpmcChan items received")
+  t.assert_eq_i64(recv_sum.load(), expected_total_sum, "exact sum across 4x4 MpmcChan workers")
+
+  missing: I64 = 0
+  vi: Usize = 1
+  while vi <= total_msgs.to_usize
+    if (&seen[vi]).load() != 1
+      missing += 1
+    end
+    vi += 1
+  end
+  t.assert_eq_i64(missing, 0, "every item 1..=40000 observed exactly once")
+end
+
+def make_ephemeral_gc_msg(id: I64) -> String
+  a = "gc-chan-item"
+  b = "#{id}"
+  c = "chk-#{id * 13 + 7}"
+  "#{a}:#{b}:#{c}"
+end
+
+def alloc_gc_churn_batch() -> I64
+  acc: I64 = 0
+  i: I64 = 0
+  while i < 128
+    tmp = "dead-ephemeral-garbage-string-#{i * 17}"
+    acc += tmp.len.to_i64
+    i += 1
+  end
+  acc
+end
+
+def test_gc_channel_midflight_gc_safety() -> Void
+  hl_gc_collect()
+  colls_before = hl_gc_total_collections()
+
+  # Bounded capacity (24) forces producers and consumers to block on CondVars while
+  # in-flight Strings sit solely inside GcChannel's GC-traced Array[String?] buffer.
+  gch = chan.gc_channel_with_capacity[String](24)
+  t.assert_eq_i64(gch.capacity().to_i64, 24, "GcChannel capacity 24")
+
+  const num_prods: I64 = 3
+  const num_cons: I64 = 3
+  const per_prod: I64 = 300
+  const total_strs: I64 = 900
+
+  seen = Heap.alloc_slice[AtomicI32](total_strs.to_usize)
+  defer Heap.free_slice(seen)
+  seen_p = seen.ptr
+
+  corrupt = AtomicI32.new(0)
+  corrupt_p = &corrupt
+  got_count = conc.atomic_counter_new(0)
+  got_count_p = &got_count
+  stop_gc_thr = AtomicI32.new(0)
+  stop_gc_p = &stop_gc_thr
+
+  gc_stressor = thread.spawn(fn() -> Void do
+    while stop_gc_p.load_acquire() == 0
+      _ = alloc_gc_churn_batch()
+      hl_gc_collect()
+      time.sleep_ms(1)
+    end
+  end)
+
+  prods = Array[Thread].new()
+  p: I64 = 0
+  while p < num_prods
+    pid = p
+    prods.push(thread.spawn(fn() -> Void do
+      i: I64 = 0
+      while i < per_prod
+        id = pid * per_prod + i
+        ok = gch.send(make_ephemeral_gc_msg(id))
+        if !ok
+          corrupt_p.store(1)
+        end
+        if (i & 31) == 0
+          _ = alloc_gc_churn_batch()
+          hl_gc_collect()
+        end
+        i += 1
+      end
+    end))
+    p += 1
+  end
+
+  cons = Array[Thread].new()
+  c: I64 = 0
+  while c < num_cons
+    cons.push(thread.spawn(fn() -> Void do
+      while true
+        msg_opt = gch.recv()
+        if msg_opt == nil
+          break
+        end
+        msg = msg_opt
+        # Parse id from "gc-chan-item:<id>:chk-<chk>" and verify exact string contents
+        if msg.len < 19
+          corrupt_p.store(2)
+        else
+          # Extract integer after "gc-chan-item:"
+          idx: Usize = 13
+          parsed_id: I64 = 0
+          digits: I64 = 0
+          while idx < msg.len and msg[idx] != ':'
+            b = msg[idx]
+            if b >= '0' and b <= '9'
+              parsed_id = parsed_id * 10 + (b - '0').to_i64
+              digits += 1
+            else
+              corrupt_p.store(3)
+            end
+            idx += 1
+          end
+          expected_str = make_ephemeral_gc_msg(parsed_id)
+          if digits == 0 or parsed_id < 0 or parsed_id >= total_strs or msg != expected_str
+            corrupt_p.store(4)
+          else
+            prev = (&seen_p[parsed_id.to_usize]).fetch_add(1)
+            if prev != 0
+              corrupt_p.store(5)
+            end
+          end
+        end
+        _ = got_count_p.inc()
+      end
+    end))
+    c += 1
+  end
+
+  pi: Usize = 0
+  while pi < prods.len
+    t.assert(prods[pi].join(), "GcChannel producer joined")
+    pi += 1
+  end
+
+  gch.close()
+  t.assert(gch.is_closed(), "GcChannel reports closed")
+  t.assert(!gch.send("after-close"), "GcChannel send after close returns false")
+  t.assert(!gch.try_send("after-close-try"), "GcChannel try_send after close returns false")
+
+  ci: Usize = 0
+  while ci < cons.len
+    t.assert(cons[ci].join(), "GcChannel consumer joined")
+    ci += 1
+  end
+
+  stop_gc_thr.store_release(1)
+  t.assert(gc_stressor.join(), "GC stressor thread joined")
+  colls_after = hl_gc_total_collections()
+
+  t.assert(colls_after > colls_before + 5, "multiple forced STW GC collections ran mid-flight")
+  t.assert_eq_i64(corrupt.load().to_i64, 0, "zero corrupted or collected in-flight GC Strings")
+  t.assert_eq_i64(got_count.load(), total_strs, "all 900 GC Strings delivered intact")
+  t.assert_eq_i64(gch.len().to_i64, 0, "GcChannel empty after drain")
+
+  missing: I64 = 0
+  si: Usize = 0
+  while si < total_strs.to_usize
+    if (&seen[si]).load() != 1
+      missing += 1
+    end
+    si += 1
+  end
+  t.assert_eq_i64(missing, 0, "every GcChannel String ID 0..899 seen once")
+  gch.destroy()
+end
+
+def test_once_flag_and_wait_group() -> Void
+  (&g_once_calls).store(0)
+  (&g_once_payload).store(0)
+
+  once = conc.once_new()
+  once_p = &once
+  wg = conc.wait_group_new()
+  wg.add(8)
+  wg_p = &wg
+  bad_obs = AtomicI32.new(0)
+  bad_p = &bad_obs
+
+  workers = Array[Thread].new()
+  w: I64 = 0
+  while w < 8
+    workers.push(thread.spawn(fn() -> Void do
+      once_p.call_once(&once_heavy_init)
+      if (&g_once_payload).load_acquire() != 987654321
+        bad_p.store(1)
+      end
+      wg_p.done()
+    end))
+    w += 1
+  end
+
+  wg.wait()
+  t.assert_eq_i64(wg.count(), 0, "WaitGroup count reached 0")
+  t.assert(once.is_done(), "OnceFlag marked done")
+  t.assert_eq_i64((&g_once_calls).load(), 1, "OnceFlag callback executed exactly once across 8 racing threads")
+  t.assert_eq_i64(bad_obs.load().to_i64, 0, "all threads observed published state after call_once returned")
+
+  wi: Usize = 0
+  while wi < workers.len
+    t.assert(workers[wi].join(), "OnceFlag worker joined")
+    wi += 1
+  end
+end
+
+def test_seqlock_optimistic_pod_telemetry() -> Void
+  init_snap = TelemetrySnap.new(1, 3, 7, 1 ^ 3 ^ 7)
+  sl = conc.seqlock_new[TelemetrySnap](init_snap)
+  sl_p = &sl
+
+  first = sl.read()
+  t.assert_eq_i64(first.tick, 1, "seqlock initial tick")
+  t.assert_eq_i64(first.checksum, (1 ^ 3 ^ 7), "seqlock initial checksum")
+
+  torn_errors = AtomicI32.new(0)
+  torn_p = &torn_errors
+  writers_done = AtomicI32.new(0)
+  done_p = &writers_done
+
+  writers = Array[Thread].new()
+  w: I64 = 0
+  while w < 2
+    wid = w
+    writers.push(thread.spawn(fn() -> Void do
+      i: I64 = 1
+      while i <= 10000
+        tk = wid * 100000 + i
+        xv = tk * 3
+        yv = tk * 7
+        cs = tk ^ xv ^ yv
+        sl_p.write(TelemetrySnap.new(tk, xv, yv, cs))
+        i += 1
+      end
+    end))
+    w += 1
+  end
+
+  readers = Array[Thread].new()
+  r: I64 = 0
+  while r < 4
+    readers.push(thread.spawn(fn() -> Void do
+      reads: I64 = 0
+      while done_p.load_acquire() == 0 or reads < 5000
+        snap = sl_p.read()
+        if snap.x != snap.tick * 3 or snap.y != snap.tick * 7 or snap.checksum != (snap.tick ^ snap.x ^ snap.y)
+          torn_p.store(1)
+        end
+        tr_opt = sl_p.try_read()
+        if tr_opt != nil
+          tr = tr_opt
+          if tr.x != tr.tick * 3 or tr.y != tr.tick * 7 or tr.checksum != (tr.tick ^ tr.x ^ tr.y)
+            torn_p.store(2)
+          end
+        end
+        reads += 1
+      end
+    end))
+    r += 1
+  end
+
+  wi: Usize = 0
+  while wi < writers.len
+    t.assert(writers[wi].join(), "seqlock writer joined")
+    wi += 1
+  end
+  writers_done.store_release(1)
+
+  ri: Usize = 0
+  while ri < readers.len
+    t.assert(readers[ri].join(), "seqlock reader joined")
+    ri += 1
+  end
+
+  t.assert_eq_i64(torn_errors.load().to_i64, 0, "zero torn snapshots across 2 writers and 4 lock-free readers")
+  t.assert_eq_u64(sl.sequence(), 40000, "seqlock sequence equals 2 * 20,000 completed writes")
+end
+
+def test_concurrent_queue_growable_mpmc() -> Void
+  q = conc.concurrent_queue_new[I64](8)
+  defer q.deinit()
+  q_p = &q
+
+  t.assert(q.is_empty(), "ConcurrentQueue initially empty")
+
+  const num_prods: I64 = 4
+  const num_cons: I64 = 4
+  const per_prod: I64 = 5000
+  const total_items: I64 = 20000
+  const expected_sum: I64 = 200010000
+
+  seen = Heap.alloc_slice[AtomicI32]((total_items + 1).to_usize)
+  defer Heap.free_slice(seen)
+  seen_p = seen.ptr
+
+  prods_finished = AtomicI32.new(0)
+  fin_p = &prods_finished
+  popped_cnt = conc.atomic_counter_new(0)
+  cnt_p = &popped_cnt
+  popped_sum = conc.atomic_counter_new(0)
+  sum_p = &popped_sum
+  err_flag = AtomicI32.new(0)
+  err_p = &err_flag
+
+  prods = Array[Thread].new()
+  p: I64 = 0
+  while p < num_prods
+    pid = p
+    prods.push(thread.spawn(fn() -> Void do
+      base = pid * per_prod
+      i: I64 = 1
+      while i <= per_prod
+        q_p.push(base + i)
+        i += 1
+      end
+    end))
+    p += 1
+  end
+
+  cons = Array[Thread].new()
+  c: I64 = 0
+  while c < num_cons
+    cons.push(thread.spawn(fn() -> Void do
+      l_cnt: I64 = 0
+      l_sum: I64 = 0
+      while true
+        v_opt = q_p.pop()
+        if v_opt != nil
+          v = v_opt
+          if v < 1 or v > total_items
+            err_p.store(1)
+          else
+            prev = (&seen_p[v.to_usize]).fetch_add(1)
+            if prev != 0
+              err_p.store(2)
+            end
+          end
+          l_cnt += 1
+          l_sum += v
+        else
+          if fin_p.load_acquire() != 0 and q_p.is_empty()
+            # Re-check pop once after seeing fin_p != 0 to avoid missing the final item
+            tail_opt = q_p.pop()
+            if tail_opt != nil
+              tv = tail_opt
+              _ = (&seen_p[tv.to_usize]).fetch_add(1)
+              l_cnt += 1
+              l_sum += tv
+            else
+              break
+            end
+          else
+            sync.cpu_pause()
+          end
+        end
+      end
+      _ = cnt_p.add(l_cnt)
+      _ = sum_p.add(l_sum)
+    end))
+    c += 1
+  end
+
+  pi: Usize = 0
+  while pi < prods.len
+    t.assert(prods[pi].join(), "ConcurrentQueue producer joined")
+    pi += 1
+  end
+  prods_finished.store_release(1)
+
+  ci: Usize = 0
+  while ci < cons.len
+    t.assert(cons[ci].join(), "ConcurrentQueue consumer joined")
+    ci += 1
+  end
+
+  t.assert_eq_i64(err_flag.load().to_i64, 0, "zero duplicate or invalid items in ConcurrentQueue")
+  t.assert_eq_i64(popped_cnt.load(), total_items, "all 20,000 ConcurrentQueue items popped")
+  t.assert_eq_i64(popped_sum.load(), expected_sum, "exact ConcurrentQueue sum")
+  t.assert(q.is_empty(), "ConcurrentQueue empty after drain")
+end
+
+def test_sharded_u64_map_concurrent_crud() -> Void
+  m = conc.sharded_u64_map_new[I64](8)
+  defer m.deinit()
+  m_p = &m
+
+  t.assert_eq_i64(m.total_len().to_i64, 0, "ShardedU64Map initially empty")
+
+  const num_workers: U64 = 8
+  const keys_per_worker: U64 = 1000
+  err_flag = AtomicI32.new(0)
+  err_p = &err_flag
+
+  workers = Array[Thread].new()
+  w: U64 = 0
+  while w < num_workers
+    wid = w
+    workers.push(thread.spawn(fn() -> Void do
+      base = wid * 100000 + 1
+      k: U64 = 0
+      while k < keys_per_worker
+        key = base + k
+        m_p.put(key, (key * 10).to_i64)
+        if !m_p.contains(key)
+          err_p.store(1)
+        end
+        got1 = m_p.get(key) ?? -1
+        if got1 != (key * 10).to_i64
+          err_p.store(2)
+        end
+        if (k & 1) == 0
+          # Update even keys in place
+          m_p.put(key, (key * 20 + 7).to_i64)
+        else
+          # Remove odd keys, then re-insert and re-remove every 5th odd key to exercise tombstones
+          if !m_p.remove(key)
+            err_p.store(3)
+          end
+          if (k % 5) == 0
+            m_p.put(key, 999)
+            if !m_p.remove(key)
+              err_p.store(4)
+            end
+          end
+          if m_p.remove(key)
+            err_p.store(5)
+          end
+        end
+        k += 1
+      end
+    end))
+    w += 1
+  end
+
+  wi: Usize = 0
+  while wi < workers.len
+    t.assert(workers[wi].join(), "ShardedU64Map worker joined")
+    wi += 1
+  end
+
+  t.assert_eq_i64(err_flag.load().to_i64, 0, "zero concurrent CRUD anomalies in ShardedU64Map")
+  t.assert_eq_i64(m.total_len().to_i64, 4000, "exact 4,000 surviving entries across 16 shards")
+
+  bad_verify: I64 = 0
+  vw: U64 = 0
+  while vw < num_workers
+    base = vw * 100000 + 1
+    vk: U64 = 0
+    while vk < keys_per_worker
+      key = base + vk
+      if (vk & 1) == 0
+        got = m.get(key) ?? -1
+        if got != (key * 20 + 7).to_i64 or !m.contains(key)
+          bad_verify += 1
+        end
+      else
+        if m.get(key) != nil or m.contains(key)
+          bad_verify += 1
+        end
+      end
+      vk += 1
+    end
+    vw += 1
+  end
+  t.assert_eq_i64(bad_verify, 0, "all 8,000 inserted/updated/removed keys verified across 16 shards")
+
+  # Verify zero-initialized ShardedU64Map lazy initialization and AtomicCounter operations
+  lazy_map = conc.ShardedU64Map[I64].zero()
+  defer lazy_map.deinit()
+  t.assert(lazy_map.get(42) == nil, "zero map get returns nil")
+  t.assert(!lazy_map.contains(42), "zero map contains returns false")
+  t.assert(!lazy_map.remove(42), "zero map remove returns false")
+  lazy_map.put(42, 4200)
+  t.assert_eq_i64(lazy_map.get(42) ?? -1, 4200, "zero map lazy put/get")
+  t.assert_eq_i64(lazy_map.total_len().to_i64, 1, "zero map total_len 1")
+
+  ctr = conc.atomic_counter_new(10)
+  t.assert_eq_i64(ctr.inc(), 11, "AtomicCounter inc")
+  t.assert_eq_i64(ctr.dec(), 10, "AtomicCounter dec")
+  t.assert_eq_i64(ctr.fetch_add(5), 10, "AtomicCounter fetch_add old")
+  t.assert_eq_i64(ctr.fetch_sub(3), 15, "AtomicCounter fetch_sub old")
+  t.assert_eq_i64(ctr.sub(2), 10, "AtomicCounter sub new")
+  ctr.reset()
+  t.assert_eq_i64(ctr.load(), 0, "AtomicCounter reset")
+end
+
+def test_mpmc_16thread_pipeline_and_gc_channel_reclamation() -> Void
+  # 16-thread MPMC pipeline (8 producers x 8 consumers)
+  pipe = chan.mpmc_with_capacity[I64](64)
+  defer pipe.deinit()
+  pipe_p = &pipe
+
+  prod_wg = conc.wait_group_new()
+  prod_wg.add(8)
+  prod_wg_p = &prod_wg
+  total_sum = conc.atomic_counter_new(0)
+  sum_p = &total_sum
+  total_cnt = conc.atomic_counter_new(0)
+  cnt_p = &total_cnt
+
+  workers = Array[Thread].new()
+  p: I64 = 0
+  while p < 8
+    pid = p
+    workers.push(thread.spawn(fn() -> Void do
+      base = pid * 2000
+      i: I64 = 1
+      while i <= 2000
+        _ = pipe_p.send(base + i)
+        i += 1
+      end
+      prod_wg_p.done()
+    end))
+    p += 1
+  end
+
+  c: I64 = 0
+  while c < 8
+    workers.push(thread.spawn(fn() -> Void do
+      ls: I64 = 0
+      lc: I64 = 0
+      while true
+        v = pipe_p.recv()
+        if v == nil
+          break
+        end
+        ls += v
+        lc += 1
+      end
+      _ = sum_p.add(ls)
+      _ = cnt_p.add(lc)
+    end))
+    c += 1
+  end
+
+  prod_wg.wait()
+  pipe.close()
+
+  wi: Usize = 0
+  while wi < workers.len
+    t.assert(workers[wi].join(), "16-thread pipeline worker joined")
+    wi += 1
+  end
+  t.assert_eq_i64(total_cnt.load(), 16000, "16-thread MpmcChan pipeline count exact")
+  t.assert_eq_i64(total_sum.load(), 128008000, "16-thread MpmcChan pipeline sum exact")
+
+  # GcChannel non-blocking try_send/try_recv + GC class graph + post-drain slot nil clearing
+  hl_gc_collect()
+  base_live = hl_gc_live_bytes()
+  obj_ch = chan.gc_channel_with_capacity[GcEnvelope](4)
+  t.assert(obj_ch.try_recv() == nil, "empty GcChannel try_recv returns nil")
+
+  i: I64 = 0
+  while i < 4
+    arr = Array[I64].new()
+    j: I64 = 0
+    while j < 256
+      arr.push(i * 1000 + j)
+      j += 1
+    end
+    t.assert(obj_ch.try_send(GcEnvelope.new(i, "env-#{i}", arr)), "GcChannel try_send within capacity")
+    i += 1
+  end
+  t.assert(!obj_ch.try_send(GcEnvelope.new(99, "overflow", Array[I64].new())), "GcChannel try_send full returns false")
+  t.assert_eq_i64(obj_ch.len().to_i64, 4, "GcChannel len is 4 when full")
+
+  hl_gc_collect()
+
+  k: I64 = 0
+  while k < 4
+    env_opt = obj_ch.try_recv()
+    t.assert(env_opt != nil, "GcChannel try_recv envelope non-nil")
+    if env_opt != nil
+      env = env_opt
+      t.assert_eq_i64(env.id, k, "GcChannel envelope FIFO id")
+      t.assert_eq_str(env.tag, "env-#{k}", "GcChannel envelope tag survived GC")
+      t.assert_eq_i64(env.items.len.to_i64, 256, "GcChannel nested Array[I64] survived GC")
+      t.assert_eq_i64(env.items[255], k * 1000 + 255, "GcChannel nested Array[I64] tail element intact")
+    end
+    k += 1
+  end
+  t.assert(obj_ch.try_recv() == nil, "drained GcChannel try_recv returns nil")
+  hl_gc_collect()
+  after_live = hl_gc_live_bytes()
+  t.assert(after_live < base_live + 131072, "consumed GcChannel slots cleared to nil for GC reclamation")
+  obj_ch.deinit()
+end

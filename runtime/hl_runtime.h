@@ -230,6 +230,34 @@ HlArena *hl_arena_create(size_t initial_cap);
 void *hl_arena_alloc(HlArena *arena, size_t size, size_t align);
 void hl_arena_destroy(HlArena *arena);
 
+/* Runtime memory counters, attribution profiler, and pause/allocation tracing */
+typedef struct HlMemStats {
+    uint64_t gc_alloc_bytes;
+    uint64_t gc_alloc_count;
+    uint64_t gc_live_bytes;
+    uint64_t gc_collections;
+    uint64_t gc_pause_ns_total;
+    uint64_t gc_pause_ns_max;
+    uint64_t gc_pause_ns_last;
+    uint64_t arena_alloc_bytes;
+    uint64_t arena_alloc_count;
+    uint64_t arena_blocks_created;
+    uint64_t heap_alloc_bytes;
+    uint64_t heap_alloc_count;
+    uint64_t heap_free_count;
+} HlMemStats;
+
+void hl_mem_stats_snapshot(HlMemStats *out);
+void hl_mem_stats_reset(void);
+void hl_mem_profile_set_enabled(int32_t enabled);
+int32_t hl_mem_profile_is_enabled(void);
+void hl_mem_profile_set_trace(int32_t enabled);
+int32_t hl_mem_profile_is_trace(void);
+void hl_mem_profile_record_arena(size_t bytes, size_t count);
+void hl_mem_profile_record_heap_alloc(size_t bytes);
+void hl_mem_profile_record_heap_free(void);
+void hl_mem_profile_dump_stderr(void);
+
 /* { ptr, len } NUL-terminated base-pointer String helpers */
 const char *hl_str_concat_len(
     const char *a_ptr,

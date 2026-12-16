@@ -1,0 +1,894 @@
+# Scoped arena builders, freestanding fixed bump buffers, double-buffered
+# frame scratch allocators, and GC <-> Arena promotion helpers.
+
+@[cfg(not(freestanding))]
+priv extern "C" def c_abort() -> Void = "abort"
+
+@[repr(C)]
+priv struct RawTypedSlice[T]
+  ptr: Ptr[T]
+  len: Usize
+end
+
+priv struct ScratchBuf32
+  data: StaticArray[U8, 32]
+end
+
+priv struct ScratchBuf128
+  data: StaticArray[U8, 128]
+end
+
+@[nogc]
+priv def make_typed_slice[T](p: Ptr[T], n: Usize) -> Slice[T]
+  bitcast[Slice[T]](RawTypedSlice[T].new(p, n))
+end
+
+@[nogc]
+priv def empty_byte_slice() -> Slice[U8]
+  p = (1.to_usize).as_ptr[U8]()
+  make_typed_slice[U8](p, 0)
+end
+
+@[nogc]
+priv def normalize_pow2_align(align: Usize) -> Usize
+  if align <= 1
+    return 1
+  end
+  if (align & (align - 1)) == 0
+    return align
+  end
+  usize_max: Usize = ~(0.to_usize)
+  half_max = (usize_max >> 1) + 1
+  p: Usize = 2
+  while p < align and p < half_max
+    p = p << 1
+  end
+  p
+end
+
+@[nogc]
+priv def hex_nibble_lower(n: U8) -> U8
+  if n < 10
+    return '0' + n
+  end
+  'a' + (n - 10)
+end
+
+@[nogc]
+priv def fmt_u64_into(dst: Ptr[U8], val: U64) -> Usize
+  if val == 0
+    dst[0] = '0'
+    return 1
+  end
+  rev_box = ScratchBuf32.zero()
+  n: Usize = 0
+  v = val
+  while v > 0
+    d = (v % 10).to_u8
+    rev_box.data[n] = '0' + d
+    n += 1
+    v = v / 10
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = rev_box.data[n - 1 - i]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+priv def fmt_i64_into(dst: Ptr[U8], val: I64) -> Usize
+  if val < 0
+    dst[0] = '-'
+    mag: U64 = (-(val + 1)).to_u64 + 1
+    return 1 + fmt_u64_into(dst.offset(1), mag)
+  end
+  fmt_u64_into(dst, val.to_u64)
+end
+
+@[nogc]
+priv def fmt_f64_prec_into(dst: Ptr[U8], cap: Usize, val: F64, precision: I32) -> Usize
+  if cap == 0
+    return 0
+  end
+  # NaN check
+  if val != val
+    if cap >= 3
+      dst[0] = 'n'
+      dst[1] = 'a'
+      dst[2] = 'n'
+      return 3
+    end
+    return 0
+  end
+
+  bits = bitcast[U64](val)
+  neg = (bits >> 63) != 0
+  exp_mask: U64 = 2047
+  exp_bits = (bits >> 52) & exp_mask
+  mant_mask: U64 = (1.to_u64 << 52) - 1
+  mant_bits = bits & mant_mask
+
+  # Infinity check
+  if exp_bits == exp_mask and mant_bits == 0
+    if neg
+      if cap >= 4
+        dst[0] = '-'
+        dst[1] = 'i'
+        dst[2] = 'n'
+        dst[3] = 'f'
+        return 4
+      end
+      return 0
+    end
+    if cap >= 3
+      dst[0] = 'i'
+      dst[1] = 'n'
+      dst[2] = 'f'
+      return 3
+    end
+    return 0
+  end
+
+  prec = precision
+  if prec < 0
+    prec = 0
+  end
+  if prec > 18
+    prec = 18
+  end
+
+  pos: Usize = 0
+  av = val
+  if neg
+    dst[pos] = '-'
+    pos += 1
+    av = -val
+  end
+
+  # Scale fractional digits up to 10^prec (prec <= 18 fits in U64).
+  pow10: U64 = 1
+  pow10_f: F64 = 1.0
+  pi: I32 = 0
+  while pi < prec
+    pow10 *= 10
+    pow10_f *= 10.0
+    pi += 1
+  end
+
+  # Split integer and rounded fractional parts safely.
+  if av >= 18446744073709551615.0
+    # Clamp magnitude display for out-of-U64 floats without UB.
+    n_big = fmt_u64_into(dst.offset(pos.to_i64), 18446744073709551615)
+    pos += n_big
+    if prec > 0 and pos + 1 + prec.to_usize <= cap
+      dst[pos] = '.'
+      pos += 1
+      zi: I32 = 0
+      while zi < prec
+        dst[pos] = '0'
+        pos += 1
+        zi += 1
+      end
+    end
+    return pos
+  end
+
+  int_part = av.trunc.to_u64
+  frac_f = (av - int_part.to_f64) * pow10_f + 0.5
+  frac_part: U64 = 0
+  if frac_f >= pow10_f
+    int_part += 1
+    frac_part = 0
+  elsif frac_f > 0.0
+    frac_part = frac_f.trunc.to_u64
+  end
+
+  tmp_int = ScratchBuf32.zero()
+  int_len = fmt_u64_into(&tmp_int.data[0], int_part)
+  if pos + int_len > cap
+    return 0
+  end
+  ii: Usize = 0
+  while ii < int_len
+    dst[pos] = tmp_int.data[ii]
+    pos += 1
+    ii += 1
+  end
+
+  if prec == 0
+    return pos
+  end
+
+  need_frac = 1 + prec.to_usize
+  if pos + need_frac > cap
+    return pos
+  end
+  dst[pos] = '.'
+  pos += 1
+
+  # Write zero-padded fractional digits from right to left.
+  fend = pos + prec.to_usize
+  rem_f = frac_part
+  fi = fend
+  while fi > pos
+    fi -= 1
+    dst[fi] = '0' + (rem_f % 10).to_u8
+    rem_f = rem_f / 10
+  end
+  fend
+end
+
+# Zero-libc bump allocator and byte builder operating over a caller-supplied Slice[U8].
+# Safe in standard GC, @[nogc], --no-gc, and --freestanding modes.
+struct FixedBuf
+  backing: Slice[U8]
+  pos: Usize
+
+  @[nogc]
+  def from_slice(backing: Slice[U8]) -> FixedBuf
+    FixedBuf.new(backing, 0)
+  end
+
+  @[nogc]
+  mut def reset() -> Void
+    @pos = 0
+  end
+
+  @[nogc]
+  def remaining() -> Usize
+    if @pos >= @backing.len
+      return 0
+    end
+    @backing.len - @pos
+  end
+
+  @[nogc]
+  def mark() -> Usize
+    @pos
+  end
+
+  @[nogc]
+  mut def rewind(mark_pos: Usize) -> Void
+    if mark_pos <= @pos
+      @pos = mark_pos
+    end
+  end
+
+  @[nogc]
+  mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?
+    a = normalize_pow2_align(align)
+    base_addr = @backing.ptr.to_usize
+    cur_addr = base_addr + @pos
+    rem = cur_addr & (a - 1)
+    pad: Usize = 0
+    if rem != 0
+      pad = a - rem
+    end
+    avail = self.remaining()
+    if pad > avail
+      return nil
+    end
+    aligned_pos = @pos + pad
+    if n > @backing.len - aligned_pos
+      return nil
+    end
+    out = @backing.slice(aligned_pos, aligned_pos + n)
+    i: Usize = 0
+    while i < n
+      out[i] = 0
+      i += 1
+    end
+    @pos = aligned_pos + n
+    out
+  end
+
+  @[nogc]
+  mut def push_byte(b: U8) -> Bool
+    if @pos >= @backing.len
+      return false
+    end
+    @backing[@pos] = b
+    @pos += 1
+    true
+  end
+
+  @[nogc]
+  mut def append_slice(s: Slice[U8]) -> Bool
+    if s.len > self.remaining()
+      return false
+    end
+    i: Usize = 0
+    while i < s.len
+      @backing[@pos + i] = s[i]
+      i += 1
+    end
+    @pos += s.len
+    true
+  end
+
+  @[nogc]
+  mut def append_str(s: String) -> Bool
+    self.append_slice(s.slice(0, s.len))
+  end
+
+  @[nogc]
+  mut def append_u64(v: U64) -> Bool
+    tmp = ScratchBuf32.zero()
+    n = fmt_u64_into(&tmp.data[0], v)
+    self.append_slice(make_typed_slice[U8](&tmp.data[0], n))
+  end
+
+  @[nogc]
+  mut def append_i64(v: I64) -> Bool
+    tmp = ScratchBuf32.zero()
+    n = fmt_i64_into(&tmp.data[0], v)
+    self.append_slice(make_typed_slice[U8](&tmp.data[0], n))
+  end
+
+  @[nogc]
+  def written() -> Slice[U8]
+    @backing.slice(0, @pos)
+  end
+end
+
+@[nogc]
+def fixed_buf_from_slice(backing: Slice[U8]) -> FixedBuf
+  FixedBuf.new(backing, 0)
+end
+
+# Growable @[nogc] byte and string builder backed by a lexical Arena.
+@[cfg(not(freestanding))]
+struct ArenaBuf
+  arena: Arena
+  buf: Slice[U8]
+  len: Usize
+
+  @[nogc]
+  def init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf
+    cap = initial_cap
+    if cap < 8
+      cap = 8
+    end
+    ArenaBuf.new(a, a.alloc_slice[U8](cap), 0)
+  end
+
+  @[nogc]
+  def cap() -> Usize
+    @buf.len
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    @len = 0
+  end
+
+  @[nogc]
+  mut def reserve(extra: Usize) -> Void
+    if extra <= @buf.len - @len
+      return
+    end
+    usize_max: Usize = ~(0.to_usize)
+    if extra > usize_max - @len
+      c_abort()
+    end
+    need = @len + extra
+    new_cap: Usize = 16
+    if @buf.len > 0
+      if @buf.len <= (usize_max >> 1)
+        new_cap = @buf.len * 2
+      else
+        new_cap = usize_max
+      end
+    end
+    if new_cap < need
+      new_cap = need
+    end
+    nb = @arena.alloc_slice[U8](new_cap)
+    i: Usize = 0
+    while i < @len
+      nb[i] = @buf[i]
+      i += 1
+    end
+    @buf = nb
+  end
+
+  @[nogc]
+  mut def push_byte(b: U8) -> Void
+    self.reserve(1)
+    @buf[@len] = b
+    @len += 1
+  end
+
+  @[nogc]
+  mut def append_slice(s: Slice[U8]) -> Void
+    if s.len == 0
+      return
+    end
+    self.reserve(s.len)
+    i: Usize = 0
+    while i < s.len
+      @buf[@len + i] = s[i]
+      i += 1
+    end
+    @len += s.len
+  end
+
+  @[nogc]
+  mut def append_cstr(p: Ptr[U8]) -> Void
+    n: Usize = 0
+    while p[n] != 0
+      n += 1
+    end
+    if n == 0
+      return
+    end
+    self.reserve(n)
+    i: Usize = 0
+    while i < n
+      @buf[@len + i] = p[i]
+      i += 1
+    end
+    @len += n
+  end
+
+  @[nogc]
+  mut def append_str(s: String) -> Void
+    self.append_slice(s.slice(0, s.len))
+  end
+
+  @[nogc]
+  mut def append_u64(v: U64) -> Void
+    tmp = ScratchBuf32.zero()
+    n = fmt_u64_into(&tmp.data[0], v)
+    self.append_slice(make_typed_slice[U8](&tmp.data[0], n))
+  end
+
+  @[nogc]
+  mut def append_i64(v: I64) -> Void
+    tmp = ScratchBuf32.zero()
+    n = fmt_i64_into(&tmp.data[0], v)
+    self.append_slice(make_typed_slice[U8](&tmp.data[0], n))
+  end
+
+  @[nogc]
+  mut def append_f64(v: F64, precision: I32) -> Void
+    tmp = ScratchBuf128.zero()
+    n = fmt_f64_prec_into(&tmp.data[0], 128, v, precision)
+    self.append_slice(make_typed_slice[U8](&tmp.data[0], n))
+  end
+
+  @[nogc]
+  mut def append_hex(s: Slice[U8]) -> Void
+    if s.len == 0
+      return
+    end
+    usize_max: Usize = ~(0.to_usize)
+    if s.len > (usize_max >> 1)
+      c_abort()
+    end
+    self.reserve(s.len * 2)
+    i: Usize = 0
+    while i < s.len
+      b = s[i]
+      @buf[@len + i * 2] = hex_nibble_lower((b >> 4) & 0x0F)
+      @buf[@len + i * 2 + 1] = hex_nibble_lower(b & 0x0F)
+      i += 1
+    end
+    @len += s.len * 2
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[U8]
+    @buf.slice(0, @len)
+  end
+
+  @[nogc]
+  mut def cstr() -> Ptr[U8]
+    self.reserve(1)
+    @buf[@len] = 0
+    @buf.ptr
+  end
+
+  @[cfg(not(no_gc))]
+  def to_gc_string() -> String
+    self.as_slice().to_string
+  end
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def arena_buf_init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf
+  ArenaBuf.zero().init(a, initial_cap)
+end
+
+@[cfg(not(freestanding))]
+priv struct HeapRingCtrl
+  buf0: Slice[U8]
+  buf1: Slice[U8]
+  used0: Usize
+  used1: Usize
+  active: Usize
+  cap: Usize
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+priv def ring_ctrl_try_alloc(c: Ptr[HeapRingCtrl], n: Usize, align: Usize) -> Slice[U8]?
+  a = normalize_pow2_align(align)
+  buf = c.buf0
+  used = c.used0
+  if c.active != 0
+    buf = c.buf1
+    used = c.used1
+  end
+  base_addr = buf.ptr.to_usize
+  cur_addr = base_addr + used
+  rem = cur_addr & (a - 1)
+  pad: Usize = 0
+  if rem != 0
+    pad = a - rem
+  end
+  if used > c.cap or pad > c.cap - used
+    return nil
+  end
+  aligned_pos = used + pad
+  if n > c.cap - aligned_pos
+    return nil
+  end
+  out = buf.slice(aligned_pos, aligned_pos + n)
+  i: Usize = 0
+  while i < n
+    out[i] = 0
+    i += 1
+  end
+  if c.active == 0
+    c.used0 = aligned_pos + n
+  else
+    c.used1 = aligned_pos + n
+  end
+  out
+end
+
+# Reusable double-buffered (front / back) manual-heap bump scratch allocator.
+# Frame N writes to the front buffer while frame N-1 data in the back buffer
+# stays intact; flip() swaps buffers and O(1)-resets the new front buffer.
+@[cfg(not(freestanding))]
+struct HeapRingArena
+  ctrl: Ptr[HeapRingCtrl]?
+
+  @[nogc]
+  def init(cap: Usize) -> HeapRingArena
+    actual = cap
+    if actual < 16
+      actual = 16
+    end
+    c = Heap.alloc[HeapRingCtrl]()
+    c.buf0 = Heap.alloc_slice[U8](actual)
+    c.buf1 = Heap.alloc_slice[U8](actual)
+    c.used0 = 0
+    c.used1 = 0
+    c.active = 0
+    c.cap = actual
+    HeapRingArena.new(c)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    c = @ctrl
+    if c != nil
+      Heap.free_slice(c.buf0)
+      Heap.free_slice(c.buf1)
+      Heap.free(c)
+      @ctrl = nil
+    end
+  end
+
+  @[nogc]
+  def is_active() -> Bool
+    @ctrl != nil
+  end
+
+  @[nogc]
+  def cap() -> Usize
+    c = @ctrl
+    if c != nil
+      return c.cap
+    end
+    0
+  end
+
+  @[nogc]
+  def active_index() -> Usize
+    c = @ctrl
+    if c != nil
+      return c.active
+    end
+    0
+  end
+
+  @[nogc]
+  def front_used() -> Usize
+    c = @ctrl
+    if c != nil
+      if c.active == 0
+        return c.used0
+      end
+      return c.used1
+    end
+    0
+  end
+
+  @[nogc]
+  def back_used() -> Usize
+    c = @ctrl
+    if c != nil
+      if c.active == 0
+        return c.used1
+      end
+      return c.used0
+    end
+    0
+  end
+
+  @[nogc]
+  def front_written() -> Slice[U8]
+    c = @ctrl
+    if c != nil
+      if c.active == 0
+        return c.buf0.slice(0, c.used0)
+      end
+      return c.buf1.slice(0, c.used1)
+    end
+    empty_byte_slice()
+  end
+
+  @[nogc]
+  def back_written() -> Slice[U8]
+    c = @ctrl
+    if c != nil
+      if c.active == 0
+        return c.buf1.slice(0, c.used1)
+      end
+      return c.buf0.slice(0, c.used0)
+    end
+    empty_byte_slice()
+  end
+
+  @[nogc]
+  mut def flip() -> Void
+    c = @ctrl
+    if c != nil
+      if c.active == 0
+        c.active = 1
+        c.used1 = 0
+      else
+        c.active = 0
+        c.used0 = 0
+      end
+    end
+  end
+
+  @[nogc]
+  mut def reset_all() -> Void
+    c = @ctrl
+    if c != nil
+      c.used0 = 0
+      c.used1 = 0
+      c.active = 0
+    end
+  end
+
+  @[nogc]
+  mut def try_alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?
+    c = @ctrl
+    if c != nil
+      return ring_ctrl_try_alloc(c, n, align)
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]
+    c = @ctrl
+    if c != nil
+      got = ring_ctrl_try_alloc(c, n, align)
+      if got != nil
+        return got
+      end
+      c_abort()
+    end
+    c_abort()
+    empty_byte_slice()
+  end
+end
+
+@[cfg(not(freestanding))]
+type PingPongScratch = HeapRingArena
+
+@[cfg(not(freestanding))]
+@[nogc]
+def heap_ring_arena_init(cap: Usize) -> HeapRingArena
+  HeapRingArena.zero().init(cap)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def ping_pong_init(cap: Usize) -> PingPongScratch
+  HeapRingArena.zero().init(cap)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def alloc[T](s: HeapRingArena) -> Ptr[T]
+  c = s.ctrl
+  if c != nil
+    esz = sizeof[T]()
+    if esz == 0
+      esz = 1
+    end
+    al = alignof[T]()
+    if al == 0
+      al = 1
+    end
+    got = ring_ctrl_try_alloc(c, esz, al)
+    if got != nil
+      return got.ptr.as_ptr[T]()
+    end
+    c_abort()
+  end
+  c_abort()
+  (alignof[T]()).as_ptr[T]()
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def alloc_slice[T](s: HeapRingArena, n: Usize) -> Slice[T]
+  c = s.ctrl
+  if c != nil
+    al = alignof[T]()
+    if al == 0
+      al = 1
+    end
+    if n == 0
+      zgot = ring_ctrl_try_alloc(c, 0, al)
+      if zgot != nil
+        return make_typed_slice[T](zgot.ptr.as_ptr[T](), 0)
+      end
+      return make_typed_slice[T](al.as_ptr[T](), 0)
+    end
+    esz = sizeof[T]()
+    usize_max: Usize = ~(0.to_usize)
+    if esz > 0 and n > usize_max / esz
+      c_abort()
+    end
+    total = n * esz
+    got = ring_ctrl_try_alloc(c, total, al)
+    if got != nil
+      return make_typed_slice[T](got.ptr.as_ptr[T](), n)
+    end
+    c_abort()
+  end
+  c_abort()
+  make_typed_slice[T]((alignof[T]()).as_ptr[T](), 0)
+end
+
+# GC <-> Arena bridge helpers.
+
+@[cfg(not(freestanding))]
+@[nogc]
+def copy_to_arena[T](a: Arena, src: Slice[T]) -> Slice[T]
+  dst = a.alloc_slice[T](src.len)
+  i: Usize = 0
+  while i < src.len
+    dst[i] = src[i]
+    i += 1
+  end
+  dst
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def copy_str_to_arena(a: Arena, s: String) -> Slice[U8]
+  copy_to_arena[U8](a, s.slice(0, s.len))
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def copy_cstr_to_arena(a: Arena, s: String) -> Ptr[U8]
+  dst = a.alloc_slice[U8](s.len + 1)
+  src = s.slice(0, s.len)
+  i: Usize = 0
+  while i < src.len
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[src.len] = 0
+  dst.ptr
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def arena_concat(a: Arena, left: Slice[U8], right: Slice[U8]) -> Slice[U8]
+  usize_max: Usize = ~(0.to_usize)
+  if left.len > usize_max - right.len
+    c_abort()
+  end
+  total = left.len + right.len
+  dst = a.alloc_slice[U8](total)
+  i: Usize = 0
+  while i < left.len
+    dst[i] = left[i]
+    i += 1
+  end
+  j: Usize = 0
+  while j < right.len
+    dst[left.len + j] = right[j]
+    j += 1
+  end
+  dst
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def arena_join(a: Arena, parts: Slice[Slice[U8]], sep: Slice[U8]) -> Slice[U8]
+  if parts.len == 0
+    return a.alloc_slice[U8](0)
+  end
+  usize_max: Usize = ~(0.to_usize)
+  total: Usize = 0
+  i: Usize = 0
+  while i < parts.len
+    plen = parts[i].len
+    if plen > usize_max - total
+      c_abort()
+    end
+    total += plen
+    if i + 1 < parts.len and sep.len > 0
+      if sep.len > usize_max - total
+        c_abort()
+      end
+      total += sep.len
+    end
+    i += 1
+  end
+  dst = a.alloc_slice[U8](total)
+  pos: Usize = 0
+  pi: Usize = 0
+  while pi < parts.len
+    part = parts[pi]
+    bi: Usize = 0
+    while bi < part.len
+      dst[pos] = part[bi]
+      pos += 1
+      bi += 1
+    end
+    if pi + 1 < parts.len and sep.len > 0
+      si: Usize = 0
+      while si < sep.len
+        dst[pos] = sep[si]
+        pos += 1
+        si += 1
+      end
+    end
+    pi += 1
+  end
+  dst
+end
+
+@[cfg(not(no_gc))]
+def promote_to_gc_array[T](src: Slice[T]) -> Array[T]
+  out = Array[T].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+@[cfg(not(no_gc))]
+def promote_to_gc_string(src: Slice[U8]) -> String
+  src.to_string
+end

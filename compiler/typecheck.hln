@@ -8,11 +8,36 @@ import region
 
 class TcDiag
   file_path: String
+  mod_id: I32
   line: I64
+  focus: String
   msg: String
+  notes: Array[String]
+  helps: Array[String]
+  callee_fn_id: I32
+  is_nogc_mode_diag: Bool
+  is_fs_mode_diag: Bool
   formatted: String
 
   def initialize(@file_path: String, @line: I64, @msg: String, @formatted: String)
+    @mod_id = -1
+    @focus = ""
+    @notes = Array[String].new()
+    @helps = Array[String].new()
+    @callee_fn_id = -1
+    @is_nogc_mode_diag = false
+    @is_fs_mode_diag = false
+  end
+end
+
+class TcDeferredFsCall
+  mod_id: I32
+  line: I64
+  focus: String
+  callee_fn_id: I32
+  disp_name: String
+
+  def initialize(@mod_id: I32, @line: I64, @focus: String, @callee_fn_id: I32, @disp_name: String)
   end
 end
 
@@ -132,6 +157,8 @@ class TcActiveYield
   caller_agg: TcAgg?
   caller_is_mut: Bool
   caller_nogc: Bool
+  caller_explicit_nogc: Bool
+  caller_fn_id: I32
   caller_loop: I32
   caller_sn: Array[String]
   caller_sv: Array[TypeRef]
@@ -150,6 +177,8 @@ class TcActiveYield
       @caller_sv: Array[TypeRef],
       @prev: TcActiveYield?
     )
+    @caller_explicit_nogc = false
+    @caller_fn_id = -1
   end
 end
 
@@ -251,6 +280,14 @@ class TcFn
   reg_store_masks: Array[U64]
   reg_store_any: Bool
   reg_taken_fnptr: Bool
+  explicit_nogc: Bool
+  gc_checked: Bool
+  has_gc_ops: Bool
+  first_gc_line: I64
+  first_gc_reason: String
+  uses_hosted_rt: Bool
+  hosted_reason: String
+  direct_callees: Array[I32]
 
   def initialize(
       @owner_mod: I32,
@@ -283,6 +320,14 @@ class TcFn
     @reg_store_masks = Array[U64].new()
     @reg_store_any = false
     @reg_taken_fnptr = false
+    @explicit_nogc = is_nogc
+    @gc_checked = false
+    @has_gc_ops = false
+    @first_gc_line = 0
+    @first_gc_reason = ""
+    @uses_hosted_rt = false
+    @hosted_reason = ""
+    @direct_callees = Array[I32].new()
   end
 end
 
@@ -743,6 +788,151 @@ def tc_bop_method(bop: BinOp) -> String
   end
 end
 
+def tc_bop_symbol(bop: BinOp) -> String
+  match bop
+  when .add
+    "+"
+  when .sub
+    "-"
+  when .mul
+    "*"
+  when .div
+    "/"
+  when .mod
+    "%"
+  when .shl
+    "<<"
+  when .shr
+    ">>"
+  when .bit_and
+    "&"
+  when .bit_or
+    "|"
+  when .bit_xor
+    "^"
+  when .eq
+    "=="
+  when .neq
+    "!="
+  when .lt
+    "<"
+  when .lte
+    "<="
+  when .gt
+    ">"
+  when .gte
+    ">="
+  else
+    ""
+  end
+end
+
+def tc_op_display_name(raw_name: String) -> String
+  if raw_name == "__op_add"
+    return "+"
+  elsif raw_name == "__op_sub" or raw_name == "__op_neg"
+    return "-"
+  elsif raw_name == "__op_mul"
+    return "*"
+  elsif raw_name == "__op_div"
+    return "/"
+  elsif raw_name == "__op_mod"
+    return "%"
+  elsif raw_name == "__op_shl"
+    return "<<"
+  elsif raw_name == "__op_shr"
+    return ">>"
+  elsif raw_name == "__op_band"
+    return "&"
+  elsif raw_name == "__op_bor"
+    return "|"
+  elsif raw_name == "__op_bxor"
+    return "^"
+  elsif raw_name == "__op_bitnot"
+    return "~"
+  elsif raw_name == "__op_eq"
+    return "=="
+  elsif raw_name == "__op_neq"
+    return "!="
+  elsif raw_name == "__op_lt"
+    return "<"
+  elsif raw_name == "__op_lte"
+    return "<="
+  elsif raw_name == "__op_gt"
+    return ">"
+  elsif raw_name == "__op_gte"
+    return ">="
+  elsif raw_name == "__op_index"
+    return "[]"
+  elsif raw_name == "__op_index_set"
+    return "[]="
+  end
+  raw_name
+end
+
+def tc_expr_focus(ex: Expr?) -> String
+  if ex == nil
+    return ""
+  end
+  if ex != nil
+    match ex.kind
+    when .str_interp
+      return "interp"
+    when .array_lit
+      return "["
+    when .closure
+      return "closure"
+    when .fn_ref
+      return "addr:#{ex.text}"
+    when .ident
+      return "ident_rhs:#{ex.text}"
+    when .ivar
+      return "ivar:#{ex.text}"
+    when .type_call
+      if ex.text.len > 0 and ex.aux.len > 0
+        return "static_call:#{ex.text}.#{ex.aux}"
+      end
+      return ""
+    when .struct_lit
+      return "ident_rhs:#{ex.text}"
+    when .call
+      return "call:#{ex.text}"
+    when .chain
+      return "method:#{ex.text}"
+    when .try_op
+      return "op:?"
+    when .deref
+      lx = ex.lhs
+      if lx != nil and lx.kind == ExprKind.ident
+        return "ident_rhs:#{lx.text}"
+      end
+      return "op:.*"
+    when .unary
+      if ex.uop == UnaryOp.addr_of
+        opd = ex.lhs
+        if opd != nil and opd.kind == ExprKind.ident
+          return "addr:#{opd.text}"
+        end
+        return "op:&"
+      elsif ex.uop == UnaryOp.bit_not
+        return "op:~"
+      elsif ex.uop == UnaryOp.neg
+        return "op:-"
+      end
+      return ""
+    when .binary
+      sym = tc_bop_symbol(ex.bop)
+      if sym.len > 0
+        return "op:#{sym}"
+      end
+      return ""
+    else
+      return ""
+    end
+  end
+  ""
+end
+
 class TypeChecker
   mods: Array[ModuleAst]
   interfaces: Array[TcInterface]
@@ -770,8 +960,15 @@ class TypeChecker
   cur_agg: TcAgg?
   cur_is_mut: Bool
   cur_nogc: Bool
+  cur_explicit_nogc: Bool
+  cur_fn_id: I32
   cur_variadic: Bool
   saw_gc: Bool
+  first_gc_line: I64
+  first_gc_reason: String
+  saw_hosted_rt: Bool
+  first_hosted_reason: String
+  deferred_fs_calls: Array[TcDeferredFsCall]
   loop_depth: I32
   in_yield: Bool
   in_yield_def: Bool
@@ -836,8 +1033,15 @@ class TypeChecker
     @cur_agg = nil
     @cur_is_mut = false
     @cur_nogc = false
+    @cur_explicit_nogc = false
+    @cur_fn_id = -1
     @cur_variadic = false
     @saw_gc = false
+    @first_gc_line = 0
+    @first_gc_reason = ""
+    @saw_hosted_rt = false
+    @first_hosted_reason = ""
+    @deferred_fs_calls = Array[TcDeferredFsCall].new()
     @loop_depth = 0
     @in_yield = false
     @in_yield_def = false
@@ -1182,12 +1386,57 @@ class TypeChecker
     nil
   end
 
-  def add_err(line: I64, msg: String) -> Void
+  def cur_mod_is_std() -> Bool
+    @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len and self.mod_is_std(@mods[@cur_mod_id.to_usize])
+  end
+
+  def record_hosted_rt(reason: String) -> Void
+    @saw_hosted_rt = true
+    if @first_hosted_reason.len == 0
+      @first_hosted_reason = reason
+    end
+  end
+
+  def record_fn_call_edge(callee_id: I32, line: I64, focus: String, disp_name: String) -> Void
+    if @cur_fn_id >= 0 and @cur_fn_id.to_usize < @fns.len and callee_id >= 0
+      cur_fe = @fns[@cur_fn_id.to_usize]
+      found = false
+      i: Usize = 0
+      while i < cur_fe.direct_callees.len
+        if cur_fe.direct_callees[i] == callee_id
+          found = true
+          break
+        end
+        i += 1
+      end
+      if !found
+        cur_fe.direct_callees.push(callee_id)
+      end
+    end
+    if @freestanding_mode and !self.cur_mod_is_std() and callee_id >= 0 and callee_id.to_usize < @fns.len
+      cfe = @fns[callee_id.to_usize]
+      if cfe.owner_mod >= 0 and cfe.owner_mod.to_usize < @mods.len and self.mod_is_std(@mods[cfe.owner_mod.to_usize]) and cfe.is_nogc
+        @deferred_fs_calls.push(TcDeferredFsCall.new(@cur_mod_id, line, focus, callee_id, disp_name))
+      end
+    end
+  end
+
+  def add_err_in_mod(
+    mod_id: I32,
+    line: I64,
+    focus: String,
+    msg: String,
+    notes: Array[String],
+    helps: Array[String],
+    callee_fn_id: I32,
+    is_nogc_mode_d: Bool,
+    is_fs_mode_d: Bool
+  ) -> Void
     mpath = ""
     msrc = ""
-    if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
-      mpath = @mods[@cur_mod_id.to_usize].file_path
-      msrc = @mods[@cur_mod_id.to_usize].source
+    if mod_id >= 0 and mod_id.to_usize < @mods.len
+      mpath = @mods[mod_id.to_usize].file_path
+      msrc = @mods[mod_id.to_usize].source
     end
     # Deduplicate identical diagnostics on same file & line
     i: Usize = 0
@@ -1200,15 +1449,266 @@ class TypeChecker
     if @diags.len >= 32
       return
     end
-    fmt = diag.format_error(mpath, msrc, line, 0, "error", msg)
-    @diags.push(TcDiag.new(mpath, line, msg, fmt))
+    fmt = diag.format_error_detail(mpath, msrc, line, 0, 0, focus, "error", msg, notes, helps)
+    td = TcDiag.new(mpath, line, msg, fmt)
+    td.mod_id = mod_id
+    td.focus = focus
+    td.notes = notes
+    td.helps = helps
+    td.callee_fn_id = callee_fn_id
+    td.is_nogc_mode_diag = is_nogc_mode_d
+    td.is_fs_mode_diag = is_fs_mode_d
+    @diags.push(td)
+  end
+
+  def add_err_full(line: I64, focus: String, msg: String, notes: Array[String], helps: Array[String], callee_fn_id: I32) -> Void
+    self.add_err_in_mod(@cur_mod_id, line, focus, msg, notes, helps, callee_fn_id, false, false)
+  end
+
+  def add_err_nh(line: I64, focus: String, msg: String, note: String, help: String) -> Void
+    ns = Array[String].new()
+    if note.len > 0
+      ns.push(note)
+    end
+    hs = Array[String].new()
+    if help.len > 0
+      hs.push(help)
+    end
+    self.add_err_full(line, focus, msg, ns, hs, -1)
+  end
+
+  def add_err_focus(line: I64, focus: String, msg: String) -> Void
+    self.add_err_full(line, focus, msg, Array[String].new(), Array[String].new(), -1)
+  end
+
+  def add_err_nogc_mode(line: I64, focus: String, msg: String, help: String) -> Void
+    ns = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', and 'std/parse_nogc' are available"]
+    hs = Array[String].new()
+    if help.len > 0
+      hs.push(help)
+    end
+    self.add_err_in_mod(@cur_mod_id, line, focus, msg, ns, hs, -1, true, false)
+  end
+
+  def add_err_freestanding(line: I64, focus: String, msg: String, help: String) -> Void
+    ns = ["'--freestanding' omits both the garbage collector and libc (malloc/free and OS I/O)"]
+    hs = Array[String].new()
+    if help.len > 0
+      hs.push(help)
+    else
+      hs.push("use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')")
+    end
+    self.add_err_in_mod(@cur_mod_id, line, focus, msg, ns, hs, -1, false, true)
+  end
+
+  def add_err(line: I64, msg: String) -> Void
+    self.add_err_full(line, "", msg, Array[String].new(), Array[String].new(), -1)
+  end
+
+  def mark_gc_detail(
+    line: I64,
+    focus: String,
+    reason: String,
+    nogc_msg: String,
+    nogc_mode_msg: String,
+    fs_mode_msg: String,
+    note: String,
+    help: String,
+    fs_help: String,
+    callee_fn_id: I32
+  ) -> Void
+    # If @[nogc] could speak, this is the exact line where it would clear its throat sharply.
+    @saw_gc = true
+    if @first_gc_line == 0
+      @first_gc_line = line
+      @first_gc_reason = reason
+    end
+    if !@cur_nogc
+      return
+    end
+    if @freestanding_mode and !@cur_explicit_nogc
+      ns_fs = ["'--freestanding' omits both the garbage collector and libc (malloc/free and OS I/O)"]
+      hs_fs = Array[String].new()
+      if fs_help.len > 0
+        hs_fs.push(fs_help)
+      end
+      self.add_err_in_mod(@cur_mod_id, line, focus, fs_mode_msg, ns_fs, hs_fs, callee_fn_id, false, true)
+      return
+    end
+    if @no_gc_mode and !@freestanding_mode and !@cur_explicit_nogc
+      ns_ng = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', and 'std/parse_nogc' are available"]
+      hs_ng = Array[String].new()
+      if help.len > 0
+        hs_ng.push(help)
+      end
+      self.add_err_in_mod(@cur_mod_id, line, focus, nogc_mode_msg, ns_ng, hs_ng, callee_fn_id, true, false)
+      return
+    end
+    ns = Array[String].new()
+    if note.len > 0
+      ns.push(note)
+    end
+    if @freestanding_mode
+      ns.push("'--freestanding' omits both the garbage collector and libc (malloc/free and OS I/O)")
+    elsif @no_gc_mode
+      ns.push("'--no-gc' omits the garbage collector while keeping libc ('with_arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc')")
+    end
+    hs = Array[String].new()
+    if @freestanding_mode and fs_help.len > 0
+      hs.push(fs_help)
+    elsif help.len > 0
+      hs.push(help)
+    end
+    self.add_err_in_mod(@cur_mod_id, line, focus, nogc_msg, ns, hs, callee_fn_id, @no_gc_mode and !@freestanding_mode, @freestanding_mode)
+  end
+
+  def mark_gc_callee(line: I64, focus: String, kind_label: String, disp_name: String, nogc_msg: String, callee_fn_id: I32) -> Void
+    ng_mode_m = "calling GC-dependent #{kind_label} '#{disp_name}' is forbidden in --no-gc mode"
+    fs_mode_m = "calling GC-dependent #{kind_label} '#{disp_name}' is forbidden in --freestanding mode"
+    self.mark_gc_detail(line, focus, "calls non-@[nogc] #{kind_label} '#{disp_name}'", nogc_msg, ng_mode_m, fs_mode_m, "", "", "", callee_fn_id)
   end
 
   def mark_gc(line: I64, msg: String) -> Void
-    # If @[nogc] could speak, this is the exact line where it would clear its throat sharply.
     @saw_gc = true
+    if @first_gc_line == 0
+      @first_gc_line = line
+      @first_gc_reason = msg
+    end
     if @cur_nogc
       self.add_err(line, msg)
+    end
+  end
+
+  def finalize_post_body_diags() -> Void
+    # Propagate hosted OS/libc runtime requirement across functions
+    fi: Usize = 0
+    while fi < @fns.len
+      fe0 = @fns[fi]
+      if fe0.is_extern and fe0.owner_mod >= 0 and fe0.owner_mod.to_usize < @mods.len and self.mod_is_std(@mods[fe0.owner_mod.to_usize])
+        fe0.uses_hosted_rt = true
+        if fe0.hosted_reason.len == 0
+          fe0.hosted_reason = "OS/libc symbol '#{fe0.sym_name}'"
+        end
+      end
+      fi += 1
+    end
+    changed = true
+    iter: Usize = 0
+    while changed and iter < 32
+      changed = false
+      fi = 0
+      while fi < @fns.len
+        fe = @fns[fi]
+        if !fe.uses_hosted_rt
+          ci: Usize = 0
+          while ci < fe.direct_callees.len
+            cid = fe.direct_callees[ci]
+            if cid >= 0 and cid.to_usize < @fns.len and @fns[cid.to_usize].uses_hosted_rt
+              fe.uses_hosted_rt = true
+              fe.hosted_reason = @fns[cid.to_usize].hosted_reason
+              changed = true
+              break
+            end
+            ci += 1
+          end
+        end
+        fi += 1
+      end
+      iter += 1
+    end
+
+    # Emit deferred --freestanding violations on stdlib OS/libc calls
+    dfi: Usize = 0
+    while dfi < @deferred_fs_calls.len
+      dfc = @deferred_fs_calls[dfi]
+      if dfc.callee_fn_id >= 0 and dfc.callee_fn_id.to_usize < @fns.len
+        cfe = @fns[dfc.callee_fn_id.to_usize]
+        if cfe.uses_hosted_rt
+          ns_f = ["'--freestanding' omits both the garbage collector and libc (malloc/free and OS I/O)"]
+          if cfe.hosted_reason.len > 0
+            ns_f.push("'#{dfc.disp_name}' depends on hosted runtime support (#{cfe.hosted_reason})")
+          end
+          hs_f = ["use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')"]
+          self.add_err_in_mod(
+            dfc.mod_id,
+            dfc.line,
+            dfc.focus,
+            "'#{dfc.disp_name}' requires OS/libc runtime support and is forbidden in --freestanding mode",
+            ns_f,
+            hs_f,
+            -1,
+            false,
+            true
+          )
+        end
+      end
+      dfi += 1
+    end
+    @deferred_fs_calls = Array[TcDeferredFsCall].new()
+
+    # Enrich non-@[nogc] callee diagnostics now that all concrete & generic bodies have been checked
+    di: Usize = 0
+    while di < @diags.len
+      d = @diags[di]
+      if d.callee_fn_id >= 0 and d.callee_fn_id.to_usize < @fns.len
+        fe = @fns[d.callee_fn_id.to_usize]
+        is_std_cal = fe.owner_mod >= 0 and fe.owner_mod.to_usize < @mods.len and self.mod_is_std(@mods[fe.owner_mod.to_usize])
+        fd = fe.ast_decl
+        if is_std_cal
+          if d.is_fs_mode_diag
+            if d.helps.len == 0
+              d.helps.push("use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')")
+            end
+          elsif d.is_nogc_mode_diag
+            if d.helps.len == 0
+              d.helps.push("use '@[nogc]' stdlib modules ('std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc') instead of GC-managed stdlib APIs")
+            end
+          else
+            disp_std = fe.short_name
+            if fd != nil
+              disp_std = tc_op_display_name(fd.name)
+            end
+            d.notes.push("stdlib function '#{disp_std}' allocates on the GC heap")
+            d.helps.push("use '@[nogc]' stdlib alternatives ('std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc') or pass a caller 'Arena' / 'Slice' buffer")
+          end
+        elsif fd != nil and fe.gc_checked
+          disp_n = tc_op_display_name(fd.name)
+          raw_def_n = disp_n
+          def_kw = "def"
+          if fd.is_mut
+            def_kw = "mut def"
+          end
+          kind_w = "function"
+          if fe.owner_agg != nil
+            kind_w = "method"
+          end
+          loc_tag = "line #{fd.line}"
+          def_loc_tag = "defined at line #{fd.line}"
+          if fe.owner_mod >= 0 and fe.owner_mod != d.mod_id and fe.owner_mod.to_usize < @mods.len
+            cpath = @mods[fe.owner_mod.to_usize].file_path
+            if cpath.len > 0
+              loc_tag = "#{cpath}, line #{fd.line}"
+              def_loc_tag = "defined in #{cpath} at line #{fd.line}"
+            end
+          end
+          if !fe.has_gc_ops
+            d.helps.push("#{kind_w} '#{disp_n}' (#{def_loc_tag}) performs no GC allocations; add '@[nogc]' above '#{def_kw} #{raw_def_n}'")
+          else
+            d.notes.push("'#{disp_n}' (#{loc_tag}) allocates on the GC heap at line #{fe.first_gc_line} (#{fe.first_gc_reason})")
+            if d.is_fs_mode_diag
+              d.helps.push("rewrite '#{disp_n}' over 'StaticArray[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' ('std/arena_util') without GC allocations")
+            else
+              d.helps.push("pass a caller 'Arena' or 'Slice' buffer into '#{disp_n}' and mark it '@[nogc]', or remove '@[nogc]' from the caller")
+            end
+          end
+        end
+        msrc = ""
+        if d.mod_id >= 0 and d.mod_id.to_usize < @mods.len
+          msrc = @mods[d.mod_id.to_usize].source
+        end
+        d.formatted = diag.format_error_detail(d.file_path, msrc, d.line, 0, 0, d.focus, "error", d.msg, d.notes, d.helps)
+      end
+      di += 1
     end
   end
 
@@ -1240,7 +1740,25 @@ class TypeChecker
   def check_nogc_fn_arg(arg_ex: Expr, pty: TypeRef, target_is_nogc: Bool, line: I64) -> Void
     if target_is_nogc and pty.kind == TypeKind.fn_t and !pty.fn_nogc
       if !self.expr_is_stat_nogc_fn(arg_ex)
-        self.add_err(line, "@[nogc] function requires a GC-free callback argument (cannot pass closure with GC allocations)")
+        cal_id: I32 = -1
+        if arg_ex.kind == ExprKind.fn_ref or (arg_ex.kind == ExprKind.unary and arg_ex.uop == UnaryOp.addr_of and arg_ex.aux == "fn")
+          cal_id = arg_ex.resolved_fn_id
+        end
+        foc = tc_expr_focus(arg_ex)
+        ns = Array[String].new()
+        hs = Array[String].new()
+        if cal_id < 0
+          ns.push("the callback passed to this '@[nogc]' function performs GC heap allocations")
+          hs.push("pass a non-allocating closure or '&fn_name' marked '@[nogc]'")
+        end
+        self.add_err_full(
+          line,
+          foc,
+          "@[nogc] function requires a GC-free callback argument (cannot pass closure with GC allocations)",
+          ns,
+          hs,
+          cal_id
+        )
       end
     end
   end
@@ -3284,6 +3802,23 @@ class TypeChecker
       t
     when .array_t
       inn = t.inner
+      if @no_gc_mode and !self.cur_mod_is_std() and line > 0
+        if @freestanding_mode
+          self.add_err_freestanding(
+            line,
+            "ident_lhs:Array",
+            "GC-managed 'Array[T]' type is forbidden in --freestanding mode",
+            "use 'StaticArray[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')"
+          )
+        else
+          self.add_err_nogc_mode(
+            line,
+            "ident_lhs:Array",
+            "GC-managed 'Array[T]' type is forbidden in --no-gc mode",
+            "use 'StaticArray[T, N]' for fixed sizes, 'Slice[T]' for views, 'ArenaVec[T]' in 'std/arena_util', or 'RawVec[T]' in 'std/nogc_collections'"
+          )
+        end
+      end
       if inn != nil
         return ast.type_array(self.resolve_type(inn, line))
       end
@@ -3724,7 +4259,21 @@ class TypeChecker
 
   def ensure_mono_agg(ga: TcGenAgg, rargs: Array[TypeRef], line: I64) -> TcAgg?
     if ga.decl.is_class and @no_gc_mode
-      self.add_err(line, "class '#{ga.decl.name}' is heap-allocated and forbidden in --no-gc mode")
+      if @freestanding_mode
+        self.add_err_freestanding(
+          line,
+          "ident_lhs:#{ga.decl.name}",
+          "class '#{ga.decl.name}' is heap-allocated and forbidden in --freestanding mode",
+          "replace 'class #{ga.decl.name}' with a value 'struct', or store caller/static pointers via 'Ptr[T]' / 'Slice[T]'"
+        )
+      else
+        self.add_err_nogc_mode(
+          line,
+          "ident_lhs:#{ga.decl.name}",
+          "class '#{ga.decl.name}' is heap-allocated and forbidden in --no-gc mode",
+          "replace 'class #{ga.decl.name}' with a value 'struct', or allocate 'a.alloc[Struct]()' in 'with_arena' / 'Heap.alloc[Struct]()'"
+        )
+      end
       return nil
     end
     if rargs.len != ga.decl.type_params.len
@@ -3805,6 +4354,7 @@ class TypeChecker
     j: Usize = 0
     while j < ga.decl.methods.len
       md = ast.clone_fn_decl(ga.decl.methods[j])
+      orig_md_nogc = md.is_nogc
       if @no_gc_mode and !self.mod_is_std(om)
         md.is_nogc = true
       end
@@ -3828,6 +4378,7 @@ class TypeChecker
       uy = tc_stmts_have_yield(md.body)
       self.check_agg_method_op_mut(ae, md)
       fe = TcFn.new(ga.owner_mod, mangled, mangled, ptys, rret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
+      fe.explicit_nogc = orig_md_nogc
       fe.is_priv = md.is_priv
       fe.subst_names = tp_names
       fe.subst_vals = rargs
@@ -3899,6 +4450,7 @@ class TypeChecker
     @subst_vals = rargs
 
     fd_c = ast.clone_fn_decl(gf.decl)
+    orig_fd_c_nogc = fd_c.is_nogc
     if @no_gc_mode and !self.mod_is_std(om)
       fd_c.is_nogc = true
     end
@@ -3923,6 +4475,7 @@ class TypeChecker
     fd_c.ret = rret
     uy = tc_stmts_have_yield(fd_c.body)
     fe = TcFn.new(gf.owner_mod, sym, sym, ptys, rret, false, false, false, fd_c.is_nogc, uy, fd_c, nil)
+    fe.explicit_nogc = orig_fd_c_nogc
     fe.callconv = fd_c.callconv
     fe.is_priv = gf.decl.is_priv
     fe.subst_names = tp_names
@@ -4061,7 +4614,7 @@ class TypeChecker
     false
   end
 
-  def check_assignable(src: TypeRef, dst: TypeRef, line: I64) -> Void
+  def check_assignable_ex(src: TypeRef, dst: TypeRef, line: I64, src_ex: Expr?) -> Void
     if !self.compatible(src, dst)
       eff_dst = dst
       if eff_dst.kind == TypeKind.opt_t and eff_dst.inner != nil
@@ -4071,7 +4624,7 @@ class TypeChecker
         _ = self.check_iface_in_mod_inner(src, eff_dst.name, eff_dst.resolved_mod, line, false)
         return
       end
-      self.add_err(line, "type mismatch: expected #{ast.type_mangle(dst)}, got #{ast.type_mangle(src)}")
+      self.add_err_focus(line, tc_expr_focus(src_ex), "type mismatch: expected #{ast.type_mangle(dst)}, got #{ast.type_mangle(src)}")
       return
     end
     eff_dst2 = dst
@@ -4086,9 +4639,26 @@ class TypeChecker
         is_cls_bx = ae_bx.decl.is_class
       end
       if !is_cls_bx
-        self.mark_gc(line, "converting value type '#{ast.type_mangle(src)}' to interface '#{eff_dst2.name}' allocates a GC box and is forbidden in @[nogc]; pass '&val' for zero-alloc")
+        tname_bx = ast.type_mangle(src)
+        ifname_bx = eff_dst2.name
+        self.mark_gc_detail(
+          line,
+          tc_expr_focus(src_ex),
+          "boxing value '#{tname_bx}' to interface '#{ifname_bx}'",
+          "converting value type '#{tname_bx}' to interface '#{ifname_bx}' allocates a GC box and is forbidden in @[nogc]; pass '&val' for zero-alloc",
+          "converting value type '#{tname_bx}' to interface '#{ifname_bx}' allocates a GC box and is forbidden in --no-gc mode; pass '&val' for zero-alloc",
+          "converting value type '#{tname_bx}' to interface '#{ifname_bx}' allocates a GC box and is forbidden in --freestanding mode; pass '&val' for zero-alloc",
+          "coercing '#{tname_bx}' by value to interface '#{ifname_bx}' boxes a copy on the GC heap",
+          "bind the value to a local variable and pass '&val' to build a zero-allocation interface fat pointer",
+          "bind the value to a local variable and pass '&val' to build a zero-allocation interface fat pointer",
+          -1
+        )
       end
     end
+  end
+
+  def check_assignable(src: TypeRef, dst: TypeRef, line: I64) -> Void
+    self.check_assignable_ex(src, dst, line, nil)
   end
 
   def require_bool(ty: TypeRef, line: I64, msg: String) -> Void
@@ -4392,7 +4962,21 @@ class TypeChecker
         ae = @aggs[ai]
         if ae.owner_mod == m.id
           if @no_gc_mode and !is_std_m and ae.decl.is_class
-            self.add_err(ae.decl.line, "GC-managed 'class' declarations are forbidden in --no-gc mode (use 'struct')")
+            if @freestanding_mode
+              self.add_err_freestanding(
+                ae.decl.line,
+                "kw:class",
+                "GC-managed 'class' declarations are forbidden in --freestanding mode (use 'struct')",
+                "declare 'struct #{ae.decl.name}' for stack/inline values, or pass caller-owned 'Ptr[#{ae.decl.name}]' / 'Slice[T]' buffers"
+              )
+            else
+              self.add_err_nogc_mode(
+                ae.decl.line,
+                "kw:class",
+                "GC-managed 'class' declarations are forbidden in --no-gc mode (use 'struct')",
+                "declare 'struct #{ae.decl.name}' instead, or allocate 'a.alloc[#{ae.decl.name}]()' in 'with_arena' / 'Heap.alloc[#{ae.decl.name}]()'"
+              )
+            end
           end
           j: Usize = 0
           while j < ae.decl.methods.len
@@ -4400,6 +4984,7 @@ class TypeChecker
             if md.is_variadic
               self.add_err(md.line, "variadic '...' parameters are only supported on top-level functions")
             end
+            orig_md_ng = md.is_nogc
             if @no_gc_mode and !is_std_m
               md.is_nogc = true
             end
@@ -4422,6 +5007,7 @@ class TypeChecker
             uy = tc_stmts_have_yield(md.body)
             self.check_agg_method_op_mut(ae, md)
             mfe_new = TcFn.new(m.id, mangled, mangled, ptys, mret, false, false, md.is_mut or ae.decl.is_class, md.is_nogc, uy, md, ae)
+            mfe_new.explicit_nogc = orig_md_ng
             mfe_new.callconv = md.callconv
             mfe_new.is_priv = md.is_priv
             mfe_new.fn_id = @fns.len.to_i32
@@ -4439,6 +5025,7 @@ class TypeChecker
           self.add_err(fd.line, "generic functions cannot have variadic '...' parameters")
         end
         if fd.type_params.len == 0
+          orig_fd_ng = fd.is_nogc
           if @no_gc_mode and !is_std_m
             fd.is_nogc = true
           end
@@ -4482,6 +5069,7 @@ class TypeChecker
           fret = self.resolve_type(fd.ret, fd.line)
           fd.ret = fret
           fn_new = TcFn.new(m.id, fd.name, sym, ptys, fret, false, fd.is_variadic, false, fd.is_nogc, uy, fd, nil)
+          fn_new.explicit_nogc = orig_fd_ng
           fn_new.is_export = fd.is_export
           fn_new.export_name = fd.export_name
           fn_new.export_aliases = fd.export_aliases
@@ -4528,6 +5116,8 @@ class TypeChecker
     @cur_agg = nil
     @cur_is_mut = false
     @cur_nogc = false
+    @cur_explicit_nogc = false
+    @cur_fn_id = -1
     @loop_depth = 0
     mi = 0
     while mi < @mods.len
@@ -4630,6 +5220,10 @@ class TypeChecker
       pidx += 1
     end
 
+    @cur_fn_id = -1
+    @cur_explicit_nogc = false
+    self.finalize_post_body_diags()
+
     # Pass 2c: Reject direct by-value recursive struct/union/enum cycles
     self.check_value_cycles()
 
@@ -4730,8 +5324,14 @@ class TypeChecker
     @cur_agg = owner_agg
     @cur_is_mut = fd.is_mut
     @cur_nogc = fd.is_nogc
+    @cur_explicit_nogc = fe.explicit_nogc
+    @cur_fn_id = fe.fn_id
     @cur_variadic = (owner_agg == nil and fe.is_variadic)
     @saw_gc = false
+    @first_gc_line = 0
+    @first_gc_reason = ""
+    @saw_hosted_rt = false
+    @first_hosted_reason = ""
     @loop_depth = 0
     @in_yield = false
     @in_yield_def = fe.uses_yield
@@ -4819,6 +5419,14 @@ class TypeChecker
         ni += 1
       end
       _ = self.check_stmt_list(fd.body, false)
+      fe.gc_checked = true
+      fe.has_gc_ops = @saw_gc
+      fe.first_gc_line = @first_gc_line
+      fe.first_gc_reason = @first_gc_reason
+      if @saw_hosted_rt
+        fe.uses_hosted_rt = true
+        fe.hosted_reason = @first_hosted_reason
+      end
       return
     end
 
@@ -4826,6 +5434,14 @@ class TypeChecker
     terminated = self.check_stmt_list(fd.body, need_ret)
     if need_ret and !terminated
       self.add_err(fd.line, "missing return value in non-Void function '#{fd.name}'")
+    end
+    fe.gc_checked = true
+    fe.has_gc_ops = @saw_gc
+    fe.first_gc_line = @first_gc_line
+    fe.first_gc_reason = @first_gc_reason
+    if @saw_hosted_rt
+      fe.uses_hosted_rt = true
+      fe.hosted_reason = @first_hosted_reason
     end
   end
 
@@ -5353,7 +5969,7 @@ class TypeChecker
             end
           end
           vt = self.check_expr(ex, ex_loc.ty)
-          self.check_assignable(vt, ex_loc.ty, st.line)
+          self.check_assignable_ex(vt, ex_loc.ty, st.line, ex)
           di_d: Usize = 0
           while di_d < @defer_narrowed_lvs.len
             if @defer_narrowed_lvs[di_d] == ex_loc
@@ -5386,7 +6002,7 @@ class TypeChecker
             end
           end
           vt = self.check_expr(ex, gv.ty)
-          self.check_assignable(vt, gv.ty, st.line)
+          self.check_assignable_ex(vt, gv.ty, st.line, ex)
           return false
         end
         ann = st.type_ann
@@ -5394,7 +6010,7 @@ class TypeChecker
           rann = self.resolve_type(ann, st.line)
           st.type_ann = rann
           vt = self.check_expr(ex, rann)
-          self.check_assignable(vt, rann, st.line)
+          self.check_assignable_ex(vt, rann, st.line, ex)
           nlv = TcLocal.new(st.name, rann, st.is_const, nil)
           if self.expr_is_stat_nogc_fn(ex) or (rann.kind == TypeKind.fn_t and rann.fn_nogc)
             nlv.fn_is_nogc = true
@@ -5431,7 +6047,7 @@ class TypeChecker
           end
           fty = ae.decl.fields[idx.to_usize].ty
           vt = self.check_expr(ex, fty)
-          self.check_assignable(vt, fty, st.line)
+          self.check_assignable_ex(vt, fty, st.line, ex)
         else
           self.add_err(st.line, "@#{st.name} used outside struct/class method")
         end
@@ -5558,8 +6174,9 @@ class TypeChecker
                 mfe = self.find_fn_by_sym("#{ae.sym_name}____op_index_set")
                 if mfe != nil
                   if !mfe.is_nogc
-                    self.mark_gc(st.line, "@[nogc] function cannot call non-@[nogc] operator '[]='")
+                    self.mark_gc_callee(st.line, "op:[]=", "operator", "[]=", "@[nogc] function cannot call non-@[nogc] operator '[]='", mfe.fn_id)
                   end
+                  self.record_fn_call_edge(mfe.fn_id, st.line, "op:[]=", "[]=")
                   if mfe.param_tys.len == 3
                     if !ae.decl.is_class and mfe.is_mut
                       pm = self.place_mutability(tgt)
@@ -5707,8 +6324,14 @@ class TypeChecker
       false
 
     when .with_arena_s
-      if @freestanding_mode
-        self.add_err(st.line, "'with_arena' requires libc malloc/free and is forbidden in --freestanding mode")
+      self.record_hosted_rt("'with_arena' (libc malloc/free)")
+      if @freestanding_mode and !self.cur_mod_is_std()
+        self.add_err_freestanding(
+          st.line,
+          "kw:with_arena",
+          "'with_arena' requires libc malloc/free and is forbidden in --freestanding mode",
+          "use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')"
+        )
       end
       sz = st.expr
       if sz != nil
@@ -5771,6 +6394,12 @@ class TypeChecker
         saved_a = @cur_agg
         saved_mut = @cur_is_mut
         saved_ng = @cur_nogc
+        saved_eng = @cur_explicit_nogc
+        saved_fid = @cur_fn_id
+        saved_fg_ln = @first_gc_line
+        saved_fg_rs = @first_gc_reason
+        saved_sh_rt = @saw_hosted_rt
+        saved_fh_rs = @first_hosted_reason
         saved_lp = @loop_depth
         saved_sn = @subst_names
         saved_sv = @subst_vals
@@ -5783,6 +6412,8 @@ class TypeChecker
         @cur_agg = ay.caller_agg
         @cur_is_mut = ay.caller_is_mut
         @cur_nogc = ay.caller_nogc
+        @cur_explicit_nogc = ay.caller_explicit_nogc
+        @cur_fn_id = ay.caller_fn_id
         @loop_depth = ay.caller_loop
         @subst_names = ay.caller_sn
         @subst_vals = ay.caller_sv
@@ -5806,6 +6437,12 @@ class TypeChecker
         @cur_agg = saved_a
         @cur_is_mut = saved_mut
         @cur_nogc = saved_ng
+        @cur_explicit_nogc = saved_eng
+        @cur_fn_id = saved_fid
+        @first_gc_line = saved_fg_ln
+        @first_gc_reason = saved_fg_rs
+        @saw_hosted_rt = saved_sh_rt
+        @first_hosted_reason = saved_fh_rs
         @loop_depth = saved_lp
         @subst_names = saved_sn
         @subst_vals = saved_sv
@@ -5837,7 +6474,7 @@ class TypeChecker
       ex = st.expr
       if ex != nil
         vt = self.check_expr(ex, @cur_ret)
-        self.check_assignable(vt, @cur_ret, st.line)
+        self.check_assignable_ex(vt, @cur_ret, st.line, ex)
       elsif @cur_ret.kind != TypeKind.void_t
         self.add_err(st.line, "missing return value for non-Void function")
       end
@@ -5940,7 +6577,18 @@ class TypeChecker
       ast.type_simple(TypeKind.string_t)
 
     when .str_interp
-      self.mark_gc(e.line, "string interpolation allocates on the GC heap and is forbidden in @[nogc]")
+      self.mark_gc_detail(
+        e.line,
+        "interp",
+        "string interpolation",
+        "string interpolation allocates on the GC heap and is forbidden in @[nogc]",
+        "string interpolation allocates on the GC heap and is forbidden in --no-gc mode",
+        "string interpolation allocates on the GC heap and is forbidden in --freestanding mode",
+        "string interpolation constructs a new GC-managed 'String' at runtime",
+        "format with 'ArenaBuf' in 'std/arena_util' inside 'with_arena', or write into a 'StaticArray[U8, N]' buffer",
+        "format into a 'StaticArray[U8, N]', 'Slice[U8]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')",
+        -1
+      )
       i: Usize = 0
       while i < e.args.len
         pt = self.check_expr(e.args[i], nil)
@@ -5971,7 +6619,18 @@ class TypeChecker
           end
         end
       end
-      self.mark_gc(e.line, "array literal allocates on the GC heap and is forbidden in @[nogc]")
+      self.mark_gc_detail(
+        e.line,
+        "[",
+        "array literal",
+        "array literal allocates on the GC heap and is forbidden in @[nogc]",
+        "array literal allocates on the GC heap and is forbidden in --no-gc mode",
+        "array literal allocates on the GC heap and is forbidden in --freestanding mode",
+        "untyped '[...]' constructs a dynamic GC-managed 'Array[T]' (annotate ': StaticArray[T, N]' for fixed stack storage)",
+        "use 'StaticArray[T, N]' for fixed sizes, 'ArenaVec[T]' / 'a.alloc_slice[T](n)' inside 'with_arena' ('std/arena_util'), or 'RawVec[T]' / 'Heap.alloc_slice[T](n)' in 'std/nogc_collections'",
+        "use 'StaticArray[T, N]' for fixed sizes, 'Simd[T, N]', 'Slice[T]', or 'FixedBuf' ('std/arena_util') over caller/static storage",
+        -1
+      )
       elem_ty = ast.type_simple(TypeKind.i64_t)
       has_et = false
       if inner_exp != nil
@@ -6335,11 +6994,28 @@ class TypeChecker
     e.cl_stack_env = false
     if cap_vars.len > 0
       if e.cl_nogc
-        self.add_err(e.line, "@[nogc] closure cannot capture outer variables")
+        self.add_err_nh(
+          e.line,
+          "closure",
+          "@[nogc] closure cannot capture outer variables",
+          "explicit '@[nogc] fn(...)' compiles to a plain C function pointer without an environment pointer",
+          "pass captured values as explicit function parameters, or omit '@[nogc]' on 'fn(...)' inside an '@[nogc]' function for a scoped stack closure"
+        )
       elsif @cur_nogc
         e.cl_stack_env = true
       else
-        self.mark_gc(e.line, "capturing closure allocates on the GC heap and is forbidden in @[nogc]")
+        self.mark_gc_detail(
+          e.line,
+          "closure",
+          "capturing closure",
+          "capturing closure allocates on the GC heap and is forbidden in @[nogc]",
+          "capturing closure allocates on the GC heap and is forbidden in --no-gc mode",
+          "capturing closure allocates on the GC heap and is forbidden in --freestanding mode",
+          "closures that capture outer variables allocate their environment on the GC heap outside '@[nogc]'",
+          "mark non-capturing function values '@[nogc] Fn(...) -> R' or pass state via explicit parameters",
+          "use a non-capturing '@[nogc] Fn(...) -> R' and pass context via explicit 'Ptr[T]' / scalar parameters",
+          -1
+        )
       end
     end
 
@@ -6348,8 +7024,12 @@ class TypeChecker
     saved_agg = @cur_agg
     saved_mut = @cur_is_mut
     saved_nogc = @cur_nogc
+    saved_eng = @cur_explicit_nogc
+    saved_fid = @cur_fn_id
     saved_var = @cur_variadic
     saved_saw_gc = @saw_gc
+    saved_fg_ln = @first_gc_line
+    saved_fg_rs = @first_gc_reason
     saved_loop = @loop_depth
     saved_iy = @in_yield
     saved_iyd = @in_yield_def
@@ -6363,8 +7043,11 @@ class TypeChecker
     @cur_is_mut = false
     cl_force_nogc = @no_gc_mode and !(@cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len and self.mod_is_std(@mods[@cur_mod_id.to_usize]))
     @cur_nogc = e.cl_nogc or saved_nogc or cl_force_nogc
+    @cur_explicit_nogc = e.cl_nogc or saved_eng
     @cur_variadic = false
     @saw_gc = false
+    @first_gc_line = 0
+    @first_gc_reason = ""
     @loop_depth = 0
     @in_yield = false
     @in_yield_def = false
@@ -6395,6 +7078,8 @@ class TypeChecker
       self.add_err(e.line, "missing return value in non-Void closure")
     end
     body_gc = @saw_gc
+    cl_fg_ln = @first_gc_line
+    cl_fg_rs = @first_gc_reason
     e.cl_body_nogc = !body_gc
 
     @locals = saved_locals
@@ -6402,8 +7087,19 @@ class TypeChecker
     @cur_agg = saved_agg
     @cur_is_mut = saved_mut
     @cur_nogc = saved_nogc
+    @cur_explicit_nogc = saved_eng
+    @cur_fn_id = saved_fid
     @cur_variadic = saved_var
     @saw_gc = saved_saw_gc
+    @first_gc_line = saved_fg_ln
+    @first_gc_reason = saved_fg_rs
+    if body_gc
+      @saw_gc = true
+      if @first_gc_line == 0
+        @first_gc_line = cl_fg_ln
+        @first_gc_reason = cl_fg_rs
+      end
+    end
     @loop_depth = saved_loop
     @in_yield = saved_iy
     @in_yield_def = saved_iyd
@@ -6431,8 +7127,9 @@ class TypeChecker
           self.add_err(line, "operator method '#{op_m}' on value struct '#{ae.decl.name}' cannot be 'mut def'")
         end
         if !mfe.is_nogc
-          self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] operator '#{op_disp}'")
+          self.mark_gc_callee(line, "op:#{op_disp}", "operator", op_disp, "@[nogc] function cannot call non-@[nogc] operator '#{op_disp}'", mfe.fn_id)
         end
+        self.record_fn_call_edge(mfe.fn_id, line, "op:#{op_disp}", op_disp)
         if mfe.param_tys.len == 1
           return mfe.ret_ty
         end
@@ -6459,8 +7156,9 @@ class TypeChecker
                 self.add_err(e.line, "operator '[]' on value struct '#{ae.decl.name}' cannot be 'mut def'")
               end
               if !mfe.is_nogc
-                self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] operator '[]'")
+                self.mark_gc_callee(e.line, "op:[]", "operator", "[]", "@[nogc] function cannot call non-@[nogc] operator '[]'", mfe.fn_id)
               end
+              self.record_fn_call_edge(mfe.fn_id, e.line, "op:[]", "[]")
               if mfe.param_tys.len == 2
                 it = self.check_expr(idx, mfe.param_tys[1])
                 self.check_assignable(it, mfe.param_tys[1], e.line)
@@ -6612,7 +7310,18 @@ class TypeChecker
         end
 
         if e.bop == BinOp.add and lt.kind == TypeKind.string_t and rt.kind == TypeKind.string_t
-          self.mark_gc(e.line, "String concatenation allocates on the GC heap and is forbidden in @[nogc]")
+          self.mark_gc_detail(
+            e.line,
+            "+",
+            "String concatenation",
+            "String concatenation allocates on the GC heap and is forbidden in @[nogc]",
+            "String concatenation allocates on the GC heap and is forbidden in --no-gc mode",
+            "String concatenation allocates on the GC heap and is forbidden in --freestanding mode",
+            "'+' on 'String' allocates a combined buffer on the GC heap",
+            "use 'arena_concat(a, s1, s2)' or 'ArenaBuf' in 'std/arena_util' inside 'with_arena'",
+            "append bytes with 'FixedBuf' in 'std/arena_util' over a 'StaticArray[U8, N]' or caller 'Slice[U8]'",
+            -1
+          )
           return ast.type_simple(TypeKind.string_t)
         end
 
@@ -6641,24 +7350,27 @@ class TypeChecker
                   self.add_err(e.line, "operator method '#{op_m}' on value struct '#{ae.decl.name}' cannot be 'mut def'")
                 end
                 if !mfe.is_nogc
-                  self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] operator method")
+                  op_sym_b = tc_bop_symbol(e.bop)
+                  self.mark_gc_callee(e.line, "op:#{op_sym_b}", "operator", op_sym_b, "@[nogc] function cannot call non-@[nogc] operator method", mfe.fn_id)
                 end
+                self.record_fn_call_edge(mfe.fn_id, e.line, "op:#{tc_bop_symbol(e.bop)}", tc_bop_symbol(e.bop))
                 if mfe.param_tys.len == 2
                   rt2 = rt
                   if !ast.type_eql(rt, mfe.param_tys[1]) and tc_is_plain_num(r)
                     rt2 = self.check_expr(r, mfe.param_tys[1])
                   end
-                  self.check_assignable(rt2, mfe.param_tys[1], e.line)
+                  self.check_assignable_ex(rt2, mfe.param_tys[1], e.line, r)
                   return mfe.ret_ty
                 end
               elsif e.bop == BinOp.neq
                 eq_fe = self.find_fn_by_sym("#{ae.sym_name}____op_eq")
                 if eq_fe != nil
                   if !eq_fe.is_nogc
-                    self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] operator '=='")
+                    self.mark_gc_callee(e.line, "op:!=", "operator", "==", "@[nogc] function cannot call non-@[nogc] operator '=='", eq_fe.fn_id)
                   end
+                  self.record_fn_call_edge(eq_fe.fn_id, e.line, "op:!=", "==")
                   if eq_fe.param_tys.len == 2
-                    self.check_assignable(rt, eq_fe.param_tys[1], e.line)
+                    self.check_assignable_ex(rt, eq_fe.param_tys[1], e.line, r)
                     return ast.type_simple(TypeKind.bool_t)
                   end
                 end
@@ -6821,12 +7533,20 @@ class TypeChecker
     if fd != nil
       @yield_stack.push(fe.sym_name)
       ay = TcActiveYield.new(blk, @locals, @cur_ret, @cur_mod_id, @cur_agg, @cur_is_mut, @cur_nogc, @loop_depth, @subst_names, @subst_vals, @active_yield)
+      ay.caller_explicit_nogc = @cur_explicit_nogc
+      ay.caller_fn_id = @cur_fn_id
       saved_l = @locals
       saved_r = @cur_ret
       saved_m = @cur_mod_id
       saved_a = @cur_agg
       saved_mut = @cur_is_mut
       saved_ng = @cur_nogc
+      saved_eng = @cur_explicit_nogc
+      saved_fid = @cur_fn_id
+      saved_fg_ln = @first_gc_line
+      saved_fg_rs = @first_gc_reason
+      saved_sh_rt = @saw_hosted_rt
+      saved_fh_rs = @first_hosted_reason
       saved_lp = @loop_depth
       saved_sn = @subst_names
       saved_sv = @subst_vals
@@ -6839,6 +7559,8 @@ class TypeChecker
       @cur_agg = fe.owner_agg
       @cur_is_mut = fe.is_mut
       @cur_nogc = fe.is_nogc
+      @cur_explicit_nogc = fe.explicit_nogc
+      @cur_fn_id = fe.fn_id
       @loop_depth = 0
       @subst_names = fe.subst_names
       @subst_vals = fe.subst_vals
@@ -6894,6 +7616,12 @@ class TypeChecker
       @cur_agg = saved_a
       @cur_is_mut = saved_mut
       @cur_nogc = saved_ng
+      @cur_explicit_nogc = saved_eng
+      @cur_fn_id = saved_fid
+      @first_gc_line = saved_fg_ln
+      @first_gc_reason = saved_fg_rs
+      @saw_hosted_rt = saved_sh_rt
+      @first_hosted_reason = saved_fh_rs
       @loop_depth = saved_lp
       @subst_names = saved_sn
       @subst_vals = saved_sv
@@ -6904,9 +7632,11 @@ class TypeChecker
   end
 
   def check_fn_call_args(fe: TcFn, args: Array[Expr], blk: DoBlock?, line: I64) -> TypeRef
+    foc_fn = "call:#{fe.short_name}"
     if !fe.is_nogc
-      self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] function '#{fe.short_name}'")
+      self.mark_gc_callee(line, foc_fn, "function", fe.short_name, "@[nogc] function cannot call non-@[nogc] function '#{fe.short_name}'", fe.fn_id)
     end
+    self.record_fn_call_edge(fe.fn_id, line, foc_fn, fe.short_name)
     if fe.is_variadic
       if args.len < fe.param_tys.len
         self.add_err(line, "too few arguments for variadic function '#{fe.short_name}'")
@@ -6927,7 +7657,7 @@ class TypeChecker
     while i < args.len
       if i < fe.param_tys.len
         at = self.check_expr(args[i], fe.param_tys[i])
-        self.check_assignable(at, fe.param_tys[i], line)
+        self.check_assignable_ex(at, fe.param_tys[i], line, args[i])
         self.check_nogc_fn_arg(args[i], fe.param_tys[i], fe.is_nogc, line)
       else
         _ = self.check_expr(args[i], nil)
@@ -7029,9 +7759,14 @@ class TypeChecker
     if fe != nil
       call_ex.resolved_sym = fe.sym_name
       call_ex.resolved_fn_id = fe.fn_id
-      if !fe.is_nogc
-        self.mark_gc(line, "@[nogc] function cannot call non-@[nogc] function '#{gf.decl.name}'")
+      foc_gf = "call:#{gf.decl.name}"
+      if recv_ty != nil
+        foc_gf = "method:#{gf.decl.name}"
       end
+      if !fe.is_nogc
+        self.mark_gc_callee(line, foc_gf, "function", gf.decl.name, "@[nogc] function cannot call non-@[nogc] function '#{gf.decl.name}'", fe.fn_id)
+      end
+      self.record_fn_call_edge(fe.fn_id, line, foc_gf, gf.decl.name)
       if !used_pre
         if recv_ty != nil
           self.check_assignable(recv_ty, fe.param_tys[0], line)
@@ -7043,7 +7778,7 @@ class TypeChecker
             idx += 1
           end
           at = self.check_expr(args[ai], fe.param_tys[idx])
-          self.check_assignable(at, fe.param_tys[idx], line)
+          self.check_assignable_ex(at, fe.param_tys[idx], line, args[ai])
           self.check_nogc_fn_arg(args[ai], fe.param_tys[idx], fe.is_nogc, line)
           ai += 1
         end
@@ -7181,7 +7916,24 @@ class TypeChecker
       end
     end
     if !is_nogc_cal
-      self.mark_gc(e.line, "@[nogc] function cannot invoke non-@[nogc] Fn callback")
+      foc_cb = tc_expr_focus(e)
+      if aux_kind == "local_fn" or aux_kind == "global_fn"
+        foc_cb = "call:#{e.text}"
+      elsif aux_kind == "field_fn" or aux_kind == "mod_global_fn"
+        foc_cb = "method:#{e.text}"
+      end
+      self.mark_gc_detail(
+        e.line,
+        foc_cb,
+        "invokes non-@[nogc] Fn callback",
+        "@[nogc] function cannot invoke non-@[nogc] Fn callback",
+        "invoking a GC-managed 'Fn' callback is forbidden in --no-gc mode",
+        "invoking a GC-managed 'Fn' callback is forbidden in --freestanding mode",
+        "unannotated 'Fn(...) -> R' values may carry a GC-allocated closure environment or perform GC allocations",
+        "annotate the callback type as '@[nogc] Fn(...) -> R'",
+        "annotate the callback type as '@[nogc] Fn(...) -> R'",
+        -1
+      )
     end
     if ct.fn_variadic
       if e.args.len < ct.fn_params.len
@@ -7304,8 +8056,14 @@ class TypeChecker
     end
 
     if e.text == "puts"
-      if @freestanding_mode
-        self.add_err(e.line, "'puts' requires libc stdout and is forbidden in --freestanding mode")
+      self.record_hosted_rt("'puts' (libc stdout)")
+      if @freestanding_mode and !self.cur_mod_is_std()
+        self.add_err_freestanding(
+          e.line,
+          "call:puts",
+          "'puts' requires libc stdout and is forbidden in --freestanding mode",
+          "format bytes into a 'StaticArray[U8, N]' or 'FixedBuf' ('std/arena_util') and write via target UART/MMIO/syscall bindings"
+        )
       end
       e.aux = "puts"
       if e.args.len != 1
@@ -7696,7 +8454,17 @@ class TypeChecker
       end
     end
     if rty_raw != nil
-      rty = self.resolve_type(rty_raw, e.line)
+      rty = @err_ty
+      if rty_raw.kind == TypeKind.array_t and e.aux == "new"
+        inn_an = rty_raw.inner
+        if inn_an != nil
+          rty = ast.type_array(self.resolve_type(inn_an, e.line))
+        else
+          rty = rty_raw
+        end
+      else
+        rty = self.resolve_type(rty_raw, e.line)
+      end
       e.recv_type = rty
       if self.is_err_ty(rty)
         return @err_ty
@@ -7749,7 +8517,18 @@ class TypeChecker
         if e.args.len != 0
           self.add_err(e.line, "Array.new() takes no arguments")
         end
-        self.mark_gc(e.line, "Array[T].new() allocates on the GC heap and is forbidden in @[nogc]")
+        self.mark_gc_detail(
+          e.line,
+          "static_call:Array.new",
+          "Array[T].new()",
+          "Array[T].new() allocates on the GC heap and is forbidden in @[nogc]",
+          "Array[T].new() allocates on the GC heap and is forbidden in --no-gc mode",
+          "Array[T].new() allocates on the GC heap and is forbidden in --freestanding mode",
+          "'Array[T]' is backed by a resizable GC-managed heap buffer",
+          "use 'StaticArray[T, N]' for fixed sizes, 'ArenaVec[T]' / 'a.alloc_slice[T](n)' inside 'with_arena' ('std/arena_util'), or 'RawVec[T]' / 'Heap.alloc_slice[T](n)' in 'std/nogc_collections'",
+          "use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', or 'FixedBuf' ('std/arena_util') over caller/static storage",
+          -1
+        )
         return rty
       end
       if rty.kind == TypeKind.va_list_t and e.aux == "zero"
@@ -7807,8 +8586,14 @@ class TypeChecker
     end
 
     if tname == "Heap"
-      if @freestanding_mode
-        self.add_err(e.line, "Heap.#{e.aux} requires libc malloc/free and is forbidden in --freestanding mode")
+      self.record_hosted_rt("'Heap.#{e.aux}' (libc malloc/free)")
+      if @freestanding_mode and !self.cur_mod_is_std()
+        self.add_err_freestanding(
+          e.line,
+          "static_call:Heap.#{e.aux}",
+          "Heap.#{e.aux} requires libc malloc/free and is forbidden in --freestanding mode",
+          "use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' over a static/caller buffer ('std/arena_util')"
+        )
       end
       if e.aux == "alloc"
         if e.args.len != 0
@@ -7896,15 +8681,37 @@ class TypeChecker
     end
 
     if tname == "String" and e.aux == "from_cstr" and e.args.len == 1
-      self.mark_gc(e.line, "String.from_cstr allocates on the GC heap and is forbidden in @[nogc]")
+      self.mark_gc_detail(
+        e.line,
+        "static_call:String.from_cstr",
+        "String.from_cstr",
+        "String.from_cstr allocates on the GC heap and is forbidden in @[nogc]",
+        "String.from_cstr allocates on the GC heap and is forbidden in --no-gc mode",
+        "String.from_cstr allocates on the GC heap and is forbidden in --freestanding mode",
+        "'String.from_cstr' copies the NUL-terminated buffer onto the GC heap",
+        "work directly with 'Ptr[U8]' / 'Slice[U8]', or copy into 'ArenaBuf' ('std/arena_util') / 'Heap.alloc_slice[U8](n)'",
+        "work directly with 'Ptr[U8]', 'Slice[U8]', or 'FixedBuf' ('std/arena_util') over static/caller storage",
+        -1
+      )
       pu8 = ast.type_ptr(ast.type_simple(TypeKind.u8_t))
       pt_cs = self.check_expr(e.args[0], pu8)
-      self.check_assignable(pt_cs, pu8, e.line)
+      self.check_assignable_ex(pt_cs, pu8, e.line, e.args[0])
       return ast.type_simple(TypeKind.string_t)
     end
 
     if tname == "String" and e.aux == "from_bytes" and e.args.len == 2
-      self.mark_gc(e.line, "String.from_bytes allocates on the GC heap and is forbidden in @[nogc]")
+      self.mark_gc_detail(
+        e.line,
+        "static_call:String.from_bytes",
+        "String.from_bytes",
+        "String.from_bytes allocates on the GC heap and is forbidden in @[nogc]",
+        "String.from_bytes allocates on the GC heap and is forbidden in --no-gc mode",
+        "String.from_bytes allocates on the GC heap and is forbidden in --freestanding mode",
+        "'String.from_bytes' copies raw bytes into a new GC-managed 'String'",
+        "use a borrowed 'Slice[U8]' view, or copy into 'a.alloc_slice[U8](n)' / 'ArenaBuf' ('std/arena_util') / 'Heap.alloc_slice[U8](n)'",
+        "use a borrowed 'Slice[U8]' view or copy into a 'StaticArray[U8, N]' / 'FixedBuf' ('std/arena_util')",
+        -1
+      )
       pu8 = ast.type_ptr(ast.type_simple(TypeKind.u8_t))
       pt_fb = self.check_expr(e.args[0], pu8)
       self.check_assignable(pt_fb, pu8, e.line)
@@ -8003,7 +8810,22 @@ class TypeChecker
           end
         end
         if ae.decl.is_class
-          self.mark_gc(e.line, "class instantiation allocates on the GC heap and is forbidden in @[nogc]")
+          src_cls_name = e.text
+          if src_cls_name.len == 0
+            src_cls_name = ae.decl.name
+          end
+          self.mark_gc_detail(
+            e.line,
+            "static_call:#{src_cls_name}.new",
+            "class instantiation '#{src_cls_name}.new'",
+            "class instantiation allocates on the GC heap and is forbidden in @[nogc]",
+            "class instantiation allocates on the GC heap and is forbidden in --no-gc mode",
+            "class instantiation allocates on the GC heap and is forbidden in --freestanding mode",
+            "'#{src_cls_name}' is a GC-managed reference 'class'",
+            "use a value 'struct' instead, or allocate 'a.alloc[#{src_cls_name}Struct]()' inside 'with_arena' / 'Heap.alloc[#{src_cls_name}Struct]()'",
+            "use a value 'struct' instead, or pass caller/static storage via 'Ptr[#{src_cls_name}Struct]'",
+            -1
+          )
           init_fe = self.find_fn_by_sym("#{ae.sym_name}__initialize")
           if init_fe != nil
             if !self.check_default_arity(init_fe.ast_decl, init_fe.param_tys, 1, e.args.len)
@@ -8645,7 +9467,18 @@ class TypeChecker
             return ast.type_ptr(inn)
           end
           if e.text == "to_string" and inn.kind == TypeKind.u8_t
-            self.mark_gc(e.line, "Slice[U8].to_string allocates on the GC heap and is forbidden in @[nogc]")
+            self.mark_gc_detail(
+              e.line,
+              "method:to_string",
+              "Slice[U8].to_string",
+              "Slice[U8].to_string allocates on the GC heap and is forbidden in @[nogc]",
+              "Slice[U8].to_string allocates on the GC heap and is forbidden in --no-gc mode",
+              "Slice[U8].to_string allocates on the GC heap and is forbidden in --freestanding mode",
+              "'Slice[U8].to_string' copies slice bytes into a new GC-managed 'String'",
+              "keep a zero-copy 'Slice[U8]' view, or copy into 'a.alloc_slice[U8](n)' ('with_arena') / 'Heap.alloc_slice[U8](n)'",
+              "keep a zero-copy 'Slice[U8]' view or copy into a 'StaticArray[U8, N]' / 'FixedBuf' ('std/arena_util')",
+              -1
+            )
             return ast.type_simple(TypeKind.string_t)
           end
         end
@@ -8678,9 +9511,20 @@ class TypeChecker
           end
         end
         if e.text == "push" and e.args.len == 1
-          self.mark_gc(e.line, "Array.push may allocate on the GC heap and is forbidden in @[nogc]")
+          self.mark_gc_detail(
+            e.line,
+            "method:push",
+            "Array.push",
+            "Array.push may allocate on the GC heap and is forbidden in @[nogc]",
+            "Array.push may allocate on the GC heap and is forbidden in --no-gc mode",
+            "Array.push may allocate on the GC heap and is forbidden in --freestanding mode",
+            "growing an 'Array[T]' reallocates its backing buffer on the GC heap",
+            "use 'ArenaVec[T]' inside 'with_arena' ('std/arena_util'), 'RawVec[T]' in 'std/nogc_collections', or write into a 'StaticArray[T, N]' / 'Slice[T]'",
+            "write into a fixed 'StaticArray[T, N]', caller 'Slice[T]', or 'FixedBuf' ('std/arena_util')",
+            -1
+          )
           at = self.check_expr(e.args[0], inn)
-          self.check_assignable(at, inn, e.line)
+          self.check_assignable_ex(at, inn, e.line, e.args[0])
           return ast.type_simple(TypeKind.void_t)
         end
         if e.text == "slice" and e.args.len == 2
@@ -8736,7 +9580,18 @@ class TypeChecker
           msig = ie.decl.methods[mi_if]
           if msig.name == e.text
             if !msig.is_nogc
-              self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] interface method '#{e.text}'")
+              self.mark_gc_detail(
+                e.line,
+                "method:#{e.text}",
+                "calls non-@[nogc] interface method '#{e.text}'",
+                "@[nogc] function cannot call non-@[nogc] interface method '#{e.text}'",
+                "calling non-@[nogc] interface method '#{e.text}' is forbidden in --no-gc mode",
+                "calling non-@[nogc] interface method '#{e.text}' is forbidden in --freestanding mode",
+                "interface '#{ie.decl.name}' (line #{ie.decl.line}) declares 'def #{e.text}' without '@[nogc]'",
+                "add '@[nogc]' to 'def #{e.text}' in 'interface #{ie.decl.name}' and its implementing types",
+                "add '@[nogc]' to 'def #{e.text}' in 'interface #{ie.decl.name}' and its implementing types",
+                -1
+              )
             end
             if msig.is_mut and rex != nil and self.place_mutability(rex) < 0
               self.add_err(e.line, "cannot call mut method '#{e.text}' on immutable interface binding")
@@ -8794,8 +9649,9 @@ class TypeChecker
           e.resolved_sym = mfe.sym_name
           e.resolved_fn_id = mfe.fn_id
           if !mfe.is_nogc
-            self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] method '#{e.text}'")
+            self.mark_gc_callee(e.line, "method:#{e.text}", "method", e.text, "@[nogc] function cannot call non-@[nogc] method '#{e.text}'", mfe.fn_id)
           end
+          self.record_fn_call_edge(mfe.fn_id, e.line, "method:#{e.text}", e.text)
           if !ae.decl.is_class and mfe.is_mut and !is_ptr
             if rex != nil and self.place_mutability(rex) < 0
               self.add_err(e.line, "cannot call mut method '#{e.text}' on immutable binding")
@@ -8814,7 +9670,7 @@ class TypeChecker
             i: Usize = 0
             while i < e.args.len
               at = self.check_expr(e.args[i], mfe.param_tys[i + 1])
-              self.check_assignable(at, mfe.param_tys[i + 1], e.line)
+              self.check_assignable_ex(at, mfe.param_tys[i + 1], e.line, e.args[i])
               self.check_nogc_fn_arg(e.args[i], mfe.param_tys[i + 1], mfe.is_nogc, e.line)
               i += 1
             end
@@ -8838,8 +9694,9 @@ class TypeChecker
     fe = self.find_visible_fn(e.text, e.line)
     if fe != nil
       if !fe.is_nogc
-        self.mark_gc(e.line, "@[nogc] function cannot call non-@[nogc] function '#{e.text}'")
+        self.mark_gc_callee(e.line, "method:#{e.text}", "function", e.text, "@[nogc] function cannot call non-@[nogc] function '#{e.text}'", fe.fn_id)
       end
+      self.record_fn_call_edge(fe.fn_id, e.line, "method:#{e.text}", e.text)
       if fe.param_tys.len >= 1 and self.check_default_arity(fe.ast_decl, fe.param_tys, 0, e.args.len + 1)
         e.aux = "ufcs"
         e.resolved_sym = fe.sym_name
@@ -9494,8 +10351,9 @@ class TypeChecker
                     end
                     if conv_fe != nil
                       if !conv_fe.is_nogc
-                        self.mark_gc(e.line, "@[nogc] function cannot convert '?' error via non-@[nogc] function '#{conv_fe.short_name}'")
+                        self.mark_gc_callee(e.line, "op:?", "function", conv_fe.short_name, "@[nogc] function cannot convert '?' error via non-@[nogc] function '#{conv_fe.short_name}'", conv_fe.fn_id)
                       end
+                      self.record_fn_call_edge(conv_fe.fn_id, e.line, "op:?", conv_fe.short_name)
                       e.try_conv_kind = "fn"
                       e.try_conv_fn = conv_fe.sym_name
                       e.try_conv_fn_id = conv_fe.fn_id
@@ -9548,6 +10406,184 @@ class TypeChecker
     if @reg_emit_errs
       self.add_err(line, msg)
     end
+  end
+
+  def reg_err_nh(line: I64, focus: String, msg: String, note: String, help: String) -> Void
+    if @reg_emit_errs
+      self.add_err_nh(line, focus, msg, note, help)
+    end
+  end
+
+  def reg_arena_frame_at_depth(depth: I64) -> region.RegArenaFrame?
+    if depth <= 0
+      return nil
+    end
+    i = @reg_arena_stack.len
+    while i > 0
+      i -= 1
+      fr = @reg_arena_stack[i]
+      if fr.depth == depth
+        return fr
+      end
+    end
+    nil
+  end
+
+  def reg_arena_name_for(rv: region.RegVal) -> String
+    if rv.arena_name.len > 0
+      return rv.arena_name
+    end
+    if rv.local_name.len > 0
+      return rv.local_name
+    end
+    fr = self.reg_arena_frame_at_depth(rv.local_depth)
+    if fr != nil
+      return fr.name
+    end
+    ""
+  end
+
+  def reg_arena_open_line_for(rv: region.RegVal) -> I64
+    if rv.arena_open_line > 0
+      return rv.arena_open_line
+    end
+    fr = self.reg_arena_frame_at_depth(rv.local_depth)
+    if fr != nil
+      return fr.open_line
+    end
+    0
+  end
+
+  def reg_arena_origin_note(rv: region.RegVal, extra: String) -> String
+    aname = self.reg_arena_name_for(rv)
+    oline = self.reg_arena_open_line_for(rv)
+    open_part = ""
+    if oline > 0
+      open_part = " (opened at line #{oline})"
+    end
+    via_part = ""
+    if rv.via_local.len > 0 and rv.via_local != aname
+      via_part = " (held in '#{rv.via_local}')"
+    end
+    base = ""
+    if rv.origin_line > 0
+      base = "value was allocated at line #{rv.origin_line} in arena '#{aname}'#{open_part}#{via_part}, whose memory is reclaimed when its 'with_arena' block exits"
+    else
+      base = "value belongs to arena '#{aname}'#{open_part}#{via_part}, whose memory is reclaimed when its 'with_arena' block exits"
+    end
+    if extra.len > 0
+      return "#{base}; #{extra}"
+    end
+    base
+  end
+
+  def reg_arena_handle_note(rv: region.RegVal, extra: String) -> String
+    aname = self.reg_arena_name_for(rv)
+    oline = self.reg_arena_open_line_for(rv)
+    open_part = ""
+    if oline > 0
+      open_part = " (opened at line #{oline})"
+    end
+    base = "arena '#{aname}'#{open_part} is scoped to its lexical 'with_arena' block and is destroyed when that block exits"
+    if extra.len > 0
+      return "#{base}; #{extra}"
+    end
+    base
+  end
+
+  def reg_stack_owner_name(rv: region.RegVal) -> String
+    if rv.stack_local_name.len > 0
+      return rv.stack_local_name
+    end
+    best_d: I64 = -1
+    best_n = ""
+    i: Usize = 0
+    while i < rv.slot_locals.len
+      idx = rv.slot_locals[i]
+      if idx >= 0 and idx.to_usize < @reg_locals.len
+        rlv = @reg_locals[idx.to_usize]
+        if rlv.decl_depth > best_d
+          best_d = rlv.decl_depth
+          best_n = rlv.name
+        end
+      end
+      i += 1
+    end
+    best_n
+  end
+
+  def reg_stack_owner_line(rv: region.RegVal) -> I64
+    if rv.stack_local_decl_line > 0
+      return rv.stack_local_decl_line
+    end
+    best_d: I64 = -1
+    best_ln: I64 = 0
+    i: Usize = 0
+    while i < rv.slot_locals.len
+      idx = rv.slot_locals[i]
+      if idx >= 0 and idx.to_usize < @reg_locals.len
+        rlv = @reg_locals[idx.to_usize]
+        if rlv.decl_depth > best_d
+          best_d = rlv.decl_depth
+          best_ln = rlv.decl_line
+        end
+      end
+      i += 1
+    end
+    best_ln
+  end
+
+  def reg_stack_origin_note(rv: region.RegVal, extra: String) -> String
+    sname = self.reg_stack_owner_name(rv)
+    sline = self.reg_stack_owner_line(rv)
+    owner_part = "scoped stack storage"
+    if sname.len > 0
+      if sline > 0
+        owner_part = "local '#{sname}' (declared at line #{sline})"
+      else
+        owner_part = "local '#{sname}'"
+      end
+    end
+    base = ""
+    if rv.origin_line > 0
+      base = "reference to #{owner_part} was taken at line #{rv.origin_line} and becomes invalid once its enclosing scope exits"
+    else
+      base = "reference points to #{owner_part}, which becomes invalid once its enclosing scope exits"
+    end
+    if extra.len > 0
+      return "#{base}; #{extra}"
+    end
+    base
+  end
+
+  def reg_closure_origin_note(rv: region.RegVal, extra: String) -> String
+    base = "capturing closure environment is stack-allocated for '@[nogc]' execution and becomes invalid when its enclosing scope exits"
+    if rv.origin_line > 0
+      base = "capturing closure created at line #{rv.origin_line} has a stack-allocated environment that becomes invalid when its enclosing scope exits"
+    end
+    if extra.len > 0
+      return "#{base}; #{extra}"
+    end
+    base
+  end
+
+  def reg_gc_escape_help(ctx: String) -> String
+    if ctx == "Array.push" or ctx == "array literal" or ctx == "Array element assignment"
+      return "use 'ArenaVec[T]' or 'a.alloc_slice[T](n)' inside 'with_arena' ('std/arena_util'), 'RawVec[T]' ('std/nogc_collections'), or copy the data onto the GC heap (e.g. '.to_string') before storing into 'Array'"
+    end
+    if diag.diag_starts_with(ctx, "global ") or diag.diag_starts_with(ctx, "module global ")
+      return "globals live for the entire program; copy the data into 'Heap.alloc[T]()' / 'Heap.alloc_slice[T](n)' or a GC value (e.g. '.to_string') before assigning to #{ctx}"
+    end
+    if diag.diag_starts_with(ctx, "GC class field ") or diag.diag_contains(ctx, ".new")
+      return "GC classes can outlive 'with_arena'; use a stack or arena 'struct' within 'with_arena', or copy the value onto the GC heap (e.g. '.to_string') or 'Heap.alloc[T]()' first"
+    end
+    if diag.diag_starts_with(ctx, "captured variable ")
+      return "heap-allocated closures can outlive 'with_arena'; pass a non-escaping callback in '@[nogc]', copy the captured data out first, or pass 'a: Arena' explicitly at call time"
+    end
+    if ctx == "boxed interface value"
+      return "boxing a value into an 'Interface' allocates on the GC heap; borrow with '&val' for zero-allocation dispatch inside 'with_arena', or copy arena data out before boxing"
+    end
+    "#{ctx} may retain this reference beyond 'with_arena'; copy the data onto the GC heap (e.g. '.to_string') or 'Heap.alloc[T]()' first, or pass arena data only to functions that do not store it into GC or global state"
   end
 
   def reg_cur_depth() -> I64
@@ -10032,7 +11068,7 @@ class TypeChecker
     false
   end
 
-  def reg_check_iface_box(rv: region.RegVal, src_ty: TypeRef?, dst_ty: TypeRef?, line: I64) -> region.RegVal
+  def reg_check_iface_box_f(rv: region.RegVal, src_ty: TypeRef?, dst_ty: TypeRef?, line: I64, focus: String) -> region.RegVal
     if src_ty == nil
       return rv
     end
@@ -10067,48 +11103,122 @@ class TypeChecker
         return region.reg_empty()
       end
       if self.reg_may_reference_scoped(rv)
-        self.reg_check_gc_escape(rv, line, "boxed interface value")
+        self.reg_check_gc_escape_f(rv, line, focus, "boxed interface value")
       end
       return region.reg_empty()
     end
     region.reg_keep_ref_only(rv)
   end
 
-  def reg_check_gc_escape(rv: region.RegVal, line: I64, ctx: String) -> Void
+  def reg_check_iface_box(rv: region.RegVal, src_ty: TypeRef?, dst_ty: TypeRef?, line: I64) -> region.RegVal
+    self.reg_check_iface_box_f(rv, src_ty, dst_ty, line, "")
+  end
+
+  def reg_check_gc_escape_f(rv: region.RegVal, line: I64, focus: String, ctx: String) -> Void
     if rv.local_depth > 0
-      self.reg_err(line, "value allocated in arena '#{rv.local_name}' cannot escape into #{ctx}")
+      self.reg_err_nh(
+        line,
+        focus,
+        "value allocated in arena '#{rv.local_name}' cannot escape into #{ctx}",
+        self.reg_arena_origin_note(rv, ""),
+        self.reg_gc_escape_help(ctx)
+      )
     elsif rv.is_arena
-      self.reg_err(line, "'Arena' handle cannot be stored into #{ctx}")
+      self.reg_err_nh(
+        line,
+        focus,
+        "'Arena' handle cannot be stored into #{ctx}",
+        self.reg_arena_handle_note(rv, ""),
+        "pass 'a: Arena' directly as a function parameter during its 'with_arena' scope rather than storing the handle in #{ctx}"
+      )
     elsif rv.is_fn_stack
-      self.reg_err(line, "stack-allocated capturing closure cannot escape into #{ctx}")
+      self.reg_err_nh(
+        line,
+        focus,
+        "stack-allocated capturing closure cannot escape into #{ctx}",
+        self.reg_closure_origin_note(rv, ""),
+        "pass the closure only to non-storing '@[nogc]' callbacks within this scope, replace it with a value 'struct' + non-capturing function, or create it in a GC function"
+      )
     elsif self.reg_val_slot_depth(rv) > 0
-      self.reg_err(line, "pointer or slice referencing stack storage in 'with_arena' cannot escape into #{ctx}")
+      self.reg_err_nh(
+        line,
+        focus,
+        "pointer or slice referencing stack storage in 'with_arena' cannot escape into #{ctx}",
+        self.reg_stack_origin_note(rv, ""),
+        self.reg_gc_escape_help(ctx)
+      )
     end
     if rv.param_mask != 0
       @reg_cur_gc_mask |= rv.param_mask
     end
   end
 
-  def reg_check_return_val(rv: region.RegVal, ret_ty: TypeRef?, line: I64, via_try: Bool) -> Void
+  def reg_check_gc_escape(rv: region.RegVal, line: I64, ctx: String) -> Void
+    self.reg_check_gc_escape_f(rv, line, "", ctx)
+  end
+
+  def reg_check_return_val_f(rv: region.RegVal, ret_ty: TypeRef?, line: I64, focus: String, via_try: Bool) -> Void
     if rv.local_depth > @reg_ret_base_depth
       if via_try
-        self.reg_err(line, "cannot propagate value allocated in arena '#{rv.local_name}' outside its 'with_arena' block via '?'")
+        self.reg_err_nh(
+          line,
+          "op:?",
+          "cannot propagate value allocated in arena '#{rv.local_name}' outside its 'with_arena' block via '?'",
+          self.reg_arena_origin_note(rv, "propagating an error exits the 'with_arena' block and frees its arena"),
+          "accept 'a: Arena' from the caller if the error payload needs arena data, convert the error to a value-only enum or code before '?', or copy payload bytes out first"
+        )
       else
-        self.reg_err(line, "cannot return value allocated in arena '#{rv.local_name}' outside its 'with_arena' block")
+        self.reg_err_nh(
+          line,
+          focus,
+          "cannot return value allocated in arena '#{rv.local_name}' outside its 'with_arena' block",
+          self.reg_arena_origin_note(rv, ""),
+          "accept a caller-owned 'a: Arena' parameter (e.g. 'def build(a: Arena) -> ...'), copy bytes out before returning ('.to_string' outside '@[nogc]', or into a caller 'Slice' buffer), or allocate with 'Heap.alloc[T]()' / 'Heap.alloc_slice[T](n)'"
+        )
       end
     elsif rv.is_arena and @reg_ret_base_depth == 0 and rv.local_depth > 0
-      self.reg_err(line, "cannot return 'Arena' handle '#{rv.local_name}' outside its 'with_arena' block")
+      self.reg_err_nh(
+        line,
+        focus,
+        "cannot return 'Arena' handle '#{rv.local_name}' outside its 'with_arena' block",
+        self.reg_arena_handle_note(rv, ""),
+        "open 'with_arena' in the caller and pass 'a: Arena' into helper functions instead of returning the handle"
+      )
     elsif rv.is_fn_stack
       if via_try
-        self.reg_err(line, "cannot propagate stack-allocated capturing closure outside its function via '?'")
+        self.reg_err_nh(
+          line,
+          "op:?",
+          "cannot propagate stack-allocated capturing closure outside its function via '?'",
+          self.reg_closure_origin_note(rv, ""),
+          "convert the error to a plain value enum or 'struct' before propagating with '?'"
+        )
       else
-        self.reg_err(line, "cannot return stack-allocated capturing closure from function")
+        self.reg_err_nh(
+          line,
+          focus,
+          "cannot return stack-allocated capturing closure from function",
+          self.reg_closure_origin_note(rv, ""),
+          "return a value 'struct' carrying the state, pass a non-capturing function pointer, or remove '@[nogc]' so the closure environment can be GC-allocated"
+        )
       end
     elsif self.reg_val_slot_depth(rv) > @reg_ret_base_depth
       if via_try
-        self.reg_err(line, "cannot propagate pointer or slice referencing stack storage outside its 'with_arena' block via '?'")
+        self.reg_err_nh(
+          line,
+          "op:?",
+          "cannot propagate pointer or slice referencing stack storage outside its 'with_arena' block via '?'",
+          self.reg_stack_origin_note(rv, ""),
+          "convert the error payload to a value type or copy data into caller-owned storage before '?'"
+        )
       else
-        self.reg_err(line, "cannot return pointer or slice referencing stack storage outside its 'with_arena' block")
+        self.reg_err_nh(
+          line,
+          focus,
+          "cannot return pointer or slice referencing stack storage outside its 'with_arena' block",
+          self.reg_stack_origin_note(rv, ""),
+          "return a value 'struct' or 'StaticArray[T, N]' by value, write into a caller-provided 'Slice[T]' or 'a: Arena', or allocate with 'Heap.alloc[T]()'"
+        )
       end
     end
     if rv.param_mask != 0
@@ -10122,6 +11232,10 @@ class TypeChecker
         @reg_cur_ret_mask |= rv.param_mask
       end
     end
+  end
+
+  def reg_check_return_val(rv: region.RegVal, ret_ty: TypeRef?, line: I64, via_try: Bool) -> Void
+    self.reg_check_return_val_f(rv, ret_ty, line, "", via_try)
   end
 
   def reg_load_through_ptr(ptr_rv: region.RegVal, elem_ty: TypeRef) -> region.RegVal
@@ -10204,6 +11318,9 @@ class TypeChecker
     if ptr_rv.local_depth > 0
       res.local_depth = ptr_rv.local_depth
       res.local_name = ptr_rv.local_name
+      res.arena_name = ptr_rv.arena_name
+      res.arena_open_line = ptr_rv.arena_open_line
+      res.origin_line = ptr_rv.origin_line
       res.slot_depth = ptr_rv.local_depth
       tainted = true
       ai = @reg_arena_stack.len
@@ -10211,6 +11328,12 @@ class TypeChecker
         ai -= 1
         fr = @reg_arena_stack[ai]
         if fr.depth == ptr_rv.local_depth
+          if res.arena_name.len == 0
+            res.arena_name = fr.name
+          end
+          if res.arena_open_line == 0
+            res.arena_open_line = fr.open_line
+          end
           if fr.min_pointee_depth < res.slot_depth
             res.slot_depth = fr.min_pointee_depth
           end
@@ -10282,7 +11405,7 @@ class TypeChecker
     end
   end
 
-  def reg_store_into(dst_rv: region.RegVal, src_rv: region.RegVal, src_ty: TypeRef?, line: I64, ctx: String) -> Void
+  def reg_store_into_f(dst_rv: region.RegVal, src_rv: region.RegVal, src_ty: TypeRef?, line: I64, focus: String, ctx: String) -> Void
     src_has_ref = true
     if src_ty != nil
       src_has_ref = self.reg_ty_tracks_regval(src_ty)
@@ -10312,7 +11435,13 @@ class TypeChecker
       return
     end
     if src_rv.is_fn_stack and (dst_rv.local_depth > 0 or dst_rv.is_arena or dst_rv.param_mask != 0 or dst_rv.slot_param_mask != 0)
-      self.reg_err(line, "stack-allocated capturing closure cannot escape into #{ctx}")
+      self.reg_err_nh(
+        line,
+        focus,
+        "stack-allocated capturing closure cannot escape into #{ctx}",
+        self.reg_closure_origin_note(src_rv, ""),
+        "keep stack-allocated capturing closures in local variables and direct call arguments, or use a value 'struct' + non-capturing function"
+      )
     end
     if dst_rv.slot_locals.len > 0
       bad_local = false
@@ -10334,14 +11463,36 @@ class TypeChecker
         if idx >= 0 and idx.to_usize < @reg_locals.len
           rlv = @reg_locals[idx.to_usize]
           if src_depth > rlv.decl_depth
+            target_extra = "target '#{rlv.name}' lives in an outer scope"
+            if rlv.decl_line > 0
+              target_extra = "target '#{rlv.name}' (declared at line #{rlv.decl_line}) outlives this scope"
+            end
             if src_rv.local_depth > rlv.decl_depth
-              self.reg_err(line, "value allocated in arena '#{src_rv.local_name}' cannot outlive '#{rlv.name}' (#{ctx})")
+              self.reg_err_nh(
+                line,
+                focus,
+                "value allocated in arena '#{src_rv.local_name}' cannot outlive '#{rlv.name}' (#{ctx})",
+                self.reg_arena_origin_note(src_rv, target_extra),
+                "allocate from an arena opened before '#{rlv.name}' (or 'Heap.alloc[T]()'), or move '#{rlv.name}' inside the 'with_arena' block"
+              )
             else
-              self.reg_err(line, "pointer or slice referencing stack storage cannot outlive '#{rlv.name}' (#{ctx})")
+              self.reg_err_nh(
+                line,
+                focus,
+                "pointer or slice referencing stack storage cannot outlive '#{rlv.name}' (#{ctx})",
+                self.reg_stack_origin_note(src_rv, target_extra),
+                "store a value copy rather than a stack pointer/slice, declare the backing local before '#{rlv.name}', or allocate in an outer 'Arena' / 'Heap'"
+              )
             end
             bad_local = true
           elsif src_rv.is_fn_stack and src_rv.fn_loop_depth > rlv.loop_depth
-            self.reg_err(line, "stack-allocated capturing closure created inside loop cannot outlive '#{rlv.name}' (#{ctx})")
+            self.reg_err_nh(
+              line,
+              focus,
+              "stack-allocated capturing closure created inside loop cannot outlive '#{rlv.name}' (#{ctx})",
+              self.reg_closure_origin_note(src_rv, "loop-scoped closure environments are overwritten on the next iteration"),
+              "invoke the capturing closure within the current loop iteration, or store a non-capturing function + value 'struct' state"
+            )
             bad_local = true
           end
           sub_i: Usize = 0
@@ -10388,7 +11539,7 @@ class TypeChecker
     end
     if dst_rv.slot_depth == 0
       if has_origin or src_depth > 0
-        self.reg_check_gc_escape(src_rv, line, ctx)
+        self.reg_check_gc_escape_f(src_rv, line, focus, ctx)
       end
       if dst_rv.slot_param_mask != 0
         self.reg_record_store_param_masks(dst_rv.slot_param_mask, src_rv, src_has_ref)
@@ -10397,21 +11548,62 @@ class TypeChecker
     end
     if dst_rv.slot_depth < 0
       if src_rv.local_depth > 0
-        self.reg_err(line, "value allocated in arena '#{src_rv.local_name}' cannot escape into parameter storage (#{ctx})")
+        self.reg_err_nh(
+          line,
+          focus,
+          "value allocated in arena '#{src_rv.local_name}' cannot escape into parameter storage (#{ctx})",
+          self.reg_arena_origin_note(src_rv, "parameter storage outlives the current function's 'with_arena' block"),
+          "accept a caller-owned 'a: Arena' parameter and allocate from that arena, write a plain value copy without arena pointers, or use 'Heap.alloc[T]()'"
+        )
       elsif src_depth > 0
-        self.reg_err(line, "pointer or slice referencing stack storage cannot escape into parameter storage (#{ctx})")
+        self.reg_err_nh(
+          line,
+          focus,
+          "pointer or slice referencing stack storage cannot escape into parameter storage (#{ctx})",
+          self.reg_stack_origin_note(src_rv, "parameter storage outlives the current stack frame"),
+          "write a value copy through the parameter instead of a stack pointer/slice, or allocate from a caller-provided 'a: Arena' / 'Heap.alloc[T]()'"
+        )
       elsif src_rv.is_arena
-        self.reg_err(line, "'Arena' handle cannot be stored into parameter storage (#{ctx})")
+        self.reg_err_nh(
+          line,
+          focus,
+          "'Arena' handle cannot be stored into parameter storage (#{ctx})",
+          self.reg_arena_handle_note(src_rv, ""),
+          "pass 'a: Arena' down into callees as a parameter rather than writing an inner 'Arena' handle into caller storage"
+        )
       else
         self.reg_record_store_param_masks(dst_rv.slot_param_mask, src_rv, src_has_ref)
       end
       return
     end
     if src_depth > dst_rv.slot_depth
+      ofr = self.reg_arena_frame_at_depth(dst_rv.slot_depth)
+      ofr_name = "outer"
+      outer_desc = "outer storage outlives the inner 'with_arena' block"
+      if ofr != nil
+        ofr_name = ofr.name
+        if ofr.open_line > 0
+          outer_desc = "outer storage belongs to arena '#{ofr.name}' (opened at line #{ofr.open_line}), which outlives the inner 'with_arena' block"
+        else
+          outer_desc = "outer storage belongs to arena '#{ofr.name}', which outlives the inner 'with_arena' block"
+        end
+      end
       if src_rv.local_depth > dst_rv.slot_depth
-        self.reg_err(line, "value from inner arena '#{src_rv.local_name}' cannot outlive outer storage (#{ctx})")
+        self.reg_err_nh(
+          line,
+          focus,
+          "value from inner arena '#{src_rv.local_name}' cannot outlive outer storage (#{ctx})",
+          self.reg_arena_origin_note(src_rv, outer_desc),
+          "allocate the stored value from outer arena '#{ofr_name}' instead of inner arena '#{src_rv.local_name}', or store a plain value without inner arena pointers"
+        )
       else
-        self.reg_err(line, "pointer or slice referencing inner stack storage cannot outlive outer storage (#{ctx})")
+        self.reg_err_nh(
+          line,
+          focus,
+          "pointer or slice referencing inner stack storage cannot outlive outer storage (#{ctx})",
+          self.reg_stack_origin_note(src_rv, outer_desc),
+          "allocate the pointed-to data in outer arena '#{ofr_name}' or declare the backing local outside the inner 'with_arena' block"
+        )
       end
       return
     end
@@ -10423,6 +11615,10 @@ class TypeChecker
     if src_rv.param_mask != 0
       @reg_param_ref_stored_mask |= src_rv.param_mask
     end
+  end
+
+  def reg_store_into(dst_rv: region.RegVal, src_rv: region.RegVal, src_ty: TypeRef?, line: I64, ctx: String) -> Void
+    self.reg_store_into_f(dst_rv, src_rv, src_ty, line, "", ctx)
   end
 
   def reg_find_place_local_idx(ex: Expr) -> I64
@@ -10469,6 +11665,10 @@ class TypeChecker
         rv.slot_depth = rlv.decl_depth
         rv.slot_locals = Array[I64].new()
         rv.slot_locals.push(idx)
+        if rlv.decl_depth > 0 and rv.stack_local_name.len == 0
+          rv.stack_local_name = rlv.name
+          rv.stack_local_decl_line = rlv.decl_line
+        end
         return rv
       end
       return region.reg_empty()
@@ -10538,6 +11738,10 @@ class TypeChecker
                 lrv.slot_depth = rlv.decl_depth
                 lrv.slot_locals = Array[I64].new()
                 lrv.slot_locals.push(pidx)
+                if rlv.decl_depth > 0 and lrv.stack_local_name.len == 0
+                  lrv.stack_local_name = rlv.name
+                  lrv.stack_local_decl_line = rlv.decl_line
+                end
               end
               return lrv
             end
@@ -10578,6 +11782,10 @@ class TypeChecker
               lrv.slot_depth = rlv.decl_depth
               lrv.slot_locals = Array[I64].new()
               lrv.slot_locals.push(pidx)
+              if rlv.decl_depth > 0 and lrv.stack_local_name.len == 0
+                lrv.stack_local_name = rlv.name
+                lrv.stack_local_decl_line = rlv.decl_line
+              end
             end
             return lrv
           end
@@ -10918,6 +12126,7 @@ class TypeChecker
     if e.cl_stack_env
       cap_stack_rv.is_fn_stack = true
       cap_stack_rv.fn_loop_depth = @reg_loop_stack.len.to_i64
+      cap_stack_rv.origin_line = e.line
     end
     ci: Usize = 0
     while ci < cands.len
@@ -10929,7 +12138,7 @@ class TypeChecker
             cap_stack_rv = region.reg_join(cap_stack_rv, region.reg_keep_ref_only(rlv.val))
           end
         elsif self.reg_may_reference_scoped(rlv.val)
-          self.reg_check_gc_escape(rlv.val, e.line, "captured variable '#{rlv.name}' in closure")
+          self.reg_check_gc_escape_f(rlv.val, e.line, "closure", "captured variable '#{rlv.name}' in closure")
         end
       end
       ci += 1
@@ -11077,7 +12286,13 @@ class TypeChecker
     if tname == "Heap"
       if e.aux == "free" or e.aux == "free_slice"
         if arg_rvs.len > 0 and arg_rvs[0].local_depth > 0
-          self.reg_err(e.line, "cannot pass value allocated in arena '#{arg_rvs[0].local_name}' to 'Heap.#{e.aux}' (arena memory is freed automatically)")
+          self.reg_err_nh(
+            e.line,
+            "static_call:Heap.#{e.aux}",
+            "cannot pass value allocated in arena '#{arg_rvs[0].local_name}' to 'Heap.#{e.aux}' (arena memory is freed automatically)",
+            self.reg_arena_origin_note(arg_rvs[0], "all allocations in an arena are released in bulk when its 'with_arena' block exits"),
+            "remove 'Heap.#{e.aux}(...)' so 'with_arena' reclaims the memory automatically, or allocate with 'Heap.alloc' / 'Heap.alloc_slice' for manual lifetime management"
+          )
         end
         return region.reg_empty()
       end
@@ -11096,10 +12311,10 @@ class TypeChecker
             while i < arg_rvs.len
               ar_ic = arg_rvs[i]
               if i + 1 < init_fe.param_tys.len
-                ar_ic = self.reg_check_iface_box(ar_ic, e.args[i].inferred_ty, init_fe.param_tys[i + 1], e.line)
+                ar_ic = self.reg_check_iface_box_f(ar_ic, e.args[i].inferred_ty, init_fe.param_tys[i + 1], e.line, tc_expr_focus(e.args[i]))
               end
               if region.reg_has_mask_bit(init_fe.reg_gc_mask, i + 1) and self.reg_may_reference_scoped(ar_ic)
-                self.reg_check_gc_escape(ar_ic, e.line, "#{ae.decl.name}.new")
+                self.reg_check_gc_escape_f(ar_ic, e.line, tc_expr_focus(e.args[i]), "#{ae.decl.name}.new")
               end
               i += 1
             end
@@ -11113,7 +12328,7 @@ class TypeChecker
                 fd_dc = ae.decl.fields[fi_dc]
                 if fd_dc.name.len > 0 and fd_dc.name != "_"
                   if ai_dc == i
-                    ar_dc = self.reg_check_iface_box(ar_dc, e.args[i].inferred_ty, fd_dc.ty, e.line)
+                    ar_dc = self.reg_check_iface_box_f(ar_dc, e.args[i].inferred_ty, fd_dc.ty, e.line, tc_expr_focus(e.args[i]))
                     break
                   end
                   ai_dc += 1
@@ -11121,7 +12336,7 @@ class TypeChecker
                 fi_dc += 1
               end
               if self.reg_may_reference_scoped(ar_dc)
-                self.reg_check_gc_escape(ar_dc, e.line, "#{ae.decl.name}.new")
+                self.reg_check_gc_escape_f(ar_dc, e.line, tc_expr_focus(e.args[i]), "#{ae.decl.name}.new")
               end
               i += 1
             end
@@ -11260,13 +12475,17 @@ class TypeChecker
             i += 1
           end
           if e.text == "alloc" or e.text == "alloc_slice"
-            return region.reg_alloc(rval)
+            return region.reg_alloc_at(rval, e.line)
           end
           return region.reg_empty()
         end
 
         if rty.kind == TypeKind.static_array_t and e.text == "as_slice" and e.args.len == 0
-          return region.reg_keep_ref_only(rval)
+          sl_rv = region.reg_keep_ref_only(rval)
+          if sl_rv.origin_line == 0
+            sl_rv.origin_line = e.line
+          end
+          return sl_rv
         end
 
         if rty.kind == TypeKind.ptr_t
@@ -11345,7 +12564,7 @@ class TypeChecker
           if e.text == "push" and e.args.len == 1
             prv = self.reg_check_expr(e.args[0])
             if self.reg_may_reference_scoped(prv)
-              self.reg_check_gc_escape(prv, e.line, "Array.push")
+              self.reg_check_gc_escape_f(prv, e.line, tc_expr_focus(e.args[0]), "Array.push")
             end
             return region.reg_empty()
           end
@@ -11496,11 +12715,11 @@ class TypeChecker
             if ie_r != nil and e.int_val >= 0 and e.int_val.to_usize < ie_r.decl.methods.len
               ms_r = ie_r.decl.methods[e.int_val.to_usize]
               if i_if < ms_r.params.len
-                arv_if = self.reg_check_iface_box(arv_if, e.args[i_if].inferred_ty, ms_r.params[i_if].ty, e.line)
+                arv_if = self.reg_check_iface_box_f(arv_if, e.args[i_if].inferred_ty, ms_r.params[i_if].ty, e.line, tc_expr_focus(e.args[i_if]))
               end
             end
             if self.reg_may_reference_scoped(arv_if)
-              self.reg_check_gc_escape(arv_if, e.line, "interface method '#{e.text}'")
+              self.reg_check_gc_escape_f(arv_if, e.line, tc_expr_focus(e.args[i_if]), "interface method '#{e.text}'")
             end
             if has_ret_if and region.reg_has_ref_info(arv_if)
               cand_if = region.reg_keep_ref_only(arv_if)
@@ -11804,7 +13023,7 @@ class TypeChecker
       while i < e.args.len
         rv = self.reg_check_expr(e.args[i])
         if self.reg_may_reference_scoped(rv)
-          self.reg_check_gc_escape(rv, e.line, "array literal")
+          self.reg_check_gc_escape_f(rv, e.line, tc_expr_focus(e.args[i]), "array literal")
         end
         i += 1
       end
@@ -11848,7 +13067,11 @@ class TypeChecker
     when .ident
       idx = self.reg_find_local_idx(e.text)
       if idx >= 0
-        return region.reg_clone(@reg_locals[idx.to_usize].val)
+        rv = region.reg_clone(@reg_locals[idx.to_usize].val)
+        if rv.via_local.len == 0 and !rv.is_arena and region.reg_has_ref_info(rv)
+          rv.via_local = e.text
+        end
+        return rv
       end
       id_ity = e.inferred_ty
       if id_ity != nil and self.reg_ty_is_fn_like(id_ity)
@@ -11994,6 +13217,9 @@ class TypeChecker
           res.slot_param_mask = pl.slot_param_mask
           res.slot_locals = pl.slot_locals
           res.slot_dirty_ref = pl.slot_dirty_ref
+          if res.origin_line == 0
+            res.origin_line = e.line
+          end
           return res
         end
         orv = self.reg_check_expr(opd)
@@ -12304,11 +13530,12 @@ class TypeChecker
     when .var_assign
       ex = st.expr
       if ex != nil
+        ex_focus = tc_expr_focus(ex)
         rv = self.reg_check_expr(ex)
         if st.name == "_" and !st.is_const
           ann_u = st.type_ann
           if ann_u != nil
-            _ = self.reg_check_iface_box(rv, ex.inferred_ty, ann_u, st.line)
+            _ = self.reg_check_iface_box_f(rv, ex.inferred_ty, ann_u, st.line, ex_focus)
           end
           return false
         end
@@ -12316,18 +13543,49 @@ class TypeChecker
         lidx = self.reg_find_local_idx(st.name)
         if lidx >= 0
           rlv = @reg_locals[lidx.to_usize]
-          rv = self.reg_check_iface_box(rv, ex.inferred_ty, rlv.ty, st.line)
+          rv = self.reg_check_iface_box_f(rv, ex.inferred_ty, rlv.ty, st.line, ex_focus)
+          decl_extra = "outer variable '#{st.name}' outlives the 'with_arena' block"
+          if rlv.decl_line > 0
+            decl_extra = "outer variable '#{st.name}' (declared at line #{rlv.decl_line}) outlives the 'with_arena' block"
+          end
           if rv.local_depth > rlv.decl_depth
-            self.reg_err(st.line, "value allocated in arena '#{rv.local_name}' cannot outlive its 'with_arena' block via '#{st.name}'")
+            self.reg_err_nh(
+              st.line,
+              ex_focus,
+              "value allocated in arena '#{rv.local_name}' cannot outlive its 'with_arena' block via '#{st.name}'",
+              self.reg_arena_origin_note(rv, decl_extra),
+              "declare and use '#{st.name}' inside the 'with_arena' block, open an outer 'with_arena' before '#{st.name}' is declared, copy out a value 'struct' / '.to_string', or allocate with 'Heap.alloc[T]()'"
+            )
           elsif rv.is_arena and rlv.decl_depth == 0 and rv.local_depth > 0
-            self.reg_err(st.line, "'Arena' handle '#{rv.local_name}' cannot outlive its 'with_arena' block via '#{st.name}'")
+            self.reg_err_nh(
+              st.line,
+              ex_focus,
+              "'Arena' handle '#{rv.local_name}' cannot outlive its 'with_arena' block via '#{st.name}'",
+              self.reg_arena_handle_note(rv, decl_extra),
+              "use the 'Arena' handle only within its 'with_arena' block, or open 'with_arena' in the outer scope"
+            )
           elsif self.reg_val_slot_depth(rv) > rlv.decl_depth
-            self.reg_err(st.line, "pointer or slice referencing stack storage cannot outlive its 'with_arena' block via '#{st.name}'")
+            self.reg_err_nh(
+              st.line,
+              ex_focus,
+              "pointer or slice referencing stack storage cannot outlive its 'with_arena' block via '#{st.name}'",
+              self.reg_stack_origin_note(rv, decl_extra),
+              "copy the pointed-to value into '#{st.name}' by value, declare the backing local before 'with_arena', or allocate storage in an outer 'Arena' / 'Heap'"
+            )
           elsif rv.is_fn_stack and rv.fn_loop_depth > rlv.loop_depth
-            self.reg_err(st.line, "stack-allocated capturing closure created inside loop cannot outlive '#{st.name}'")
+            self.reg_err_nh(
+              st.line,
+              ex_focus,
+              "stack-allocated capturing closure created inside loop cannot outlive '#{st.name}'",
+              self.reg_closure_origin_note(rv, "loop-scoped closure environments do not survive across iterations"),
+              "invoke the capturing closure within the current loop iteration, hoist state into a value 'struct', or use a non-capturing function"
+            )
           else
             if self.reg_ty_tracks_regval(vty)
               rlv.val = region.reg_clone(rv)
+              if rlv.val.via_local.len == 0 and !rlv.val.is_arena and region.reg_has_ref_info(rlv.val)
+                rlv.val.via_local = st.name
+              end
             else
               rlv.val = region.reg_empty()
             end
@@ -12336,9 +13594,9 @@ class TypeChecker
         end
         gv = self.find_global(st.name)
         if gv != nil
-          rv = self.reg_check_iface_box(rv, ex.inferred_ty, gv.ty, st.line)
+          rv = self.reg_check_iface_box_f(rv, ex.inferred_ty, gv.ty, st.line, ex_focus)
           if self.reg_may_reference_scoped(rv)
-            self.reg_check_gc_escape(rv, st.line, "global '#{st.name}'")
+            self.reg_check_gc_escape_f(rv, st.line, ex_focus, "global '#{st.name}'")
           end
           if self.reg_ty_is_fn_like(gv.ty)
             if (rv.fn_gc_mask & ~@reg_global_fn_gc_mask) != 0
@@ -12352,12 +13610,16 @@ class TypeChecker
           end
           return false
         end
-        rv = self.reg_check_iface_box(rv, ex.inferred_ty, vty, st.line)
+        rv = self.reg_check_iface_box_f(rv, ex.inferred_ty, vty, st.line, ex_focus)
         store_rv = region.reg_empty()
         if self.reg_ty_tracks_regval(vty)
           store_rv = region.reg_clone(rv)
+          if store_rv.via_local.len == 0 and !store_rv.is_arena and region.reg_has_ref_info(store_rv)
+            store_rv.via_local = st.name
+          end
         end
         nrlv = region.RegLocal.new(st.name, vty, self.reg_cur_depth(), store_rv)
+        nrlv.decl_line = st.line
         nrlv.loop_depth = @reg_loop_stack.len.to_i64
         @reg_locals.push(nrlv)
       end
@@ -12366,21 +13628,22 @@ class TypeChecker
     when .ivar_assign
       ex = st.expr
       if ex != nil
+        ex_focus = tc_expr_focus(ex)
         rv = self.reg_check_expr(ex)
         ae = @cur_agg
         if ae != nil
           fidx_iv = self.find_field_idx(ae.decl, st.name)
           if fidx_iv >= 0
-            rv = self.reg_check_iface_box(rv, ex.inferred_ty, ae.decl.fields[fidx_iv.to_usize].ty, st.line)
+            rv = self.reg_check_iface_box_f(rv, ex.inferred_ty, ae.decl.fields[fidx_iv.to_usize].ty, st.line, ex_focus)
           end
           if ae.decl.is_class
             if self.reg_may_reference_scoped(rv)
-              self.reg_check_gc_escape(rv, st.line, "GC class field '@#{st.name}'")
+              self.reg_check_gc_escape_f(rv, st.line, ex_focus, "GC class field '@#{st.name}'")
             end
           else
             sidx = self.reg_find_local_idx("self")
             if sidx >= 0
-              self.reg_store_into(@reg_locals[sidx.to_usize].val, rv, ex.inferred_ty, st.line, "@#{st.name}")
+              self.reg_store_into_f(@reg_locals[sidx.to_usize].val, rv, ex.inferred_ty, st.line, ex_focus, "@#{st.name}")
             end
           end
         end
@@ -12391,6 +13654,7 @@ class TypeChecker
       tgt = st.target
       ex = st.expr
       if tgt != nil and ex != nil
+        ex_focus = tc_expr_focus(ex)
         if tgt.kind == ExprKind.ident and self.reg_find_local_idx(tgt.text) < 0
           tmod = self.find_import_alias(tgt.text)
           if tmod >= 0
@@ -12398,7 +13662,7 @@ class TypeChecker
             mgv = self.find_global_in_mod(tmod, st.name)
             if mgv != nil
               if self.reg_may_reference_scoped(rv_mg)
-                self.reg_check_gc_escape(rv_mg, st.line, "module global '#{tgt.text}.#{st.name}'")
+                self.reg_check_gc_escape_f(rv_mg, st.line, ex_focus, "module global '#{tgt.text}.#{st.name}'")
               end
               if self.reg_ty_is_fn_like(mgv.ty)
                 if (rv_mg.fn_gc_mask & ~@reg_global_fn_gc_mask) != 0
@@ -12432,17 +13696,17 @@ class TypeChecker
             if ae != nil
               fidx_f = self.find_field_idx(ae.decl, st.name)
               if fidx_f >= 0
-                vrv = self.reg_check_iface_box(vrv, ex.inferred_ty, ae.decl.fields[fidx_f.to_usize].ty, st.line)
+                vrv = self.reg_check_iface_box_f(vrv, ex.inferred_ty, ae.decl.fields[fidx_f.to_usize].ty, st.line, ex_focus)
               end
               if ae.decl.is_class
                 if self.reg_may_reference_scoped(vrv)
-                  self.reg_check_gc_escape(vrv, st.line, "GC class field '#{st.name}'")
+                  self.reg_check_gc_escape_f(vrv, st.line, ex_focus, "GC class field '#{st.name}'")
                 end
                 return false
               end
             end
           end
-          self.reg_store_into(trv, vrv, ex.inferred_ty, st.line, "field '.#{st.name}'")
+          self.reg_store_into_f(trv, vrv, ex.inferred_ty, st.line, ex_focus, "field '.#{st.name}'")
         end
       end
       return false
@@ -12453,7 +13717,7 @@ class TypeChecker
       if tgt != nil and ex != nil
         prv = self.reg_check_expr(tgt)
         vrv = self.reg_check_expr(ex)
-        self.reg_store_into(prv, vrv, ex.inferred_ty, st.line, "pointer dereference '.*'")
+        self.reg_store_into_f(prv, vrv, ex.inferred_ty, st.line, tc_expr_focus(ex), "pointer dereference '.*'")
       end
       return false
 
@@ -12462,6 +13726,7 @@ class TypeChecker
       ix = st.index_expr
       ex = st.expr
       if tgt != nil and ix != nil and ex != nil
+        ex_focus = tc_expr_focus(ex)
         trv = self.reg_place_storage(tgt, false)
         irv = self.reg_check_expr(ix)
         vrv = self.reg_check_expr(ex)
@@ -12487,11 +13752,11 @@ class TypeChecker
           end
           if tt.kind == TypeKind.array_t
             if self.reg_may_reference_scoped(vrv)
-              self.reg_check_gc_escape(vrv, st.line, "Array element assignment")
+              self.reg_check_gc_escape_f(vrv, st.line, ex_focus, "Array element assignment")
             end
             return false
           end
-          self.reg_store_into(trv, vrv, ex.inferred_ty, st.line, "indexed assignment")
+          self.reg_store_into_f(trv, vrv, ex.inferred_ty, st.line, ex_focus, "indexed assignment")
         end
       end
       return false
@@ -12556,9 +13821,13 @@ class TypeChecker
         _ = self.reg_check_expr(sz)
       end
       new_depth = self.reg_cur_depth() + 1
-      @reg_arena_stack.push(region.RegArenaFrame.new(st.name, new_depth))
+      fr = region.RegArenaFrame.new(st.name, new_depth)
+      fr.open_line = st.line
+      @reg_arena_stack.push(fr)
       saved = @reg_locals.len
-      @reg_locals.push(region.RegLocal.new(st.name, ast.type_simple(TypeKind.arena_t), new_depth, region.reg_with_arena(new_depth, st.name)))
+      arl = region.RegLocal.new(st.name, ast.type_simple(TypeKind.arena_t), new_depth, region.reg_with_arena_at(new_depth, st.name, st.line))
+      arl.decl_line = st.line
+      @reg_locals.push(arl)
       w_term = self.reg_check_stmt_list(st.then_body)
       while @reg_locals.len > saved
         _ = @reg_locals.pop
@@ -12681,9 +13950,10 @@ class TypeChecker
     when .return_s
       ex = st.expr
       if ex != nil
+        ex_focus = tc_expr_focus(ex)
         rv = self.reg_check_expr(ex)
-        rv = self.reg_check_iface_box(rv, ex.inferred_ty, @cur_ret, st.line)
-        self.reg_check_return_val(rv, @cur_ret, st.line, false)
+        rv = self.reg_check_iface_box_f(rv, ex.inferred_ty, @cur_ret, st.line, ex_focus)
+        self.reg_check_return_val_f(rv, @cur_ret, st.line, ex_focus, false)
       end
       self.reg_record_yield_caller_ret()
       return true
@@ -12710,10 +13980,11 @@ class TypeChecker
         if st.kind == StmtKind.expr_s and st.expr != nil
           lex = st.expr
           if lex != nil
+            lex_focus = tc_expr_focus(lex)
             rv = self.reg_check_expr(lex)
             if !tc_expr_diverges(lex)
-              rv = self.reg_check_iface_box(rv, lex.inferred_ty, ret_ty, st.line)
-              self.reg_check_return_val(rv, ret_ty, st.line, false)
+              rv = self.reg_check_iface_box_f(rv, lex.inferred_ty, ret_ty, st.line, lex_focus)
+              self.reg_check_return_val_f(rv, ret_ty, st.line, lex_focus, false)
               self.reg_record_yield_caller_ret()
             end
           end
@@ -12790,7 +14061,9 @@ class TypeChecker
       if self.reg_ty_has_ref(self_ty)
         srv = region.reg_from_param(0, false)
       end
-      @reg_locals.push(region.RegLocal.new("self", self_ty, 0, srv))
+      srlv = region.RegLocal.new("self", self_ty, 0, srv)
+      srlv.decl_line = fd.line
+      @reg_locals.push(srlv)
     end
 
     i: Usize = 0
@@ -12808,7 +14081,9 @@ class TypeChecker
           prv.fn_ret_mask = @reg_any_fnptr_ret_mask
           prv.fn_store_any = @reg_any_fnptr_store_any
         end
-        @reg_locals.push(region.RegLocal.new(p.name, pty, 0, prv))
+        prlv = region.RegLocal.new(p.name, pty, 0, prv)
+        prlv.decl_line = fd.line
+        @reg_locals.push(prlv)
         if p.is_ivar and owner_agg != nil
           if owner_agg.decl.is_class
             if self.reg_ty_has_ref(pty)
@@ -12873,7 +14148,13 @@ class TypeChecker
         fi: Usize = 0
         while fi < ae.decl.fields.len
           if self.reg_ty_has_arena(ae.decl.fields[fi].ty)
-            self.reg_err(ae.decl.line, "GC class '#{ae.decl.name}' cannot contain 'Arena' field '#{ae.decl.fields[fi].name}'")
+            self.reg_err_nh(
+              ae.decl.line,
+              "ident_lhs:#{ae.decl.name}",
+              "GC class '#{ae.decl.name}' cannot contain 'Arena' field '#{ae.decl.fields[fi].name}'",
+              "'Arena' is a scoped region handle tied to a lexical 'with_arena' stack frame, whereas a GC 'class' has dynamic heap lifetime",
+              "change '#{ae.decl.name}' to a value 'struct' if it only lives inside 'with_arena', or pass 'a: Arena' as a method parameter instead of storing it in a field"
+            )
           end
           fi += 1
         end
@@ -12888,7 +14169,13 @@ class TypeChecker
         gd = m.globals[gi]
         gv = self.find_global_in_mod(m.id, gd.name)
         if gv != nil and self.reg_ty_has_arena(gv.ty)
-          self.reg_err(gd.line, "global '#{gd.name}' cannot have or contain 'Arena' type")
+          self.reg_err_nh(
+            gd.line,
+            "ident_lhs:#{gd.name}",
+            "global '#{gd.name}' cannot have or contain 'Arena' type",
+            "'Arena' handles are scoped to a 'with_arena' block and cannot have static program-wide lifetime",
+            "open a 'with_arena' block inside 'main' or a worker function and pass 'a: Arena' to callees as an argument"
+          )
         end
         gi += 1
       end
@@ -12921,7 +14208,7 @@ class TypeChecker
           rv = self.reg_check_expr(iex)
           if gv != nil
             if self.reg_may_reference_scoped(rv)
-              self.reg_check_gc_escape(rv, gd.line, "global '#{gd.name}'")
+              self.reg_check_gc_escape_f(rv, gd.line, tc_expr_focus(iex), "global '#{gd.name}'")
             end
             if self.reg_ty_is_fn_like(gv.ty)
               if (rv.fn_gc_mask & ~@reg_global_fn_gc_mask) != 0

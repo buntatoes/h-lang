@@ -1,0 +1,264 @@
+# Hybrid Pattern 3: GC World Loader + @[nogc] SOA Simulation & Per-Tick Arena Spatial Grid
+# Run: hlc run examples/hybrid/03_game_frame_arena_scratch.hln
+
+# High-level GC level configuration objects used during scene loading.
+class EmitterConfig
+  name: String
+  count: Usize
+  origin_x: F64
+  origin_y: F64
+  base_vx: F64
+  base_vy: F64
+
+  def initialize(
+    @name: String,
+    @count: Usize,
+    @origin_x: F64,
+    @origin_y: F64,
+    @base_vx: F64,
+    @base_vy: F64
+  )
+  end
+end
+
+class WorldSpec
+  title: String
+  world_size: F64
+  grid_dim: Usize
+  emitters: Array[EmitterConfig]
+
+  def initialize(@title: String, @world_size: F64, @grid_dim: Usize)
+    @emitters = Array[EmitterConfig].new()
+  end
+
+  def add_emitter(e: EmitterConfig) -> Void
+    @emitters.push(e)
+  end
+
+  def total_particles() -> Usize
+    sum: Usize = 0
+    i: Usize = 0
+    while i < @emitters.len
+      sum += @emitters[i].count
+      i += 1
+    end
+    sum
+  end
+end
+
+# Persistent off-GC Structure-of-Arrays particle state allocated once via Heap.alloc_slice.
+struct ParticleSoa
+  count: Usize
+  px: Slice[F64]
+  py: Slice[F64]
+  vx: Slice[F64]
+  vy: Slice[F64]
+  cell: Slice[I32]
+end
+
+struct TickReport
+  active: I64
+  occupied_cells: I64
+  neighbor_pairs: I64
+  checksum: I64
+end
+
+@[nogc]
+def alloc_particle_soa(count: Usize) -> ParticleSoa
+  ParticleSoa.new(
+    count,
+    Heap.alloc_slice[F64](count),
+    Heap.alloc_slice[F64](count),
+    Heap.alloc_slice[F64](count),
+    Heap.alloc_slice[F64](count),
+    Heap.alloc_slice[I32](count)
+  )
+end
+
+@[nogc]
+def free_particle_soa(soa: ParticleSoa) -> Void
+  Heap.free_slice(soa.px)
+  Heap.free_slice(soa.py)
+  Heap.free_slice(soa.vx)
+  Heap.free_slice(soa.vy)
+  Heap.free_slice(soa.cell)
+end
+
+def seed_world_into_soa(world: WorldSpec, soa: ParticleSoa) -> Void
+  cursor: Usize = 0
+  ei: Usize = 0
+  while ei < world.emitters.len
+    em = world.emitters[ei]
+    k: Usize = 0
+    while k < em.count and cursor < soa.count
+      kf = k.to_i64.to_f64
+      soa.px[cursor] = em.origin_x + (k % 12).to_i64.to_f64 * 1.25
+      soa.py[cursor] = em.origin_y + (k / 12).to_i64.to_f64 * 1.25
+      soa.vx[cursor] = em.base_vx + ((k % 5).to_i64 - 2).to_f64 * 0.35
+      soa.vy[cursor] = em.base_vy + ((k % 7).to_i64 - 3).to_f64 * 0.25 + kf * 0.002
+      soa.cell[cursor] = 0
+      cursor += 1
+      k += 1
+    end
+    ei += 1
+  end
+end
+
+@[nogc]
+def clamp_cell(pos: F64, cell_size: F64, grid_dim: Usize) -> Usize
+  if pos <= 0.0
+    return 0
+  end
+  raw = (pos / cell_size).to_i64
+  if raw < 0
+    return 0
+  end
+  u = raw.to_usize
+  if u >= grid_dim
+    return grid_dim - 1
+  end
+  u
+end
+
+# Per-tick @[nogc] simulation step: integrates persistent SOA arrays and builds a
+# temporary CSR spatial grid inside with_arena with zero GC allocations.
+@[nogc]
+def simulate_tick_nogc(
+  soa: ParticleSoa,
+  dt: F64,
+  world_size: F64,
+  grid_dim: Usize
+) -> TickReport
+  cell_count = grid_dim * grid_dim
+  cell_size = world_size / grid_dim.to_i64.to_f64
+
+  i: Usize = 0
+  while i < soa.count
+    nx = soa.px[i] + soa.vx[i] * dt
+    ny = soa.py[i] + soa.vy[i] * dt
+    if nx < 0.0
+      nx = -nx
+      soa.vx[i] = -soa.vx[i]
+    elsif nx >= world_size
+      nx = world_size - (nx - world_size) - 0.01
+      soa.vx[i] = -soa.vx[i]
+    end
+    if ny < 0.0
+      ny = -ny
+      soa.vy[i] = -soa.vy[i]
+    elsif ny >= world_size
+      ny = world_size - (ny - world_size) - 0.01
+      soa.vy[i] = -soa.vy[i]
+    end
+    soa.px[i] = nx
+    soa.py[i] = ny
+    cx = clamp_cell(nx, cell_size, grid_dim)
+    cy = clamp_cell(ny, cell_size, grid_dim)
+    soa.cell[i] = (cy * grid_dim + cx).to_i32
+    i += 1
+  end
+
+  with_arena(4096) do |scratch|
+    counts = scratch.alloc_slice[I32](cell_count)
+    offsets = scratch.alloc_slice[I32](cell_count + 1)
+    write_heads = scratch.alloc_slice[I32](cell_count)
+    binned_ids = scratch.alloc_slice[I32](soa.count)
+
+    c: Usize = 0
+    while c < cell_count
+      counts[c] = 0
+      c += 1
+    end
+
+    p: Usize = 0
+    while p < soa.count
+      cid = soa.cell[p].to_usize
+      counts[cid] = counts[cid] + 1
+      p += 1
+    end
+
+    running: I32 = 0
+    occupied: I64 = 0
+    c = 0
+    while c < cell_count
+      offsets[c] = running
+      write_heads[c] = running
+      if counts[c] > 0
+        occupied += 1
+      end
+      running += counts[c]
+      c += 1
+    end
+    offsets[cell_count] = running
+
+    p = 0
+    while p < soa.count
+      cid = soa.cell[p].to_usize
+      slot = write_heads[cid].to_usize
+      binned_ids[slot] = p.to_i32
+      write_heads[cid] = write_heads[cid] + 1
+      p += 1
+    end
+
+    close_pairs: I64 = 0
+    checksum: I64 = 0
+    c = 0
+    while c < cell_count
+      start = offsets[c].to_usize
+      stop = offsets[c + 1].to_usize
+      a = start
+      while a < stop
+        ia = binned_ids[a].to_usize
+        checksum += (soa.px[ia] * 10.0).to_i64 + (soa.py[ia] * 10.0).to_i64
+        b = a + 1
+        while b < stop
+          ib = binned_ids[b].to_usize
+          dx = soa.px[ia] - soa.px[ib]
+          dy = soa.py[ia] - soa.py[ib]
+          if dx * dx + dy * dy <= 9.0
+            close_pairs += 1
+          end
+          b += 1
+        end
+        a += 1
+      end
+      c += 1
+    end
+
+    return TickReport.new(soa.count.to_i64, occupied, close_pairs, checksum)
+  end
+  TickReport.zero()
+end
+
+def load_demo_world() -> WorldSpec
+  world = WorldSpec.new("Orbital Debris Field", 64.0, 8)
+  world.add_emitter(EmitterConfig.new("north-ring", 120, 8.0, 10.0, 5.5, 3.2))
+  world.add_emitter(EmitterConfig.new("east-stream", 120, 42.0, 22.0, -4.8, 2.6))
+  world.add_emitter(EmitterConfig.new("core-cluster", 120, 24.0, 28.0, 2.4, -4.1))
+  world
+end
+
+def main() -> I32
+  world = load_demo_world()
+  n = world.total_particles()
+
+  soa = alloc_particle_soa(n)
+  defer free_particle_soa(soa)
+  seed_world_into_soa(world, soa)
+
+  total_pairs: I64 = 0
+  last = TickReport.zero()
+  tick: I64 = 0
+  while tick < 60
+    last = simulate_tick_nogc(soa, 0.05, world.world_size, world.grid_dim)
+    total_pairs += last.neighbor_pairs
+    tick += 1
+  end
+
+  puts("world=\"#{world.title}\" particles=#{last.active} ticks=60 occupied_cells=#{last.occupied_cells} total_close_pairs=#{total_pairs} checksum=#{last.checksum}")
+
+  if last.active != 360 or last.occupied_cells <= 0 or total_pairs <= 0
+    return 1
+  end
+  0
+end
