@@ -2,6 +2,15 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Added
+- **Editor & IDE Support (`editors/`):**
+  - Added a standalone Vim 8/9 and Neovim runtime plugin (`editors/vim/`: `ftdetect/h.vim`, `syntax/h.vim`, `indent/h.vim`, `ftplugin/h.vim`, `compiler/hlc.vim`) with syntax highlighting, block indentation, `matchit` navigation, `:HFormat` via `hlfmt`, `:compiler hlc` quickfix diagnostics, and LSP setup guides.
+  - Added a shared Tree-sitter grammar and query suite (`editors/tree-sitter-h/`: `grammar.js`, generated `src/parser.c`, `queries/{highlights,indents,folds,locals}.scm`, corpus tests).
+  - Added Helix (`editors/helix/languages.toml`, `queries/h/*.scm`), Zed Dev Extension (`editors/zed/extension.toml`, `languages/h/*`), Emacs major mode (`editors/emacs/h-mode.el` with font-lock, indentation, Imenu, `hlc` compile error matching, `hlfmt`, and `eglot`), Sublime Text (`editors/sublime/H.sublime-syntax`, settings, comments, Symbol List), GNU nano (`editors/nano/h.nanorc`), Kate/KDE (`editors/kate/h.xml`, `lspclient.json`), Micro (`editors/micro/h.yaml`), and top-level `editors/README.md`.
+  - Updated Neovim integration (`editors/neovim/h.lua`, `README.md`) to support Neovim 0.11+ `vim.lsp.config` / `vim.lsp.enable` with automatic fallback to `vim.lsp.start` and cursor-preserving `:HFormat`.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

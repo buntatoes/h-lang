@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "h": {
+      "command": ["hl-lsp"],
+      "highlightingModeRegex": "^H$",
+      "rootIndicationFileNames": ["h.toml", ".git"]
+    }
+  }
+}

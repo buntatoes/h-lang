@@ -1,0 +1,16 @@
+[
+  (function_definition)
+  (struct_definition)
+  (union_definition)
+  (class_definition)
+  (enum_definition)
+  (interface_definition)
+  (if_statement)
+  (unless_statement)
+  (while_statement)
+  (for_statement)
+  (match_statement)
+  (with_arena_statement)
+  (do_block)
+  (closure_expression)
+] @fold

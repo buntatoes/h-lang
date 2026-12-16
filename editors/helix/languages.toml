@@ -1,0 +1,20 @@
+# Helix language configuration for H (.hln)
+# Merge into ~/.config/helix/languages.toml
+
+[language-server.hl-lsp]
+command = "hl-lsp"
+
+[[language]]
+name = "h"
+scope = "source.h"
+injection-regex = "^(h|hln)$"
+file-types = ["hln"]
+roots = ["h.toml", ".git"]
+comment-token = "#"
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["hl-lsp"]
+auto-format = false
+
+[[grammar]]
+name = "h"
+source = { git = "https://github.com/buntatoes/h-lang", rev = "testing", subpath = "editors/tree-sitter-h" }

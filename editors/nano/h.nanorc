@@ -1,0 +1,44 @@
+# GNU nano syntax highlighting for H (.hln)
+
+syntax "h" "\.hln$"
+comment "#"
+tabgives "  "
+
+# Keywords
+color brightmagenta "\<(def|mut|end|struct|union|class|enum|interface|const|if|elsif|else|unless|while|for|in|match|when|break|next|return|extern|import|as|and|or|not|do|with_arena|defer|fn|yield|priv|type)\>"
+
+# Built-in intrinsics
+color brightcyan "\<(sizeof|alignof|offsetof|static_assert|bitcast|field_parent_ptr|utf16|asm|asm_intel|asm_pure|global_asm)\>"
+
+# Constants
+color brightred "\<(true|false|nil|self)\>"
+
+# Types (all H types start with an uppercase ASCII letter)
+color green "\<[A-Z][A-Za-z0-9_]*\>"
+
+# Function declarations
+color brightblue "\<def[[:space:]]+[a-z_][A-Za-z0-9_]*"
+
+# Instance fields (@field)
+color cyan "@[a-z_][A-Za-z0-9_]*"
+
+# Attributes (@[...])
+color magenta "@\[[^]]*\]"
+
+# Numbers
+color yellow "\<(0[xX][0-9a-fA-F_]+|[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9_]+)?)\>"
+
+# Character literals
+color brightyellow "'(\\.|[^'\\])'"
+
+# Double-quoted strings, escapes, and interpolation
+color brightyellow ""(\\.|[^"\\])*""
+color brightcyan "#\{[^}]*\}"
+color red "\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)"
+
+# Comments
+color brightblack "(^|[[:space:]])#.*$"
+color brightwhite,red "\<(TODO|FIXME|XXX)\>"
+
+# Trailing whitespace
+color ,green "[[:space:]]+$"

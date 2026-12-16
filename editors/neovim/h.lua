@@ -7,15 +7,27 @@ vim.filetype.add({
   },
 })
 
+local has_lsp_config = vim.lsp and type(vim.lsp.config) == "table" and type(vim.lsp.enable) == "function"
+
+if has_lsp_config and vim.fn.executable("hl-lsp") == 1 then
+  vim.lsp.config.hl_lsp = {
+    cmd = { "hl-lsp" },
+    filetypes = { "h" },
+    root_markers = { "h.toml", ".git" },
+  }
+  vim.lsp.enable("hl_lsp")
+end
+
 vim.api.nvim_create_autocmd("FileType", {
   pattern = "h",
   callback = function(args)
     vim.bo[args.buf].commentstring = "# %s"
     vim.bo[args.buf].shiftwidth = 2
+    vim.bo[args.buf].softtabstop = 2
     vim.bo[args.buf].tabstop = 2
     vim.bo[args.buf].expandtab = true
 
-    if vim.fn.executable("hl-lsp") == 1 then
+    if not has_lsp_config and vim.fn.executable("hl-lsp") == 1 then
       vim.lsp.start({
         name = "hl-lsp",
         cmd = { "hl-lsp" },
@@ -34,7 +46,13 @@ vim.api.nvim_create_user_command("HFormat", function()
   if path == "" then
     return
   end
+  local view = vim.fn.winsaveview()
   vim.cmd("write")
-  vim.fn.system({ "hlfmt", "--write", path })
+  local out = vim.fn.system({ "hlfmt", "--write", path })
+  if vim.v.shell_error ~= 0 then
+    vim.notify("hlfmt failed: " .. out, vim.log.levels.ERROR)
+    return
+  end
   vim.cmd("edit!")
+  vim.fn.winrestview(view)
 end, {})

@@ -1,0 +1,116 @@
+%YAML 1.2
+---
+name: H
+file_extensions:
+  - hln
+scope: source.h
+
+contexts:
+  main:
+    - include: comments
+    - include: attributes
+    - include: strings
+    - include: chars
+    - include: keywords
+    - include: constants
+    - include: numbers
+    - include: ivars
+    - include: types
+    - include: operators
+
+  comments:
+    - match: '#.*$'
+      scope: comment.line.number-sign.h
+
+  attributes:
+    - match: '@\['
+      scope: punctuation.definition.attribute.begin.h meta.attribute.h
+      push:
+        - meta_scope: meta.attribute.h
+        - match: '\]'
+          scope: punctuation.definition.attribute.end.h
+          pop: true
+        - include: strings
+        - include: numbers
+        - match: '\b[a-z_][A-Za-z0-9_]*\b'
+          scope: entity.other.attribute-name.h
+        - match: '\b[A-Z][A-Za-z0-9_]*\b'
+          scope: entity.name.type.h
+
+  strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.h
+      push:
+        - meta_scope: string.quoted.double.h
+        - match: '"'
+          scope: punctuation.definition.string.end.h
+          pop: true
+        - match: '\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)'
+          scope: constant.character.escape.h
+        - match: '#\{'
+          scope: punctuation.section.interpolation.begin.h
+          push:
+            - meta_scope: meta.interpolation.h
+            - meta_content_scope: source.h.embedded
+            - match: '\}'
+              scope: punctuation.section.interpolation.end.h
+              pop: true
+            - include: main
+
+  chars:
+    - match: "'(?:\\\\(?:x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\}|.)|[^'\\\\])'"
+      scope: string.quoted.single.h
+
+  keywords:
+    - match: '\b(def)\s+([a-z_][A-Za-z0-9_]*)'
+      captures:
+        1: keyword.declaration.function.h
+        2: entity.name.function.h
+    - match: '\b(struct|union|class|enum|interface)\s+([A-Z][A-Za-z0-9_]*)'
+      captures:
+        1: keyword.declaration.type.h
+        2: entity.name.type.h
+    - match: '^\s*(?:(priv)\s+)?(type)\s+([A-Z][A-Za-z0-9_]*)'
+      captures:
+        1: storage.modifier.h
+        2: keyword.declaration.type.h
+        3: entity.name.type.h
+    - match: '(?:^|\s)(priv)(?=[\t ]+(?:def|mut|struct|union|class|enum|interface|const|extern|type|@\[|[a-z_][A-Za-z0-9_]*[\t ]*:))'
+      captures:
+        1: storage.modifier.h
+    - match: '\b(if|elsif|else|unless|match|when|while|for|in|break|next|return|defer|yield)\b'
+      scope: keyword.control.h
+    - match: '\b(def|mut|end|struct|union|class|enum|interface|const|extern|import|as|do|with_arena|fn)\b'
+      scope: keyword.other.h
+    - match: '\b(and|or|not)\b'
+      scope: keyword.operator.word.h
+    - match: '\b(sizeof|alignof|offsetof|static_assert|bitcast|field_parent_ptr|utf16|asm|asm_intel|asm_pure|global_asm)\b'
+      scope: support.function.builtin.h
+
+  constants:
+    - match: '\b(true|false|nil|self)\b'
+      scope: constant.language.h
+
+  numbers:
+    - match: '\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\b'
+      scope: constant.numeric.integer.hexadecimal.h
+    - match: '\b[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\b'
+      scope: constant.numeric.float.h
+    - match: '\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\b'
+      scope: constant.numeric.float.h
+    - match: '\b[0-9][0-9_]*\b'
+      scope: constant.numeric.integer.decimal.h
+
+  ivars:
+    - match: '@[a-z_][A-Za-z0-9_]*'
+      scope: variable.other.member.h
+
+  types:
+    - match: '\b(I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|F32|F64|Bool|Void|String|Array|StaticArray|Simd|Ptr|Slice|Arena|Fn|Target|Result|Map|Heap)\b'
+      scope: support.type.builtin.h
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: entity.name.type.h
+
+  operators:
+    - match: '\.\.\.|\.\.=|\.\.|&\.|\.\*|\?\?|->|<<=|>>=|<<|>>|==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|&&|\|\||[=+\-*/%<>!&|^~?]'
+      scope: keyword.operator.h

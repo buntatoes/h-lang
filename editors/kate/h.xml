@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE language>
+<language name="H" version="1" kateversion="5.79" section="Sources"
+          extensions="*.hln" mimetype="text/x-h-lang"
+          author="buntatoes" license="Apache-2.0">
+  <highlighting>
+    <list name="keywords">
+      <item>def</item>
+      <item>mut</item>
+      <item>end</item>
+      <item>struct</item>
+      <item>union</item>
+      <item>class</item>
+      <item>enum</item>
+      <item>interface</item>
+      <item>const</item>
+      <item>extern</item>
+      <item>import</item>
+      <item>as</item>
+      <item>type</item>
+      <item>priv</item>
+      <item>do</item>
+      <item>with_arena</item>
+      <item>defer</item>
+      <item>fn</item>
+      <item>yield</item>
+    </list>
+
+    <list name="control">
+      <item>if</item>
+      <item>elsif</item>
+      <item>else</item>
+      <item>unless</item>
+      <item>while</item>
+      <item>for</item>
+      <item>in</item>
+      <item>match</item>
+      <item>when</item>
+      <item>break</item>
+      <item>next</item>
+      <item>return</item>
+      <item>and</item>
+      <item>or</item>
+      <item>not</item>
+    </list>
+
+    <list name="constants">
+      <item>true</item>
+      <item>false</item>
+      <item>nil</item>
+      <item>self</item>
+    </list>
+
+    <list name="builtins">
+      <item>sizeof</item>
+      <item>alignof</item>
+      <item>offsetof</item>
+      <item>static_assert</item>
+      <item>bitcast</item>
+      <item>field_parent_ptr</item>
+      <item>utf16</item>
+      <item>asm</item>
+      <item>asm_intel</item>
+      <item>asm_pure</item>
+      <item>global_asm</item>
+    </list>
+
+    <list name="types">
+      <item>I8</item>
+      <item>I16</item>
+      <item>I32</item>
+      <item>I64</item>
+      <item>Isize</item>
+      <item>U8</item>
+      <item>U16</item>
+      <item>U32</item>
+      <item>U64</item>
+      <item>Usize</item>
+      <item>F32</item>
+      <item>F64</item>
+      <item>Bool</item>
+      <item>Void</item>
+      <item>String</item>
+      <item>Array</item>
+      <item>StaticArray</item>
+      <item>Simd</item>
+      <item>Ptr</item>
+      <item>Slice</item>
+      <item>Arena</item>
+      <item>Fn</item>
+      <item>Target</item>
+      <item>Result</item>
+      <item>Map</item>
+      <item>Heap</item>
+    </list>
+
+    <contexts>
+      <context name="Normal" attribute="Normal Text" lineEndContext="#stay">
+        <DetectChar attribute="Comment" context="Comment" char="#"/>
+        <StringDetect attribute="Attribute" context="Attribute" String="@["/>
+        <DetectChar attribute="String" context="String" char="&quot;"/>
+        <RegExpr attribute="Char" context="#stay" String="'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^'\\])'"/>
+        <keyword attribute="Keyword" context="#stay" String="keywords"/>
+        <keyword attribute="Control Flow" context="#stay" String="control"/>
+        <keyword attribute="Constant" context="#stay" String="constants"/>
+        <keyword attribute="Built-in" context="#stay" String="builtins"/>
+        <keyword attribute="Data Type" context="#stay" String="types"/>
+        <RegExpr attribute="Data Type" context="#stay" String="\b[A-Z][A-Za-z0-9_]*\b"/>
+        <RegExpr attribute="Instance Field" context="#stay" String="@[a-z_][A-Za-z0-9_]*"/>
+        <RegExpr attribute="Hex" context="#stay" String="\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\b"/>
+        <RegExpr attribute="Float" context="#stay" String="\b[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?\b"/>
+        <RegExpr attribute="Decimal" context="#stay" String="\b[0-9][0-9_]*\b"/>
+        <AnyChar attribute="Operator" context="#stay" String="=+-*/%&lt;&gt;!&amp;|^~?"/>
+      </context>
+
+      <context name="Comment" attribute="Comment" lineEndContext="#pop">
+        <DetectSpaces/>
+        <IncludeRules context="##Comments"/>
+      </context>
+
+      <context name="Attribute" attribute="Attribute" lineEndContext="#pop">
+        <DetectChar attribute="Attribute" context="#pop" char="]"/>
+        <DetectChar attribute="String" context="String" char="&quot;"/>
+      </context>
+
+      <context name="String" attribute="String" lineEndContext="#pop">
+        <DetectChar attribute="String" context="#pop" char="&quot;"/>
+        <RegExpr attribute="Escape" context="#stay" String="\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)"/>
+        <StringDetect attribute="Interpolation" context="Interpolation" String="#{"/>
+      </context>
+
+      <context name="Interpolation" attribute="Normal Text" lineEndContext="#pop">
+        <DetectChar attribute="Interpolation" context="#pop" char="}"/>
+        <IncludeRules context="Normal"/>
+      </context>
+    </contexts>
+
+    <itemDatas>
+      <itemData name="Normal Text" defStyleNum="dsNormal"/>
+      <itemData name="Comment" defStyleNum="dsComment"/>
+      <itemData name="Attribute" defStyleNum="dsAttribute"/>
+      <itemData name="Keyword" defStyleNum="dsKeyword"/>
+      <itemData name="Control Flow" defStyleNum="dsControlFlow"/>
+      <itemData name="Constant" defStyleNum="dsConstant"/>
+      <itemData name="Built-in" defStyleNum="dsBuiltIn"/>
+      <itemData name="Data Type" defStyleNum="dsDataType"/>
+      <itemData name="Instance Field" defStyleNum="dsVariable"/>
+      <itemData name="String" defStyleNum="dsString"/>
+      <itemData name="Escape" defStyleNum="dsSpecialChar"/>
+      <itemData name="Interpolation" defStyleNum="dsSpecialString"/>
+      <itemData name="Char" defStyleNum="dsChar"/>
+      <itemData name="Hex" defStyleNum="dsBaseN"/>
+      <itemData name="Float" defStyleNum="dsFloat"/>
+      <itemData name="Decimal" defStyleNum="dsDecVal"/>
+      <itemData name="Operator" defStyleNum="dsOperator"/>
+    </itemDatas>
+  </highlighting>
+
+  <general>
+    <comments>
+      <comment name="singleLine" start="#"/>
+    </comments>
+    <keywords casesensitive="1"/>
+  </general>
+</language>

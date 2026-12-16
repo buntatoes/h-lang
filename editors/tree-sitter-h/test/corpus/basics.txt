@@ -1,0 +1,271 @@
+================================================================================
+Struct, method, and control flow
+================================================================================
+
+# Geometry example
+@[nogc]
+struct Vec2
+  x: F64
+  y: F64
+
+  mut def reset() -> Void
+    @x = 0.0
+    @y = 0.0
+  end
+end
+
+priv def classify(n: I64, name: String) -> String
+  if n < 0
+    return "neg #{name}"
+  elsif n == 0
+    return "zero"
+  else
+    match n
+    when 1
+      return "one"
+    else
+      return "other"
+    end
+  end
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (attribute
+    (identifier))
+  (struct_definition
+    name: (type_identifier)
+    (field_declaration
+      name: (identifier)
+      type: (type
+        (type_identifier)))
+    (field_declaration
+      name: (identifier)
+      type: (type
+        (type_identifier)))
+    (function_definition
+      name: (identifier)
+      (parameter_list)
+      return_type: (type
+        (type_identifier))
+      (assignment_expression
+        left: (primary_expression
+          (ivar))
+        right: (primary_expression
+          (float_literal)))
+      (assignment_expression
+        left: (primary_expression
+          (ivar))
+        right: (primary_expression
+          (float_literal)))))
+  (function_definition
+    (visibility)
+    name: (identifier)
+    (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type
+          (type_identifier)))
+      (parameter
+        name: (identifier)
+        type: (type
+          (type_identifier))))
+    return_type: (type
+      (type_identifier))
+    (if_statement
+      condition: (binary_expression
+        (primary_expression
+          (identifier))
+        (primary_expression
+          (integer_literal)))
+      (return_statement
+        (primary_expression
+          (string_literal
+            (string_content)
+            (interpolation
+              (primary_expression
+                (identifier))))))
+      (elsif_clause
+        condition: (binary_expression
+          (primary_expression
+            (identifier))
+          (primary_expression
+            (integer_literal)))
+        (return_statement
+          (primary_expression
+            (string_literal
+              (string_content)))))
+      (else_clause
+        (match_statement
+          value: (primary_expression
+            (identifier))
+          (when_clause
+            (primary_expression
+              (integer_literal))
+            (return_statement
+              (primary_expression
+                (string_literal
+                  (string_content)))))
+          (else_clause
+            (return_statement
+              (primary_expression
+                (string_literal
+                  (string_content))))))))))
+
+================================================================================
+Generics, qualified types, struct literal, enum, interface, and arena
+================================================================================
+
+import "std/result" as res
+
+interface Display
+  def fmt() -> String
+end
+
+enum Shape
+  circle(F64)
+  empty
+end
+
+@[nogc]
+extern "C" def c_puts(s: Ptr[U8]) -> I32 = "puts"
+
+def make(cfg: mod.Config, arr: Array[mod.Item]) -> res.Result[Array[U8], String]
+  with_arena(256) do |scratch|
+    tag = "#"
+    pt = Point { x: 1, y: 2 }
+    _ = scratch
+    _ = tag
+    _ = pt
+  end
+  res.Result[Array[U8], String].ok([])
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (import_statement
+    path: (string_literal
+      (string_content))
+    alias: (identifier))
+  (interface_definition
+    name: (type_identifier)
+    (interface_method
+      name: (identifier)
+      (parameter_list)
+      return_type: (type
+        (type_identifier))))
+  (enum_definition
+    name: (type_identifier)
+    (enum_variant
+      name: (identifier)
+      (type
+        (type_identifier)))
+    (enum_variant
+      name: (identifier)))
+  (attribute
+    (identifier))
+  (extern_declaration
+    (string_literal
+      (string_content))
+    name: (identifier)
+    (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type
+          (generic_type
+            name: (type_identifier)
+            (type
+              (type_identifier))))))
+    return_type: (type
+      (type_identifier))
+    symbol: (string_literal
+      (string_content)))
+  (function_definition
+    name: (identifier)
+    (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type
+          (qualified_type
+            module: (identifier)
+            name: (type_identifier))))
+      (parameter
+        name: (identifier)
+        type: (type
+          (generic_type
+            name: (type_identifier)
+            (type
+              (qualified_type
+                module: (identifier)
+                name: (type_identifier)))))))
+    return_type: (type
+      (generic_type
+        name: (qualified_type
+          module: (identifier)
+          name: (type_identifier))
+        (type
+          (generic_type
+            name: (type_identifier)
+            (type
+              (type_identifier))))
+        (type
+          (type_identifier))))
+    (with_arena_statement
+      (primary_expression
+        (integer_literal))
+      (identifier)
+      (assignment_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (string_literal
+            (string_content))))
+      (assignment_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (struct_literal
+            type: (type_identifier)
+            (struct_field_init
+              name: (identifier)
+              value: (primary_expression
+                (integer_literal)))
+            (struct_field_init
+              name: (identifier)
+              value: (primary_expression
+                (integer_literal))))))
+      (assignment_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (identifier)))
+      (assignment_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (identifier)))
+      (assignment_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (identifier))))
+    (call_expression
+      function: (field_expression
+        object: (primary_expression
+          (generic_type
+            name: (qualified_type
+              module: (identifier)
+              name: (type_identifier))
+            (type
+              (generic_type
+                name: (type_identifier)
+                (type
+                  (type_identifier))))
+            (type
+              (type_identifier))))
+        field: (identifier))
+      (primary_expression
+        (array_literal)))))
