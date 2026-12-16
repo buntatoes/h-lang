@@ -24,6 +24,9 @@ Link into `~/.config/nvim/pack/plugins/start/h.vim` for syntax, indentation, `:H
 ## Usage
 
 - `:HFormat` formats the current `.hln` file in place using `hlfmt --write`.
+- `:HProjView [mode]` opens a read-only vertical scratch split (`q` to close) showing the file in `outline` (default), `tree`, `table`, `source`, or `json` projection mode via `hlproj`.
+- `:HProjEdit` opens the interactive `hlproj edit` TUI (in a Vim `:terminal` split when supported, or in the foreground shell) and reloads the buffer when done.
+- `:HProjApply <op> [node] [arg]` applies a projectional edit in place via `hlproj` and reloads the buffer.
 - `:compiler hlc` followed by `:make` compiles the current file and populates the quickfix list (`:copen`) with `hlc` diagnostics.
 
 ## LSP Setup (`hl-lsp`)

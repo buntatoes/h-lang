@@ -105,6 +105,7 @@ if command -v strip >/dev/null 2>&1; then
     "$PKG_DIR/bin/hlc" \
     "$PKG_DIR/bin/hlfmt" \
     "$PKG_DIR/bin/hl-lsp" \
+    "$PKG_DIR/bin/hlproj" \
     "$PKG_DIR/bin/hlpkg" \
     "$PKG_DIR/bin/hl-bindgen-cpp" \
     "$PKG_DIR/bin/hl-bindgen-v" \
@@ -148,6 +149,7 @@ fi
 "$TEST_ROOT/$PKG_NAME/bin/hlfmt" --check "$TEST_ROOT/smoke.hln"
 "$TEST_ROOT/$PKG_NAME/bin/hlcheck" "$TEST_ROOT/smoke.hln" >/dev/null
 "$TEST_ROOT/$PKG_NAME/bin/hlpkg" --version >/dev/null
+"$TEST_ROOT/$PKG_NAME/bin/hlproj" check "$TEST_ROOT/smoke.hln" >/dev/null
 
 (cd "$OUT_DIR" && shasum -a 256 "${PKG_NAME}.tar.gz" > "SHA256SUMS-macos-${ARCH}.txt")
 echo "Packaged and verified: $TARBALL"

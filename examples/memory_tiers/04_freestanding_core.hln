@@ -1,0 +1,189 @@
+# Tier 4: --freestanding — zero GC, zero libc, zero with_arena/Heap/puts.
+# Uses stack StaticArray, caller-provided buffers, @[repr(C)] bitfields, and C-ABI exports.
+# Build object: hlc -c --freestanding -O2 examples/memory_tiers/04_freestanding_core.hln -o /tmp/tier4.o
+
+priv const sample_batch = "1,200,18\n2,200,42\n1,503,135\n3,500,65\n2,429,240\n1,200,40"
+
+@[repr(C)]
+struct RecordFlags
+  is_error: U32 : 1
+  is_slow: U32 : 1
+  route_bits: U32 : 6
+  reserved: U32 : 24
+end
+
+@[repr(C)]
+struct LogRecord
+  route_id: I64
+  status: I64
+  latency_ms: I64
+  flags: RecordFlags
+end
+
+@[repr(C)]
+struct BatchReport
+  count: I64
+  total_ms: I64
+  avg_ms: I64
+  max_ms: I64
+  alerts: I64
+  penalty: I64
+
+  @[nogc]
+  mut def add_record(rec: LogRecord, rec_penalty: I64) -> Void
+    @count += 1
+    @total_ms += rec.latency_ms
+    if rec.latency_ms > @max_ms
+      @max_ms = rec.latency_ms
+    end
+    if rec.flags.is_error != 0 or rec.flags.is_slow != 0
+      @alerts += 1
+    end
+    @penalty += rec_penalty
+  end
+
+  @[nogc]
+  mut def finalize() -> Void
+    if @count > 0
+      @avg_ms = @total_ms / @count
+    end
+  end
+end
+
+static_assert(sizeof[RecordFlags]() == 4, "RecordFlags must fit in 4 bytes")
+static_assert(sizeof[BatchReport]() == 48, "BatchReport must be 48 bytes")
+
+priv interface PenaltyPolicy
+  @[nogc]
+  def penalty(rec: LogRecord) -> I64
+end
+
+@[repr(C)]
+struct SlaPolicy < PenaltyPolicy
+  slow_ms: I64
+  err_5xx_penalty: I64
+  err_4xx_penalty: I64
+
+  @[nogc]
+  def penalty(rec: LogRecord) -> I64
+    score: I64 = 0
+    if rec.latency_ms > @slow_ms
+      score += rec.latency_ms - @slow_ms
+    end
+    if rec.status >= 500
+      score += @err_5xx_penalty
+    elsif rec.status >= 400
+      score += @err_4xx_penalty
+    end
+    score
+  end
+end
+
+@[nogc]
+priv def parse_u64_ptr(data: Ptr[U8], start: Usize, stop: Usize) -> I64?
+  if start >= stop
+    return nil
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    ch = data[i]
+    if ch < '0' or ch > '9'
+      return nil
+    end
+    acc = acc * 10 + (ch - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+priv def score_fixed(entries: Ptr[LogRecord], count: Usize, policy: PenaltyPolicy, out: Ptr[BatchReport]) -> Void
+  report = BatchReport.zero()
+  i: Usize = 0
+  while i < count
+    rec = entries[i]
+    report.add_record(rec, policy.penalty(rec))
+    i += 1
+  end
+  report.finalize()
+  out.* = report
+end
+
+@[nogc]
+@[export("telemetry_parse_and_score")]
+def telemetry_parse_and_score(data: Ptr[U8], len: Usize, slow_ms: I64, out: Ptr[BatchReport]) -> I32
+  buf = StaticArray[LogRecord, 16].zero()
+  parsed: Usize = 0
+  line_start: Usize = 0
+  i: Usize = 0
+
+  while i <= len
+    if i == len or data[i] == '\n'
+      if i > line_start
+        if parsed >= 16
+          return -1
+        end
+        c1: Usize = i
+        c2: Usize = i
+        j = line_start
+        while j < i
+          if data[j] == ','
+            if c1 == i
+              c1 = j
+            elsif c2 == i
+              c2 = j
+            else
+              return -1
+            end
+          end
+          j += 1
+        end
+        if c1 == i or c2 == i
+          return -1
+        end
+        route_id = parse_u64_ptr(data, line_start, c1)
+        status = parse_u64_ptr(data, c1 + 1, c2)
+        latency_ms = parse_u64_ptr(data, c2 + 1, i)
+        if route_id == nil or status == nil or latency_ms == nil
+          return -1
+        end
+        flags = RecordFlags.zero()
+        if status >= 500
+          flags.is_error = 1
+        end
+        if latency_ms >= slow_ms
+          flags.is_slow = 1
+        end
+        flags.route_bits = (route_id & 0x3F).to_u32
+        buf[parsed] = LogRecord {
+          route_id: route_id,
+          status: status,
+          latency_ms: latency_ms,
+          flags: flags
+        }
+        parsed += 1
+      end
+      line_start = i + 1
+    end
+    i += 1
+  end
+
+  policy = SlaPolicy { slow_ms: slow_ms, err_5xx_penalty: 100, err_4xx_penalty: 25 }
+  score_fixed(&buf[0], parsed, &policy, out)
+  0
+end
+
+@[nogc]
+@[export("telemetry_self_check")]
+def telemetry_self_check() -> I32
+  report = BatchReport.zero()
+  rc = telemetry_parse_and_score(sample_batch.cstr, sample_batch.len, 100, &report)
+  if rc != 0
+    return 1
+  end
+  if report.count == 6 and report.total_ms == 540 and report.avg_ms == 90 and report.max_ms == 240 and report.alerts == 3 and report.penalty == 400
+    return 0
+  end
+  2
+end

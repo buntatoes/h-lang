@@ -470,12 +470,17 @@ def resolve_project_dependencies_ex(
             end
           end
           resolved_dir = eff_dir
+          dep_mem_model = ""
+          dmf_l = manifest.load_manifest_data(resolved_dir)
+          if dmf_l.found and dmf_l.err_msg == nil and dmf_l.memory_explicit
+            dep_mem_model = dmf_l.declared_memory_model()
+          end
           if le == nil
-            lf.upsert_ex(d.name, d.url, final_sha, d.subdir)
+            lf.upsert_mem(d.name, d.url, final_sha, d.subdir, dep_mem_model)
             lock_dirty = true
           elsif le != nil
-            if le.url != d.url or !manifest.mf_hex_eq_ci(le.sha256, final_sha) or le.subdir != d.subdir
-              lf.upsert_ex(d.name, d.url, final_sha, d.subdir)
+            if le.url != d.url or !manifest.mf_hex_eq_ci(le.sha256, final_sha) or le.subdir != d.subdir or le.memory != dep_mem_model
+              lf.upsert_mem(d.name, d.url, final_sha, d.subdir, dep_mem_model)
               lock_dirty = true
             end
           end
@@ -1903,10 +1908,17 @@ def print_dep_tree_rec(
     end
 
     child_ver = "0.1.0"
+    mem_tag = ""
     if resolved_dir.len > 0
       cmf = manifest.load_manifest_data(resolved_dir)
       if cmf.found and cmf.version.len > 0
         child_ver = cmf.version
+      end
+      if cmf.found and cmf.memory_explicit
+        cms = manifest.format_memory_summary(cmf)
+        if cms.len > 0
+          mem_tag = " [mem: #{cms}]"
+        end
       end
     end
 
@@ -1927,7 +1939,7 @@ def print_dep_tree_rec(
       end
     end
 
-    puts("#{prefix}#{conn}#{d.name} v#{child_ver}#{dev_tag} (#{desc})#{dup_tag}")
+    puts("#{prefix}#{conn}#{d.name} v#{child_ver}#{dev_tag} (#{desc})#{mem_tag}#{dup_tag}")
     if can_expand
       print_dep_tree_rec(root_mf, lf, resolved_names, resolved_dirs, resolved_dir, next_pre, false, false, cache_root, expanded)
     end
@@ -1983,7 +1995,14 @@ def cmd_tree(args: Array[String]) -> I32
   if rname.len == 0
     rname = pk_basename(dclean)
   end
-  puts("#{rname} v#{root_mf.version} (#{dclean})")
+  root_mem_tag = ""
+  if root_mf.memory_explicit
+    rms = manifest.format_memory_summary(root_mf)
+    if rms.len > 0
+      root_mem_tag = " [mem: #{rms}]"
+    end
+  end
+  puts("#{rname} v#{root_mf.version} (#{dclean})#{root_mem_tag}")
 
   lf = manifest.load_lockfile(dclean)
   cache_root = manifest.detect_pkg_cache_dir()
@@ -1993,18 +2012,310 @@ def cmd_tree(args: Array[String]) -> I32
   0
 end
 
-def cmd_verify(args: Array[String]) -> I32
+class DepMemoryReportEntry
+  name: String
+  chain: String
+  dir: String
+  declared_summary: String
+  explicit: Bool
+  ok: Bool
+  reason: String
+  is_dev: Bool
+
+  def initialize(
+    @name: String,
+    @chain: String,
+    @dir: String,
+    @declared_summary: String,
+    @explicit: Bool,
+    @ok: Bool,
+    @reason: String,
+    @is_dev: Bool
+  )
+  end
+end
+
+def pk_find_resolved_dir(names: Array[String], dirs: Array[String], dep_name: String) -> String
+  i: Usize = 0
+  while i < names.len and i < dirs.len
+    if names[i] == dep_name
+      return dirs[i]
+    end
+    i += 1
+  end
+  ""
+end
+
+def audit_project_memory_requirements(
+  root_dir: String,
+  root_mf: manifest.ManifestData,
+  target: manifest.MemoryTarget,
+  include_dev: Bool,
+  resolved_names: Array[String],
+  resolved_dirs: Array[String],
+  out_entries: Array[DepMemoryReportEntry]
+) -> Bool
+  rname = root_mf.name
+  if rname.len == 0
+    rname = pk_basename(root_dir)
+    if rname.len == 0 or rname == "."
+      rname = "root"
+    end
+  end
+
+  q_dirs = Array[String].new()
+  q_chains = Array[String].new()
+  q_is_root = Array[Bool].new()
+  q_is_dev = Array[Bool].new()
+  visited_names = Array[String].new()
+  expanded_dirs = Array[String].new()
+
+  q_dirs.push(root_dir)
+  q_chains.push(rname)
+  q_is_root.push(true)
+  q_is_dev.push(false)
+  expanded_dirs.push(pk_canon_path(root_dir))
+
+  all_ok = true
+  qi: Usize = 0
+  while qi < q_dirs.len
+    cur_dir = q_dirs[qi]
+    cur_chain = q_chains[qi]
+    is_root = q_is_root[qi]
+    parent_dev = q_is_dev[qi]
+    qi += 1
+
+    mf = root_mf
+    if !is_root
+      mf = manifest.load_manifest_data(cur_dir)
+    end
+    if !mf.found or mf.err_msg != nil
+      next
+    end
+
+    children = Array[DepSpec].new()
+    child_dev = Array[Bool].new()
+    ci0: Usize = 0
+    while ci0 < mf.deps.len
+      children.push(mf.deps[ci0])
+      child_dev.push(parent_dev)
+      ci0 += 1
+    end
+    if is_root and include_dev
+      ci1: Usize = 0
+      while ci1 < mf.dev_deps.len
+        children.push(mf.dev_deps[ci1])
+        child_dev.push(true)
+        ci1 += 1
+      end
+    end
+
+    ci: Usize = 0
+    while ci < children.len
+      d = children[ci]
+      is_dev_edge = child_dev[ci]
+      ci += 1
+
+      if pk_str_in_list(visited_names, d.name)
+        next
+      end
+      child_dir = pk_find_resolved_dir(resolved_names, resolved_dirs, d.name)
+      if child_dir.len == 0
+        next
+      end
+      visited_names.push(d.name)
+      chain = "#{cur_chain} -> #{d.name}"
+
+      cmf = manifest.load_manifest_data(child_dir)
+      cerr = cmf.err_msg
+      if cerr != nil
+        all_ok = false
+        out_entries.push(DepMemoryReportEntry.new(d.name, chain, child_dir, "invalid", false, false, cerr, is_dev_edge))
+        next
+      end
+
+      decl = manifest.format_memory_summary(cmf)
+      reason_opt = manifest.mf_check_dep_memory(target, cmf)
+      if reason_opt != nil
+        all_ok = false
+        out_entries.push(DepMemoryReportEntry.new(d.name, chain, child_dir, decl, cmf.memory_explicit, false, reason_opt, is_dev_edge))
+      else
+        out_entries.push(DepMemoryReportEntry.new(d.name, chain, child_dir, decl, cmf.memory_explicit, true, "", is_dev_edge))
+      end
+
+      child_canon = pk_canon_path(child_dir)
+      if !pk_str_in_list(expanded_dirs, child_canon)
+        expanded_dirs.push(child_canon)
+        q_dirs.push(child_dir)
+        q_chains.push(chain)
+        q_is_root.push(false)
+        q_is_dev.push(is_dev_edge)
+      end
+    end
+  end
+  all_ok
+end
+
+def verify_project_memory_requirements(
+  root_dir: String,
+  root_mf: manifest.ManifestData,
+  target: manifest.MemoryTarget,
+  include_dev: Bool,
+  resolved_names: Array[String],
+  resolved_dirs: Array[String],
+  err: PkgErrBox
+) -> Bool
+  entries = Array[DepMemoryReportEntry].new()
+  ok = audit_project_memory_requirements(root_dir, root_mf, target, include_dev, resolved_names, resolved_dirs, entries)
+  if ok
+    return true
+  end
+  msg = ""
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    if !e.ok
+      decl_s = e.declared_summary
+      if decl_s.len == 0
+        decl_s = "unspecified"
+      end
+      line = "memory requirement mismatch at #{e.chain} (declared: #{decl_s}, target: #{target.model}): #{e.reason}"
+      if msg.len > 0
+        msg = msg + "\n  " + line
+      else
+        msg = line
+      end
+    end
+    i += 1
+  end
+  if msg.len == 0
+    msg = "dependency memory requirement mismatch for target '#{target.model}'"
+  end
+  err.fail(msg)
+  false
+end
+
+def cmd_memory(args: Array[String]) -> I32
   include_dev = false
+  strict = false
+  offline = false
+  locked = false
   dir = "."
   i: Usize = 0
   while i < args.len
     a = args[i]
     if a == "--dev"
       include_dev = true
+    elsif a == "--strict" or a == "--strict-memory"
+      strict = true
+    elsif a == "--offline"
+      offline = true
+    elsif a == "--locked"
+      locked = true
     elsif a.len > 0 and a[0] != '-' and dir == "."
       dir = a
     else
-      os.eputs("hlpkg verify: unknown option '#{a}' (expected [--dev] [dir])")
+      os.eputs("hlpkg memory: unknown option '#{a}' (expected [--dev] [--strict] [--strict-memory] [--offline] [--locked] [dir])")
+      return 1
+    end
+    i += 1
+  end
+
+  dclean = "."
+  if dir.len > 0 and dir != "."
+    dclean = manifest.mf_strip_slash(dir)
+  end
+  root_mf = manifest.load_manifest_data(dclean)
+  if !root_mf.found
+    os.eputs("hlpkg memory: no h.toml found in '#{dclean}'")
+    return 1
+  end
+  merr = root_mf.err_msg
+  if merr != nil
+    os.eputs("hlpkg memory: #{merr}")
+    return 1
+  end
+
+  err = PkgErrBox.new()
+  names = Array[String].new()
+  dirs = Array[String].new()
+  if !resolve_project_dependencies_ex(dclean, locked, offline, include_dev, false, names, dirs, err)
+    emsg = err.msg ?? "dependency resolution failed"
+    os.eputs("hlpkg memory: #{emsg}")
+    return 1
+  end
+
+  target = manifest.mf_build_memory_target(root_mf, false, false, strict)
+  rname = root_mf.name
+  if rname.len == 0
+    rname = pk_basename(dclean)
+  end
+  root_decl = manifest.format_memory_summary(root_mf)
+  target_extra = ""
+  if root_decl.len > 0
+    target_extra = " (declared: #{root_decl})"
+  else
+    target_extra = " (default)"
+  end
+  if strict
+    target_extra = target_extra + " [strict]"
+  end
+  puts("Package: #{rname} v#{root_mf.version} (#{dclean})")
+  puts("Target memory: #{target.model}#{target_extra}")
+
+  entries = Array[DepMemoryReportEntry].new()
+  _ = audit_project_memory_requirements(dclean, root_mf, target, include_dev, names, dirs, entries)
+  if entries.len == 0
+    puts("Dependencies: none")
+    return 0
+  end
+
+  incompat_count: Usize = 0
+  ei: Usize = 0
+  while ei < entries.len
+    e = entries[ei]
+    dev_s = ""
+    if e.is_dev
+      dev_s = " [dev]"
+    end
+    decl_s = e.declared_summary
+    if !e.explicit or decl_s.len == 0
+      decl_s = "unspecified"
+    end
+    status = "ok"
+    if !e.ok
+      status = "INCOMPATIBLE: #{e.reason}"
+      incompat_count += 1
+    elsif !e.explicit
+      status = "unspecified"
+    end
+    puts("  #{e.chain}#{dev_s} [#{decl_s}] -> #{status}")
+    ei += 1
+  end
+
+  if incompat_count > 0
+    os.eputs("hlpkg memory: #{incompat_count} memory compatibility error(s) found")
+    return 1
+  end
+  puts("Memory check passed: #{entries.len} dependency package(s) checked")
+  0
+end
+
+def cmd_verify(args: Array[String]) -> I32
+  include_dev = false
+  strict_memory = false
+  dir = "."
+  i: Usize = 0
+  while i < args.len
+    a = args[i]
+    if a == "--dev"
+      include_dev = true
+    elsif a == "--strict" or a == "--strict-memory"
+      strict_memory = true
+    elsif a.len > 0 and a[0] != '-' and dir == "."
+      dir = a
+    else
+      os.eputs("hlpkg verify: unknown option '#{a}' (expected [--dev] [--strict-memory] [dir])")
       return 1
     end
     i += 1
@@ -2276,6 +2587,10 @@ def cmd_verify(args: Array[String]) -> I32
       os.eputs("hlpkg verify: unsafe subdir in h.lock for '#{le.name}': '#{le.subdir}'")
       return 1
     end
+    if le.memory.len > 0 and !manifest.mf_is_valid_memory_model(le.memory)
+      os.eputs("hlpkg verify: invalid memory model in h.lock for '#{le.name}': '#{le.memory}'")
+      return 1
+    end
     is_patched = (root_mf.find_patch(le.name) != nil) or pk_str_in_list(masked_names, le.name)
     if !is_patched and !pk_str_in_list(seen_names, le.name)
       os.eputs("hlpkg verify: orphaned h.lock entry '#{le.name}' is not referenced by h.toml")
@@ -2296,6 +2611,14 @@ def cmd_verify(args: Array[String]) -> I32
       end
     end
     li += 1
+  end
+
+  mem_target = manifest.mf_build_memory_target(root_mf, false, false, strict_memory)
+  mem_err = PkgErrBox.new()
+  if !verify_project_memory_requirements(dclean, root_mf, mem_target, include_dev, seen_names, seen_res_dirs, mem_err)
+    memsg = mem_err.msg ?? "memory requirement verification failed"
+    os.eputs("hlpkg verify: #{memsg}")
+    return 1
   end
 
   puts("Verified #{verified_count} package(s) and #{lf.entries.len} h.lock entry/entries offline")

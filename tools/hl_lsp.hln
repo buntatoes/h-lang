@@ -13,6 +13,7 @@ import "../compiler/ast" as ast
 import "../compiler/parser" as parser
 import "../compiler/typecheck" as typecheck
 import "../compiler/manifest" as manifest
+import "hlproj_core" as proj
 
 extern "C" def c_std_handle(which: I32) -> I64 = "hl_file_std_handle"
 extern "C" def c_file_read(fd: I64, buf: Ptr[U8], count: Usize) -> I64 = "hl_file_read"
@@ -202,16 +203,42 @@ def make_pos(line0: I64, col0: I64) -> JsonValue
     c = 0
   end
   json.j_obj([
-    JsonField.new("line", json.j_int(l)),
-    JsonField.new("character", json.j_int(c))
-  ])
+      JsonField.new("line", json.j_int(l)),
+      JsonField.new("character", json.j_int(c))
+    ])
 end
 
 def make_range(line0: I64, col0: I64, end_col0: I64) -> JsonValue
   json.j_obj([
-    JsonField.new("start", make_pos(line0, col0)),
-    JsonField.new("end", make_pos(line0, end_col0))
-  ])
+      JsonField.new("start", make_pos(line0, col0)),
+      JsonField.new("end", make_pos(line0, end_col0))
+    ])
+end
+
+def make_span_range(sline0: I64, scol0: I64, eline0: I64, ecol0: I64) -> JsonValue
+  sl = sline0
+  if sl < 0
+    sl = 0
+  end
+  sc = scol0
+  if sc < 0
+    sc = 0
+  end
+  el = eline0
+  if el < sl
+    el = sl
+  end
+  ec = ecol0
+  if ec < 0
+    ec = 0
+  end
+  if el == sl and ec < sc
+    ec = sc
+  end
+  json.j_obj([
+      JsonField.new("start", make_pos(sl, sc)),
+      JsonField.new("end", make_pos(el, ec))
+    ])
 end
 
 def is_word_byte(c: U8) -> Bool
@@ -247,6 +274,119 @@ def utf16_col_to_byte_offset(ln: String, col0: I64) -> Usize
     return ln.len
   end
   bi
+end
+
+def byte_offset_to_utf16_col(ln: String, byte_off: I64) -> I64
+  if byte_off <= 0
+    return 0
+  end
+  lim = ln.len
+  if lim > 0 and ln[lim - 1] == '\r'
+    lim -= 1
+  end
+  target = byte_off.to_usize
+  if target > lim
+    target = lim
+  end
+  u16_pos: I64 = 0
+  bi: Usize = 0
+  while bi < target
+    b = ln[bi]
+    if b < 0x80
+      bi += 1
+      u16_pos += 1
+    elsif (b & 0xE0) == 0xC0
+      bi += 2
+      u16_pos += 1
+    elsif (b & 0xF0) == 0xE0
+      bi += 3
+      u16_pos += 1
+    elsif (b & 0xF8) == 0xF0
+      bi += 4
+      u16_pos += 2
+    else
+      bi += 1
+      u16_pos += 1
+    end
+  end
+  u16_pos
+end
+
+def lsp_col0_to_proj_col1(lines: Array[String], line0: I64, col0: I64) -> I32
+  if line0 < 0 or line0.to_usize >= lines.len or col0 <= 0
+    return 1
+  end
+  bo = utf16_col_to_byte_offset(lines[line0.to_usize], col0)
+  (bo.to_i64 + 1).to_i32
+end
+
+def proj_col1_to_lsp_col0(lines: Array[String], line0: I64, col1: I64) -> I64
+  bo = col1 - 1
+  if bo <= 0
+    return 0
+  end
+  if line0 < 0 or line0.to_usize >= lines.len
+    return bo
+  end
+  byte_offset_to_utf16_col(lines[line0.to_usize], bo)
+end
+
+def proj_span_to_lsp_range(lines: Array[String], line1: I64, col1: I64, end_line1: I64, end_col1: I64, min_nonempty: Bool) -> JsonValue
+  sl0 = line1 - 1
+  if sl0 < 0
+    sl0 = 0
+  end
+  sc0 = proj_col1_to_lsp_col0(lines, sl0, col1)
+  el0 = end_line1 - 1
+  if el0 < sl0
+    el0 = sl0
+  end
+  ec0 = proj_col1_to_lsp_col0(lines, el0, end_col1)
+  if el0 == sl0 and ec0 < sc0
+    ec0 = sc0
+  end
+  if min_nonempty and el0 == sl0 and ec0 == sc0
+    ec0 = sc0 + 1
+  end
+  make_span_range(sl0, sc0, el0, ec0)
+end
+
+def make_full_doc_range(text: String) -> JsonValue
+  if text.len == 0
+    return make_span_range(0, 0, 0, 0)
+  end
+  lines = str.split(text, '\n')
+  last_l = lines.len.to_i64 - 1
+  last_ln = lines[lines.len - 1]
+  last_c = byte_offset_to_utf16_col(last_ln, last_ln.len.to_i64)
+  make_span_range(0, 0, last_l, last_c)
+end
+
+def make_workspace_edit(uri: String, old_text: String, new_text: String) -> JsonValue
+  tedit = json.j_obj([
+      JsonField.new("range", make_full_doc_range(old_text)),
+      JsonField.new("newText", json.j_str(new_text))
+    ])
+  json.j_obj([
+      JsonField.new("changes", json.j_obj([
+            JsonField.new(uri, json.j_arr([tedit]))
+          ]))
+    ])
+end
+
+def resolve_doc_text(docs: StrMap, uri: String) -> String
+  cur = docs.get(uri)
+  if cur != nil
+    return cur
+  end
+  fpath = uri_to_path(uri)
+  if fpath.len > 0
+    disk = fs.read_file(fpath)
+    if disk != nil
+      return disk
+    end
+  end
+  ""
 end
 
 def word_at_position(src: String, line0: I64, col0: I64) -> String
@@ -782,11 +922,11 @@ def publish_diagnostics(uri: String, text: String, overlay: StrMap) -> Void
           ln0 = 0
         end
         d = json.j_obj([
-          JsonField.new("range", make_range(ln0, 0, line_len_lsp(text, ln0))),
-          JsonField.new("severity", json.j_int(1)),
-          JsonField.new("source", json.j_str("hlc")),
-          JsonField.new("message", json.j_str(td.msg))
-        ])
+            JsonField.new("range", make_range(ln0, 0, line_len_lsp(text, ln0))),
+            JsonField.new("severity", json.j_int(1)),
+            JsonField.new("source", json.j_str("hlc")),
+            JsonField.new("message", json.j_str(td.msg))
+          ])
         diags.push(d)
       else
         imp_ln = find_import_line_for_file(ldr, eid, td_path)
@@ -795,11 +935,11 @@ def publish_diagnostics(uri: String, text: String, overlay: StrMap) -> Void
           ln0 = 0
         end
         d = json.j_obj([
-          JsonField.new("range", make_range(ln0, 0, line_len_lsp(text, ln0))),
-          JsonField.new("severity", json.j_int(1)),
-          JsonField.new("source", json.j_str("hlc")),
-          JsonField.new("message", json.j_str("In #{td.file_path}:#{td.line}: #{td.msg}"))
-        ])
+            JsonField.new("range", make_range(ln0, 0, line_len_lsp(text, ln0))),
+            JsonField.new("severity", json.j_int(1)),
+            JsonField.new("source", json.j_str("hlc")),
+            JsonField.new("message", json.j_str("In #{td.file_path}:#{td.line}: #{td.msg}"))
+          ])
         diags.push(d)
       end
       ti += 1
@@ -821,23 +961,57 @@ def publish_diagnostics(uri: String, text: String, overlay: StrMap) -> Void
         end_c = llen
       end
       d = json.j_obj([
-        JsonField.new("range", make_range(iln0, icol0, end_c)),
-        JsonField.new("severity", json.j_int(1)),
-        JsonField.new("source", json.j_str("hlc")),
-        JsonField.new("message", json.j_str(ierr))
-      ])
+          JsonField.new("range", make_range(iln0, icol0, end_c)),
+          JsonField.new("severity", json.j_int(1)),
+          JsonField.new("source", json.j_str("hlc")),
+          JsonField.new("message", json.j_str(ierr))
+        ])
       diags.push(d)
     end
   end
 
+  pdoc = proj.proj_load(text, fpath)
+  holes_raw = proj.proj_holes_json(pdoc)
+  hparsed = json.parse(holes_raw)
+  match hparsed
+  when .ok(hv)
+    harr = json.as_arr(hv)
+    if harr != nil and harr.len > 0
+      hlines = str.split(text, '\n')
+      hi: Usize = 0
+      while hi < harr.len
+        ho = harr[hi]
+        hid = json.obj_get_i64(ho, "id") ?? 0
+        hsort = json.obj_get_str(ho, "hole_sort") ?? "expr"
+        hl1 = json.obj_get_i64(ho, "line") ?? 1
+        hc1 = json.obj_get_i64(ho, "col") ?? 1
+        hel1 = json.obj_get_i64(ho, "end_line") ?? hl1
+        hec1 = json.obj_get_i64(ho, "end_col") ?? (hc1 + 1)
+        hrange = proj_span_to_lsp_range(hlines, hl1, hc1, hel1, hec1, true)
+        hd = json.j_obj([
+            JsonField.new("range", hrange),
+            JsonField.new("severity", json.j_int(2)),
+            JsonField.new("code", json.j_str("proj-hole")),
+            JsonField.new("source", json.j_str("hlproj")),
+            JsonField.new("message", json.j_str("unresolved projectional #{hsort} hole (node ##{hid})"))
+          ])
+        diags.push(hd)
+        hi += 1
+      end
+    end
+  when .err(_)
+    h_err_skip: I32 = 0
+    _ = h_err_skip
+  end
+
   notif = json.j_obj([
-    JsonField.new("jsonrpc", json.j_str("2.0")),
-    JsonField.new("method", json.j_str("textDocument/publishDiagnostics")),
-    JsonField.new("params", json.j_obj([
-      JsonField.new("uri", json.j_str(uri)),
-      JsonField.new("diagnostics", json.j_arr(diags))
-    ]))
-  ])
+      JsonField.new("jsonrpc", json.j_str("2.0")),
+      JsonField.new("method", json.j_str("textDocument/publishDiagnostics")),
+      JsonField.new("params", json.j_obj([
+            JsonField.new("uri", json.j_str(uri)),
+            JsonField.new("diagnostics", json.j_arr(diags))
+          ]))
+    ])
   send_lsp(notif)
 end
 
@@ -979,11 +1153,11 @@ def make_doc_symbol(name: String, kind: I64, line1: I64, col0: I64) -> JsonValue
   end
   r = make_range(l0, c0, c0 + name.len.to_i64)
   json.j_obj([
-    JsonField.new("name", json.j_str(name)),
-    JsonField.new("kind", json.j_int(kind)),
-    JsonField.new("range", r),
-    JsonField.new("selectionRange", r)
-  ])
+      JsonField.new("name", json.j_str(name)),
+      JsonField.new("kind", json.j_int(kind)),
+      JsonField.new("range", r),
+      JsonField.new("selectionRange", r)
+    ])
 end
 
 def load_lsp_context(uri: String, text: String, overlay: StrMap) -> LspLoader
@@ -1253,9 +1427,9 @@ def handle_definition(uri: String, text: String, line0: I64, col0: I64, overlay:
           if fl >= 0
             c0 = find_word_col_lsp(tm.source, fl - 1, word)
             return json.j_obj([
-              JsonField.new("uri", json.j_str(path_to_uri_lsp(tm.file_path))),
-              JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
-            ])
+                JsonField.new("uri", json.j_str(path_to_uri_lsp(tm.file_path))),
+                JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
+              ])
           end
         end
       end
@@ -1268,9 +1442,9 @@ def handle_definition(uri: String, text: String, line0: I64, col0: I64, overlay:
     if fl >= 0
       c0 = find_word_col_lsp(text, fl - 1, word)
       return json.j_obj([
-        JsonField.new("uri", json.j_str(uri)),
-        JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
-      ])
+          JsonField.new("uri", json.j_str(uri)),
+          JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
+        ])
     end
   end
   mi: Usize = ldr.mods.len
@@ -1285,9 +1459,9 @@ def handle_definition(uri: String, text: String, line0: I64, col0: I64, overlay:
         turi = path_to_uri_lsp(tm.file_path)
       end
       return json.j_obj([
-        JsonField.new("uri", json.j_str(turi)),
-        JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
-      ])
+          JsonField.new("uri", json.j_str(turi)),
+          JsonField.new("range", make_range(fl - 1, c0, c0 + word.len.to_i64))
+        ])
     end
   end
   json.j_null()
@@ -1430,18 +1604,18 @@ def handle_hover(uri: String, text: String, line0: I64, col0: I64, overlay: StrM
     return json.j_null()
   end
   json.j_obj([
-    JsonField.new("contents", json.j_obj([
-      JsonField.new("kind", json.j_str("markdown")),
-      JsonField.new("value", json.j_str("```h\n#{info}\n```"))
-    ]))
-  ])
+      JsonField.new("contents", json.j_obj([
+            JsonField.new("kind", json.j_str("markdown")),
+            JsonField.new("value", json.j_str("```h\n#{info}\n```"))
+          ]))
+    ])
 end
 
 def make_comp_item(label: String, kind: I64) -> JsonValue
   json.j_obj([
-    JsonField.new("label", json.j_str(label)),
-    JsonField.new("kind", json.j_int(kind))
-  ])
+      JsonField.new("label", json.j_str(label)),
+      JsonField.new("kind", json.j_int(kind))
+    ])
 end
 
 def match_comp_prefix(label: String, pref: String) -> Bool
@@ -1616,23 +1790,304 @@ end
 
 def send_response(id_val: JsonValue, res_val: JsonValue) -> Void
   resp = json.j_obj([
-    JsonField.new("jsonrpc", json.j_str("2.0")),
-    JsonField.new("id", id_val),
-    JsonField.new("result", res_val)
-  ])
+      JsonField.new("jsonrpc", json.j_str("2.0")),
+      JsonField.new("id", id_val),
+      JsonField.new("result", res_val)
+    ])
   send_lsp(resp)
 end
 
 def send_error_response(id_val: JsonValue, code: I64, msg: String) -> Void
   resp = json.j_obj([
-    JsonField.new("jsonrpc", json.j_str("2.0")),
-    JsonField.new("id", id_val),
-    JsonField.new("error", json.j_obj([
-      JsonField.new("code", json.j_int(code)),
-      JsonField.new("message", json.j_str(msg))
-    ]))
-  ])
+      JsonField.new("jsonrpc", json.j_str("2.0")),
+      JsonField.new("id", id_val),
+      JsonField.new("error", json.j_obj([
+            JsonField.new("code", json.j_int(code)),
+            JsonField.new("message", json.j_str(msg))
+          ]))
+    ])
   send_lsp(resp)
+end
+
+def send_apply_edit_request(req_id: I64, label: String, edit_val: JsonValue) -> Void
+  req = json.j_obj([
+      JsonField.new("jsonrpc", json.j_str("2.0")),
+      JsonField.new("id", json.j_int(req_id)),
+      JsonField.new("method", json.j_str("workspace/applyEdit")),
+      JsonField.new("params", json.j_obj([
+            JsonField.new("label", json.j_str(label)),
+            JsonField.new("edit", edit_val)
+          ]))
+    ])
+  send_lsp(req)
+end
+
+def count_proj_holes(holes_raw: String) -> I64
+  parsed = json.parse(holes_raw)
+  match parsed
+  when .ok(v)
+    arr = json.as_arr(v)
+    if arr != nil
+      return arr.len.to_i64
+    end
+    return 0
+  when .err(_)
+    return 0
+  end
+end
+
+def handle_selection_range(uri: String, text: String, positions: Array[JsonValue]) -> JsonValue
+  out = Array[JsonValue].new()
+  fpath = canon_path_lsp(uri_to_path(uri))
+  doc = proj.proj_load(text, fpath)
+  lines = str.split(text, '\n')
+  pi: Usize = 0
+  while pi < positions.len
+    pos = positions[pi]
+    line0 = json.obj_get_i64(pos, "line") ?? 0
+    col0 = json.obj_get_i64(pos, "character") ?? 0
+    line1: I32 = 1
+    if line0 >= 0
+      line1 = (line0 + 1).to_i32
+    end
+    col1 = lsp_col0_to_proj_col1(lines, line0, col0)
+    raw = proj.proj_selection_ranges_json(doc, line1, col1)
+    chain_opt: JsonValue? = nil
+    parsed = json.parse(raw)
+    match parsed
+    when .ok(rv)
+      rarr = json.as_arr(rv)
+      if rarr != nil and rarr.len > 0
+        ri: Usize = rarr.len
+        while ri > 0
+          ri -= 1
+          ro = rarr[ri]
+          rl1 = json.obj_get_i64(ro, "line") ?? line1.to_i64
+          rc1 = json.obj_get_i64(ro, "col") ?? col1.to_i64
+          rel1 = json.obj_get_i64(ro, "end_line") ?? rl1
+          rec1 = json.obj_get_i64(ro, "end_col") ?? rc1
+          rng = proj_span_to_lsp_range(lines, rl1, rc1, rel1, rec1, false)
+          prev = chain_opt
+          if prev != nil
+            chain_opt = json.j_obj([
+                JsonField.new("range", rng),
+                JsonField.new("parent", prev)
+              ])
+          else
+            chain_opt = json.j_obj([
+                JsonField.new("range", rng)
+              ])
+          end
+        end
+      end
+    when .err(_)
+      chain_opt = nil
+    end
+    final_chain = chain_opt
+    if final_chain != nil
+      out.push(final_chain)
+    else
+      out.push(json.j_obj([
+            JsonField.new("range", make_span_range(line0, col0, line0, col0))
+          ]))
+    end
+    pi += 1
+  end
+  json.j_arr(out)
+end
+
+def code_action_kind_allowed(params: JsonValue, action_kind: String) -> Bool
+  ctx = json.obj_get(params, "context")
+  if ctx == nil
+    return true
+  end
+  only_val = json.obj_get(ctx, "only")
+  if only_val == nil
+    return true
+  end
+  only_arr = json.as_arr(only_val)
+  if only_arr == nil or only_arr.len == 0
+    return true
+  end
+  i: Usize = 0
+  while i < only_arr.len
+    kind_opt = json.as_str(only_arr[i])
+    if kind_opt != nil
+      if kind_opt == "" or kind_opt == action_kind or str.starts_with(action_kind, "#{kind_opt}.")
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+def handle_code_action(uri: String, text: String, line0: I64, col0: I64, params: JsonValue) -> JsonValue
+  out = Array[JsonValue].new()
+  allow_refactor = code_action_kind_allowed(params, "refactor.rewrite")
+  allow_quickfix = code_action_kind_allowed(params, "quickfix")
+  if !allow_refactor and !allow_quickfix
+    return json.j_arr(out)
+  end
+  fpath = canon_path_lsp(uri_to_path(uri))
+  lines = str.split(text, '\n')
+  line1: I32 = 1
+  if line0 >= 0
+    line1 = (line0 + 1).to_i32
+  end
+  col1 = lsp_col0_to_proj_col1(lines, line0, col0)
+  doc = proj.proj_load(text, fpath)
+  raw = proj.proj_code_actions_json(doc, line1, col1)
+  parsed = json.parse(raw)
+  match parsed
+  when .ok(av)
+    aarr = json.as_arr(av)
+    if aarr != nil
+      ai: Usize = 0
+      while ai < aarr.len
+        ao = aarr[ai]
+        title = json.obj_get_str(ao, "title") ?? ""
+        op = json.obj_get_str(ao, "op") ?? ""
+        nid = (json.obj_get_i64(ao, "node_id") ?? 0).to_i32
+        arg = json.obj_get_str(ao, "arg") ?? ""
+        if title.len > 0 and op.len > 0
+          ca_kind = "refactor.rewrite"
+          if op == "fill_hole"
+            ca_kind = "quickfix"
+          end
+          if !code_action_kind_allowed(params, ca_kind)
+            ai += 1
+            next
+          end
+          fdoc = proj.proj_load(text, fpath)
+          res = proj.proj_apply_op(fdoc, op, nid, arg)
+          if res.ok
+            ws_edit = make_workspace_edit(uri, text, res.source)
+            ca = json.j_obj([
+                JsonField.new("title", json.j_str(title)),
+                JsonField.new("kind", json.j_str(ca_kind)),
+                JsonField.new("edit", ws_edit)
+              ])
+            out.push(ca)
+          else
+            cmd_args = json.j_arr([
+                json.j_str(uri),
+                json.j_str(op),
+                json.j_int(nid.to_i64),
+                json.j_str(arg)
+              ])
+            cmd_obj = json.j_obj([
+                JsonField.new("title", json.j_str(title)),
+                JsonField.new("command", json.j_str("h.projectionalEdit")),
+                JsonField.new("arguments", cmd_args)
+              ])
+            ca = json.j_obj([
+                JsonField.new("title", json.j_str(title)),
+                JsonField.new("kind", json.j_str(ca_kind)),
+                JsonField.new("command", cmd_obj)
+              ])
+            out.push(ca)
+          end
+        end
+        ai += 1
+      end
+    end
+  when .err(_)
+    ca_err_skip: I32 = 0
+    _ = ca_err_skip
+  end
+  json.j_arr(out)
+end
+
+def handle_projectional_view(uri: String, text: String, mode: String, show_ids: Bool) -> JsonValue
+  use_mode = mode
+  if use_mode.len == 0
+    use_mode = "outline"
+  end
+  fpath = canon_path_lsp(uri_to_path(uri))
+  doc = proj.proj_load(text, fpath)
+  content = proj.proj_render_view(doc, use_mode, show_ids)
+  hcount = count_proj_holes(proj.proj_holes_json(doc))
+  json.j_obj([
+      JsonField.new("mode", json.j_str(use_mode)),
+      JsonField.new("content", json.j_str(content)),
+      JsonField.new("holeCount", json.j_int(hcount))
+    ])
+end
+
+def handle_projectional_tree(uri: String, text: String) -> JsonValue
+  fpath = canon_path_lsp(uri_to_path(uri))
+  doc = proj.proj_load(text, fpath)
+  raw = proj.proj_render_view(doc, "json", true)
+  parsed = json.parse(raw)
+  match parsed
+  when .ok(v)
+    return v
+  when .err(_)
+    return json.j_obj([
+        JsonField.new("raw", json.j_str(raw))
+      ])
+  end
+end
+
+def handle_projectional_holes(uri: String, text: String) -> JsonValue
+  out = Array[JsonValue].new()
+  fpath = canon_path_lsp(uri_to_path(uri))
+  doc = proj.proj_load(text, fpath)
+  raw = proj.proj_holes_json(doc)
+  parsed = json.parse(raw)
+  match parsed
+  when .ok(v)
+    harr = json.as_arr(v)
+    if harr != nil
+      lines = str.split(text, '\n')
+      hi: Usize = 0
+      while hi < harr.len
+        ho = harr[hi]
+        hid = json.obj_get_i64(ho, "id") ?? 0
+        hsort = json.obj_get_str(ho, "hole_sort") ?? "expr"
+        hl1 = json.obj_get_i64(ho, "line") ?? 1
+        hc1 = json.obj_get_i64(ho, "col") ?? 1
+        hel1 = json.obj_get_i64(ho, "end_line") ?? hl1
+        hec1 = json.obj_get_i64(ho, "end_col") ?? (hc1 + 1)
+        pid = json.obj_get_i64(ho, "parent_id") ?? 0
+        hrange = proj_span_to_lsp_range(lines, hl1, hc1, hel1, hec1, true)
+        out.push(json.j_obj([
+              JsonField.new("id", json.j_int(hid)),
+              JsonField.new("hole_sort", json.j_str(hsort)),
+              JsonField.new("line", json.j_int(hl1)),
+              JsonField.new("col", json.j_int(hc1)),
+              JsonField.new("end_line", json.j_int(hel1)),
+              JsonField.new("end_col", json.j_int(hec1)),
+              JsonField.new("parent_id", json.j_int(pid)),
+              JsonField.new("range", hrange)
+            ]))
+        hi += 1
+      end
+    end
+  when .err(_)
+    ph_err_skip: I32 = 0
+    _ = ph_err_skip
+  end
+  json.j_arr(out)
+end
+
+def handle_projectional_edit(uri: String, text: String, op: String, node_id: I32, arg: String) -> JsonValue
+  fpath = canon_path_lsp(uri_to_path(uri))
+  doc = proj.proj_load(text, fpath)
+  res = proj.proj_apply_op(doc, op, node_id, arg)
+  edit_val = json.j_null()
+  if res.ok
+    edit_val = make_workspace_edit(uri, text, res.source)
+  end
+  json.j_obj([
+      JsonField.new("ok", json.j_bool(res.ok)),
+      JsonField.new("message", json.j_str(res.message)),
+      JsonField.new("source", json.j_str(res.source)),
+      JsonField.new("selectedId", json.j_int(res.selected_id.to_i64)),
+      JsonField.new("holeCount", json.j_int(res.hole_count.to_i64)),
+      JsonField.new("edit", edit_val)
+    ])
 end
 
 def main() -> I32
@@ -1640,6 +2095,8 @@ def main() -> I32
   docs = StrMap.new()
   doc_paths = StrMap.new()
   shutdown_req = false
+  client_apply_edit = false
+  next_server_req_id: I64 = 100000
 
   while true
     raw = read_lsp_message(sin)
@@ -1656,29 +2113,50 @@ def main() -> I32
         send_error_response(json.j_null(), -32600, "invalid JSON-RPC request")
         next
       end
-      method = json.obj_get_str(msg, "method") ?? ""
+      method_opt = json.obj_get_str(msg, "method")
+      if method_opt == nil
+        next
+      end
+      method = method_opt
       id_opt = json.obj_get(msg, "id")
       params_opt = json.obj_get(msg, "params")
 
       if method == "initialize"
+        if params_opt != nil
+          ccaps = json.obj_get(params_opt, "capabilities")
+          if ccaps != nil
+            wscaps = json.obj_get(ccaps, "workspace")
+            if wscaps != nil
+              ae = json.obj_get_bool(wscaps, "applyEdit")
+              if ae != nil and ae
+                client_apply_edit = true
+              end
+            end
+          end
+        end
         if id_opt != nil
           caps = json.j_obj([
-            JsonField.new("textDocumentSync", json.j_int(1)),
-            JsonField.new("documentSymbolProvider", json.j_bool(true)),
-            JsonField.new("definitionProvider", json.j_bool(true)),
-            JsonField.new("hoverProvider", json.j_bool(true)),
-            JsonField.new("completionProvider", json.j_obj([
-              JsonField.new("triggerCharacters", json.j_arr([json.j_str(".")]))
-            ]))
-          ])
+              JsonField.new("textDocumentSync", json.j_int(1)),
+              JsonField.new("documentSymbolProvider", json.j_bool(true)),
+              JsonField.new("definitionProvider", json.j_bool(true)),
+              JsonField.new("hoverProvider", json.j_bool(true)),
+              JsonField.new("completionProvider", json.j_obj([
+                    JsonField.new("triggerCharacters", json.j_arr([json.j_str(".")]))
+                  ])),
+              JsonField.new("selectionRangeProvider", json.j_bool(true)),
+              JsonField.new("codeActionProvider", json.j_bool(true)),
+              JsonField.new("executeCommandProvider", json.j_obj([
+                    JsonField.new("commands", json.j_arr([json.j_str("h.projectionalEdit")]))
+                  ]))
+            ])
           info = json.j_obj([
-            JsonField.new("name", json.j_str("hl-lsp")),
-            JsonField.new("version", json.j_str("0.1.0"))
-          ])
+              JsonField.new("name", json.j_str("hl-lsp")),
+              JsonField.new("version", json.j_str("0.1.0"))
+            ])
           send_response(id_opt, json.j_obj([
-            JsonField.new("capabilities", caps),
-            JsonField.new("serverInfo", info)
-          ]))
+                JsonField.new("capabilities", caps),
+                JsonField.new("serverInfo", info)
+              ]))
         end
       elsif method == "initialized" or method == "$/cancelRequest"
       elsif method == "shutdown"
@@ -1796,6 +2274,159 @@ def main() -> I32
               send_response(id_opt, handle_completion(uri, txt, line0, col0, doc_paths))
             else
               send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "textDocument/selectionRange"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            pos_val = json.obj_get(params_opt, "positions")
+            if td != nil and pos_val != nil
+              pos_arr = json.as_arr(pos_val)
+              if pos_arr != nil
+                uri = json.obj_get_str(td, "uri") ?? ""
+                txt = resolve_doc_text(docs, uri)
+                send_response(id_opt, handle_selection_range(uri, txt, pos_arr))
+              else
+                send_error_response(id_opt, -32602, "positions param must be an array")
+              end
+            else
+              send_error_response(id_opt, -32602, "missing textDocument or positions param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "textDocument/codeAction"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            rng = json.obj_get(params_opt, "range")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              line0: I64 = 0
+              col0: I64 = 0
+              if rng != nil
+                st = json.obj_get(rng, "start")
+                if st != nil
+                  line0 = json.obj_get_i64(st, "line") ?? 0
+                  col0 = json.obj_get_i64(st, "character") ?? 0
+                end
+              end
+              txt = resolve_doc_text(docs, uri)
+              send_response(id_opt, handle_code_action(uri, txt, line0, col0, params_opt))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "workspace/executeCommand"
+        if id_opt != nil
+          if params_opt != nil
+            cmd_name = json.obj_get_str(params_opt, "command") ?? ""
+            if cmd_name == "h.projectionalEdit"
+              args_val = json.obj_get(params_opt, "arguments")
+              args_arr: Array[JsonValue]? = nil
+              if args_val != nil
+                args_arr = json.as_arr(args_val)
+              end
+              if args_arr != nil and args_arr.len >= 3
+                uri = json.as_str(args_arr[0]) ?? ""
+                op = json.as_str(args_arr[1]) ?? ""
+                nid = (json.as_i64(args_arr[2]) ?? 0).to_i32
+                arg = ""
+                if args_arr.len >= 4
+                  arg = json.as_str(args_arr[3]) ?? ""
+                end
+                txt = resolve_doc_text(docs, uri)
+                res_obj = handle_projectional_edit(uri, txt, op, nid, arg)
+                if client_apply_edit and (json.obj_get_bool(res_obj, "ok") ?? false)
+                  ev = json.obj_get(res_obj, "edit")
+                  if ev != nil
+                    next_server_req_id += 1
+                    send_apply_edit_request(next_server_req_id, "H Projectional Edit", ev)
+                  end
+                end
+                send_response(id_opt, res_obj)
+              else
+                send_error_response(id_opt, -32602, "h.projectionalEdit expects arguments: [uri, op, node_id, arg?]")
+              end
+            else
+              send_error_response(id_opt, -32602, "unknown command: #{cmd_name}")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "h/projectionalView"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              mode = json.obj_get_str(params_opt, "mode") ?? "outline"
+              show_ids = json.obj_get_bool(params_opt, "showIds") ?? json.obj_get_bool(params_opt, "show_ids") ?? false
+              txt = resolve_doc_text(docs, uri)
+              send_response(id_opt, handle_projectional_view(uri, txt, mode, show_ids))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "h/projectionalTree"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              txt = resolve_doc_text(docs, uri)
+              send_response(id_opt, handle_projectional_tree(uri, txt))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "h/projectionalHoles"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            if td != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              txt = resolve_doc_text(docs, uri)
+              send_response(id_opt, handle_projectional_holes(uri, txt))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument param")
+            end
+          else
+            send_error_response(id_opt, -32602, "missing params")
+          end
+        end
+      elsif method == "h/projectionalEdit"
+        if id_opt != nil
+          if params_opt != nil
+            td = json.obj_get(params_opt, "textDocument")
+            op_opt = json.obj_get_str(params_opt, "op")
+            if td != nil and op_opt != nil
+              uri = json.obj_get_str(td, "uri") ?? ""
+              nid_opt = json.obj_get_i64(params_opt, "nodeId")
+              if nid_opt == nil
+                nid_opt = json.obj_get_i64(params_opt, "node_id")
+              end
+              nid = (nid_opt ?? 0).to_i32
+              arg = json.obj_get_str(params_opt, "arg") ?? ""
+              txt = resolve_doc_text(docs, uri)
+              send_response(id_opt, handle_projectional_edit(uri, txt, op_opt, nid, arg))
+            else
+              send_error_response(id_opt, -32602, "missing textDocument or op param")
             end
           else
             send_error_response(id_opt, -32602, "missing params")

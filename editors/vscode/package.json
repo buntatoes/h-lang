@@ -1,7 +1,7 @@
 {
   "name": "h-language",
   "displayName": "H Programming Language",
-  "description": "Syntax highlighting and language configuration for H (.hln)",
+  "description": "Syntax highlighting, language configuration, and projectional editing tasks (hlproj / hl-lsp) for H (.hln)",
   "version": "0.1.0",
   "engines": {
     "vscode": "^1.80.0"
@@ -24,6 +24,105 @@
         "scopeName": "source.h",
         "path": "./syntaxes/h.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "h.projectionalView",
+        "title": "Projectional View",
+        "category": "H"
+      },
+      {
+        "command": "h.projectionalEdit",
+        "title": "Apply Projectional Edit",
+        "category": "H"
+      },
+      {
+        "command": "h.projectionalNextHole",
+        "title": "Next Projectional Hole",
+        "category": "H"
+      },
+      {
+        "command": "h.projectionalWrap",
+        "title": "Wrap Node in Block",
+        "category": "H"
+      },
+      {
+        "command": "h.projectionalUnwrap",
+        "title": "Unwrap Block",
+        "category": "H"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "hlproj",
+        "required": ["subcommand"],
+        "properties": {
+          "subcommand": {
+            "type": "string",
+            "enum": ["view", "apply", "check", "edit", "serve"],
+            "description": "hlproj subcommand to run."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["outline", "tree", "table", "source", "json"],
+            "description": "Projection view mode for hlproj view."
+          },
+          "ids": {
+            "type": "boolean",
+            "description": "Include node IDs in hlproj view output."
+          },
+          "holes": {
+            "type": "boolean",
+            "description": "List unresolved holes in hlproj view output."
+          },
+          "op": {
+            "type": "string",
+            "description": "Structural edit operation for hlproj apply."
+          },
+          "node": {
+            "type": "integer",
+            "description": "Target projectional node ID."
+          },
+          "arg": {
+            "type": "string",
+            "description": "Optional argument for the structural edit operation."
+          },
+          "inPlace": {
+            "type": "boolean",
+            "description": "Pass --in-place to hlproj apply."
+          },
+          "file": {
+            "type": "string",
+            "description": "Path to the .hln source file (defaults to current file)."
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "title": "H",
+      "properties": {
+        "h.lsp.path": {
+          "type": "string",
+          "default": "hl-lsp",
+          "description": "Path to the hl-lsp language server executable."
+        },
+        "h.proj.path": {
+          "type": "string",
+          "default": "hlproj",
+          "description": "Path to the hlproj projectional editor executable."
+        },
+        "h.proj.defaultView": {
+          "type": "string",
+          "enum": ["outline", "tree", "table", "source", "json"],
+          "default": "outline",
+          "description": "Default projection view mode requested from hl-lsp or hlproj."
+        },
+        "h.proj.showNodeIds": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include projectional node IDs in rendered views."
+        }
+      }
+    }
   }
 }

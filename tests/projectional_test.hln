@@ -1,0 +1,553 @@
+import test
+import json
+import str
+import "../tools/hlproj_core" as proj
+
+def find_node_id(doc: ProjDoc, kind: String, name: String) -> I32
+  i: Usize = 0
+  while i < doc.nodes.len
+    nd = doc.nodes[i]
+    if nd.kind == kind and (name.len == 0 or nd.name == name)
+      return nd.id
+    end
+    i += 1
+  end
+  -1
+end
+
+def find_hole_id_by_sort(doc: ProjDoc, sort: String) -> I32
+  i: Usize = 0
+  while i < doc.nodes.len
+    nd = doc.nodes[i]
+    if nd.is_hole and nd.hole_sort == sort
+      return nd.id
+    end
+    i += 1
+  end
+  -1
+end
+
+def test_load_and_source_roundtrip() -> Void
+  src = "import str\n\nconst max_items: I64 = 16\n\ninterface Renderable\n  mut def draw(scale: I64) -> String\nend\n\nenum Shape\n  circle(I64)\n  empty = 0\nend\n\nstruct Box\n  priv width: U16 : 12\n  height: I64\n\n  def initialize(@width: U16 = 4, @height: I64 = 8)\n  end\n\n  @[nogc]\n  def area() -> I64\n    @height * 2\n  end\nend\n\ndef compute(a: I64, b: I64) -> I64\n  c = (a + b) * (a - (b - 1))\n  if c > 10\n    return c\n  elsif c < 0\n    return 0\n  else\n    return 1\n  end\nend\n"
+  doc = proj.proj_load(src, "sample.hln")
+  test.assert(doc.ok, "sample module parses cleanly")
+  test.assert_eq_i64(doc.hole_count.to_i64, 0, "sample module has 0 holes")
+  test.assert(doc.nodes.len > 10, "sample module indexed AST nodes")
+
+  rendered1 = proj.proj_render_view(doc, "source", false)
+  test.assert(str.contains(rendered1, "(a + b) * (a - (b - 1))"), "operator precedence parens preserved")
+  test.assert(str.contains(rendered1, "priv width: U16 : 12"), "bitfield and priv preserved")
+  test.assert(str.contains(rendered1, "elsif c < 0"), "elsif branch preserved")
+
+  doc2 = proj.proj_load(rendered1, "sample.hln")
+  test.assert(doc2.ok, "round-tripped source parses cleanly")
+  rendered2 = proj.proj_render_view(doc2, "source", false)
+  test.assert_eq_str(rendered2, rendered1, "canonical source projection is idempotent")
+end
+
+def test_canonical_typed_holes_and_roundtrip() -> Void
+  src = "struct Holder\n  val: HoleType\n  items: Array[HoleType]\nend\n\ndef process(x: I64) -> I64\n  y = __hole_expr__\n  __hole_stmt__()\n  match x\n  when __hole_pat__\n    return y\n  else\n    return 0\n  end\nend\n"
+  doc = proj.proj_load(src, "holes.hln")
+  test.assert(doc.ok, "source with all 4 hole sorts parses cleanly")
+  test.assert_eq_i64(doc.hole_count.to_i64, 5, "detected 5 holes (2 Type + 1 Expr + 1 Stmt + 1 Pattern)")
+
+  hjson = proj.proj_holes_json(doc)
+  hp = json.parse(hjson)
+  saw_expr = false
+  saw_type = false
+  saw_stmt = false
+  saw_pat = false
+  match hp
+  when .ok(v)
+    arr = json.as_arr(v)
+    test.assert(arr != nil and arr.len == 5, "holes JSON has 5 entries")
+    if arr != nil
+      i: Usize = 0
+      while i < arr.len
+        hs = json.obj_get_str(arr[i], "hole_sort") ?? ""
+        if hs == "Expr"
+          saw_expr = true
+        elsif hs == "Type"
+          saw_type = true
+        elsif hs == "Stmt"
+          saw_stmt = true
+        elsif hs == "Pattern"
+          saw_pat = true
+        end
+        i += 1
+      end
+    end
+  when .err(_)
+    test.fail("proj_holes_json returned invalid JSON")
+  end
+  test.assert(saw_expr, "saw Expr hole")
+  test.assert(saw_type, "saw Type hole")
+  test.assert(saw_stmt, "saw Stmt hole")
+  test.assert(saw_pat, "saw Pattern hole")
+
+  vis = proj.proj_render_view(doc, "source", true)
+  test.assert(str.contains(vis, "⟨?Expr⟩"), "visual Expr hole glyph rendered")
+  test.assert(str.contains(vis, "⟨?Stmt⟩"), "visual Stmt hole glyph rendered")
+  test.assert(str.contains(vis, "⟨?Type⟩"), "visual Type hole glyph rendered")
+  test.assert(str.contains(vis, "⟨?Pattern⟩"), "visual Pattern hole glyph rendered")
+  test.assert(str.contains(vis, "[#"), "node id annotations rendered when show_ids=true")
+
+  canon = proj.proj_render_view(doc, "source", false)
+  doc2 = proj.proj_load(canon, "holes.hln")
+  test.assert(doc2.ok, "canonical source with holes round-trips cleanly")
+  test.assert_eq_i64(doc2.hole_count.to_i64, 5, "hole count preserved across round-trip")
+end
+
+def test_all_five_projection_views() -> Void
+  src = "interface Speaker\n  mut def speak(msg: String) -> Void\nend\n\nenum Kind\n  alpha(I64)\n  beta = 7\nend\n\npriv struct Item\n  priv tag: U8 : 4\n  count: I64\n\n  def initialize(@tag: U8 = 1, @count: I64 = 0)\n  end\nend\n\n@[nogc]\ndef run(k: Kind) -> I64\n  if true\n    with_arena(1024) do |a|\n      match k\n      when .alpha(v)\n        return v\n      when .beta\n        return 7\n      end\n    end\n  end\n  0\nend\n"
+  doc = proj.proj_load(src, "views.hln")
+  test.assert(doc.ok, "views fixture parsed")
+
+  outline = proj.proj_render_view(doc, "outline", true)
+  test.assert(str.contains(outline, "priv struct Item (2 fields, 1 methods)"), "outline shows priv struct counts")
+  test.assert(str.contains(outline, "@[nogc] def run"), "outline shows @[nogc] fn")
+  test.assert(str.contains(outline, "enum Kind (2 variants"), "outline shows enum variant count")
+  test.assert(str.contains(outline, "with_arena(1024) |a|"), "outline shows nested with_arena")
+  test.assert(str.contains(outline, "match k (2 arms)"), "outline shows nested match")
+
+  tree = proj.proj_render_view(doc, "tree", true)
+  test.assert(str.contains(tree, "[#1] module"), "tree starts with root module")
+  test.assert(str.contains(tree, "interface \"Speaker\""), "tree includes interface")
+  test.assert(str.contains(tree, "expr_match"), "tree includes match node")
+
+  tbl = proj.proj_render_view(doc, "table", true)
+  test.assert(str.contains(tbl, "| Name") and str.contains(tbl, "| Visibility") and str.contains(tbl, "| Bitfield") and str.contains(tbl, "| Default"), "table has struct columns")
+  test.assert(str.contains(tbl, ":4"), "table shows bitfield width")
+  test.assert(str.contains(tbl, "| Variant") and str.contains(tbl, "| Payload") and str.contains(tbl, "| Discriminant"), "table has enum columns")
+  test.assert(str.contains(tbl, "| Method") and str.contains(tbl, "| Mut") and str.contains(tbl, "| Params") and str.contains(tbl, "| Return"), "table has interface columns")
+  test.assert(str.contains(tbl, "| Pattern") and str.contains(tbl, "| Guard") and str.contains(tbl, "| Body"), "table has match columns")
+
+  jraw = proj.proj_render_view(doc, "json", true)
+  jp = json.parse(jraw)
+  match jp
+  when .ok(v)
+    test.assert_eq_str(json.obj_get_str(v, "path") ?? "", "views.hln", "json path")
+    test.assert_eq_bool(json.obj_get_bool(v, "ok") ?? false, true, "json ok")
+    test.assert_eq_i64(json.obj_get_i64(v, "hole_count") ?? -1, 0, "json hole_count")
+    narr = json.as_arr(json.obj_get(v, "nodes") ?? json.j_null())
+    test.assert(narr != nil and narr.len > 10, "json nodes populated")
+  when .err(_)
+    test.fail("json view produced invalid JSON")
+  end
+end
+
+def test_selection_ranges_and_code_actions() -> Void
+  src = "def add_one(x: I64) -> I64\n  y = x + 1\n  return y\nend\n"
+  doc = proj.proj_load(src, "sel.hln")
+  test.assert(doc.ok, "sel fixture parsed")
+
+  # Position at 'x' inside 'y = x + 1' on line 2, col 7
+  sraw = proj.proj_selection_ranges_json(doc, 2, 7)
+  sp = json.parse(sraw)
+  match sp
+  when .ok(v)
+    arr = json.as_arr(v)
+    test.assert(arr != nil and arr.len >= 4, "selection ranges has nested chain >= 4")
+    if arr != nil and arr.len >= 4
+      k0 = json.obj_get_str(arr[0], "kind") ?? ""
+      klast = json.obj_get_str(arr[arr.len - 1], "kind") ?? ""
+      test.assert_eq_str(k0, "expr_ident", "innermost selection is expr_ident")
+      test.assert_eq_str(klast, "module", "outermost selection is module")
+    end
+  when .err(_)
+    test.fail("proj_selection_ranges_json returned invalid JSON")
+  end
+
+  caraw = proj.proj_code_actions_json(doc, 2, 7)
+  cap = json.parse(caraw)
+  saw_wrap_if = false
+  saw_extract = false
+  saw_nogc = false
+  match cap
+  when .ok(v)
+    arr = json.as_arr(v)
+    test.assert(arr != nil and arr.len >= 5, "code actions returned multiple structural edits")
+    if arr != nil
+      i: Usize = 0
+      while i < arr.len
+        op = json.obj_get_str(arr[i], "op") ?? ""
+        if op == "wrap_if"
+          saw_wrap_if = true
+        elsif op == "extract_let"
+          saw_extract = true
+        elsif op == "toggle_nogc"
+          saw_nogc = true
+        end
+        i += 1
+      end
+    end
+  when .err(_)
+    test.fail("proj_code_actions_json returned invalid JSON")
+  end
+  test.assert(saw_wrap_if, "code actions include wrap_if")
+  test.assert(saw_extract, "code actions include extract_let")
+  test.assert(saw_nogc, "code actions include toggle_nogc")
+end
+
+def test_fill_hole_all_four_sorts_and_validation() -> Void
+  src = "def f(a: HoleType, xs: Array[HoleType]) -> I64\n  v = __hole_expr__\n  __hole_stmt__()\n  match a\n  when __hole_pat__\n    return v\n  else\n    return 0\n  end\nend\n"
+  doc = proj.proj_load(src, "fill.hln")
+  test.assert_eq_i64(doc.hole_count.to_i64, 5, "initial 5 holes")
+
+  # Invalid syntax must fail and keep doc untouched
+  eh = find_hole_id_by_sort(doc, "Expr")
+  bad = proj.proj_apply_op(doc, "fill_hole", eh, "1 + +")
+  test.assert(!bad.ok, "invalid expr rejected by fill_hole")
+  test.assert_eq_i64(doc.hole_count.to_i64, 5, "hole count unchanged after failed fill_hole")
+
+  # Fill all 5 holes cleanly
+  r1 = proj.proj_apply_op(doc, "fill_hole", eh, "a + 1")
+  test.assert(r1.ok, "fill Expr hole succeeded")
+
+  th1 = find_hole_id_by_sort(doc, "Type")
+  r2 = proj.proj_apply_op(doc, "fill_hole", th1, "I64")
+  test.assert(r2.ok, "fill first Type hole succeeded")
+
+  th2 = find_hole_id_by_sort(doc, "Type")
+  r3 = proj.proj_apply_op(doc, "fill_hole", th2, "String")
+  test.assert(r3.ok, "fill nested Array[HoleType] hole succeeded")
+  test.assert(str.contains(r3.source, "Array[String]"), "nested Type hole became Array[String]")
+
+  sh = find_hole_id_by_sort(doc, "Stmt")
+  r4 = proj.proj_apply_op(doc, "fill_hole", sh, "v += 2")
+  test.assert(r4.ok, "fill Stmt hole succeeded")
+
+  ph = find_hole_id_by_sort(doc, "Pattern")
+  r5 = proj.proj_apply_op(doc, "fill_hole", ph, "42")
+  test.assert(r5.ok, "fill Pattern hole succeeded")
+  test.assert_eq_i64(r5.hole_count.to_i64, 0, "all holes resolved to 0")
+  test.assert(str.contains(r5.source, "when 42"), "Pattern hole replaced with 42")
+end
+
+def test_scoped_ast_rename() -> Void
+  src = "enum Mode\n  fast\n  slow\nend\n\nstruct Config\n  rate: I64\n\n  def initialize(@rate: I64)\n  end\n\n  def get_rate() -> I64\n    @rate\n  end\nend\n\ndef helper(val: I64, cfg: Config) -> I64\n  val + cfg.rate\nend\n\ndef other(val: I64, m: Mode) -> I64\n  c = Config { rate: val }\n  match m\n  when .fast\n    return helper(val, c)\n  when .slow\n    return 0\n  end\nend\n"
+  doc = proj.proj_load(src, "ren.hln")
+  test.assert(doc.ok, "rename fixture parsed")
+
+  # Rename param 'val' in helper only -> must not rename 'val' in other()
+  p_id = find_node_id(doc, "param", "val")
+  r1 = proj.proj_apply_op(doc, "rename", p_id, "amount")
+  test.assert(r1.ok, "local param rename ok")
+  test.assert(str.contains(r1.source, "def helper(amount: I64"), "helper param renamed")
+  test.assert(str.contains(r1.source, "amount + cfg.rate"), "helper body ref renamed")
+  test.assert(str.contains(r1.source, "def other(val: I64"), "other param NOT renamed")
+
+  # Rename top-level fn 'helper' -> updates call in other()
+  fn_id = find_node_id(doc, "fn", "helper")
+  r2 = proj.proj_apply_op(doc, "rename", fn_id, "compute_score")
+  test.assert(r2.ok, "fn rename ok")
+  test.assert(str.contains(r2.source, "return compute_score(val, c)"), "call site updated")
+
+  # Rename struct 'Config' -> updates param type and struct literal
+  st_id = find_node_id(doc, "struct", "Config")
+  r3 = proj.proj_apply_op(doc, "rename", st_id, "Settings")
+  test.assert(r3.ok, "struct rename ok")
+  test.assert(str.contains(r3.source, "cfg: Settings"), "param type updated")
+  test.assert(str.contains(r3.source, "Settings {"), "struct literal updated")
+
+  # Rename field 'rate' -> updates @rate, @rate param, cfg.rate, struct literal field
+  fld_id = find_node_id(doc, "field", "rate")
+  r4 = proj.proj_apply_op(doc, "rename", fld_id, "speed")
+  test.assert(r4.ok, "field rename ok")
+  test.assert(str.contains(r4.source, "@speed"), "ivar updated")
+  test.assert(str.contains(r4.source, "cfg.speed"), "field access updated")
+  test.assert(str.contains(r4.source, "speed: val"), "struct lit field updated")
+
+  # Rename enum variant 'fast' -> updates pattern .fast
+  var_id = find_node_id(doc, "variant", "fast")
+  r5 = proj.proj_apply_op(doc, "rename", var_id, "turbo")
+  test.assert(r5.ok, "variant rename ok")
+  test.assert(str.contains(r5.source, "when .turbo"), "match pattern updated")
+
+  # Reject invalid identifier (keyword and wrong case)
+  st_id2 = find_node_id(doc, "struct", "Settings")
+  bad_case = proj.proj_apply_op(doc, "rename", st_id2, "lowercase")
+  test.assert(!bad_case.ok, "lowercase rejected for struct rename")
+  fn_id2 = find_node_id(doc, "fn", "compute_score")
+  bad_kw = proj.proj_apply_op(doc, "rename", fn_id2, "def")
+  test.assert(!bad_kw.ok, "keyword rejected for fn rename")
+end
+
+def test_wrap_unwrap_and_extract_let() -> Void
+  src = "def work(x: I64) -> I64\n  return x + 10\nend\n"
+  doc = proj.proj_load(src, "wrap.hln")
+  test.assert(doc.ok, "wrap fixture parsed")
+
+  # Extract binary expr 'x + 10' into local binding 'sum'
+  bin_id = find_node_id(doc, "expr_binary", "+")
+  re = proj.proj_apply_op(doc, "extract_let", bin_id, "sum")
+  test.assert(re.ok, "extract_let succeeded")
+  test.assert(str.contains(re.source, "sum = x + 10"), "extracted local binding created")
+  test.assert(str.contains(re.source, "return sum"), "extracted expr replaced with binding")
+
+  # Wrap 'sum = x + 10' in if, then unwrap it back
+  sv_id = find_node_id(doc, "stmt_var", "sum")
+  rw = proj.proj_apply_op(doc, "wrap_if", sv_id, "x > 0")
+  test.assert(rw.ok, "wrap_if succeeded")
+  test.assert(str.contains(rw.source, "if x > 0"), "if wrapper inserted")
+
+  if_id = find_node_id(doc, "stmt_if", "")
+  ru = proj.proj_apply_op(doc, "unwrap", if_id, "")
+  test.assert(ru.ok, "unwrap if succeeded")
+  test.assert(!str.contains(ru.source, "if x > 0"), "if wrapper removed")
+  test.assert(str.contains(ru.source, "sum = x + 10"), "inner stmt preserved after unwrap")
+
+  # Wrap in with_arena, then unwrap
+  sv_id2 = find_node_id(doc, "stmt_var", "sum")
+  ra = proj.proj_apply_op(doc, "wrap_arena", sv_id2, "2048")
+  test.assert(ra.ok, "wrap_arena succeeded")
+  test.assert(str.contains(ra.source, "with_arena(2048) do |arena|"), "arena wrapper inserted")
+  wa_id = find_node_id(doc, "stmt_with_arena", "arena")
+  rua = proj.proj_apply_op(doc, "unwrap", wa_id, "")
+  test.assert(rua.ok, "unwrap arena succeeded")
+
+  # Wrap in while and wrap in match
+  sv_id3 = find_node_id(doc, "stmt_var", "sum")
+  rwh = proj.proj_apply_op(doc, "wrap_while", sv_id3, "")
+  test.assert(rwh.ok, "wrap_while succeeded")
+  test.assert(str.contains(rwh.source, "while __hole_expr__"), "while wrapper with Expr hole inserted")
+  wh_id = find_node_id(doc, "stmt_while", "")
+  rm = proj.proj_apply_op(doc, "wrap_match", wh_id, "x")
+  test.assert(rm.ok, "wrap_match succeeded")
+  test.assert(str.contains(rm.source, "match x"), "match wrapper inserted")
+end
+
+def test_insert_move_delete_and_toggles() -> Void
+  src = "struct Pair\n  a: I64\n  b: I64\n\n  def sum() -> I64\n    @a + @b\n  end\nend\n\ndef first() -> I64\n  x = 1\n  y = 2\n  x + y\nend\n"
+  doc = proj.proj_load(src, "ops.hln")
+  test.assert(doc.ok, "ops fixture parsed")
+
+  # Toggle priv, nogc, mut
+  fn_id = find_node_id(doc, "fn", "first")
+  r1 = proj.proj_apply_op(doc, "toggle_priv", fn_id, "")
+  test.assert(r1.ok and str.contains(r1.source, "priv def first"), "toggle_priv on fn")
+  fn_id = find_node_id(doc, "fn", "first")
+  r2 = proj.proj_apply_op(doc, "toggle_nogc", fn_id, "")
+  test.assert(r2.ok and str.contains(r2.source, "@[nogc]"), "toggle_nogc on fn")
+  m_id = find_node_id(doc, "method", "sum")
+  r3 = proj.proj_apply_op(doc, "toggle_mut", m_id, "")
+  test.assert(r3.ok and str.contains(r3.source, "mut def sum"), "toggle_mut on method")
+
+  # Move field 'b' up above 'a'
+  fb_id = find_node_id(doc, "field", "b")
+  r4 = proj.proj_apply_op(doc, "move_up", fb_id, "")
+  test.assert(r4.ok, "move_up field ok")
+  pb = str.index_of(r4.source, "b: I64") ?? 9999
+  pa = str.index_of(r4.source, "a: I64") ?? 0
+  test.assert(pb < pa, "field b now precedes field a")
+
+  # Move top-level fn 'first' up above 'Pair'
+  fn_id = find_node_id(doc, "fn", "first")
+  r5 = proj.proj_apply_op(doc, "move_up", fn_id, "")
+  test.assert(r5.ok, "move_up top-level fn ok")
+  pf = str.index_of(r5.source, "def first") ?? 9999
+  ps = str.index_of(r5.source, "struct Pair") ?? 0
+  test.assert(pf < ps, "fn first now precedes struct Pair")
+
+  # Insert child field, param, top-level enum, and statement after
+  st_id = find_node_id(doc, "struct", "Pair")
+  r6 = proj.proj_apply_op(doc, "insert_child", st_id, "field")
+  test.assert(r6.ok and str.contains(r6.source, "field: HoleType"), "insert_child field template")
+
+  fn_id = find_node_id(doc, "fn", "first")
+  r7 = proj.proj_apply_op(doc, "insert_child", fn_id, "param")
+  test.assert(r7.ok and str.contains(r7.source, "arg: HoleType"), "insert_child param template")
+
+  r8 = proj.proj_apply_op(doc, "insert_child", 1, "enum")
+  test.assert(r8.ok and str.contains(r8.source, "enum NewEnum"), "insert_child enum on module")
+
+  en_id = find_node_id(doc, "enum", "NewEnum")
+  r8b = proj.proj_apply_op(doc, "insert_child", en_id, "variant")
+  test.assert(r8b.ok and str.contains(r8b.source, "variant"), "insert_child variant on enum")
+
+  st_id2 = find_node_id(doc, "struct", "Pair")
+  r8c = proj.proj_apply_op(doc, "insert_child", st_id2, "method")
+  test.assert(r8c.ok and str.contains(r8c.source, "def new_method()"), "insert_child method on struct")
+
+  r8d = proj.proj_apply_op(doc, "insert_child", 1, "interface")
+  test.assert(r8d.ok and str.contains(r8d.source, "interface NewInterface"), "insert_child interface on module")
+  if_id = find_node_id(doc, "interface", "NewInterface")
+  r8e = proj.proj_apply_op(doc, "insert_child", if_id, "method")
+  test.assert(r8e.ok and str.contains(r8e.source, "def method()"), "insert_child method on interface")
+
+  sx_id = find_node_id(doc, "stmt_var", "x")
+  r9 = proj.proj_apply_op(doc, "insert_after", sx_id, "z = 3")
+  test.assert(r9.ok and str.contains(r9.source, "z = 3"), "insert_after raw stmt snippet")
+  sx_id2 = find_node_id(doc, "stmt_var", "x")
+  r9b = proj.proj_apply_op(doc, "insert_before", sx_id2, "let")
+  test.assert(r9b.ok and str.contains(r9b.source, "val = __hole_expr__"), "insert_before let template")
+
+  # Delete required expr slot -> replaces with canonical Expr hole
+  sz_id = find_node_id(doc, "stmt_var", "z")
+  sz_nd = proj.proj_node_by_id(doc, sz_id)
+  test.assert(sz_nd != nil and sz_nd.children.len > 0, "stmt z has value child")
+  if sz_nd != nil and sz_nd.children.len > 0
+    val_id = sz_nd.children[0]
+    r10 = proj.proj_apply_op(doc, "delete", val_id, "")
+    test.assert(r10.ok and str.contains(r10.source, "z = __hole_expr__"), "deleting required expr inserts Expr hole")
+  end
+end
+
+def test_undo_redo_and_parse_error_resilience() -> Void
+  src = "def ping() -> I64\n  1\nend\n"
+  doc = proj.proj_load(src, "undo.hln")
+  orig = doc.source
+
+  fn_id = find_node_id(doc, "fn", "ping")
+  r1 = proj.proj_apply_op(doc, "toggle_priv", fn_id, "")
+  test.assert(r1.ok and str.contains(r1.source, "priv def ping"), "step 1 ok")
+  after1 = r1.source
+
+  fn_id2 = find_node_id(doc, "fn", "ping")
+  r2 = proj.proj_apply_op(doc, "rename", fn_id2, "pong")
+  test.assert(r2.ok and str.contains(r2.source, "priv def pong"), "step 2 ok")
+  after2 = r2.source
+
+  u1 = proj.proj_apply_op(doc, "undo", 1, "")
+  test.assert(u1.ok, "undo 1 ok")
+  test.assert_eq_str(u1.source, after1, "undo 1 restores step 1")
+
+  u2 = proj.proj_apply_op(doc, "undo", 1, "")
+  test.assert(u2.ok, "undo 2 ok")
+  test.assert_eq_str(u2.source, orig, "undo 2 restores original")
+
+  u3 = proj.proj_apply_op(doc, "undo", 1, "")
+  test.assert(!u3.ok, "undo on empty stack returns false")
+
+  rd1 = proj.proj_apply_op(doc, "redo", 1, "")
+  test.assert(rd1.ok and rd1.source == after1, "redo 1 restores step 1")
+  rd2 = proj.proj_apply_op(doc, "redo", 1, "")
+  test.assert(rd2.ok and rd2.source == after2, "redo 2 restores step 2")
+
+  # Broken syntax file loads safely with diagnostics + fallback hole detection
+  broken = "def broken(\n  x = __hole_expr__\n"
+  bdoc = proj.proj_load(broken, "broken.hln")
+  test.assert(!bdoc.ok, "broken file marks ok=false")
+  test.assert(bdoc.diagnostics.len >= 1, "broken file captures parse diagnostic")
+  test.assert_eq_i64(bdoc.hole_count.to_i64, 1, "broken file still detects fallback Expr hole")
+  bj = proj.proj_render_view(bdoc, "json", true)
+  match json.parse(bj)
+  when .ok(v)
+    test.assert_eq_bool(json.obj_get_bool(v, "ok") ?? true, false, "broken json ok=false")
+  when .err(_)
+    test.fail("broken file json view invalid")
+  end
+  brej = proj.proj_apply_op(bdoc, "toggle_priv", 1, "")
+  test.assert(!brej.ok, "apply_op safely rejects broken document")
+end
+
+def test_literal_roundtrip_and_scoped_rename_invariants() -> Void
+  # 1. Float literals outside default %g decimal range must expand to valid plain-decimal H literals
+  fsrc = "def lits() -> F64\n  a = 0.000001\n  b = 0.000000000001\n  c = 1000000000000000000000000000000.0\n  a + b + c\nend\n"
+  fdoc = proj.proj_load(fsrc, "lits.hln")
+  test.assert(fdoc.ok, "float literals file loads")
+  fr1 = proj.proj_render_view(fdoc, "source", false)
+  test.assert(!str.contains(fr1, "e-") and !str.contains(fr1, "e+") and !str.contains(fr1, "E-") and !str.contains(fr1, "E+"), "rendered float literals have no exponent notation")
+  test.assert(str.contains(fr1, "0.000001"), "small float literal rendered as plain decimal")
+  test.assert(str.contains(fr1, "0.000000000001"), "tiny float literal rendered as plain decimal")
+  test.assert(str.contains(fr1, "1000000000000000000000000000000.0"), "large float literal rendered as plain decimal")
+  fdoc2 = proj.proj_load(fr1, "lits2.hln")
+  test.assert(fdoc2.ok, "rendered float literals re-parse cleanly")
+  fr2 = proj.proj_render_view(fdoc2, "source", false)
+  test.assert_eq_str(fr1, fr2, "float literal source rendering is idempotent")
+
+  # 2. Large U64 integer literals (high bit set) must stay positive and idempotent
+  usrc = "def masks() -> U64\n  hi: U64 = 0x8000000000000000\n  all: U64 = 0xFFFFFFFFFFFFFFFF\n  neg: I64 = -9223372036854775808\n  hi ^ all\nend\n"
+  udoc = proj.proj_load(usrc, "u64.hln")
+  test.assert(udoc.ok, "u64 literals file loads")
+  ur1 = proj.proj_render_view(udoc, "source", false)
+  test.assert(str.contains(ur1, "9223372036854775808"), "0x8000000000000000 stays unsigned")
+  test.assert(str.contains(ur1, "18446744073709551615"), "0xFFFFFFFFFFFFFFFF stays unsigned")
+  test.assert(!str.contains(ur1, "--"), "no double negation emitted")
+  udoc2 = proj.proj_load(ur1, "u64_2.hln")
+  test.assert(udoc2.ok, "rendered u64 literals re-parse cleanly")
+  ur2 = proj.proj_render_view(udoc2, "source", false)
+  test.assert_eq_str(ur1, ur2, "u64 literal source rendering is idempotent")
+
+  # 3. Scoped rename: renaming outer param must not touch shadowing for/with_arena binders,
+  #    and renaming inner for binder or expr_ident inside for must not touch outer param
+  ssrc = "def f(x: I64) -> I64\n  total: I64 = x\n  for x in 0..x\n    total = total + x\n  end\n  with_arena(4096) do |x|\n    _ = x\n  end\n  total + x\nend\n"
+  sdoc = proj.proj_load(ssrc, "shadow.hln")
+  test.assert(sdoc.ok, "shadowing file loads")
+  px_id = find_node_id(sdoc, "param", "x")
+  test.assert(px_id > 0, "found outer param x")
+  rp = proj.proj_apply_op(sdoc, "rename", px_id, "outer_x")
+  test.assert(rp.ok, "rename outer param ok")
+  test.assert(str.contains(rp.source, "def f(outer_x: I64) -> I64"), "outer param renamed")
+  test.assert(str.contains(rp.source, "for x in 0..outer_x"), "for iter renamed, shadowing for var preserved")
+  test.assert(str.contains(rp.source, "total = total + x"), "for body keeps inner x")
+  test.assert(str.contains(rp.source, "with_arena(4096) do |x|"), "with_arena binder preserved")
+  test.assert(str.contains(rp.source, "total + outer_x"), "trailing outer ref renamed")
+
+  # Rename stmt_for directly on fresh doc: outer param x must remain untouched
+  sdoc2 = proj.proj_load(ssrc, "shadow2.hln")
+  for_id = find_node_id(sdoc2, "stmt_for", "x")
+  test.assert(for_id > 0, "found stmt_for x")
+  rf = proj.proj_apply_op(sdoc2, "rename", for_id, "idx")
+  test.assert(rf.ok, "rename stmt_for ok")
+  test.assert(str.contains(rf.source, "def f(x: I64) -> I64"), "outer param x preserved when renaming stmt_for")
+  test.assert(str.contains(rf.source, "for idx in 0..x"), "for var renamed while iter keeps outer x")
+  test.assert(str.contains(rf.source, "total = total + idx"), "for body updated to idx")
+  test.assert(str.contains(rf.source, "total + x"), "outer trailing x preserved")
+
+  # Rename expr_ident inside for body: binds to innermost for var, not outer param
+  sdoc3 = proj.proj_load(ssrc, "shadow3.hln")
+  inner_id: I32 = 0
+  ni: Usize = 0
+  while ni < sdoc3.nodes.len
+    nd = sdoc3.nodes[ni]
+    if nd.kind == "expr_ident" and nd.name == "x" and nd.line == 4
+      inner_id = nd.id
+      break
+    end
+    ni += 1
+  end
+  test.assert(inner_id > 0, "found inner expr_ident x on line 4")
+  ri = proj.proj_apply_op(sdoc3, "rename", inner_id, "loop_i")
+  test.assert(ri.ok, "rename inner expr_ident ok")
+  test.assert(str.contains(ri.source, "def f(x: I64) -> I64"), "outer param preserved when renaming inner ident")
+  test.assert(str.contains(ri.source, "for loop_i in 0..x"), "inner binder renamed from inner ident")
+  test.assert(str.contains(ri.source, "total = total + loop_i"), "inner ref renamed")
+
+  # 4. Renaming @ivar (expr_ivar) updates field decl, struct literals, and .field reads across module
+  isrc = "struct Box\n  x: I64\n  def get() -> I64\n    @x\n  end\nend\n\ndef make_box(v: I64) -> I64\n  b = Box { x: v }\n  b.x\nend\n"
+  idoc = proj.proj_load(isrc, "ivar.hln")
+  test.assert(idoc.ok, "ivar file loads")
+  iv_id = find_node_id(idoc, "expr_ivar", "x")
+  test.assert(iv_id > 0, "found expr_ivar x")
+  riv = proj.proj_apply_op(idoc, "rename", iv_id, "val")
+  test.assert(riv.ok, "rename expr_ivar ok")
+  test.assert(str.contains(riv.source, "val: I64"), "struct field decl renamed")
+  test.assert(str.contains(riv.source, "@val"), "ivar ref renamed")
+  test.assert(str.contains(riv.source, "Box { val: v }"), "struct literal field renamed")
+  test.assert(str.contains(riv.source, "b.val"), "external field access renamed")
+
+  # 5. Renaming a closure param must not rename an outer variable of the same name
+  csrc = "def outer(x: I64) -> I64\n  f = fn(x: I64) -> I64 do x + 1 end\n  f(x)\nend\n"
+  cdoc = proj.proj_load(csrc, "closure_rename.hln")
+  test.assert(cdoc.ok, "closure file loads")
+  cl_param_id: I32 = 0
+  ci: Usize = 0
+  while ci < cdoc.nodes.len
+    nd = cdoc.nodes[ci]
+    if nd.kind == "param" and nd.name == "x" and nd.parent_id > 0
+      pnd = proj.proj_node_by_id(cdoc, nd.parent_id)
+      if pnd != nil and pnd.kind == "expr_closure"
+        cl_param_id = nd.id
+        break
+      end
+    end
+    ci += 1
+  end
+  test.assert(cl_param_id > 0, "found closure param x")
+  rc = proj.proj_apply_op(cdoc, "rename", cl_param_id, "n")
+  test.assert(rc.ok, "rename closure param ok")
+  test.assert(str.contains(rc.source, "def outer(x: I64) -> I64"), "outer param preserved")
+  test.assert(str.contains(rc.source, "fn(n: I64) -> I64 do n + 1 end"), "closure param and body renamed")
+  test.assert(str.contains(rc.source, "f(x)"), "outer call argument x preserved")
+end

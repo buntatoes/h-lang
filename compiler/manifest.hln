@@ -360,16 +360,16 @@ class DepSpec
   subdir: String
 
   def initialize(
-    @name: String,
-    @kind: I32,
-    @local_path: String,
-    @raw_local_path: String,
-    @url: String,
-    @github: String,
-    @tag: String,
-    @rev: String,
-    @subdir: String
-  )
+      @name: String,
+      @kind: I32,
+      @local_path: String,
+      @raw_local_path: String,
+      @url: String,
+      @github: String,
+      @tag: String,
+      @rev: String,
+      @subdir: String
+    )
   end
 end
 
@@ -486,6 +486,61 @@ class LinkSection
   end
 end
 
+class MemoryRequirements
+  explicit: Bool
+  model: String
+  gc: String
+  arena: Bool
+  arena_set: Bool
+  heap: Bool
+  heap_set: Bool
+  max_stack_bytes: U64
+  max_stack_set: Bool
+  min_heap_bytes: U64
+  min_heap_set: Bool
+  from_table: Bool
+  shorthand_model: String
+  table_model: String
+
+  def initialize()
+    @explicit = false
+    @model = ""
+    @gc = ""
+    @arena = false
+    @arena_set = false
+    @heap = false
+    @heap_set = false
+    @max_stack_bytes = 0
+    @max_stack_set = false
+    @min_heap_bytes = 0
+    @min_heap_set = false
+    @from_table = false
+    @shorthand_model = ""
+    @table_model = ""
+  end
+
+  def has_table_fields() -> Bool
+    @from_table or @table_model.len > 0 or (@model.len > 0 and @shorthand_model.len == 0) or @gc.len > 0 or @arena_set or @heap_set or @max_stack_set or @min_heap_set
+  end
+end
+
+class MemoryTarget
+  model: String
+  forbid_arena: Bool
+  forbid_heap: Bool
+  max_stack_bytes: U64
+  strict: Bool
+
+  def initialize(
+      @model: String,
+      @forbid_arena: Bool,
+      @forbid_heap: Bool,
+      @max_stack_bytes: U64,
+      @strict: Bool
+    )
+  end
+end
+
 class ManifestData
   found: Bool
   dir_path: String
@@ -507,6 +562,8 @@ class ManifestData
   link_macos: LinkSection
   link_freebsd: LinkSection
   err_msg: String?
+  memory: MemoryRequirements
+  memory_explicit: Bool
 
   def initialize()
     @found = false
@@ -529,6 +586,8 @@ class ManifestData
     @link_macos = LinkSection.new()
     @link_freebsd = LinkSection.new()
     @err_msg = nil
+    @memory = MemoryRequirements.new()
+    @memory_explicit = false
   end
 
   def find_patch(dep_name: String) -> DepSpec?
@@ -541,6 +600,37 @@ class ManifestData
     end
     nil
   end
+
+  def effective_freestanding() -> Bool
+    @freestanding or @memory.model == "freestanding" or @memory.shorthand_model == "freestanding" or @memory.table_model == "freestanding"
+  end
+
+  def effective_nogc() -> Bool
+    self.effective_freestanding() or @nogc or @memory.model == "nogc" or @memory.shorthand_model == "nogc" or @memory.table_model == "nogc" or @memory.gc == "forbidden"
+  end
+
+  def effective_memory_model() -> String
+    if self.effective_freestanding()
+      return "freestanding"
+    end
+    if self.effective_nogc()
+      return "nogc"
+    end
+    "gc"
+  end
+
+  def declared_memory_model() -> String
+    if self.effective_freestanding()
+      return "freestanding"
+    end
+    if self.effective_nogc()
+      return "nogc"
+    end
+    if @memory.model == "gc" or @memory.shorthand_model == "gc" or @memory.table_model == "gc" or @memory.gc == "required"
+      return "gc"
+    end
+    ""
+  end
 end
 
 class LockEntry
@@ -548,9 +638,17 @@ class LockEntry
   url: String
   sha256: String
   subdir: String
+  memory: String
 
   def initialize(@name: String, @url: String, @sha256: String, @subdir: String)
+    @memory = ""
   end
+end
+
+def mf_make_lock_entry(name: String, url: String, sha256: String, subdir: String, memory: String) -> LockEntry
+  e = LockEntry.new(name, url, sha256, subdir)
+  e.memory = memory
+  e
 end
 
 class LockFileData
@@ -584,18 +682,23 @@ class LockFileData
     ""
   end
 
-  def upsert_ex(name: String, url: String, sha256: String, subdir: String) -> Void
+  def upsert_mem(name: String, url: String, sha256: String, subdir: String, memory: String) -> Void
     i: Usize = 0
     while i < @entries.len
       if @entries[i].name == name
         @entries[i].url = url
         @entries[i].sha256 = sha256
         @entries[i].subdir = subdir
+        @entries[i].memory = memory
         return
       end
       i += 1
     end
-    @entries.push(LockEntry.new(name, url, sha256, subdir))
+    @entries.push(mf_make_lock_entry(name, url, sha256, subdir, memory))
+  end
+
+  def upsert_ex(name: String, url: String, sha256: String, subdir: String) -> Void
+    self.upsert_mem(name, url, sha256, subdir, "")
   end
 
   def upsert(name: String, url: String, sha256: String) -> Void
@@ -795,6 +898,366 @@ def mf_parse_link_kv(lsec: LinkSection, k: String, rhs_raw: String) -> Bool
   false
 end
 
+def mf_is_valid_memory_model(v: String) -> Bool
+  v == "gc" or v == "nogc" or v == "freestanding"
+end
+
+def mf_is_valid_memory_gc(v: String) -> Bool
+  v == "required" or v == "optional" or v == "forbidden"
+end
+
+def mf_parse_u64_toml(rhs_raw: String, out_val: Array[U64], out_err: Array[String]) -> Bool
+  t = mf_trim(rhs_raw)
+  if t.len == 0
+    out_err.push("expected non-negative integer")
+    return false
+  end
+  if t[0] == '-'
+    out_err.push("negative value '#{t}' is not allowed")
+    return false
+  end
+  start: Usize = 0
+  if t[0] == '+'
+    start = 1
+    if start >= t.len
+      out_err.push("invalid integer '#{t}'")
+      return false
+    end
+  end
+  acc: U64 = 0
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+  digits: Usize = 0
+  prev_us = false
+  i = start
+  while i < t.len
+    b = t[i]
+    if b == '_'
+      if digits == 0 or prev_us or i + 1 >= t.len
+        out_err.push("invalid integer '#{t}'")
+        return false
+      end
+      prev_us = true
+      i += 1
+      next
+    end
+    if b < '0' or b > '9'
+      out_err.push("invalid integer '#{t}'")
+      return false
+    end
+    prev_us = false
+    d = (b - '0').to_u64
+    if acc > (max_u64 - d) / 10
+      out_err.push("integer overflow '#{t}'")
+      return false
+    end
+    acc = acc * 10 + d
+    digits += 1
+    i += 1
+  end
+  if digits == 0
+    out_err.push("invalid integer '#{t}'")
+    return false
+  end
+  out_val.push(acc)
+  true
+end
+
+def mf_parse_memory_kv(cfg: ManifestData, mpath: String, k: String, rhs_raw: String) -> Void
+  mem = cfg.memory
+  mem.from_table = true
+  if k == "model" or k == "mode"
+    v = mf_unquote(rhs_raw)
+    if !mf_is_valid_memory_model(v)
+      if cfg.err_msg == nil
+        cfg.err_msg = "invalid [memory] #{k} '#{v}' in #{mpath} (expected \"gc\", \"nogc\", or \"freestanding\")"
+      end
+      return
+    end
+    if mem.table_model.len > 0
+      if cfg.err_msg == nil
+        if mem.table_model != v
+          cfg.err_msg = "conflicting [memory] model values '#{mem.table_model}' and '#{v}' in #{mpath}"
+        else
+          cfg.err_msg = "duplicate [memory] '#{k}' key in #{mpath}"
+        end
+      end
+      return
+    end
+    mem.table_model = v
+    mem.explicit = true
+  elsif k == "gc"
+    v = mf_unquote(rhs_raw)
+    if !mf_is_valid_memory_gc(v)
+      if cfg.err_msg == nil
+        cfg.err_msg = "invalid [memory] gc '#{v}' in #{mpath} (expected \"required\", \"optional\", or \"forbidden\")"
+      end
+      return
+    end
+    if mem.gc.len > 0
+      if cfg.err_msg == nil
+        cfg.err_msg = "duplicate [memory] 'gc' key in #{mpath}"
+      end
+      return
+    end
+    mem.gc = v
+    mem.explicit = true
+  elsif k == "arena"
+    if mem.arena_set
+      if cfg.err_msg == nil
+        cfg.err_msg = "duplicate [memory] 'arena' key in #{mpath}"
+      end
+      return
+    end
+    t = mf_trim(rhs_raw)
+    if t == "true"
+      mem.arena = true
+      mem.arena_set = true
+      mem.explicit = true
+    elsif t == "false"
+      mem.arena = false
+      mem.arena_set = true
+      mem.explicit = true
+    else
+      if cfg.err_msg == nil
+        cfg.err_msg = "invalid [memory] arena value '#{t}' in #{mpath} (expected true or false)"
+      end
+    end
+  elsif k == "heap"
+    if mem.heap_set
+      if cfg.err_msg == nil
+        cfg.err_msg = "duplicate [memory] 'heap' key in #{mpath}"
+      end
+      return
+    end
+    t = mf_trim(rhs_raw)
+    if t == "true"
+      mem.heap = true
+      mem.heap_set = true
+      mem.explicit = true
+    elsif t == "false"
+      mem.heap = false
+      mem.heap_set = true
+      mem.explicit = true
+    else
+      if cfg.err_msg == nil
+        cfg.err_msg = "invalid [memory] heap value '#{t}' in #{mpath} (expected true or false)"
+      end
+    end
+  elsif k == "max_stack_bytes"
+    if mem.max_stack_set
+      if cfg.err_msg == nil
+        cfg.err_msg = "duplicate [memory] 'max_stack_bytes' key in #{mpath}"
+      end
+      return
+    end
+    vals = Array[U64].new()
+    errs = Array[String].new()
+    if !mf_parse_u64_toml(rhs_raw, vals, errs)
+      if cfg.err_msg == nil
+        em = "invalid value"
+        if errs.len > 0
+          em = errs[0]
+        end
+        cfg.err_msg = "invalid [memory] max_stack_bytes in #{mpath}: #{em}"
+      end
+      return
+    end
+    mem.max_stack_bytes = vals[0]
+    mem.max_stack_set = true
+    mem.explicit = true
+  elsif k == "min_heap_bytes"
+    if mem.min_heap_set
+      if cfg.err_msg == nil
+        cfg.err_msg = "duplicate [memory] 'min_heap_bytes' key in #{mpath}"
+      end
+      return
+    end
+    vals = Array[U64].new()
+    errs = Array[String].new()
+    if !mf_parse_u64_toml(rhs_raw, vals, errs)
+      if cfg.err_msg == nil
+        em = "invalid value"
+        if errs.len > 0
+          em = errs[0]
+        end
+        cfg.err_msg = "invalid [memory] min_heap_bytes in #{mpath}: #{em}"
+      end
+      return
+    end
+    mem.min_heap_bytes = vals[0]
+    mem.min_heap_set = true
+    mem.explicit = true
+  else
+    if cfg.err_msg == nil
+      cfg.err_msg = "unknown key '#{k}' in [memory] in #{mpath}"
+    end
+  end
+end
+
+def mf_validate_manifest_memory(cfg: ManifestData, mpath: String) -> Void
+  if cfg.err_msg != nil
+    return
+  end
+  mem = cfg.memory
+  if mem.shorthand_model.len > 0 and mem.table_model.len > 0 and mem.shorthand_model != mem.table_model
+    cfg.err_msg = "conflicting memory model in #{mpath}: 'memory = \"#{mem.shorthand_model}\"' vs '[memory] model = \"#{mem.table_model}\"'"
+    return
+  end
+  if mem.table_model.len > 0
+    mem.model = mem.table_model
+  elsif mem.shorthand_model.len > 0
+    mem.model = mem.shorthand_model
+  end
+  if cfg.nogc or cfg.freestanding
+    mem.explicit = true
+  end
+
+  is_fs = cfg.freestanding or mem.model == "freestanding"
+  is_gc_model = (mem.model == "gc")
+  is_nogc_model = (mem.model == "nogc")
+
+  if is_gc_model and (cfg.freestanding or cfg.nogc or mem.gc == "forbidden")
+    cfg.err_msg = "contradictory memory settings in #{mpath}: model 'gc' cannot be combined with freestanding, nogc, or gc = \"forbidden\""
+    return
+  end
+  if cfg.freestanding and is_nogc_model
+    cfg.err_msg = "contradictory memory settings in #{mpath}: 'freestanding = true' conflicts with memory model 'nogc'"
+    return
+  end
+  if is_fs and (mem.gc == "required" or (mem.arena_set and mem.arena) or (mem.heap_set and mem.heap) or mem.min_heap_bytes > 0)
+    cfg.err_msg = "contradictory memory settings in #{mpath}: freestanding mode cannot require gc, arena, heap, or min_heap_bytes"
+    return
+  end
+  if (cfg.nogc or is_nogc_model) and mem.gc == "required"
+    cfg.err_msg = "contradictory memory settings in #{mpath}: nogc mode cannot be combined with gc = \"required\""
+    return
+  end
+  cfg.memory_explicit = mem.explicit
+end
+
+def format_memory_summary(cfg: ManifestData) -> String
+  if !cfg.memory_explicit
+    return ""
+  end
+  parts = Array[String].new()
+  dm = cfg.declared_memory_model()
+  if dm.len > 0
+    parts.push(dm)
+  end
+  if cfg.memory.gc == "optional"
+    parts.push("gc=optional")
+  elsif cfg.memory.gc == "forbidden" and dm != "nogc" and dm != "freestanding"
+    parts.push("gc=forbidden")
+  end
+  if cfg.memory.arena_set
+    if cfg.memory.arena
+      parts.push("arena")
+    else
+      parts.push("no-arena")
+    end
+  end
+  if cfg.memory.heap_set
+    if cfg.memory.heap
+      parts.push("heap")
+    else
+      parts.push("no-heap")
+    end
+  end
+  if cfg.memory.max_stack_bytes > 0
+    parts.push("stack<=#{cfg.memory.max_stack_bytes}")
+  end
+  if cfg.memory.min_heap_bytes > 0
+    parts.push("min_heap>=#{cfg.memory.min_heap_bytes}")
+  end
+  out = ""
+  i: Usize = 0
+  while i < parts.len
+    if i > 0
+      out = out + ", "
+    end
+    out = out + parts[i]
+    i += 1
+  end
+  out
+end
+
+def mf_build_memory_target(
+    root_mf: ManifestData,
+    cli_nogc: Bool,
+    cli_freestanding: Bool,
+    strict: Bool
+  ) -> MemoryTarget
+  model = root_mf.effective_memory_model()
+  if cli_freestanding
+    model = "freestanding"
+  elsif cli_nogc and model != "freestanding"
+    model = "nogc"
+  end
+  forbid_arena = (model == "freestanding") or (root_mf.memory.arena_set and !root_mf.memory.arena)
+  forbid_heap = (model == "freestanding") or (root_mf.memory.heap_set and !root_mf.memory.heap)
+  MemoryTarget.new(model, forbid_arena, forbid_heap, root_mf.memory.max_stack_bytes, strict)
+end
+
+def mf_check_dep_memory(target: MemoryTarget, dep_mf: ManifestData) -> String?
+  if !dep_mf.found or !dep_mf.memory_explicit
+    if target.strict and (target.model == "nogc" or target.model == "freestanding")
+      return "dependency has no explicit memory declaration (required in '#{target.model}' mode with --strict-memory)"
+    end
+    return nil
+  end
+
+  dep_model = dep_mf.declared_memory_model()
+  dmem = dep_mf.memory
+
+  if target.model == "freestanding"
+    if dep_model == "gc" or dmem.gc == "required"
+      return "requires 'gc' runtime, incompatible with consumer target 'freestanding'"
+    end
+    if dep_model == "nogc"
+      return "declares 'nogc', incompatible with consumer target 'freestanding'"
+    end
+    if dmem.arena_set and dmem.arena
+      return "requires scoped arena (arena = true), incompatible with consumer target 'freestanding'"
+    end
+    if dmem.heap_set and dmem.heap
+      return "requires manual heap (heap = true), incompatible with consumer target 'freestanding'"
+    end
+    if dmem.min_heap_bytes > 0
+      return "requires min_heap_bytes = #{dmem.min_heap_bytes}, incompatible with consumer target 'freestanding'"
+    end
+    if target.strict and dep_model != "freestanding"
+      return "does not explicitly declare 'freestanding' memory model (required with --strict-memory)"
+    end
+  elsif target.model == "nogc"
+    if dep_model == "gc" or dmem.gc == "required"
+      return "requires 'gc' runtime, incompatible with consumer target 'nogc'"
+    end
+    if target.forbid_arena and dmem.arena_set and dmem.arena
+      return "requires scoped arena (arena = true), forbidden by consumer (arena = false)"
+    end
+    if target.forbid_heap and dmem.heap_set and dmem.heap
+      return "requires manual heap (heap = true), forbidden by consumer (heap = false)"
+    end
+    if target.strict and dep_model != "freestanding" and dep_model != "nogc" and dmem.gc != "optional"
+      return "does not explicitly declare 'nogc', 'freestanding', or gc = \"optional\" (required with --strict-memory)"
+    end
+  else
+    # Consumer target is 'gc': freestanding, nogc, and gc deps all work unless consumer forbids arena/heap.
+    if target.forbid_arena and dmem.arena_set and dmem.arena
+      return "requires scoped arena (arena = true), forbidden by consumer (arena = false)"
+    end
+    if target.forbid_heap and dmem.heap_set and dmem.heap
+      return "requires manual heap (heap = true), forbidden by consumer (heap = false)"
+    end
+  end
+
+  if target.max_stack_bytes > 0 and dmem.max_stack_bytes > target.max_stack_bytes
+    return "requires max_stack_bytes = #{dmem.max_stack_bytes}, exceeding consumer budget max_stack_bytes = #{target.max_stack_bytes}"
+  end
+
+  nil
+end
+
 def load_manifest_data(dir_path: String) -> ManifestData
   cfg = ManifestData.new()
   dclean = "."
@@ -824,9 +1287,11 @@ def load_manifest_data(dir_path: String) -> ManifestData
       end
       if ln[0] == '[' and ln[ln.len - 1] == ']'
         section = mf_trim(ln.slice(1, ln.len - 1).to_string)
-        known_sec = (section == "package" or section == "build" or section == "dependencies" or section == "dev-dependencies" or section == "patch" or mf_select_link_section(cfg, section) != nil)
+        known_sec = (section == "package" or section == "build" or section == "memory" or section == "dependencies" or section == "dev-dependencies" or section == "patch" or mf_select_link_section(cfg, section) != nil)
         if !known_sec
           cfg.err_msg = "unknown manifest section '[#{section}]' in #{mpath}"
+        elsif section == "memory"
+          cfg.memory.from_table = true
         end
         i += 1
         next
@@ -870,6 +1335,8 @@ def load_manifest_data(dir_path: String) -> ManifestData
               cfg.patches.push(pspec)
             end
           end
+        elsif section == "memory"
+          mf_parse_memory_kv(cfg, mpath, k, rhs_raw)
         else
           lsec = mf_select_link_section(cfg, section)
           if lsec != nil
@@ -913,6 +1380,23 @@ def load_manifest_data(dir_path: String) -> ManifestData
               cfg.nogc = (v == "true")
             elsif k == "freestanding"
               cfg.freestanding = (v == "true")
+            elsif k == "memory"
+              if !mf_is_valid_memory_model(v)
+                if cfg.err_msg == nil
+                  cfg.err_msg = "invalid 'memory' value '#{v}' in #{mpath} (expected \"gc\", \"nogc\", or \"freestanding\")"
+                end
+              elsif cfg.memory.shorthand_model.len > 0
+                if cfg.err_msg == nil
+                  if cfg.memory.shorthand_model != v
+                    cfg.err_msg = "conflicting 'memory' values '#{cfg.memory.shorthand_model}' and '#{v}' in #{mpath}"
+                  else
+                    cfg.err_msg = "duplicate 'memory' key in #{mpath}"
+                  end
+                end
+              else
+                cfg.memory.shorthand_model = v
+                cfg.memory.explicit = true
+              end
             elsif k == "libs"
               cfg.libs = v
             end
@@ -922,6 +1406,7 @@ def load_manifest_data(dir_path: String) -> ManifestData
       i += 1
     end
   end
+  mf_validate_manifest_memory(cfg, mpath)
   cfg
 end
 
@@ -942,6 +1427,7 @@ def load_lockfile(dir_path: String) -> LockFileData
     cur_url = ""
     cur_sha = ""
     cur_subdir = ""
+    cur_memory = ""
     lines = mf_split_lines(src)
     i: Usize = 0
     while i < lines.len
@@ -952,19 +1438,20 @@ def load_lockfile(dir_path: String) -> LockFileData
       end
       if ln == "[[package]]"
         if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
-          lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha, cur_subdir))
+          lf.entries.push(mf_make_lock_entry(cur_name, cur_url, cur_sha, cur_subdir, cur_memory))
         end
         in_pkg = true
         cur_name = ""
         cur_url = ""
         cur_sha = ""
         cur_subdir = ""
+        cur_memory = ""
         i += 1
         next
       end
       if ln[0] == '['
         if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
-          lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha, cur_subdir))
+          lf.entries.push(mf_make_lock_entry(cur_name, cur_url, cur_sha, cur_subdir, cur_memory))
         end
         in_pkg = false
         i += 1
@@ -983,13 +1470,15 @@ def load_lockfile(dir_path: String) -> LockFileData
             cur_sha = v
           elsif k == "subdir"
             cur_subdir = v
+          elsif k == "memory"
+            cur_memory = v
           end
         end
       end
       i += 1
     end
     if in_pkg and cur_name.len > 0 and cur_url.len > 0 and cur_sha.len > 0
-      lf.entries.push(LockEntry.new(cur_name, cur_url, cur_sha, cur_subdir))
+      lf.entries.push(mf_make_lock_entry(cur_name, cur_url, cur_sha, cur_subdir, cur_memory))
     end
   end
   lf
@@ -1025,6 +1514,9 @@ def format_lockfile(lf: LockFileData) -> String
     out = out + "sha256 = \"#{mf_escape_toml(e.sha256)}\"\n"
     if e.subdir.len > 0
       out = out + "subdir = \"#{mf_escape_toml(e.subdir)}\"\n"
+    end
+    if e.memory.len > 0
+      out = out + "memory = \"#{mf_escape_toml(e.memory)}\"\n"
     end
     k += 1
   end
@@ -1265,6 +1757,42 @@ def mf_format_link_section_toml(header: String, sec: LinkSection) -> String
   out
 end
 
+def mf_format_memory_section_toml(mem: MemoryRequirements) -> String
+  if !mem.has_table_fields()
+    return ""
+  end
+  out = "\n[memory]\n"
+  if mem.table_model.len > 0
+    out = out + "model = \"#{mf_escape_toml(mem.table_model)}\"\n"
+  elsif mem.model.len > 0 and mem.shorthand_model.len == 0
+    out = out + "model = \"#{mf_escape_toml(mem.model)}\"\n"
+  end
+  if mem.gc.len > 0
+    out = out + "gc = \"#{mf_escape_toml(mem.gc)}\"\n"
+  end
+  if mem.arena_set
+    if mem.arena
+      out = out + "arena = true\n"
+    else
+      out = out + "arena = false\n"
+    end
+  end
+  if mem.heap_set
+    if mem.heap
+      out = out + "heap = true\n"
+    else
+      out = out + "heap = false\n"
+    end
+  end
+  if mem.max_stack_set
+    out = out + "max_stack_bytes = #{mem.max_stack_bytes}\n"
+  end
+  if mem.min_heap_set
+    out = out + "min_heap_bytes = #{mem.min_heap_bytes}\n"
+  end
+  out
+end
+
 def format_manifest_toml(cfg: ManifestData) -> String
   out = "[package]\n"
   if cfg.name.len > 0
@@ -1288,9 +1816,13 @@ def format_manifest_toml(cfg: ManifestData) -> String
   if cfg.freestanding
     out = out + "freestanding = true\n"
   end
+  if cfg.memory.shorthand_model.len > 0
+    out = out + "memory = \"#{mf_escape_toml(cfg.memory.shorthand_model)}\"\n"
+  end
   if cfg.libs.len > 0
     out = out + "libs = \"#{mf_escape_toml(cfg.libs)}\"\n"
   end
+  out = out + mf_format_memory_section_toml(cfg.memory)
   if cfg.deps.len > 0
     out = out + "\n[dependencies]\n"
     i: Usize = 0

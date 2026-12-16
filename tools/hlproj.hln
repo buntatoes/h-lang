@@ -1,0 +1,1436 @@
+# hlproj — Projectional CLI, JSON-RPC 2.0 server, and interactive TUI editor for H (.hln).
+
+import json
+import str
+import fs
+import env
+import "hlproj_core" as proj
+
+const hlproj_version: String = "0.1.0"
+
+extern "C" def c_eputs(s: Ptr[U8]) -> Void = "hl_eputs"
+extern "C" def c_std_handle(which: I32) -> I64 = "hl_file_std_handle"
+extern "C" def c_file_read(fd: I64, buf: Ptr[U8], count: Usize) -> I64 = "hl_file_read"
+extern "C" def c_file_write(fd: I64, buf: Ptr[U8], count: Usize) -> I64 = "hl_file_write"
+
+@[cfg(not(os = "windows"))]
+extern "C" def c_isatty(fd: I32) -> I32 = "isatty"
+@[cfg(not(os = "windows"))]
+extern "C" def c_tcgetattr(fd: I32, termios_p: Ptr[U8]) -> I32 = "tcgetattr"
+@[cfg(not(os = "windows"))]
+extern "C" def c_tcsetattr(fd: I32, optional_actions: I32, termios_p: Ptr[U8]) -> I32 = "tcsetattr"
+@[cfg(not(os = "windows"))]
+extern "C" def c_cfmakeraw(termios_p: Ptr[U8]) -> Void = "cfmakeraw"
+@[cfg(not(os = "windows"))]
+extern "C" def c_ioctl(fd: I32, req: U64, argp: Ptr[U8]) -> I32 = "ioctl"
+
+@[cfg(os = "linux")]
+def tiocgwinsz_req() -> U64
+  0x5413
+end
+
+@[cfg(any(os = "macos", os = "freebsd"))]
+def tiocgwinsz_req() -> U64
+  0x40087468
+end
+
+@[cfg(all(not(os = "linux"), not(os = "macos"), not(os = "freebsd")))]
+def tiocgwinsz_req() -> U64
+  0x5413
+end
+
+def write_all_stdout(s: String) -> Void
+  fd = c_std_handle(1)
+  if fd < 0
+    return
+  end
+  total: Usize = 0
+  while total < s.len
+    rem = s.len - total
+    n = c_file_write(fd, s.cstr.offset(total.to_i64), rem)
+    if n <= 0
+      return
+    end
+    total += n.to_usize
+  end
+end
+
+def write_all_stderr(s: String) -> Void
+  fd = c_std_handle(2)
+  if fd < 0
+    return
+  end
+  total: Usize = 0
+  while total < s.len
+    rem = s.len - total
+    n = c_file_write(fd, s.cstr.offset(total.to_i64), rem)
+    if n <= 0
+      return
+    end
+    total += n.to_usize
+  end
+end
+
+def esc_byte_str() -> String
+  b = Array[U8].new()
+  b.push(27)
+  b.as_slice.to_string
+end
+
+def ansi_seq(code: String) -> String
+  "#{esc_byte_str()}[#{code}"
+end
+
+class TermSize
+  rows: I32
+  cols: I32
+
+  def initialize(@rows: I32, @cols: I32)
+  end
+end
+
+class RawTermState
+  active: Bool
+  saved: Array[U8]
+
+  def initialize()
+    @active = false
+    @saved = Array[U8].new()
+    i: Usize = 0
+    while i < 128
+      @saved.push(0)
+      i += 1
+    end
+  end
+end
+
+@[cfg(not(os = "windows"))]
+def term_is_tty() -> Bool
+  c_isatty(0) != 0 and c_isatty(1) != 0
+end
+
+@[cfg(os = "windows")]
+def term_is_tty() -> Bool
+  false
+end
+
+@[cfg(not(os = "windows"))]
+def term_get_size() -> TermSize
+  ws = Array[U8].new()
+  i: Usize = 0
+  while i < 16
+    ws.push(0)
+    i += 1
+  end
+  rc = c_ioctl(1, tiocgwinsz_req(), ws.as_slice.ptr)
+  if rc == 0
+    r = ws[0].to_i32 | (ws[1].to_i32 << 8)
+    c = ws[2].to_i32 | (ws[3].to_i32 << 8)
+    if r >= 8 and c >= 20
+      return TermSize.new(r, c)
+    end
+  end
+  TermSize.new(24, 80)
+end
+
+@[cfg(os = "windows")]
+def term_get_size() -> TermSize
+  TermSize.new(24, 80)
+end
+
+@[cfg(not(os = "windows"))]
+def term_enter_raw(st: RawTermState) -> Bool
+  if !term_is_tty()
+    return false
+  end
+  if c_tcgetattr(0, st.saved.as_slice.ptr) != 0
+    return false
+  end
+  raw = Array[U8].new()
+  i: Usize = 0
+  while i < 128
+    raw.push(st.saved[i])
+    i += 1
+  end
+  c_cfmakeraw(raw.as_slice.ptr)
+  if c_tcsetattr(0, 0, raw.as_slice.ptr) != 0
+    return false
+  end
+  st.active = true
+  write_all_stdout("#{ansi_seq("?1049h")}#{ansi_seq("?25l")}")
+  true
+end
+
+@[cfg(os = "windows")]
+def term_enter_raw(st: RawTermState) -> Bool
+  _ = st
+  false
+end
+
+@[cfg(not(os = "windows"))]
+def term_leave_raw(st: RawTermState) -> Void
+  if st.active
+    write_all_stdout("#{ansi_seq("0m")}#{ansi_seq("?25h")}#{ansi_seq("?1049l")}")
+    _ = c_tcsetattr(0, 0, st.saved.as_slice.ptr)
+    st.active = false
+  end
+end
+
+@[cfg(os = "windows")]
+def term_leave_raw(st: RawTermState) -> Void
+  _ = st
+end
+
+class StdinReader
+  fd: I64
+  buf: Array[U8]
+  pos: Usize
+
+  def initialize()
+    @fd = c_std_handle(0)
+    @buf = Array[U8].new()
+    @pos = 0
+  end
+
+  def fill(max_bytes: Usize) -> Bool
+    @buf = Array[U8].new()
+    @pos = 0
+    if @fd < 0
+      return false
+    end
+    chunk = Array[U8].new()
+    i: Usize = 0
+    while i < max_bytes
+      chunk.push(0)
+      i += 1
+    end
+    rn = c_file_read(@fd, chunk.as_slice.ptr, max_bytes)
+    if rn <= 0
+      return false
+    end
+    ri: Usize = 0
+    while ri < rn.to_usize
+      @buf.push(chunk[ri])
+      ri += 1
+    end
+    true
+  end
+
+  def read_byte_raw() -> I32
+    if @pos >= @buf.len
+      if !self.fill(1)
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def read_byte_buf() -> I32
+    if @pos >= @buf.len
+      if !self.fill(4096)
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def read_line() -> String?
+    bytes = Array[U8].new()
+    while true
+      ch = self.read_byte_buf()
+      if ch < 0
+        if bytes.len == 0
+          return nil
+        end
+        break
+      end
+      if ch == 10
+        break
+      end
+      if ch != 13
+        bytes.push(ch.to_u8)
+      end
+    end
+    bytes.as_slice.to_string
+  end
+
+  def read_exact(len: Usize) -> String?
+    if len == 0
+      return ""
+    end
+    out = Array[U8].new()
+    while out.len < len
+      if @pos < @buf.len
+        avail = @buf.len - @pos
+        need = len - out.len
+        take = avail
+        if need < take
+          take = need
+        end
+        ti: Usize = 0
+        while ti < take
+          out.push(@buf[@pos + ti])
+          ti += 1
+        end
+        @pos += take
+      else
+        if !self.fill(4096)
+          return nil
+        end
+      end
+    end
+    out.as_slice.to_string
+  end
+end
+
+def starts_with_ci_p(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    a = s[i]
+    b = prefix[i]
+    if a >= 'A' and a <= 'Z'
+      a = a + 32
+    end
+    if b >= 'A' and b <= 'Z'
+      b = b + 32
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def format_holes_summary(doc: ProjDoc) -> String
+  raw = proj.proj_holes_json(doc)
+  parsed = json.parse(raw)
+  match parsed
+  when .ok(v)
+    arr = json.as_arr(v)
+    if arr == nil or arr.len == 0
+      return "Holes (0)\n"
+    end
+    lines = Array[String].new()
+    lines.push("Holes (#{arr.len}):")
+    i: Usize = 0
+    while i < arr.len
+      o = arr[i]
+      hid = json.obj_get_i64(o, "id") ?? 0
+      hs = json.obj_get_str(o, "hole_sort") ?? "Expr"
+      ln = json.obj_get_i64(o, "line") ?? 1
+      cl = json.obj_get_i64(o, "col") ?? 1
+      eln = json.obj_get_i64(o, "end_line") ?? ln
+      ecl = json.obj_get_i64(o, "end_col") ?? cl
+      pid = json.obj_get_i64(o, "parent_id") ?? 0
+      lines.push("  [##{hid}] #{hs} #{ln}:#{cl}..#{eln}:#{ecl} (parent ##{pid})")
+      i += 1
+    end
+    return "#{str.join(lines, "\n")}\n"
+  when .err(_)
+    return "Holes (#{doc.hole_count})\n"
+  end
+end
+
+# ---- CLI Subcommands ----
+
+def print_usage() -> Void
+  write_all_stdout("hlproj #{hlproj_version} — Projectional Editor & Structural Engine for H\n\n")
+  write_all_stdout("Usage:\n")
+  write_all_stdout("  hlproj view <file.hln> [--mode=source|outline|tree|table|json] [--ids] [--holes]\n")
+  write_all_stdout("  hlproj apply <file.hln> --op=<op> [--node=<id>] [--arg=<val>] [--in-place]\n")
+  write_all_stdout("  hlproj check <file.hln>\n")
+  write_all_stdout("  hlproj edit <file.hln>\n")
+  write_all_stdout("  hlproj serve\n")
+  write_all_stdout("  hlproj --help | --version\n")
+end
+
+def cmd_view(argv: Array[String]) -> I32
+  file_path = ""
+  mode = "source"
+  mode_explicit = false
+  show_ids = false
+  show_holes = false
+
+  i: Usize = 2
+  while i < argv.len
+    a = argv[i]
+    if str.starts_with(a, "--mode=")
+      mode = a.slice(7, a.len).to_string
+      mode_explicit = true
+    elsif a == "--mode" and i + 1 < argv.len
+      i += 1
+      mode = argv[i]
+      mode_explicit = true
+    elsif a == "--ids"
+      show_ids = true
+    elsif a == "--holes"
+      show_holes = true
+    elsif a == "-h" or a == "--help"
+      print_usage()
+      return 0
+    elsif a.len > 0 and a[0] == '-'
+      write_all_stderr("hlproj view: unknown option '#{a}'\n")
+      return 1
+    elsif file_path.len == 0
+      file_path = a
+    else
+      write_all_stderr("hlproj view: unexpected argument '#{a}'\n")
+      return 1
+    end
+    i += 1
+  end
+
+  if file_path.len == 0
+    write_all_stderr("hlproj view: missing <file.hln>\n")
+    return 1
+  end
+  if mode != "source" and mode != "outline" and mode != "tree" and mode != "table" and mode != "json"
+    write_all_stderr("hlproj view: invalid mode '#{mode}' (expected source|outline|tree|table|json)\n")
+    return 1
+  end
+
+  src = fs.read_file(file_path)
+  if src == nil
+    write_all_stderr("hlproj view: cannot read '#{file_path}'\n")
+    return 1
+  end
+
+  doc = proj.proj_load(src, file_path)
+  if show_holes
+    if mode == "json"
+      write_all_stdout("#{proj.proj_holes_json(doc)}\n")
+      return 0
+    elsif !mode_explicit
+      write_all_stdout(format_holes_summary(doc))
+      return 0
+    end
+  end
+
+  out = proj.proj_render_view(doc, mode, show_ids)
+  write_all_stdout(out)
+  if out.len > 0 and out[out.len - 1] != '\n'
+    write_all_stdout("\n")
+  end
+  if show_holes and mode != "json"
+    write_all_stdout("\n")
+    write_all_stdout(format_holes_summary(doc))
+  end
+  0
+end
+
+def cmd_apply(argv: Array[String]) -> I32
+  file_path = ""
+  op = ""
+  node_id: I32 = 1
+  arg = ""
+  in_place = false
+
+  i: Usize = 2
+  while i < argv.len
+    a = argv[i]
+    if str.starts_with(a, "--op=")
+      op = a.slice(5, a.len).to_string
+    elsif a == "--op" and i + 1 < argv.len
+      i += 1
+      op = argv[i]
+    elsif str.starts_with(a, "--node=")
+      nid_opt = str.parse_i64(a.slice(7, a.len).to_string)
+      if nid_opt == nil
+        write_all_stderr("hlproj apply: invalid --node value '#{a}'\n")
+        return 1
+      end
+      node_id = nid_opt.to_i32
+    elsif a == "--node" and i + 1 < argv.len
+      i += 1
+      nid_opt = str.parse_i64(argv[i])
+      if nid_opt == nil
+        write_all_stderr("hlproj apply: invalid --node value '#{argv[i]}'\n")
+        return 1
+      end
+      node_id = nid_opt.to_i32
+    elsif str.starts_with(a, "--arg=")
+      arg = a.slice(6, a.len).to_string
+    elsif a == "--arg" and i + 1 < argv.len
+      i += 1
+      arg = argv[i]
+    elsif a == "--in-place" or a == "-i"
+      in_place = true
+    elsif a == "-h" or a == "--help"
+      print_usage()
+      return 0
+    elsif a.len > 0 and a[0] == '-'
+      write_all_stderr("hlproj apply: unknown option '#{a}'\n")
+      return 1
+    elsif file_path.len == 0
+      file_path = a
+    else
+      write_all_stderr("hlproj apply: unexpected argument '#{a}'\n")
+      return 1
+    end
+    i += 1
+  end
+
+  if file_path.len == 0
+    write_all_stderr("hlproj apply: missing <file.hln>\n")
+    return 1
+  end
+  if op.len == 0
+    write_all_stderr("hlproj apply: missing --op=<op>\n")
+    return 1
+  end
+
+  src = fs.read_file(file_path)
+  if src == nil
+    write_all_stderr("hlproj apply: cannot read '#{file_path}'\n")
+    return 1
+  end
+
+  doc = proj.proj_load(src, file_path)
+  res = proj.proj_apply_op(doc, op, node_id, arg)
+  if !res.ok
+    write_all_stderr("hlproj apply: #{res.message}\n")
+    return 1
+  end
+
+  if in_place
+    if !fs.write_file(file_path, res.source)
+      write_all_stderr("hlproj apply: failed to write '#{file_path}'\n")
+      return 1
+    end
+    write_all_stdout("ok: #{res.message} (#{res.hole_count} holes)\n")
+  else
+    write_all_stdout(res.source)
+  end
+  0
+end
+
+def cmd_check(argv: Array[String]) -> I32
+  if argv.len < 3
+    write_all_stderr("hlproj check: missing <file.hln>\n")
+    return 1
+  end
+  file_path = argv[2]
+  src = fs.read_file(file_path)
+  if src == nil
+    write_all_stderr("hlproj check: cannot read '#{file_path}'\n")
+    return 1
+  end
+  doc = proj.proj_load(src, file_path)
+  if !doc.ok
+    write_all_stderr("#{proj.proj_diagnostics_text(doc)}\n")
+    return 1
+  end
+  if doc.hole_count > 0
+    hraw = proj.proj_holes_json(doc)
+    parsed = json.parse(hraw)
+    match parsed
+    when .ok(v)
+      arr = json.as_arr(v)
+      if arr != nil
+        hi: Usize = 0
+        while hi < arr.len
+          o = arr[hi]
+          hid = json.obj_get_i64(o, "id") ?? 0
+          hs = json.obj_get_str(o, "hole_sort") ?? "Expr"
+          ln = json.obj_get_i64(o, "line") ?? 1
+          cl = json.obj_get_i64(o, "col") ?? 1
+          write_all_stderr("#{file_path}:#{ln}:#{cl}: unresolved #{hs} hole (node ##{hid})\n")
+          hi += 1
+        end
+      end
+    when .err(_)
+      write_all_stderr("#{file_path}: #{doc.hole_count} unresolved hole(s)\n")
+    end
+    return 1
+  end
+  write_all_stdout("ok: #{file_path} (0 errors, 0 holes)\n")
+  0
+end
+
+# ---- JSON-RPC 2.0 Server (`hlproj serve`) ----
+
+class RpcFrame
+  body: String
+  use_content_length: Bool
+
+  def initialize(@body: String, @use_content_length: Bool)
+  end
+end
+
+def read_rpc_frame(sin: StdinReader) -> RpcFrame?
+  content_len: I64 = -1
+  saw_header = false
+  while true
+    line = sin.read_line()
+    if line == nil
+      return nil
+    end
+    trimmed = str.trim(line)
+    if !saw_header
+      if trimmed.len == 0
+        next
+      end
+      if trimmed[0] == 123 or trimmed[0] == '['
+        return RpcFrame.new(trimmed, false)
+      end
+    end
+    if line.len == 0
+      if content_len >= 0
+        break
+      end
+      if saw_header
+        return nil
+      end
+      next
+    end
+    saw_header = true
+    if starts_with_ci_p(line, "Content-Length:")
+      rest = str.trim(line.slice(15, line.len).to_string)
+      parsed = str.parse_i64(rest)
+      if parsed != nil and parsed >= 0 and parsed <= 67108864
+        content_len = parsed
+      else
+        return nil
+      end
+    end
+  end
+  if content_len < 0
+    return nil
+  end
+  body = sin.read_exact(content_len.to_usize)
+  if body == nil
+    return nil
+  end
+  RpcFrame.new(body, true)
+end
+
+def send_rpc_payload(payload: JsonValue, use_cl: Bool) -> Void
+  body = json.stringify(payload)
+  if use_cl
+    hdr = "Content-Length: #{body.len}\r\n\r\n"
+    write_all_stdout(hdr)
+    write_all_stdout(body)
+  else
+    write_all_stdout("#{body}\n")
+  end
+end
+
+def send_rpc_ok(id_val: JsonValue, res: JsonValue, use_cl: Bool) -> Void
+  send_rpc_payload(json.j_obj([
+        JsonField.new("jsonrpc", json.j_str("2.0")),
+        JsonField.new("id", id_val),
+        JsonField.new("result", res)
+      ]), use_cl)
+end
+
+def send_rpc_err(id_val: JsonValue, code: I64, msg: String, use_cl: Bool) -> Void
+  send_rpc_payload(json.j_obj([
+        JsonField.new("jsonrpc", json.j_str("2.0")),
+        JsonField.new("id", id_val),
+        JsonField.new("error", json.j_obj([
+              JsonField.new("code", json.j_int(code)),
+              JsonField.new("message", json.j_str(msg))
+            ]))
+      ]), use_cl)
+end
+
+def parse_json_or_null(raw: String) -> JsonValue
+  p = json.parse(raw)
+  match p
+  when .ok(v)
+    v
+  when .err(_)
+    json.j_null()
+  end
+end
+
+def edit_result_to_json(res: ProjEditResult) -> JsonValue
+  json.j_obj([
+      JsonField.new("ok", json.j_bool(res.ok)),
+      JsonField.new("message", json.j_str(res.message)),
+      JsonField.new("source", json.j_str(res.source)),
+      JsonField.new("selected_id", json.j_int(res.selected_id.to_i64)),
+      JsonField.new("hole_count", json.j_int(res.hole_count.to_i64))
+    ])
+end
+
+def cmd_serve() -> I32
+  sin = StdinReader.new()
+  active_doc: ProjDoc? = nil
+  shutdown_req = false
+
+  while true
+    frame = read_rpc_frame(sin)
+    if frame == nil
+      break
+    end
+    use_cl = frame.use_content_length
+    parsed = json.parse(frame.body)
+    match parsed
+    when .err(_)
+      send_rpc_err(json.j_null(), -32700, "parse error", use_cl)
+      next
+    when .ok(msg)
+      if json.as_obj(msg) == nil
+        send_rpc_err(json.j_null(), -32600, "invalid JSON-RPC request", use_cl)
+        next
+      end
+      method_opt = json.obj_get_str(msg, "method")
+      if method_opt == nil
+        next
+      end
+      method = method_opt
+      id_opt = json.obj_get(msg, "id")
+      params = json.obj_get(msg, "params")
+
+      if method == "shutdown"
+        shutdown_req = true
+        if id_opt != nil
+          send_rpc_ok(id_opt, json.j_null(), use_cl)
+        end
+        next
+      elsif method == "exit"
+        if shutdown_req
+          return 0
+        end
+        return 1
+      end
+
+      if id_opt == nil
+        next
+      end
+
+      if method == "load"
+        path = "<buffer>"
+        src_opt: String? = nil
+        if params != nil
+          p_opt = json.obj_get_str(params, "path")
+          if p_opt != nil and p_opt.len > 0
+            path = p_opt
+          end
+          src_opt = json.obj_get_str(params, "source")
+        end
+        src = ""
+        if src_opt != nil
+          src = src_opt
+        elsif path != "<buffer>"
+          disk = fs.read_file(path)
+          if disk == nil
+            send_rpc_err(id_opt, -32001, "cannot read '#{path}'", use_cl)
+            next
+          end
+          src = disk
+        end
+        doc = proj.proj_load(src, path)
+        active_doc = doc
+        diags_j = Array[JsonValue].new()
+        di: Usize = 0
+        while di < doc.diagnostics.len
+          d = doc.diagnostics[di]
+          diags_j.push(json.j_obj([
+                JsonField.new("line", json.j_int(d.line.to_i64)),
+                JsonField.new("col", json.j_int(d.col.to_i64)),
+                JsonField.new("kind", json.j_str(d.kind)),
+                JsonField.new("message", json.j_str(d.message))
+              ]))
+          di += 1
+        end
+        send_rpc_ok(id_opt, json.j_obj([
+              JsonField.new("ok", json.j_bool(doc.ok)),
+              JsonField.new("path", json.j_str(doc.path)),
+              JsonField.new("source", json.j_str(doc.source)),
+              JsonField.new("selected_id", json.j_int(doc.selected_id.to_i64)),
+              JsonField.new("hole_count", json.j_int(doc.hole_count.to_i64)),
+              JsonField.new("diagnostics", json.j_arr(diags_j))
+            ]), use_cl)
+      elsif method == "view"
+        doc = active_doc
+        if params != nil
+          s_opt = json.obj_get_str(params, "source")
+          if s_opt != nil
+            p_s = json.obj_get_str(params, "path") ?? "<buffer>"
+            doc = proj.proj_load(s_opt, p_s)
+            active_doc = doc
+          end
+        end
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        mode = "source"
+        show_ids = false
+        if params != nil
+          m_opt = json.obj_get_str(params, "mode")
+          if m_opt != nil and m_opt.len > 0
+            mode = m_opt
+          end
+          si = json.obj_get_bool(params, "show_ids")
+          if si == nil
+            si = json.obj_get_bool(params, "showIds")
+          end
+          if si != nil
+            show_ids = si
+          end
+        end
+        content = proj.proj_render_view(doc, mode, show_ids)
+        send_rpc_ok(id_opt, json.j_obj([
+              JsonField.new("mode", json.j_str(mode)),
+              JsonField.new("content", json.j_str(content)),
+              JsonField.new("hole_count", json.j_int(doc.hole_count.to_i64))
+            ]), use_cl)
+      elsif method == "apply"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        if params == nil
+          send_rpc_err(id_opt, -32602, "missing params", use_cl)
+          next
+        end
+        op = json.obj_get_str(params, "op") ?? ""
+        if op.len == 0
+          send_rpc_err(id_opt, -32602, "missing op param", use_cl)
+          next
+        end
+        nid_opt = json.obj_get_i64(params, "node_id")
+        if nid_opt == nil
+          nid_opt = json.obj_get_i64(params, "nodeId")
+        end
+        nid = (nid_opt ?? doc.selected_id.to_i64).to_i32
+        arg = json.obj_get_str(params, "arg") ?? ""
+        res = proj.proj_apply_op(doc, op, nid, arg)
+        send_rpc_ok(id_opt, edit_result_to_json(res), use_cl)
+      elsif method == "selectionRanges"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        line1: I32 = 1
+        col1: I32 = 1
+        if params != nil
+          line1 = (json.obj_get_i64(params, "line") ?? 1).to_i32
+          col1 = (json.obj_get_i64(params, "col") ?? 1).to_i32
+        end
+        raw = proj.proj_selection_ranges_json(doc, line1, col1)
+        send_rpc_ok(id_opt, parse_json_or_null(raw), use_cl)
+      elsif method == "codeActions"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        line1: I32 = 1
+        col1: I32 = 1
+        if params != nil
+          line1 = (json.obj_get_i64(params, "line") ?? 1).to_i32
+          col1 = (json.obj_get_i64(params, "col") ?? 1).to_i32
+        end
+        raw = proj.proj_code_actions_json(doc, line1, col1)
+        send_rpc_ok(id_opt, parse_json_or_null(raw), use_cl)
+      elsif method == "holes"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        raw = proj.proj_holes_json(doc)
+        send_rpc_ok(id_opt, parse_json_or_null(raw), use_cl)
+      elsif method == "undo"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        res = proj.proj_apply_op(doc, "undo", doc.selected_id, "")
+        send_rpc_ok(id_opt, edit_result_to_json(res), use_cl)
+      elsif method == "redo"
+        doc = active_doc
+        if doc == nil
+          send_rpc_err(id_opt, -32002, "no document loaded", use_cl)
+          next
+        end
+        res = proj.proj_apply_op(doc, "redo", doc.selected_id, "")
+        send_rpc_ok(id_opt, edit_result_to_json(res), use_cl)
+      else
+        send_rpc_err(id_opt, -32601, "method not found: #{method}", use_cl)
+      end
+    end
+  end
+  0
+end
+
+# ---- Interactive Terminal Projectional Editor (`hlproj edit`) ----
+
+def colorize_holes_ansi(line: String, is_sel: Bool) -> String
+  rst = ansi_seq("0m")
+  if is_sel
+    rst = "#{ansi_seq("0m")}#{ansi_seq("44;97m")}"
+  end
+  badge = ansi_seq("1;33m")
+  s = str.replace_all(line, "⟨?Expr⟩", "#{badge}⟨?Expr⟩#{rst}")
+  s = str.replace_all(s, "⟨?Stmt⟩", "#{badge}⟨?Stmt⟩#{rst}")
+  s = str.replace_all(s, "⟨?Type⟩", "#{badge}⟨?Type⟩#{rst}")
+  s = str.replace_all(s, "⟨?Pattern⟩", "#{badge}⟨?Pattern⟩#{rst}")
+  s
+end
+
+def truncate_cols(s: String, max_cols: I32) -> String
+  if max_cols <= 0
+    return ""
+  end
+  w: I32 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if (c & 0xC0) != 0x80
+      if w >= max_cols
+        return s.slice(0, i).to_string
+      end
+      w += 1
+    end
+    i += 1
+  end
+  s
+end
+
+def line_matches_selected(line_text: String, line_idx1: I32, mode: String, sel: ProjNode?) -> Bool
+  if sel == nil
+    return false
+  end
+  tag = "[##{sel.id}]"
+  if mode == "tree" or mode == "outline"
+    return str.contains(line_text, tag)
+  elsif mode == "source"
+    if str.contains(line_text, tag)
+      return true
+    end
+    return line_idx1 >= sel.line and line_idx1 <= sel.end_line and sel.id > 1
+  elsif mode == "table"
+    return str.contains(line_text, tag)
+  end
+  false
+end
+
+def render_tui_screen(doc: ProjDoc, mode: String, dirty: Bool, scroll: I32, status_msg: String, prompt_label: String, prompt_val: String) -> I32
+  ts = term_get_size()
+  rows = ts.rows
+  cols = ts.cols
+  if rows < 8
+    rows = 8
+  end
+  if cols < 40
+    cols = 40
+  end
+
+  sel = proj.proj_node_by_id(doc, doc.selected_id)
+  sel_desc = "##{doc.selected_id}"
+  if sel != nil
+    if sel.name.len > 0
+      sel_desc = "##{sel.id} #{sel.kind}(#{sel.name})"
+    else
+      sel_desc = "##{sel.id} #{sel.kind}"
+    end
+    if sel.is_hole
+      sel_desc = "#{sel_desc} [HOLE:#{sel.hole_sort}]"
+    end
+  end
+
+  dirty_mark = ""
+  if dirty
+    dirty_mark = "*"
+  end
+  t1 = "1:Source"
+  t2 = "2:Outline"
+  t3 = "3:Tree"
+  t4 = "4:Table"
+  if mode == "source"
+    t1 = "*1:Source*"
+  elsif mode == "outline"
+    t2 = "*2:Outline*"
+  elsif mode == "tree"
+    t3 = "*3:Tree*"
+  elsif mode == "table"
+    t4 = "*4:Table*"
+  end
+
+  hdr1 = truncate_cols(" hlproj | #{doc.path}#{dirty_mark} | [#{t1} #{t2} #{t3} #{t4}]", cols)
+  hdr2 = truncate_cols(" Node: #{sel_desc} | Holes: #{doc.hole_count} | Undo: #{doc.undo_stack.len} Redo: #{doc.redo_stack.len}", cols)
+
+  body_raw = proj.proj_render_view(doc, mode, true)
+  body_lines = str.split(body_raw, '\n')
+  if body_lines.len > 0 and body_lines[body_lines.len - 1].len == 0
+    _ = body_lines.pop
+  end
+
+  # Auto-adjust scroll to keep selected node visible
+  sel_line_idx: I32 = -1
+  li: Usize = 0
+  while li < body_lines.len
+    if line_matches_selected(body_lines[li], li.to_i32 + 1, mode, sel)
+      sel_line_idx = li.to_i32
+      break
+    end
+    li += 1
+  end
+
+  view_rows = rows - 4
+  if view_rows < 3
+    view_rows = 3
+  end
+  eff_scroll = scroll
+  if sel_line_idx >= 0
+    if sel_line_idx < eff_scroll
+      eff_scroll = sel_line_idx
+    elsif sel_line_idx >= eff_scroll + view_rows
+      eff_scroll = sel_line_idx - view_rows + 1
+    end
+  end
+  if eff_scroll < 0
+    eff_scroll = 0
+  end
+
+  out = Array[String].new()
+  out.push("#{ansi_seq("H")}#{ansi_seq("2J")}")
+  out.push("#{ansi_seq("1;7m")}#{hdr1}#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+  out.push("#{ansi_seq("36m")}#{hdr2}#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+
+  r: I32 = 0
+  while r < view_rows
+    idx = eff_scroll + r
+    if idx >= 0 and idx.to_usize < body_lines.len
+      raw_ln = body_lines[idx.to_usize]
+      is_sel = line_matches_selected(raw_ln, idx + 1, mode, sel)
+      clipped = truncate_cols(raw_ln, cols - 4)
+      colored = colorize_holes_ansi(clipped, is_sel)
+      gutter = "#{idx + 1}"
+      while gutter.len < 3
+        gutter = " #{gutter}"
+      end
+      if is_sel
+        out.push("#{ansi_seq("44;97m")}#{gutter} #{colored}#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+      else
+        out.push("#{ansi_seq("90m")}#{gutter}#{ansi_seq("0m")} #{colored}#{ansi_seq("K")}\r\n")
+      end
+    else
+      out.push("#{ansi_seq("90m")}  ~#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+    end
+    r += 1
+  end
+
+  if prompt_label.len > 0
+    pline = truncate_cols(" #{prompt_label}: #{prompt_val}_", cols)
+    out.push("#{ansi_seq("1;33m")}#{pline}#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+  else
+    sline = truncate_cols(" #{status_msg}", cols)
+    out.push("#{ansi_seq("32m")}#{sline}#{ansi_seq("K")}#{ansi_seq("0m")}\r\n")
+  end
+
+  ftr = truncate_cols(" 1-4:View j/k/h/l:Nav Tab:Hole Enter:Fill r:Ren i/o/a:Ins w:Wrap u:Unwrap m/M:Mov p/g/t:Flag x:Ext d:Del z/y:Undo s:Save q:Quit", cols)
+  out.push("#{ansi_seq("7m")}#{ftr}#{ansi_seq("K")}#{ansi_seq("0m")}")
+
+  write_all_stdout(str.join(out, ""))
+  eff_scroll
+end
+
+def prompt_line_raw(sin: StdinReader, doc: ProjDoc, mode: String, dirty: Bool, scroll: I32, label: String) -> String?
+  chars = Array[U8].new()
+  while true
+    cur_s = chars.as_slice.to_string
+    _ = render_tui_screen(doc, mode, dirty, scroll, "", label, cur_s)
+    b = sin.read_byte_raw()
+    if b < 0 or b == 27 or b == 3
+      return nil
+    elsif b == 13 or b == 10
+      return cur_s
+    elsif b == 127 or b == 8
+      if chars.len > 0
+        _ = chars.pop
+      end
+    elsif b >= 32 and b < 127
+      chars.push(b.to_u8)
+    end
+  end
+  nil
+end
+
+def run_line_repl_editor(doc: ProjDoc, file_path: String) -> I32
+  sin = StdinReader.new()
+  mode = "source"
+  dirty = false
+  write_all_stdout("hlproj line-mode editor: #{file_path} (nodes: #{doc.nodes.len}, holes: #{doc.hole_count})\n")
+  write_all_stdout("Commands: view [source|outline|tree|table|json], select <id>, hole, op <name> [arg], undo, redo, save, quit\n")
+  while true
+    write_all_stdout("hlproj[##{doc.selected_id}]> ")
+    line_opt = sin.read_line()
+    if line_opt == nil
+      break
+    end
+    line = str.trim(line_opt)
+    if line.len == 0
+      next
+    end
+    parts = str.fields(line)
+    if parts.len == 0
+      next
+    end
+    cmd = parts[0]
+    if cmd == "q" or cmd == "quit"
+      break
+    elsif cmd == "1"
+      mode = "source"
+      write_all_stdout(proj.proj_render_view(doc, mode, true))
+    elsif cmd == "2"
+      mode = "outline"
+      write_all_stdout(proj.proj_render_view(doc, mode, true))
+    elsif cmd == "3"
+      mode = "tree"
+      write_all_stdout(proj.proj_render_view(doc, mode, true))
+    elsif cmd == "4"
+      mode = "table"
+      write_all_stdout(proj.proj_render_view(doc, mode, true))
+    elsif cmd == "view"
+      if parts.len >= 2
+        mode = parts[1]
+      end
+      write_all_stdout(proj.proj_render_view(doc, mode, true))
+    elsif cmd == "select" and parts.len >= 2
+      nid = str.parse_i64(parts[1])
+      if nid != nil and nid >= 1 and nid.to_usize <= doc.nodes.len
+        doc.selected_id = nid.to_i32
+        write_all_stdout("selected ##{doc.selected_id}\n")
+      else
+        write_all_stdout("invalid node id\n")
+      end
+    elsif cmd == "hole" or cmd == "tab"
+      nh = proj.proj_next_hole_id(doc, doc.selected_id)
+      if nh > 0
+        doc.selected_id = nh
+        write_all_stdout("jumped to hole ##{nh}\n")
+      else
+        write_all_stdout("no holes\n")
+      end
+    elsif cmd == "u" or cmd == "undo"
+      r = proj.proj_apply_op(doc, "undo", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      write_all_stdout("#{r.message}\n")
+    elsif cmd == "y" or cmd == "redo"
+      r = proj.proj_apply_op(doc, "redo", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      write_all_stdout("#{r.message}\n")
+    elsif cmd == "s" or cmd == "save"
+      if fs.write_file(file_path, doc.source)
+        dirty = false
+        write_all_stdout("saved #{file_path}\n")
+      else
+        write_all_stdout("failed to save #{file_path}\n")
+      end
+    elsif cmd == "op" and parts.len >= 2
+      op_name = parts[1]
+      arg = ""
+      if parts.len >= 3
+        sp_pos = str.index_of(line, op_name)
+        if sp_pos != nil
+          after = sp_pos + op_name.len
+          if after < line.len
+            arg = str.trim(line.slice(after, line.len).to_string)
+          end
+        end
+      end
+      r = proj.proj_apply_op(doc, op_name, doc.selected_id, arg)
+      if r.ok
+        dirty = true
+      end
+      write_all_stdout("#{r.message}\n")
+    else
+      write_all_stdout("unknown command '#{cmd}'\n")
+    end
+  end
+  if dirty
+    write_all_stdout("note: exited with unsaved changes\n")
+  end
+  0
+end
+
+def cmd_edit(argv: Array[String]) -> I32
+  if argv.len < 3
+    write_all_stderr("hlproj edit: missing <file.hln>\n")
+    return 1
+  end
+  file_path = argv[2]
+  src_opt = fs.read_file(file_path)
+  src = ""
+  if src_opt != nil
+    src = src_opt
+  else
+    src = "def main() -> I32\n  __hole_stmt__()\n  0\nend\n"
+  end
+
+  doc = proj.proj_load(src, file_path)
+  raw_st = RawTermState.new()
+  if !term_enter_raw(raw_st)
+    return run_line_repl_editor(doc, file_path)
+  end
+  defer term_leave_raw(raw_st)
+
+  sin = StdinReader.new()
+  mode = "source"
+  dirty = false
+  scroll: I32 = 0
+  status = "Ready — #{doc.nodes.len} AST nodes, #{doc.hole_count} hole(s)"
+
+  while true
+    scroll = render_tui_screen(doc, mode, dirty, scroll, status, "", "")
+    ch = sin.read_byte_raw()
+    if ch < 0 or ch == 3 or ch == 'q'.to_i32
+      break
+    end
+
+    # Arrow keys: ESC [ A/B/C/D
+    if ch == 27
+      b1 = sin.read_byte_raw()
+      if b1 == '['.to_i32
+        b2 = sin.read_byte_raw()
+        if b2 == 'A'.to_i32
+          if doc.selected_id > 1
+            doc.selected_id -= 1
+          end
+        elsif b2 == 'B'.to_i32
+          if doc.selected_id.to_usize < doc.nodes.len
+            doc.selected_id += 1
+          end
+        elsif b2 == 'C'.to_i32
+          doc.selected_id = proj.proj_first_child_id(doc, doc.selected_id)
+        elsif b2 == 'D'.to_i32
+          doc.selected_id = proj.proj_parent_id(doc, doc.selected_id)
+        end
+      end
+      next
+    end
+
+    if ch == '1'.to_i32
+      mode = "source"
+      status = "View: Source"
+    elsif ch == '2'.to_i32
+      mode = "outline"
+      status = "View: Outline"
+    elsif ch == '3'.to_i32
+      mode = "tree"
+      status = "View: AST Tree"
+    elsif ch == '4'.to_i32
+      mode = "table"
+      status = "View: Tables"
+    elsif ch == 'j'.to_i32
+      if doc.selected_id.to_usize < doc.nodes.len
+        doc.selected_id += 1
+      end
+    elsif ch == 'k'.to_i32
+      if doc.selected_id > 1
+        doc.selected_id -= 1
+      end
+    elsif ch == 'h'.to_i32
+      doc.selected_id = proj.proj_parent_id(doc, doc.selected_id)
+    elsif ch == 'l'.to_i32
+      doc.selected_id = proj.proj_first_child_id(doc, doc.selected_id)
+    elsif ch == 'n'.to_i32
+      doc.selected_id = proj.proj_next_sibling_id(doc, doc.selected_id)
+    elsif ch == 'N'.to_i32
+      doc.selected_id = proj.proj_prev_sibling_id(doc, doc.selected_id)
+    elsif ch == 9
+      nh = proj.proj_next_hole_id(doc, doc.selected_id)
+      if nh > 0
+        doc.selected_id = nh
+        status = "Jumped to hole ##{nh}"
+      else
+        status = "No holes in document"
+      end
+    elsif ch == 13 or ch == 10
+      sel = proj.proj_node_by_id(doc, doc.selected_id)
+      if sel != nil and sel.is_hole
+        val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Fill #{sel.hole_sort} hole ##{sel.id}")
+        if val != nil
+          r = proj.proj_apply_op(doc, "fill_hole", sel.id, val)
+          if r.ok
+            dirty = true
+          end
+          status = r.message
+        else
+          status = "Cancelled"
+        end
+      elsif sel != nil
+        status = "Node ##{sel.id}: #{sel.kind} (#{sel.role}) @ #{sel.line}:#{sel.col}..#{sel.end_line}:#{sel.end_col}"
+      end
+    elsif ch == 'r'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Rename ##{doc.selected_id} to")
+      if val != nil
+        r = proj.proj_apply_op(doc, "rename", doc.selected_id, val)
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'i'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Insert before (let/if/while/match/return/def/struct/field/variant/param/snippet)")
+      if val != nil
+        r = proj.proj_apply_op(doc, "insert_before", doc.selected_id, val)
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'o'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Insert after (let/if/while/match/return/def/struct/field/variant/param/snippet)")
+      if val != nil
+        r = proj.proj_apply_op(doc, "insert_after", doc.selected_id, val)
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'a'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Insert child (let/field/variant/param/arm/method/def/snippet)")
+      if val != nil
+        r = proj.proj_apply_op(doc, "insert_child", doc.selected_id, val)
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'w'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Wrap in (if | while | arena | match)")
+      if val != nil
+        wk = str.trim(val)
+        wop = "wrap_#{wk}"
+        r = proj.proj_apply_op(doc, wop, doc.selected_id, "")
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'u'.to_i32
+      r = proj.proj_apply_op(doc, "unwrap", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'm'.to_i32
+      r = proj.proj_apply_op(doc, "move_up", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'M'.to_i32
+      r = proj.proj_apply_op(doc, "move_down", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'p'.to_i32
+      r = proj.proj_apply_op(doc, "toggle_priv", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'g'.to_i32
+      r = proj.proj_apply_op(doc, "toggle_nogc", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 't'.to_i32
+      r = proj.proj_apply_op(doc, "toggle_mut", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'x'.to_i32
+      val = prompt_line_raw(sin, doc, mode, dirty, scroll, "Extract local binding name")
+      if val != nil
+        r = proj.proj_apply_op(doc, "extract_let", doc.selected_id, val)
+        if r.ok
+          dirty = true
+        end
+        status = r.message
+      else
+        status = "Cancelled"
+      end
+    elsif ch == 'd'.to_i32
+      r = proj.proj_apply_op(doc, "delete", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'z'.to_i32
+      r = proj.proj_apply_op(doc, "undo", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 'y'.to_i32
+      r = proj.proj_apply_op(doc, "redo", doc.selected_id, "")
+      if r.ok
+        dirty = true
+      end
+      status = r.message
+    elsif ch == 's'.to_i32
+      if fs.write_file(file_path, doc.source)
+        dirty = false
+        status = "Saved #{file_path}"
+      else
+        status = "Failed to save #{file_path}"
+      end
+    end
+  end
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len < 2
+    print_usage()
+    return 1
+  end
+  cmd = argv[1]
+  if cmd == "--help" or cmd == "-h" or cmd == "help"
+    print_usage()
+    return 0
+  elsif cmd == "--version" or cmd == "-V" or cmd == "version"
+    write_all_stdout("hlproj #{hlproj_version}\n")
+    return 0
+  elsif cmd == "view"
+    return cmd_view(argv)
+  elsif cmd == "apply"
+    return cmd_apply(argv)
+  elsif cmd == "check"
+    return cmd_check(argv)
+  elsif cmd == "serve"
+    return cmd_serve()
+  elsif cmd == "edit"
+    return cmd_edit(argv)
+  end
+  write_all_stderr("hlproj: unknown command '#{cmd}' (run 'hlproj --help')\n")
+  1
+end

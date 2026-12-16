@@ -1,0 +1,179 @@
+# Tier 3: Target-wide --no-gc — zero collector linked, manual Heap buffer + defer,
+# inline with_arena scratch, zero-alloc Interface dispatch via &val, and C printf.
+# Build & run: hlc --no-gc examples/memory_tiers/03_full_nogc.hln -o /tmp/tier3 && /tmp/tier3
+
+extern "C" def printf(fmt: Ptr[U8], ...) -> I32
+
+const sample_batch = "1,200,18\n2,200,42\n1,503,135\n3,500,65\n2,429,240\n1,200,40"
+
+@[repr(C)]
+struct LogRecord
+  route_id: I64
+  status: I64
+  latency_ms: I64
+
+  @[nogc]
+  def is_alert(slow_ms: I64) -> Bool
+    @status >= 500 or @latency_ms >= slow_ms
+  end
+end
+
+@[repr(C)]
+struct BatchReport
+  count: I64
+  total_ms: I64
+  avg_ms: I64
+  max_ms: I64
+  alerts: I64
+  penalty: I64
+
+  @[nogc]
+  mut def add_record(rec: LogRecord, slow_ms: I64, rec_penalty: I64) -> Void
+    @count += 1
+    @total_ms += rec.latency_ms
+    if rec.latency_ms > @max_ms
+      @max_ms = rec.latency_ms
+    end
+    if rec.is_alert(slow_ms)
+      @alerts += 1
+    end
+    @penalty += rec_penalty
+  end
+
+  @[nogc]
+  mut def finalize() -> Void
+    if @count > 0
+      @avg_ms = @total_ms / @count
+    end
+  end
+end
+
+interface PenaltyPolicy
+  @[nogc]
+  def penalty(rec: LogRecord) -> I64
+end
+
+struct SlaPolicy < PenaltyPolicy
+  slow_ms: I64
+  err_5xx_penalty: I64
+  err_4xx_penalty: I64
+
+  @[nogc]
+  def penalty(rec: LogRecord) -> I64
+    score: I64 = 0
+    if rec.latency_ms > @slow_ms
+      score += rec.latency_ms - @slow_ms
+    end
+    if rec.status >= 500
+      score += @err_5xx_penalty
+    elsif rec.status >= 400
+      score += @err_4xx_penalty
+    end
+    score
+  end
+end
+
+@[nogc]
+def parse_u64_field(bytes: Slice[U8], start: Usize, stop: Usize) -> I64?
+  if start >= stop
+    return nil
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    ch = bytes[i]
+    if ch < '0' or ch > '9'
+      return nil
+    end
+    acc = acc * 10 + (ch - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def parse_into_buffer(bytes: Slice[U8], dst: Slice[LogRecord]) -> Usize
+  parsed: Usize = 0
+  line_start: Usize = 0
+  i: Usize = 0
+  while i <= bytes.len
+    if i == bytes.len or bytes[i] == '\n'
+      if i > line_start and parsed < dst.len
+        c1: Usize = i
+        c2: Usize = i
+        j = line_start
+        while j < i
+          if bytes[j] == ','
+            if c1 == i
+              c1 = j
+            elsif c2 == i
+              c2 = j
+            else
+              c1 = i
+              break
+            end
+          end
+          j += 1
+        end
+        if c1 < i and c2 < i
+          route_id = parse_u64_field(bytes, line_start, c1)
+          status = parse_u64_field(bytes, c1 + 1, c2)
+          latency_ms = parse_u64_field(bytes, c2 + 1, i)
+          if route_id != nil and status != nil and latency_ms != nil
+            dst[parsed] = LogRecord.new(route_id, status, latency_ms)
+            parsed += 1
+          end
+        end
+      end
+      line_start = i + 1
+    end
+    i += 1
+  end
+  parsed
+end
+
+@[nogc]
+def score_with_policy(entries: Slice[LogRecord], count: Usize, slow_ms: I64, policy: PenaltyPolicy) -> BatchReport
+  report = BatchReport.zero()
+  # Temporary scratch buffer for per-record penalties inside a 512-byte inline arena.
+  with_arena(512) do |scratch|
+    penalties = scratch.alloc_slice[I64](count)
+    i: Usize = 0
+    while i < count
+      penalties[i] = policy.penalty(entries[i])
+      i += 1
+    end
+    i = 0
+    while i < count
+      report.add_record(entries[i], slow_ms, penalties[i])
+      i += 1
+    end
+  end
+  report.finalize()
+  report
+end
+
+@[nogc]
+def main() -> I32
+  # Reusable off-GC heap buffer freed deterministically on scope exit.
+  records = Heap.alloc_slice[LogRecord](16)
+  defer Heap.free_slice(records)
+
+  bytes = sample_batch.slice(0, sample_batch.len)
+  parsed = parse_into_buffer(bytes, records)
+
+  policy = SlaPolicy { slow_ms: 100, err_5xx_penalty: 100, err_4xx_penalty: 25 }
+  # Pass &policy (Ptr[SlaPolicy]) for zero-alloc Interface dispatch under --no-gc.
+  report = score_with_policy(records, parsed, policy.slow_ms, &policy)
+
+  _ = printf(
+    "tier=3 count=%lld total_ms=%lld avg_ms=%lld max_ms=%lld alerts=%lld penalty=%lld\n",
+    report.count,
+    report.total_ms,
+    report.avg_ms,
+    report.max_ms,
+    report.alerts,
+    report.penalty
+  )
+  0
+end

@@ -256,4 +256,10 @@ Functions and methods annotated with `@[nogc]` are statically checked so that fu
 
 ---
 
+## 9. Choosing a Memory Tier
+
+For practical guidance on when to stay on the default GC versus dropping down to `@[nogc]`, `--no-gc`, or `--freestanding`, see [GC and Systems Guide](GC-and-Systems-Guide.md). It includes a decision matrix, a runnable 4-tier migration tutorial (`examples/memory_tiers/`), compiler diagnostic examples, and `h.toml` memory metadata.
+
+---
+
 Next: [Generics and Interfaces](Generics-and-Interfaces.md)

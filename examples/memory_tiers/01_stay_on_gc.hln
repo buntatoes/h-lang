@@ -1,0 +1,106 @@
+# Tier 1: Default GC — classes, Array[T], GC Strings, and escaping closures.
+# Run: hlc run examples/memory_tiers/01_stay_on_gc.hln
+
+import str
+
+const sample_batch = "1,200,18\n2,200,42\n1,503,135\n3,500,65\n2,429,240\n1,200,40"
+
+class LogRecord
+  route_id: I64
+  status: I64
+  latency_ms: I64
+
+  def initialize(@route_id: I64, @status: I64, @latency_ms: I64)
+  end
+
+  def is_alert(slow_ms: I64) -> Bool
+    @status >= 500 or @latency_ms >= slow_ms
+  end
+end
+
+class BatchReport
+  count: I64
+  total_ms: I64
+  avg_ms: I64
+  max_ms: I64
+  alerts: I64
+  penalty: I64
+
+  def initialize()
+    @count = 0
+    @total_ms = 0
+    @avg_ms = 0
+    @max_ms = 0
+    @alerts = 0
+    @penalty = 0
+  end
+
+  def summary(tier: I64) -> String
+    "tier=#{tier} count=#{@count} total_ms=#{@total_ms} avg_ms=#{@avg_ms} max_ms=#{@max_ms} alerts=#{@alerts} penalty=#{@penalty}"
+  end
+end
+
+def parse_batch_gc(raw: String) -> Array[LogRecord]
+  records = Array[LogRecord].new()
+  lines = str.split(raw, '\n')
+  for line in lines
+    if line.len == 0
+      next
+    end
+    fields = str.split(line, ',')
+    if fields.len != 3
+      next
+    end
+    route_id = str.parse_i64(fields[0])
+    status = str.parse_i64(fields[1])
+    latency_ms = str.parse_i64(fields[2])
+    if route_id != nil and status != nil and latency_ms != nil
+      records.push(LogRecord.new(route_id, status, latency_ms))
+    end
+  end
+  records
+end
+
+# Captures slow_ms into a GC-allocated closure environment that outlives this call.
+def make_penalty_rule(slow_ms: I64) -> Fn(LogRecord) -> I64
+  fn(rec: LogRecord) -> I64 do
+    score: I64 = 0
+    if rec.latency_ms > slow_ms
+      score += rec.latency_ms - slow_ms
+    end
+    if rec.status >= 500
+      score += 100
+    elsif rec.status >= 400
+      score += 25
+    end
+    score
+  end
+end
+
+def score_batch_gc(records: Array[LogRecord], slow_ms: I64, penalty_fn: Fn(LogRecord) -> I64) -> BatchReport
+  report = BatchReport.new()
+  for rec in records
+    report.count += 1
+    report.total_ms += rec.latency_ms
+    if rec.latency_ms > report.max_ms
+      report.max_ms = rec.latency_ms
+    end
+    if rec.is_alert(slow_ms)
+      report.alerts += 1
+    end
+    report.penalty += penalty_fn(rec)
+  end
+  if report.count > 0
+    report.avg_ms = report.total_ms / report.count
+  end
+  report
+end
+
+def main() -> I32
+  slow_ms: I64 = 100
+  records = parse_batch_gc(sample_batch)
+  rule = make_penalty_rule(slow_ms)
+  report = score_batch_gc(records, slow_ms, rule)
+  puts(report.summary(1))
+  0
+end

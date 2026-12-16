@@ -1,0 +1,499 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/env" as env
+import "../compiler/manifest" as mf
+import "../compiler/pkg_archive" as pa
+import "../compiler/pkg" as pk
+
+def clean_mem_test_dir(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def test_memory_manifest_shorthand_and_table_roundtrip() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_rt_test"
+  clean_mem_test_dir(ws)
+  t.assert(fs.mkdir_all(ws), "mkdir mem roundtrip ws")
+
+  # 1. Legacy manifest with no memory declaration stays backwards-compatible
+  t.assert(fs.write_file("#{ws}/h.toml", "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\n"), "write legacy h.toml")
+  m_leg = mf.load_manifest_data(ws)
+  t.assert(m_leg.found and m_leg.err_msg == nil, "legacy h.toml parses cleanly")
+  t.assert(!m_leg.memory_explicit, "legacy manifest is not memory_explicit")
+  t.assert_eq_str(m_leg.effective_memory_model(), "gc", "legacy effective model defaults to gc")
+  t.assert_eq_str(m_leg.declared_memory_model(), "", "legacy declared model is empty")
+  t.assert(!m_leg.effective_nogc(), "legacy effective_nogc false")
+  t.assert(!m_leg.effective_freestanding(), "legacy effective_freestanding false")
+  t.assert_eq_str(mf.format_memory_summary(m_leg), "", "legacy memory summary empty")
+  fmt_leg = mf.format_manifest_toml(m_leg)
+  t.assert(!str.contains(fmt_leg, "[memory]") and !str.contains(fmt_leg, "memory ="), "legacy roundtrip omits memory keys")
+
+  # 2. Legacy nogc = true and freestanding = true + nogc = true
+  t.assert(fs.write_file("#{ws}/h.toml", "[package]\nname = \"leg_ng\"\nnogc = true\n"), "write legacy nogc h.toml")
+  m_lng = mf.load_manifest_data(ws)
+  t.assert(m_lng.found and m_lng.err_msg == nil, "legacy nogc parses cleanly")
+  t.assert(m_lng.memory_explicit, "legacy nogc marks memory_explicit")
+  t.assert(m_lng.effective_nogc(), "legacy nogc effective_nogc true")
+  t.assert(!m_lng.effective_freestanding(), "legacy nogc effective_freestanding false")
+  t.assert_eq_str(m_lng.effective_memory_model(), "nogc", "legacy nogc effective model")
+  fmt_lng = mf.format_manifest_toml(m_lng)
+  t.assert(str.contains(fmt_lng, "nogc = true"), "legacy nogc roundtrip preserves nogc = true")
+  t.assert(!str.contains(fmt_lng, "[memory]"), "legacy nogc roundtrip does not invent [memory]")
+
+  t.assert(fs.write_file("#{ws}/h.toml", "[package]\nname = \"leg_fs\"\nnogc = true\nfreestanding = true\n"), "write freestanding + nogc")
+  m_lfs = mf.load_manifest_data(ws)
+  t.assert(m_lfs.found and m_lfs.err_msg == nil, "freestanding = true + nogc = true is consistent")
+  t.assert(m_lfs.effective_freestanding() and m_lfs.effective_nogc(), "freestanding implies nogc")
+  t.assert_eq_str(m_lfs.effective_memory_model(), "freestanding", "effective model freestanding")
+
+  # 3. Top-level / [package] shorthand memory = "nogc" | "freestanding" | "gc"
+  t.assert(fs.write_file("#{ws}/h.toml", "[package]\nname = \"short_ng\"\nmemory = \"nogc\"\n"), "write shorthand nogc")
+  m_sng = mf.load_manifest_data(ws)
+  t.assert(m_sng.found and m_sng.err_msg == nil, "shorthand memory = nogc parses")
+  t.assert(m_sng.memory_explicit, "shorthand sets memory_explicit")
+  t.assert(!m_sng.nogc, "shorthand does not mutate legacy nogc flag")
+  t.assert(m_sng.effective_nogc(), "shorthand effective_nogc true")
+  t.assert_eq_str(m_sng.effective_memory_model(), "nogc", "shorthand effective model nogc")
+  fmt_sng = mf.format_manifest_toml(m_sng)
+  t.assert(str.contains(fmt_sng, "memory = \"nogc\""), "shorthand roundtrips memory = nogc")
+  t.assert(!str.contains(fmt_sng, "nogc = true"), "shorthand roundtrip does not add nogc = true")
+  t.assert(!str.contains(fmt_sng, "[memory]"), "shorthand roundtrip does not add [memory]")
+
+  t.assert(fs.write_file("#{ws}/h.toml", "memory = \"freestanding\"\n[package]\nname = \"top_fs\"\n"), "write top-level memory shorthand")
+  m_tfs = mf.load_manifest_data(ws)
+  t.assert(m_tfs.found and m_tfs.err_msg == nil, "top-level memory = freestanding parses")
+  t.assert(m_tfs.effective_freestanding() and m_tfs.effective_nogc(), "top-level freestanding effective helpers")
+
+  # 4. Detailed [memory] table with all keys + underscore integer + roundtrip
+  full_toml = "[package]\nname = \"detailed\"\nversion = \"0.2.0\"\n\n" + \
+    "[memory]\n" + \
+    "model = \"nogc\"\n" + \
+    "gc = \"forbidden\"\n" + \
+    "arena = true # uses with_arena\n" + \
+    "heap = false\n" + \
+    "max_stack_bytes = 65_536\n" + \
+    "min_heap_bytes = 4096\n"
+  t.assert(fs.write_file("#{ws}/h.toml", full_toml), "write detailed [memory]")
+  m_det = mf.load_manifest_data(ws)
+  t.assert(m_det.found and m_det.err_msg == nil, "detailed [memory] parses cleanly")
+  t.assert(m_det.memory_explicit, "detailed [memory] sets memory_explicit")
+  t.assert(!m_det.nogc and !m_det.freestanding, "detailed [memory] does not mutate legacy flags")
+  t.assert(m_det.effective_nogc() and !m_det.effective_freestanding(), "detailed effective helpers")
+  t.assert_eq_str(m_det.memory.model, "nogc", "memory.model")
+  t.assert_eq_str(m_det.memory.gc, "forbidden", "memory.gc")
+  t.assert(m_det.memory.arena_set and m_det.memory.arena, "memory.arena = true")
+  t.assert(m_det.memory.heap_set and !m_det.memory.heap, "memory.heap = false")
+  t.assert_eq_u64(m_det.memory.max_stack_bytes, 65536, "memory.max_stack_bytes")
+  t.assert_eq_u64(m_det.memory.min_heap_bytes, 4096, "memory.min_heap_bytes")
+  sum_det = mf.format_memory_summary(m_det)
+  t.assert(str.contains(sum_det, "nogc") and str.contains(sum_det, "arena") and str.contains(sum_det, "no-heap") and str.contains(sum_det, "stack<=65536"), "detailed memory summary")
+
+  fmt_det = mf.format_manifest_toml(m_det)
+  t.assert(str.contains(fmt_det, "[memory]") and !str.contains(fmt_det, "nogc = true"), "detailed roundtrip emits [memory] without nogc = true")
+  t.assert(fs.write_file("#{ws}/h.toml", fmt_det), "rewrite detailed h.toml")
+  m_det2 = mf.load_manifest_data(ws)
+  t.assert(m_det2.found and m_det2.err_msg == nil, "reloaded detailed h.toml clean")
+  t.assert_eq_str(m_det2.memory.model, "nogc", "roundtrip model")
+  t.assert_eq_str(m_det2.memory.gc, "forbidden", "roundtrip gc")
+  t.assert(m_det2.memory.arena_set and m_det2.memory.arena, "roundtrip arena")
+  t.assert(m_det2.memory.heap_set and !m_det2.memory.heap, "roundtrip heap")
+  t.assert_eq_u64(m_det2.memory.max_stack_bytes, 65536, "roundtrip max_stack_bytes")
+  t.assert_eq_u64(m_det2.memory.min_heap_bytes, 4096, "roundtrip min_heap_bytes")
+
+  # 5. [memory] mode alias
+  t.assert(fs.write_file("#{ws}/h.toml", "[package]\nname = \"alias_m\"\n\n[memory]\nmode = \"freestanding\"\narena = false\nheap = false\n"), "write mode alias")
+  m_al = mf.load_manifest_data(ws)
+  t.assert(m_al.found and m_al.err_msg == nil, "[memory] mode alias accepted")
+  t.assert_eq_str(m_al.effective_memory_model(), "freestanding", "mode alias effective freestanding")
+
+  clean_mem_test_dir(ws)
+end
+
+def test_memory_manifest_validation_rejections() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_val_test"
+  clean_mem_test_dir(ws)
+  t.assert(fs.mkdir_all(ws), "mkdir mem validation ws")
+
+  bad_tomls = [
+    "[package]\nname = \"b1\"\nmemory = \"arc\"\n",
+    "[package]\nname = \"b2\"\n[memory]\nmodel = \"manual\"\n",
+    "[package]\nname = \"b3\"\n[memory]\nmode = \"bad\"\n",
+    "[package]\nname = \"b4\"\n[memory]\ngc = \"sometimes\"\n",
+    "[package]\nname = \"b5\"\n[memory]\narena = \"yes\"\n",
+    "[package]\nname = \"b6\"\n[memory]\nheap = 1\n",
+    "[package]\nname = \"b7\"\n[memory]\nunknown_key = true\n",
+    "[package]\nname = \"b8\"\n[memory]\nmax_stack_bytes = -1\n",
+    "[package]\nname = \"b9\"\n[memory]\nmin_heap_bytes = -128\n",
+    "[package]\nname = \"b10\"\n[memory]\nmax_stack_bytes = \"abc\"\n",
+    "[package]\nname = \"c1\"\nfreestanding = true\n[memory]\ngc = \"required\"\n",
+    "[package]\nname = \"c2\"\nfreestanding = true\n[memory]\narena = true\n",
+    "[package]\nname = \"c3\"\nfreestanding = true\n[memory]\nheap = true\n",
+    "[package]\nname = \"c4\"\n[memory]\nmodel = \"freestanding\"\ngc = \"required\"\n",
+    "[package]\nname = \"c5\"\n[memory]\nmodel = \"freestanding\"\narena = true\n",
+    "[package]\nname = \"c6\"\n[memory]\nmodel = \"freestanding\"\nheap = true\n",
+    "[package]\nname = \"c7\"\nnogc = true\n[memory]\ngc = \"required\"\n",
+    "[package]\nname = \"c8\"\n[memory]\nmodel = \"nogc\"\ngc = \"required\"\n",
+    "[package]\nname = \"c9\"\nfreestanding = true\n[memory]\nmodel = \"gc\"\n",
+    "[package]\nname = \"c10\"\nnogc = true\n[memory]\nmodel = \"gc\"\n",
+    "[package]\nname = \"c11\"\n[memory]\nmodel = \"gc\"\ngc = \"forbidden\"\n",
+    "[package]\nname = \"c12\"\nfreestanding = true\n[memory]\nmodel = \"nogc\"\n",
+    "[package]\nname = \"c13\"\nmemory = \"nogc\"\n[memory]\nmodel = \"gc\"\n",
+    "[package]\nname = \"c14\"\n[memory]\nmodel = \"nogc\"\nmode = \"freestanding\"\n"
+  ]
+
+  i: Usize = 0
+  while i < bad_tomls.len
+    t.assert(fs.write_file("#{ws}/h.toml", bad_tomls[i]), "write invalid manifest #{i}")
+    m = mf.load_manifest_data(ws)
+    t.assert(m.err_msg != nil, "reject invalid/contradictory memory manifest case #{i}")
+    i += 1
+  end
+
+  clean_mem_test_dir(ws)
+end
+
+def load_mem_fixture(ws: String, slug: String, toml: String) -> mf.ManifestData
+  d = "#{ws}/#{slug}"
+  _ = fs.mkdir_all(d)
+  _ = fs.write_file("#{d}/h.toml", toml)
+  mf.load_manifest_data(d)
+end
+
+def test_memory_compatibility_lattice_and_constraints() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_lattice_test"
+  clean_mem_test_dir(ws)
+  t.assert(fs.mkdir_all(ws), "mkdir lattice ws")
+
+  dep_fs = load_mem_fixture(ws, "dep_fs", "[package]\nname = \"dep_fs\"\nmemory = \"freestanding\"\n")
+  dep_ng = load_mem_fixture(ws, "dep_ng", "[package]\nname = \"dep_ng\"\n[memory]\nmodel = \"nogc\"\ngc = \"forbidden\"\n")
+  dep_ng_arena = load_mem_fixture(ws, "dep_ng_arena", "[package]\nname = \"dep_ng_arena\"\n[memory]\nmodel = \"nogc\"\narena = true\nheap = false\n")
+  dep_ng_heap = load_mem_fixture(ws, "dep_ng_heap", "[package]\nname = \"dep_ng_heap\"\n[memory]\nmodel = \"nogc\"\nheap = true\n")
+  dep_gc = load_mem_fixture(ws, "dep_gc", "[package]\nname = \"dep_gc\"\n[memory]\nmodel = \"gc\"\ngc = \"required\"\n")
+  dep_gc_req = load_mem_fixture(ws, "dep_gc_req", "[package]\nname = \"dep_gc_req\"\n[memory]\ngc = \"required\"\n")
+  dep_gc_opt = load_mem_fixture(ws, "dep_gc_opt", "[package]\nname = \"dep_gc_opt\"\n[memory]\ngc = \"optional\"\n")
+  dep_arena_only = load_mem_fixture(ws, "dep_arena_only", "[package]\nname = \"dep_arena_only\"\n[memory]\narena = true\n")
+  dep_heap_only = load_mem_fixture(ws, "dep_heap_only", "[package]\nname = \"dep_heap_only\"\n[memory]\nheap = true\n")
+  dep_big_stack = load_mem_fixture(ws, "dep_big_stack", "[package]\nname = \"dep_big_stack\"\n[memory]\nmodel = \"freestanding\"\nmax_stack_bytes = 65536\n")
+  dep_small_stack = load_mem_fixture(ws, "dep_small_stack", "[package]\nname = \"dep_small_stack\"\n[memory]\nmodel = \"freestanding\"\nmax_stack_bytes = 16384\n")
+  dep_unspec = load_mem_fixture(ws, "dep_unspec", "[package]\nname = \"dep_unspec\"\n")
+
+  t_fs = mf.MemoryTarget.new("freestanding", true, true, 32768, false)
+  t_fs_strict = mf.MemoryTarget.new("freestanding", true, true, 32768, true)
+  t_ng = mf.MemoryTarget.new("nogc", false, false, 32768, false)
+  t_ng_strict = mf.MemoryTarget.new("nogc", false, false, 32768, true)
+  t_ng_no_arena_heap = mf.MemoryTarget.new("nogc", true, true, 0, false)
+  t_gc = mf.MemoryTarget.new("gc", false, false, 0, false)
+  t_gc_strict = mf.MemoryTarget.new("gc", false, false, 0, true)
+
+  # Freestanding consumer
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_fs) == nil, "fs accepts fs")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_small_stack) == nil, "fs accepts fs within stack budget")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_ng) != nil, "fs rejects nogc")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_gc) != nil, "fs rejects gc")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_gc_req) != nil, "fs rejects gc=required")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_arena_only) != nil, "fs rejects arena=true")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_heap_only) != nil, "fs rejects heap=true")
+  t.assert(mf.mf_check_dep_memory(t_fs, dep_unspec) == nil, "non-strict fs accepts undeclared dep")
+  t.assert(mf.mf_check_dep_memory(t_fs_strict, dep_unspec) != nil, "strict fs rejects undeclared dep")
+  t.assert(mf.mf_check_dep_memory(t_fs_strict, dep_fs) == nil, "strict fs accepts explicit fs dep")
+
+  # Stack budget overflow
+  stack_err = mf.mf_check_dep_memory(t_fs, dep_big_stack)
+  t.assert(stack_err != nil, "fs rejects dep exceeding max_stack_bytes")
+  if stack_err != nil
+    t.assert(str.contains(stack_err, "65536") and str.contains(stack_err, "32768"), "stack error reports both budgets")
+  end
+
+  # NoGC consumer
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_fs) == nil, "nogc accepts fs")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_ng) == nil, "nogc accepts nogc")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_ng_arena) == nil, "nogc accepts nogc+arena")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_ng_heap) == nil, "nogc accepts nogc+heap")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_gc_opt) == nil, "nogc accepts gc=optional")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_gc) != nil, "nogc rejects gc")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_gc_req) != nil, "nogc rejects gc=required")
+  t.assert(mf.mf_check_dep_memory(t_ng, dep_unspec) == nil, "non-strict nogc accepts undeclared dep")
+  t.assert(mf.mf_check_dep_memory(t_ng_strict, dep_unspec) != nil, "strict nogc rejects undeclared dep")
+  t.assert(mf.mf_check_dep_memory(t_ng_strict, dep_ng) == nil, "strict nogc accepts explicit nogc")
+  t.assert(mf.mf_check_dep_memory(t_ng_strict, dep_gc_opt) == nil, "strict nogc accepts gc=optional")
+
+  # NoGC consumer forbidding arena and heap
+  t.assert(mf.mf_check_dep_memory(t_ng_no_arena_heap, dep_ng_arena) != nil, "nogc arena=false rejects arena=true dep")
+  t.assert(mf.mf_check_dep_memory(t_ng_no_arena_heap, dep_ng_heap) != nil, "nogc heap=false rejects heap=true dep")
+  t.assert(mf.mf_check_dep_memory(t_ng_no_arena_heap, dep_ng) == nil, "nogc arena=false/heap=false accepts pure nogc")
+  t.assert(mf.mf_check_dep_memory(t_ng_no_arena_heap, dep_fs) == nil, "nogc arena=false/heap=false accepts fs")
+
+  # GC consumer accepts entire lattice (freestanding <= nogc <= gc)
+  t.assert(mf.mf_check_dep_memory(t_gc, dep_fs) == nil, "gc accepts fs")
+  t.assert(mf.mf_check_dep_memory(t_gc, dep_ng) == nil, "gc accepts nogc (with gc=forbidden)")
+  t.assert(mf.mf_check_dep_memory(t_gc, dep_ng_arena) == nil, "gc accepts nogc+arena")
+  t.assert(mf.mf_check_dep_memory(t_gc, dep_gc) == nil, "gc accepts gc")
+  t.assert(mf.mf_check_dep_memory(t_gc, dep_unspec) == nil, "gc accepts undeclared dep")
+  t.assert(mf.mf_check_dep_memory(t_gc_strict, dep_unspec) == nil, "strict gc accepts undeclared dep")
+
+  # CLI flag elevation via mf_build_memory_target
+  cli_ng = mf.mf_build_memory_target(dep_unspec, true, false, false)
+  t.assert_eq_str(cli_ng.model, "nogc", "CLI --no-gc elevates undeclared consumer to nogc")
+  t.assert(mf.mf_check_dep_memory(cli_ng, dep_gc) != nil, "CLI --no-gc rejects gc dep")
+
+  cli_fs = mf.mf_build_memory_target(dep_ng, true, true, false)
+  t.assert_eq_str(cli_fs.model, "freestanding", "CLI --freestanding elevates nogc consumer to freestanding")
+  t.assert(mf.mf_check_dep_memory(cli_fs, dep_ng) != nil, "CLI --freestanding rejects nogc dep")
+
+  clean_mem_test_dir(ws)
+end
+
+def test_transitive_chain_verification_patch_and_dev_deps() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_trans_test"
+  clean_mem_test_dir(ws)
+  app = "#{ws}/app"
+  dep_a = "#{ws}/dep_a"
+  dep_b = "#{ws}/dep_b"
+  dep_b_patched = "#{ws}/dep_b_patched"
+  dev_gc = "#{ws}/dev_gc"
+  t.assert(fs.mkdir_all(app), "mkdir app")
+  t.assert(fs.mkdir_all(dep_a), "mkdir dep_a")
+  t.assert(fs.mkdir_all(dep_b), "mkdir dep_b")
+  t.assert(fs.mkdir_all(dep_b_patched), "mkdir dep_b_patched")
+  t.assert(fs.mkdir_all(dev_gc), "mkdir dev_gc")
+
+  t.assert(fs.write_file("#{dep_b}/h.toml", "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\nmemory = \"gc\"\n"), "write dep_b gc")
+  t.assert(fs.write_file("#{dep_b_patched}/h.toml", "[package]\nname = \"dep_b\"\nversion = \"0.2.0\"\nmemory = \"nogc\"\n"), "write dep_b_patched nogc")
+  t.assert(fs.write_file("#{dev_gc}/h.toml", "[package]\nname = \"dev_gc\"\nversion = \"0.1.0\"\nmemory = \"gc\"\n"), "write dev_gc")
+  t.assert(fs.write_file("#{dep_a}/h.toml", "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\ndep_b = \"../dep_b\"\n"), "write dep_a")
+  t.assert(
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\n\n[memory]\nmodel = \"nogc\"\nmax_stack_bytes = 32768\n\n[dependencies]\ndep_a = \"../dep_a\"\n\n[dev-dependencies]\ndev_gc = \"../dev_gc\"\n"),
+    "write app h.toml"
+  )
+
+  # Resolve and verify transitive failure with exact dependency chain
+  names = Array[String].new()
+  dirs = Array[String].new()
+  rerr = pa.PkgErrBox.new()
+  t.assert(pk.resolve_project_dependencies_ex(app, false, true, false, false, names, dirs, rerr), "resolve app deps")
+
+  root_mf = mf.load_manifest_data(app)
+  target = mf.mf_build_memory_target(root_mf, false, false, false)
+  merr = pa.PkgErrBox.new()
+  t.assert(!pk.verify_project_memory_requirements(app, root_mf, target, false, names, dirs, merr), "reject transitive gc dep")
+  mmsg = merr.msg
+  t.assert(mmsg != nil, "transitive error message populated")
+  if mmsg != nil
+    t.assert(str.contains(mmsg, "my_app -> dep_a -> dep_b"), "error includes exact chain my_app -> dep_a -> dep_b")
+    t.assert(str.contains(mmsg, "declared: gc"), "error includes dep declared requirement")
+    t.assert(str.contains(mmsg, "target: nogc"), "error includes consumer target")
+  end
+
+  t.assert(pk.cmd_verify([app]) != 0, "cmd_verify rejects transitive gc dep")
+  t.assert(pk.cmd_memory(["--offline", app]) != 0, "cmd_memory rejects transitive gc dep")
+
+  # Apply [patch] to replace dep_b with nogc version -> passes without --dev, fails with --dev due to dev_gc
+  t.assert(
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\n\n[memory]\nmodel = \"nogc\"\nmax_stack_bytes = 32768\n\n[dependencies]\ndep_a = \"../dep_a\"\n\n[dev-dependencies]\ndev_gc = \"../dev_gc\"\n\n[patch]\ndep_b = \"../dep_b_patched\"\n"),
+    "write patched app h.toml"
+  )
+  t.assert_eq_i64(pk.cmd_verify([app]).to_i64, 0, "cmd_verify passes with nogc patched dep_b")
+  t.assert_eq_i64(pk.cmd_memory(["--offline", app]).to_i64, 0, "cmd_memory passes with nogc patched dep_b")
+  t.assert(pk.cmd_verify(["--dev", app]) != 0, "cmd_verify --dev catches gc dev-dependency")
+  t.assert(pk.cmd_memory(["--dev", "--offline", app]) != 0, "cmd_memory --dev catches gc dev-dependency")
+
+  # Transitive stack budget overflow through patched dep_b
+  t.assert(
+    fs.write_file("#{dep_b_patched}/h.toml", "[package]\nname = \"dep_b\"\nversion = \"0.2.0\"\n\n[memory]\nmodel = \"nogc\"\nmax_stack_bytes = 131072\n"),
+    "write dep_b_patched large stack"
+  )
+  names_st = Array[String].new()
+  dirs_st = Array[String].new()
+  rerr_st = pa.PkgErrBox.new()
+  t.assert(pk.resolve_project_dependencies_ex(app, false, true, false, false, names_st, dirs_st, rerr_st), "resolve patched deps for stack check")
+  root_mf2 = mf.load_manifest_data(app)
+  target2 = mf.mf_build_memory_target(root_mf2, false, false, false)
+  merr_st = pa.PkgErrBox.new()
+  t.assert(!pk.verify_project_memory_requirements(app, root_mf2, target2, false, names_st, dirs_st, merr_st), "reject transitive stack budget overflow")
+  smsg = merr_st.msg
+  t.assert(smsg != nil, "stack overflow error set")
+  if smsg != nil
+    t.assert(str.contains(smsg, "my_app -> dep_a -> dep_b"), "stack overflow includes chain")
+    t.assert(str.contains(smsg, "131072") and str.contains(smsg, "32768"), "stack overflow includes both budgets")
+  end
+
+  clean_mem_test_dir(ws)
+end
+
+def test_lockfile_memory_metadata_and_cached_remote_strict() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_lock_test"
+  clean_mem_test_dir(ws)
+  app = "#{ws}/app"
+  cache = "#{ws}/cache"
+  t.assert(fs.mkdir_all(app), "mkdir app")
+  t.assert(fs.mkdir_all(cache), "mkdir cache")
+
+  # Lockfile backwards-compatible roundtrip (with and without memory field)
+  sha = "3333333333333333444444444444444455555555555555556666666666666666"
+  url_a = "https://example.com/lib_a-v0.1.0.tar.gz"
+  url_b = "https://example.com/lib_b-v0.1.0.tar.gz"
+
+  lf = mf.LockFileData.new()
+  lf.upsert("lib_a", url_a, sha)
+  lf.upsert_mem("lib_b", url_b, sha, "", "nogc")
+  lf_txt = mf.format_lockfile(lf)
+  t.assert(str.contains(lf_txt, "memory = \"nogc\""), "lockfile emits memory when set")
+  t.assert(fs.write_file("#{ws}/h.lock", lf_txt), "write h.lock")
+
+  lf2 = mf.load_lockfile(ws)
+  t.assert(lf2.found, "reload h.lock")
+  la = lf2.find_by_name("lib_a")
+  lb = lf2.find_by_name("lib_b")
+  t.assert(la != nil and lb != nil, "both lock entries loaded")
+  if la != nil
+    t.assert_eq_str(la.memory, "", "legacy lock entry defaults memory to empty")
+  end
+  if lb != nil
+    t.assert_eq_str(lb.memory, "nogc", "lock entry memory field roundtrips")
+  end
+
+  # Cached remote package with explicit memory = "nogc" populates h.lock memory field
+  c_ng = mf.cached_pkg_dir_ex(cache, "rem_ng", url_a, "", sha)
+  t.assert(fs.mkdir_all("#{c_ng}/src"), "mkdir cached rem_ng")
+  t.assert(fs.write_file("#{c_ng}/.hl_ok", "#{sha}\n"), "write rem_ng .hl_ok")
+  t.assert(fs.write_file("#{c_ng}/h.toml", "[package]\nname = \"rem_ng\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n"), "write rem_ng h.toml")
+  t.assert(fs.write_file("#{c_ng}/src/lib.hln", "def ok() -> I32\n  1\nend\n"), "write rem_ng lib.hln")
+
+  c_un = mf.cached_pkg_dir_ex(cache, "rem_unspec", url_b, "", sha)
+  t.assert(fs.mkdir_all("#{c_un}/src"), "mkdir cached rem_unspec")
+  t.assert(fs.write_file("#{c_un}/.hl_ok", "#{sha}\n"), "write rem_unspec .hl_ok")
+  t.assert(fs.write_file("#{c_un}/h.toml", "[package]\nname = \"rem_unspec\"\nversion = \"0.1.0\"\n"), "write rem_unspec h.toml")
+
+  t.assert(
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\nrem_ng = { url = \"#{url_a}\" }\nrem_unspec = { url = \"#{url_b}\" }\n"),
+    "write app h.toml"
+  )
+  # Start with legacy h.lock lacking memory metadata
+  lf_old = mf.LockFileData.new()
+  lf_old.upsert("rem_ng", url_a, sha)
+  lf_old.upsert("rem_unspec", url_b, sha)
+  t.assert(fs.write_file("#{app}/h.lock", mf.format_lockfile(lf_old)), "write legacy h.lock")
+
+  prev_cache = env.get("H_PKG_CACHE")
+  t.assert(env.set("H_PKG_CACHE", cache), "set H_PKG_CACHE")
+
+  # --locked accepts older h.lock without memory field
+  names_lk = Array[String].new()
+  dirs_lk = Array[String].new()
+  err_lk = pa.PkgErrBox.new()
+  t.assert(pk.resolve_project_dependencies_ex(app, true, true, false, false, names_lk, dirs_lk, err_lk), "--locked accepts legacy h.lock without memory field")
+
+  # Non-locked sync updates h.lock with memory = "nogc" for rem_ng while leaving rem_unspec unset
+  names_up = Array[String].new()
+  dirs_up = Array[String].new()
+  err_up = pa.PkgErrBox.new()
+  t.assert(pk.resolve_project_dependencies_ex(app, false, true, false, true, names_up, dirs_up, err_up), "unlocked offline resolve succeeds")
+  lf_after = mf.load_lockfile(app)
+  le_ng = lf_after.find_by_name("rem_ng")
+  le_un = lf_after.find_by_name("rem_unspec")
+  t.assert(le_ng != nil and le_un != nil, "both lock entries present after sync")
+  if le_ng != nil
+    t.assert_eq_str(le_ng.memory, "nogc", "h.lock populated memory = nogc for declared dep")
+  end
+  if le_un != nil
+    t.assert_eq_str(le_un.memory, "", "h.lock omits memory for undeclared dep")
+  end
+
+  # Verify & memory non-strict vs strict on undeclared cached remote dep
+  t.assert_eq_i64(pk.cmd_verify([app]).to_i64, 0, "cmd_verify non-strict allows undeclared cached dep")
+  t.assert(pk.cmd_verify(["--strict-memory", app]) != 0, "cmd_verify --strict-memory rejects undeclared cached dep in nogc app")
+  t.assert_eq_i64(pk.cmd_memory(["--offline", app]).to_i64, 0, "cmd_memory non-strict passes")
+  t.assert(pk.cmd_memory(["--offline", "--strict", app]) != 0, "cmd_memory --strict rejects undeclared dep")
+  t.assert(pk.cmd_memory(["--offline", "--strict-memory", app]) != 0, "cmd_memory --strict-memory alias rejects undeclared dep")
+  t.assert_eq_i64(pk.cmd_tree(["--offline", app]).to_i64, 0, "cmd_tree succeeds with memory tags")
+
+  # Switch consumer to freestanding -> rem_ng fails even in non-strict mode
+  t.assert(
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmemory = \"freestanding\"\n\n[dependencies]\nrem_ng = { url = \"#{url_a}\" }\nrem_unspec = { url = \"#{url_b}\" }\n"),
+    "write freestanding app h.toml"
+  )
+  t.assert(pk.cmd_verify([app]) != 0, "cmd_verify rejects nogc cached remote dep in freestanding app")
+  t.assert(pk.cmd_memory(["--offline", app]) != 0, "cmd_memory rejects nogc cached remote dep in freestanding app")
+
+  # Invalid memory model value in h.lock rejected by cmd_verify
+  t.assert(
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\nrem_ng = { url = \"#{url_a}\" }\n"),
+    "write nogc app h.toml for lock check"
+  )
+  lf_bad = mf.LockFileData.new()
+  lf_bad.upsert_mem("rem_ng", url_a, sha, "", "invalid_model")
+  t.assert(fs.write_file("#{app}/h.lock", mf.format_lockfile(lf_bad)), "write invalid h.lock memory")
+  t.assert(pk.cmd_verify([app]) != 0, "cmd_verify rejects invalid h.lock memory value")
+
+  if prev_cache != nil
+    _ = env.set("H_PKG_CACHE", prev_cache)
+  else
+    _ = env.unset("H_PKG_CACHE")
+  end
+  clean_mem_test_dir(ws)
+end
+
+def test_memory_duplicate_keys_freestanding_min_heap_diamond_and_cycles() -> Void
+  tmp_root = fs.temp_dir()
+  ws = "#{tmp_root}/h_mem_adv_test"
+  clean_mem_test_dir(ws)
+  t.assert(fs.mkdir_all(ws), "mkdir mem adv ws")
+
+  # 1. Duplicate keys in [memory] and duplicate shorthand memory = must be rejected
+  dup_cases = [
+    "[package]\nname = \"d1\"\n[memory]\ngc = \"forbidden\"\ngc = \"required\"\n",
+    "[package]\nname = \"d2\"\n[memory]\narena = false\narena = true\n",
+    "[package]\nname = \"d3\"\n[memory]\nheap = false\nheap = true\n",
+    "[package]\nname = \"d4\"\n[memory]\nmax_stack_bytes = 4096\nmax_stack_bytes = 8192\n",
+    "[package]\nname = \"d5\"\n[memory]\nmin_heap_bytes = 4096\nmin_heap_bytes = 8192\n",
+    "[package]\nname = \"d6\"\n[memory]\nmodel = \"nogc\"\nmodel = \"nogc\"\n",
+    "[package]\nname = \"d7\"\nmemory = \"nogc\"\nmemory = \"nogc\"\n",
+    "[package]\nname = \"d8\"\n[memory]\nmodel = \"freestanding\"\nmin_heap_bytes = 65536\n",
+    "[package]\nname = \"d9\"\nfreestanding = true\n[memory]\nmin_heap_bytes = 1024\n"
+  ]
+  di: Usize = 0
+  while di < dup_cases.len
+    t.assert(fs.write_file("#{ws}/h.toml", dup_cases[di]), "write dup/fs case #{di}")
+    dm = mf.load_manifest_data(ws)
+    t.assert(dm.err_msg != nil, "reject duplicate or freestanding+min_heap case #{di}")
+    di += 1
+  end
+
+  # 2. Freestanding consumer rejects dependency declaring min_heap_bytes > 0
+  dep_mh = load_mem_fixture(ws, "dep_mh", "[package]\nname = \"dep_mh\"\n[memory]\nmin_heap_bytes = 4096\n")
+  t.assert(dep_mh.err_msg == nil, "dep_mh manifest valid on its own")
+  t_fs = mf.MemoryTarget.new("freestanding", true, true, 0, false)
+  mh_err = mf.mf_check_dep_memory(t_fs, dep_mh)
+  t.assert(mh_err != nil, "freestanding consumer rejects dep with min_heap_bytes > 0")
+
+  # 3. Diamond dependency graph (app -> b(nogc), app -> c(nogc), c -> d(gc)) detects transitive violation
+  app = "#{ws}/diamond_app"
+  db = "#{ws}/diamond_b"
+  dc = "#{ws}/diamond_c"
+  dd = "#{ws}/diamond_d"
+  _ = fs.mkdir_all(app)
+  _ = fs.mkdir_all(db)
+  _ = fs.mkdir_all(dc)
+  _ = fs.mkdir_all(dd)
+  t.assert(fs.write_file("#{dd}/h.toml", "[package]\nname = \"diamond_d\"\nversion = \"0.1.0\"\nmemory = \"gc\"\n"), "write dd")
+  t.assert(fs.write_file("#{db}/h.toml", "[package]\nname = \"diamond_b\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n"), "write db")
+  t.assert(fs.write_file("#{dc}/h.toml", "[package]\nname = \"diamond_c\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\ndiamond_d = \"../diamond_d\"\n"), "write dc")
+  t.assert(fs.write_file("#{app}/h.toml", "[package]\nname = \"diamond_app\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\ndiamond_b = \"../diamond_b\"\ndiamond_c = \"../diamond_c\"\n"), "write diamond app")
+  t.assert(pk.cmd_memory(["--offline", app]) != 0, "diamond graph detects transitive gc dep")
+
+  # 4. Cyclic local dependencies terminate cleanly in memory audit
+  ca = "#{ws}/cyc_a"
+  cb = "#{ws}/cyc_b"
+  _ = fs.mkdir_all(ca)
+  _ = fs.mkdir_all(cb)
+  t.assert(fs.write_file("#{ca}/h.toml", "[package]\nname = \"cyc_a\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\ncyc_b = \"../cyc_b\"\n"), "write cyc_a")
+  t.assert(fs.write_file("#{cb}/h.toml", "[package]\nname = \"cyc_b\"\nversion = \"0.1.0\"\nmemory = \"nogc\"\n\n[dependencies]\ncyc_a = \"../cyc_a\"\n"), "write cyc_b")
+  t.assert_eq_i64(pk.cmd_memory(["--offline", ca]).to_i64, 0, "cyclic nogc deps terminate cleanly and pass")
+
+  clean_mem_test_dir(ws)
+end

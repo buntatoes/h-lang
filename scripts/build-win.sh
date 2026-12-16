@@ -70,6 +70,7 @@ echo "=== Compiling Windows x86_64 .exe binaries (zero libgc) ==="
 "$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" examples/http_json_api.hln -o "$OUT_DIR/bin/http_json_api.exe"
 "$SEED_HLC" build apps/hlcheck --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlcheck.exe"
 "$SEED_HLC" build apps/hlrun --target "$TARGET" --runtime "$RT_WIN" -o "$OUT_DIR/bin/hlrun.exe"
+"$SEED_HLC" --target "$TARGET" --runtime "$RT_WIN" tools/hlproj.hln -o "$OUT_DIR/bin/hlproj.exe"
 
 # Cross-compile C++ interop shim + H caller for Windows (static libstdc++ for standalone Wine run)
 BINDGEN="${BINDGEN:-$REPO_ROOT/build/bin/hl-bindgen-cpp}"
@@ -347,6 +348,13 @@ echo "  $hr_out"
 case "$hr_out" in
   *'"status":0'*'0 issue(s)'*) ;;
   *) echo "FAIL: hlrun.exe -> hlcheck.exe" >&2; exit 1 ;;
+esac
+
+hp_out="$(run_wine "$OUT_DIR/bin/hlproj.exe" check examples/hello.hln | tr -d '\r')"
+echo "  $hp_out"
+case "$hp_out" in
+  *"0 errors, 0 holes"*) ;;
+  *) echo "FAIL: hlproj.exe" >&2; exit 1 ;;
 esac
 
 echo "Windows x86_64 cross-build and Wine verification complete: $OUT_DIR/bin/"

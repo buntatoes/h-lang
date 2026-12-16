@@ -1,0 +1,173 @@
+# Tier 2: Hybrid — GC outer program with a @[nogc] hot path using value structs,
+# Slice[U8] parsing, a 512-byte inline stack arena, and a stack-allocated closure.
+# Run: hlc run examples/memory_tiers/02_hybrid_nogc_hot_loop.hln
+
+const sample_batch = "1,200,18\n2,200,42\n1,503,135\n3,500,65\n2,429,240\n1,200,40"
+
+struct LogRecord
+  route_id: I64
+  status: I64
+  latency_ms: I64
+
+  @[nogc]
+  def is_alert(slow_ms: I64) -> Bool
+    @status >= 500 or @latency_ms >= slow_ms
+  end
+end
+
+struct BatchReport
+  count: I64
+  total_ms: I64
+  avg_ms: I64
+  max_ms: I64
+  alerts: I64
+  penalty: I64
+
+  @[nogc]
+  mut def add_record(rec: LogRecord, slow_ms: I64, rec_penalty: I64) -> Void
+    @count += 1
+    @total_ms += rec.latency_ms
+    if rec.latency_ms > @max_ms
+      @max_ms = rec.latency_ms
+    end
+    if rec.is_alert(slow_ms)
+      @alerts += 1
+    end
+    @penalty += rec_penalty
+  end
+
+  @[nogc]
+  mut def finalize() -> Void
+    if @count > 0
+      @avg_ms = @total_ms / @count
+    end
+  end
+end
+
+@[nogc]
+def parse_u64_field(bytes: Slice[U8], start: Usize, stop: Usize) -> I64?
+  if start >= stop
+    return nil
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    ch = bytes[i]
+    if ch < '0' or ch > '9'
+      return nil
+    end
+    acc = acc * 10 + (ch - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def parse_line_into(bytes: Slice[U8], start: Usize, stop: Usize) -> LogRecord?
+  c1: Usize = stop
+  c2: Usize = stop
+  i = start
+  while i < stop
+    if bytes[i] == ','
+      if c1 == stop
+        c1 = i
+      elsif c2 == stop
+        c2 = i
+      else
+        return nil
+      end
+    end
+    i += 1
+  end
+  if c1 == stop or c2 == stop
+    return nil
+  end
+  route_id = parse_u64_field(bytes, start, c1)
+  status = parse_u64_field(bytes, c1 + 1, c2)
+  latency_ms = parse_u64_field(bytes, c2 + 1, stop)
+  if route_id == nil or status == nil or latency_ms == nil
+    return nil
+  end
+  LogRecord.new(route_id, status, latency_ms)
+end
+
+@[nogc]
+def count_lines(bytes: Slice[U8]) -> Usize
+  if bytes.len == 0
+    return 0
+  end
+  lines: Usize = 1
+  i: Usize = 0
+  while i < bytes.len
+    if bytes[i] == '\n'
+      lines += 1
+    end
+    i += 1
+  end
+  lines
+end
+
+@[nogc]
+def score_slice(entries: Slice[LogRecord], count: Usize, slow_ms: I64, penalty_fn: Fn(LogRecord) -> I64) -> BatchReport
+  report = BatchReport.zero()
+  i: Usize = 0
+  while i < count
+    rec = entries[i]
+    report.add_record(rec, slow_ms, penalty_fn(rec))
+    i += 1
+  end
+  report.finalize()
+  report
+end
+
+# Zero GC allocations inside this function; returns a plain scalar value struct.
+@[nogc]
+def process_batch_nogc(bytes: Slice[U8], slow_ms: I64) -> BatchReport
+  max_records = count_lines(bytes)
+  if max_records == 0
+    return BatchReport.zero()
+  end
+
+  # <= 512 bytes starts on the caller's stack frame and skips heap cleanup if unspilled.
+  with_arena(512) do |scratch|
+    entries = scratch.alloc_slice[LogRecord](max_records)
+    parsed: Usize = 0
+    line_start: Usize = 0
+    i: Usize = 0
+    while i <= bytes.len
+      if i == bytes.len or bytes[i] == '\n'
+        if i > line_start
+          rec = parse_line_into(bytes, line_start, i)
+          if rec != nil
+            entries[parsed] = rec
+            parsed += 1
+          end
+        end
+        line_start = i + 1
+      end
+      i += 1
+    end
+
+    # Non-escaping capturing closure stack-allocates its environment in @[nogc].
+    return score_slice(entries, parsed, slow_ms, fn(rec: LogRecord) -> I64 do
+        score: I64 = 0
+        if rec.latency_ms > slow_ms
+          score += rec.latency_ms - slow_ms
+        end
+        if rec.status >= 500
+          score += 100
+        elsif rec.status >= 400
+          score += 25
+        end
+        score
+      end)
+  end
+  BatchReport.zero()
+end
+
+def main() -> I32
+  slow_ms: I64 = 100
+  report = process_batch_nogc(sample_batch.slice(0, sample_batch.len), slow_ms)
+  puts("tier=2 count=#{report.count} total_ms=#{report.total_ms} avg_ms=#{report.avg_ms} max_ms=#{report.max_ms} alerts=#{report.alerts} penalty=#{report.penalty}")
+  0
+end

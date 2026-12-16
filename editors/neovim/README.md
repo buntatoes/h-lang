@@ -1,6 +1,6 @@
 # Neovim Setup for H (`.hln`)
 
-Provides `.hln` filetype detection, native `hl-lsp` integration (Neovim 0.11+ `vim.lsp.config` with automatic fallback to `vim.lsp.start` on Neovim 0.9/0.10), and `:HFormat` via `hlfmt`.
+Provides `.hln` filetype detection, native `hl-lsp` integration (Neovim 0.11+ `vim.lsp.config` with automatic fallback to `vim.lsp.start` on Neovim 0.9/0.10), `:HFormat` via `hlfmt`, and projectional editing commands via `hl-lsp` and `hlproj`.
 
 ## Installation
 
@@ -19,3 +19,12 @@ Provides `.hln` filetype detection, native `hl-lsp` integration (Neovim 0.11+ `v
    ```
 
 3. For Tree-sitter highlighting and folding, build the grammar in `editors/tree-sitter-h` and copy `editors/tree-sitter-h/queries/*.scm` into `~/.config/nvim/queries/h/`.
+
+## Commands
+
+- `:HFormat` — Format the current `.hln` buffer in place using `hlfmt --write`.
+- `:HProjView [mode]` — Open a read-only vertical scratch split (`q` to close) showing the file in `outline` (default), `tree`, `table`, `source`, or `json` projection mode. Uses `hl-lsp` (`h/projectionalView`) when attached and falls back to `hlproj`.
+- `:HProjEdit` — Launch the interactive `hlproj edit` TUI in a terminal split and reload the buffer automatically when the session exits.
+- `:HProjWrap <if|while|arena|match>` — Wrap the AST node at the cursor in an `if`, `while`, `with_arena`, or `match` block via `hl-lsp` (`h/projectionalEdit`) or `hlproj`.
+- `:HProjUnwrap` — Unwrap the enclosing block at the cursor via `hl-lsp` or `hlproj`.
+- `:HProjNextHole` — Jump the cursor to the next projectional hole in the buffer (wrapping around at EOF) via `hl-lsp` (`h/projectionalHoles`) or `hlproj`.

@@ -14,6 +14,8 @@
 ;;; Code:
 
 (require 'prog-mode)
+(require 'json)
+(require 'subr-x)
 
 (defgroup h nil
   "Support for the H programming language."
@@ -31,10 +33,19 @@
   :type 'string
   :group 'h)
 
+(defcustom h-hlproj-command "hlproj"
+  "Path to the `hlproj' projectional editor executable."
+  :type 'string
+  :group 'h)
+
 (defcustom h-lsp-command '("hl-lsp")
   "Command list used by Eglot to start the H language server."
   :type '(repeat string)
   :group 'h)
+
+(defconst h-proj-view-modes
+  '("outline" "tree" "table" "source" "json")
+  "Supported projection view modes for `hlproj'.")
 
 (defconst h-keywords
   '("def" "mut" "end" "struct" "union" "class" "enum" "interface"
@@ -217,6 +228,120 @@
         (revert-buffer t t t)
       (error "hlfmt exited with status %d" status))))
 
+(defun h--parse-json-string (raw)
+  "Parse JSON string RAW into alists and lists."
+  (if (fboundp 'json-parse-string)
+      (json-parse-string raw :object-type 'alist :array-type 'list :null-object nil :false-object nil)
+    (let ((json-object-type 'alist)
+          (json-array-type 'list)
+          (json-false nil)
+          (json-null nil))
+      (json-read-from-string raw))))
+
+(defun h-proj-view (mode)
+  "Render the current H file in projection MODE inside `*H-Projection*'."
+  (interactive
+   (list (completing-read "Projection mode: " h-proj-view-modes nil t nil nil "outline")))
+  (unless buffer-file-name
+    (user-error "Save buffer to a file before running h-proj-view"))
+  (unless (executable-find h-hlproj-command)
+    (user-error "Cannot find `%s' in exec-path" h-hlproj-command))
+  (when (buffer-modified-p)
+    (save-buffer))
+  (let* ((use-mode (if (string-empty-p mode) "outline" mode))
+         (file buffer-file-name)
+         (outbuf (get-buffer-create "*H-Projection*"))
+         (status nil))
+    (with-current-buffer outbuf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (setq status (call-process h-hlproj-command nil t nil
+                                   "view" "--mode" use-mode "--ids" file))
+        (unless (zerop status)
+          (error "hlproj view failed (%d): %s" status (string-trim (buffer-string))))
+        (goto-char (point-min)))
+      (special-mode))
+    (pop-to-buffer outbuf)))
+
+(defun h-proj-apply (op node-id &optional arg)
+  "Apply projectional operation OP to NODE-ID (with optional ARG) via `hlproj'."
+  (interactive
+   (list (read-string "Projectional op: ")
+         (read-string "Node ID (optional): ")
+         (read-string "Argument (optional): ")))
+  (unless buffer-file-name
+    (user-error "Save buffer to a file before running h-proj-apply"))
+  (unless (executable-find h-hlproj-command)
+    (user-error "Cannot find `%s' in exec-path" h-hlproj-command))
+  (when (string-empty-p (string-trim op))
+    (user-error "Projectional op cannot be empty"))
+  (save-buffer)
+  (let ((args (list "apply" "--op" (string-trim op) "--in-place"))
+        (file buffer-file-name)
+        (saved-line (line-number-at-pos))
+        (saved-col (current-column)))
+    (unless (string-empty-p (string-trim (or node-id "")))
+      (setq args (append args (list "--node" (string-trim node-id)))))
+    (unless (string-empty-p (or arg ""))
+      (setq args (append args (list "--arg" arg))))
+    (setq args (append args (list file)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process h-hlproj-command nil t nil args)))
+        (unless (zerop status)
+          (error "hlproj apply failed (%d): %s" status (string-trim (buffer-string))))))
+    (revert-buffer t t t)
+    (goto-char (point-min))
+    (forward-line (max 0 (1- saved-line)))
+    (move-to-column saved-col)
+    (message "Applied projectional op: %s" op)))
+
+(defun h-proj-next-hole ()
+  "Jump point to the next projectional hole in the current H buffer."
+  (interactive)
+  (unless buffer-file-name
+    (user-error "Save buffer to a file before running h-proj-next-hole"))
+  (unless (executable-find h-hlproj-command)
+    (user-error "Cannot find `%s' in exec-path" h-hlproj-command))
+  (when (buffer-modified-p)
+    (save-buffer))
+  (let* ((file buffer-file-name)
+         (raw (with-temp-buffer
+                (let ((status (call-process h-hlproj-command nil t nil "view" "--mode" "json" "--holes" file)))
+                  (unless (zerop status)
+                    (error "hlproj view --holes failed (%d): %s" status (string-trim (buffer-string))))
+                  (buffer-string))))
+         (holes (h--parse-json-string raw)))
+    (if (null holes)
+        (message "No projectional holes in buffer")
+      (let* ((sorted (sort (copy-sequence holes)
+                           (lambda (a b)
+                             (let ((la (or (alist-get 'line a) 1))
+                                   (lb (or (alist-get 'line b) 1))
+                                   (ca (or (alist-get 'col a) 1))
+                                   (cb (or (alist-get 'col b) 1)))
+                               (if (/= la lb) (< la lb) (< ca cb))))))
+             (cur-line (line-number-at-pos))
+             (cur-col (1+ (current-column)))
+             (target (car sorted)))
+        (catch 'found
+          (dolist (h sorted)
+            (let ((hl (or (alist-get 'line h) 1))
+                  (hc (or (alist-get 'col h) 1)))
+              (when (or (> hl cur-line)
+                        (and (= hl cur-line) (> hc cur-col)))
+                (setq target h)
+                (throw 'found t)))))
+        (let ((tline (or (alist-get 'line target) 1))
+              (tcol (or (alist-get 'col target) 1))
+              (tid (or (alist-get 'id target) 0))
+              (tsort (or (alist-get 'hole_sort target)
+                         (alist-get 'sort target)
+                         "expr")))
+          (goto-char (point-min))
+          (forward-line (max 0 (1- tline)))
+          (move-to-column (max 0 (1- tcol)))
+          (message "Projectional hole #%s (%s)" tid tsort))))))
+
 ;;;###autoload
 (define-derived-mode h-mode prog-mode "H"
   "Major mode for editing H (`.hln') source files."
@@ -229,7 +354,10 @@
   (setq-local indent-line-function #'h-indent-line)
   (setq-local font-lock-defaults '(h-font-lock-keywords))
   (setq-local imenu-generic-expression h-imenu-generic-expression)
-  (local-set-key (kbd "C-c C-f") #'h-format-buffer))
+  (local-set-key (kbd "C-c C-f") #'h-format-buffer)
+  (local-set-key (kbd "C-c C-p v") #'h-proj-view)
+  (local-set-key (kbd "C-c C-p a") #'h-proj-apply)
+  (local-set-key (kbd "C-c C-p h") #'h-proj-next-hole))
 
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.hln\\'" . h-mode))

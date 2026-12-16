@@ -15,8 +15,10 @@ def print_usage() -> Void
   os.eputs("  update [name] [--tag <tag> | --rev <sha> | --latest]")
   os.eputs("                                                   Refresh or bump remote dependencies with rollback")
   os.eputs("  sync [--dev] [--locked] [--offline] [dir]        Download and verify dependencies in h.toml / h.lock")
-  os.eputs("  tree [--dev] [--offline] [dir]                   Inspect dependency graph, patches, and SHA-256 prefixes")
-  os.eputs("  verify [--dev] [dir]                             Verify h.lock, .hl_ok cache markers, and local paths offline")
+  os.eputs("  tree [--dev] [--offline] [dir]                   Inspect dependency graph, patches, memory tags, and SHA-256 prefixes")
+  os.eputs("  verify [--dev] [--strict-memory] [dir]           Verify h.lock, .hl_ok cache markers, local paths, and memory requirements offline")
+  os.eputs("  memory [--dev] [--strict-memory] [--offline] [dir]")
+  os.eputs("                                                   Inspect and verify package and dependency memory requirements")
   os.eputs("  drop <name>                                      Remove dependency from h.toml and prune h.lock")
   os.eputs("  install <hllib | owner/repo[@tag] | https://... | ./path>")
   os.eputs("      [--name <bin>] [--opt <0-3>] [--bin-dir <dir>] Build and install standalone H CLI binary")
@@ -62,13 +64,15 @@ def main() -> I32
     return pkg.cmd_tree(sub_args)
   elsif cmd == "verify"
     return pkg.cmd_verify(sub_args)
+  elsif cmd == "memory"
+    return pkg.cmd_memory(sub_args)
   elsif cmd == "drop"
     return pkg.cmd_drop(sub_args)
   elsif cmd == "install"
     return pkg.cmd_install(sub_args)
   end
 
-  os.eputs("hlpkg: unknown command '#{cmd}' (expected seed, pin, update, sync, tree, verify, drop, or install)")
+  os.eputs("hlpkg: unknown command '#{cmd}' (expected seed, pin, update, sync, tree, verify, memory, drop, or install)")
   print_usage()
   1
 end

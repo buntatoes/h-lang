@@ -1,0 +1,806 @@
+import "std/test" as t
+import "std/json" as json
+import "std/str" as str
+import "std/map" as map
+import "std/fs" as fs
+import "std/env" as env
+import "std/process" as process
+import "std/result" as result
+import "../tools/hl_lsp" as lsp
+
+def make_sample_source() -> String
+  "struct Point\n  x: I64\n  y: I64\nend\n\nenum Status\n  ok\n  err\nend\n\ndef compute(x: I64) -> I64\n  v = x + 1\n  v * 2\nend\n\ndef main() -> I32\n  r = compute(20)\n  if r > 0\n    return 0\n  end\n  1\nend\n"
+end
+
+def make_hole_source() -> String
+  "def fill_me(x: HoleType) -> I64\n  __hole_stmt__()\n  __hole_expr__\nend\n"
+end
+
+def find_node_id_by_kind_and_line(tree_val: JsonValue, kind: String, line1: I64) -> I32
+  nodes_v = json.obj_get(tree_val, "nodes")
+  if nodes_v == nil
+    return 0
+  end
+  narr = json.as_arr(nodes_v)
+  if narr == nil
+    return 0
+  end
+  i: Usize = 0
+  while i < narr.len
+    nd = narr[i]
+    k = json.obj_get_str(nd, "kind") ?? ""
+    ln = json.obj_get_i64(nd, "line") ?? 0
+    if k == kind and ln == line1
+      return (json.obj_get_i64(nd, "id") ?? 0).to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+def frame_lsp_msg(payload: JsonValue) -> String
+  body = json.stringify(payload)
+  "Content-Length: #{body.len}\r\n\r\n#{body}"
+end
+
+class PipeLspReader
+  f: File
+  buf: Array[U8]
+  pos: Usize
+
+  def initialize(@f: File)
+    @buf = Array[U8].new()
+    @pos = 0
+  end
+
+  def fill() -> Bool
+    @buf = Array[U8].new()
+    @pos = 0
+    chunk = Array[U8].new()
+    i: Usize = 0
+    while i < 4096
+      chunk.push(0)
+      i += 1
+    end
+    res = @f.read(chunk.as_slice)
+    match res
+    when .ok(n)
+      if n == 0
+        return false
+      end
+      ri: Usize = 0
+      while ri < n
+        @buf.push(chunk[ri])
+        ri += 1
+      end
+      return true
+    when .err(_)
+      return false
+    end
+  end
+
+  def read_byte() -> I32
+    if @pos >= @buf.len
+      if !self.fill()
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def read_line() -> String?
+    bytes = Array[U8].new()
+    while true
+      ch = self.read_byte()
+      if ch < 0
+        if bytes.len == 0
+          return nil
+        end
+        break
+      end
+      if ch == 10
+        break
+      end
+      if ch != 13
+        bytes.push(ch.to_u8)
+      end
+    end
+    bytes.as_slice.to_string
+  end
+
+  def read_exact(len: Usize) -> String?
+    if len == 0
+      return ""
+    end
+    out = Array[U8].new()
+    while out.len < len
+      if @pos < @buf.len
+        avail = @buf.len - @pos
+        need = len - out.len
+        take = avail
+        if need < take
+          take = need
+        end
+        ti: Usize = 0
+        while ti < take
+          out.push(@buf[@pos + ti])
+          ti += 1
+        end
+        @pos += take
+      else
+        if !self.fill()
+          return nil
+        end
+      end
+    end
+    out.as_slice.to_string
+  end
+
+  def read_json_msg() -> JsonValue?
+    content_len: I64 = -1
+    while true
+      ln = self.read_line()
+      if ln == nil
+        return nil
+      end
+      if ln.len == 0
+        if content_len >= 0
+          break
+        end
+        next
+      end
+      if str.starts_with(ln, "Content-Length:") or str.starts_with(ln, "content-length:")
+        rest = str.trim(ln.slice(15, ln.len).to_string)
+        parsed_len = str.parse_i64(rest)
+        if parsed_len != nil and parsed_len >= 0
+          content_len = parsed_len
+        end
+      end
+    end
+    if content_len < 0
+      return nil
+    end
+    body = self.read_exact(content_len.to_usize)
+    if body == nil
+      return nil
+    end
+    match json.parse(body)
+    when .ok(v)
+      return v
+    when .err(_)
+      return nil
+    end
+  end
+end
+
+def test_lsp_projectional_views_and_tree() -> Void
+  uri = "file:///tmp/lsp_proj_views.hln"
+  src = make_sample_source()
+
+  v_outline = lsp.handle_projectional_view(uri, src, "outline", true)
+  t.assert_eq_str(json.obj_get_str(v_outline, "mode") ?? "", "outline", "outline view mode")
+  t.assert_eq_i64(json.obj_get_i64(v_outline, "holeCount") ?? -1, 0, "outline holeCount is 0")
+  outline_txt = json.obj_get_str(v_outline, "content") ?? ""
+  t.assert(str.contains(outline_txt, "Point"), "outline mentions Point")
+  t.assert(str.contains(outline_txt, "compute"), "outline mentions compute")
+
+  v_tree = lsp.handle_projectional_view(uri, src, "tree", false)
+  t.assert_eq_str(json.obj_get_str(v_tree, "mode") ?? "", "tree", "tree view mode")
+  tree_txt = json.obj_get_str(v_tree, "content") ?? ""
+  t.assert(str.contains(tree_txt, "module"), "tree view has module root")
+
+  v_table = lsp.handle_projectional_view(uri, src, "table", true)
+  t.assert_eq_str(json.obj_get_str(v_table, "mode") ?? "", "table", "table view mode")
+  table_txt = json.obj_get_str(v_table, "content") ?? ""
+  t.assert(str.contains(table_txt, "Point") and str.contains(table_txt, "Status"), "table view includes struct and enum")
+
+  v_src = lsp.handle_projectional_view(uri, src, "source", false)
+  t.assert_eq_str(json.obj_get_str(v_src, "mode") ?? "", "source", "source view mode")
+  src_txt = json.obj_get_str(v_src, "content") ?? ""
+  t.assert(str.contains(src_txt, "def compute"), "source view prints compute")
+
+  tree_json = lsp.handle_projectional_tree(uri, src)
+  t.assert_eq_bool(json.obj_get_bool(tree_json, "ok") ?? false, true, "projectionalTree ok")
+  t.assert_eq_i64(json.obj_get_i64(tree_json, "hole_count") ?? -1, 0, "projectionalTree hole_count 0")
+  nodes_v = json.obj_get(tree_json, "nodes")
+  t.assert(nodes_v != nil, "projectionalTree has nodes")
+  if nodes_v != nil
+    narr = json.as_arr(nodes_v)
+    t.assert(narr != nil and narr.len > 5, "projectionalTree nodes non-empty")
+  end
+end
+
+def test_lsp_projectional_holes_and_selection_ranges() -> Void
+  uri = "file:///tmp/lsp_proj_holes.hln"
+  hsrc = make_hole_source()
+
+  holes_val = lsp.handle_projectional_holes(uri, hsrc)
+  harr = json.as_arr(holes_val)
+  t.assert(harr != nil and harr.len == 3, "expected 3 holes (Type, Stmt, Expr)")
+  if harr != nil and harr.len == 3
+    saw_type = false
+    saw_stmt = false
+    saw_expr = false
+    hi: Usize = 0
+    while hi < harr.len
+      ho = harr[hi]
+      hs = json.obj_get_str(ho, "hole_sort") ?? ""
+      if hs == "Type"
+        saw_type = true
+      elsif hs == "Stmt"
+        saw_stmt = true
+      elsif hs == "Expr"
+        saw_expr = true
+      end
+      t.assert((json.obj_get_i64(ho, "id") ?? 0) > 0, "hole has positive node id")
+      rng = json.obj_get(ho, "range")
+      t.assert(rng != nil, "hole includes LSP range")
+      if rng != nil
+        st = json.obj_get(rng, "start")
+        en = json.obj_get(rng, "end")
+        t.assert(st != nil and en != nil, "hole range has start and end")
+      end
+      hi += 1
+    end
+    t.assert(saw_type and saw_stmt and saw_expr, "detected Type, Stmt, and Expr holes")
+  end
+
+  # Selection range at line 11 (`  v = x + 1`, 0-based line 11, col 6 -> `x`)
+  src = make_sample_source()
+  pos = json.j_obj([
+      JsonField.new("line", json.j_int(11)),
+      JsonField.new("character", json.j_int(6))
+    ])
+  sels = lsp.handle_selection_range(uri, src, [pos])
+  sarr = json.as_arr(sels)
+  t.assert(sarr != nil and sarr.len == 1, "selectionRange returns 1 chain")
+  if sarr != nil and sarr.len == 1
+    cur: JsonValue? = sarr[0]
+    depth: I64 = 0
+    while cur != nil and depth < 32
+      t.assert(json.obj_get(cur, "range") != nil, "selectionRange node has range")
+      cur = json.obj_get(cur, "parent")
+      depth += 1
+    end
+    t.assert(depth >= 3, "selectionRange expands outward through parent AST nodes")
+  end
+end
+
+def test_lsp_projectional_code_actions_and_edits() -> Void
+  uri = "file:///tmp/lsp_proj_edits.hln"
+  src = make_sample_source()
+
+  # Line 11 (0-based): `  v = x + 1`
+  empty_params = json.j_obj([])
+  actions = lsp.handle_code_action(uri, src, 11, 4, empty_params)
+  aarr = json.as_arr(actions)
+  t.assert(aarr != nil and aarr.len > 0, "codeAction returns projectional actions")
+  saw_wrap_if = false
+  if aarr != nil
+    ai: Usize = 0
+    while ai < aarr.len
+      ao = aarr[ai]
+      title = json.obj_get_str(ao, "title") ?? ""
+      if title == "Wrap statement in if"
+        saw_wrap_if = true
+        t.assert_eq_str(json.obj_get_str(ao, "kind") ?? "", "refactor.rewrite", "wrap_if kind")
+        ev = json.obj_get(ao, "edit")
+        t.assert(ev != nil, "wrap_if codeAction carries direct WorkspaceEdit")
+        if ev != nil
+          t.assert(str.contains(json.stringify(ev), "if __hole_expr__"), "wrap_if WorkspaceEdit wraps statement")
+        end
+      end
+      ai += 1
+    end
+  end
+  t.assert(saw_wrap_if, "found Wrap statement in if code action")
+
+  # Quickfix filtering on hole line (`  __hole_expr__` is 0-based line 2)
+  hsrc = make_hole_source()
+  qf_params = json.j_obj([
+      JsonField.new("context", json.j_obj([
+            JsonField.new("only", json.j_arr([json.j_str("quickfix")]))
+          ]))
+    ])
+  qf_actions = lsp.handle_code_action(uri, hsrc, 2, 4, qf_params)
+  qarr = json.as_arr(qf_actions)
+  t.assert(qarr != nil and qarr.len >= 1, "quickfix filter returns fill_hole action")
+  if qarr != nil and qarr.len >= 1
+    t.assert_eq_str(json.obj_get_str(qarr[0], "kind") ?? "", "quickfix", "fill_hole action has quickfix kind")
+    cmd = json.obj_get(qarr[0], "command")
+    t.assert(cmd != nil, "fill_hole codeAction falls back to h.projectionalEdit command")
+    if cmd != nil
+      t.assert_eq_str(json.obj_get_str(cmd, "command") ?? "", "h.projectionalEdit", "fill_hole command id")
+    end
+  end
+
+  # Unrelated only filter returns empty array
+  org_params = json.j_obj([
+      JsonField.new("context", json.j_obj([
+            JsonField.new("only", json.j_arr([json.j_str("source.organizeImports")]))
+          ]))
+    ])
+  org_actions = lsp.handle_code_action(uri, src, 11, 4, org_params)
+  oarr = json.as_arr(org_actions)
+  t.assert(oarr != nil and oarr.len == 0, "unrelated codeAction only filter returns []")
+
+  # Direct edit chain: wrap_if -> fill_hole -> unwrap
+  tree_val = lsp.handle_projectional_tree(uri, src)
+  stmt_id = find_node_id_by_kind_and_line(tree_val, "stmt_var", 12)
+  t.assert(stmt_id > 0, "located stmt_var node on 1-based line 12")
+
+  r_wrap = lsp.handle_projectional_edit(uri, src, "wrap_if", stmt_id, "")
+  t.assert_eq_bool(json.obj_get_bool(r_wrap, "ok") ?? false, true, "wrap_if ok")
+  t.assert_eq_i64(json.obj_get_i64(r_wrap, "holeCount") ?? 0, 1, "wrap_if introduces 1 Expr hole")
+  wrapped_src = json.obj_get_str(r_wrap, "source") ?? ""
+  t.assert(str.contains(wrapped_src, "if __hole_expr__"), "wrapped source contains if __hole_expr__")
+  t.assert(json.obj_get(r_wrap, "edit") != nil, "wrap_if returns WorkspaceEdit")
+
+  holes_after = lsp.handle_projectional_holes(uri, wrapped_src)
+  ha = json.as_arr(holes_after)
+  t.assert(ha != nil and ha.len == 1, "wrapped source reports 1 hole")
+  hole_id: I32 = 0
+  if ha != nil and ha.len == 1
+    hole_id = (json.obj_get_i64(ha[0], "id") ?? 0).to_i32
+  end
+  t.assert(hole_id > 0, "hole_id > 0")
+
+  r_fill = lsp.handle_projectional_edit(uri, wrapped_src, "fill_hole", hole_id, "x > 0")
+  t.assert_eq_bool(json.obj_get_bool(r_fill, "ok") ?? false, true, "fill_hole ok")
+  t.assert_eq_i64(json.obj_get_i64(r_fill, "holeCount") ?? -1, 0, "fill_hole clears hole")
+  filled_src = json.obj_get_str(r_fill, "source") ?? ""
+  t.assert(str.contains(filled_src, "if x > 0"), "filled source contains if x > 0")
+
+  filled_tree = lsp.handle_projectional_tree(uri, filled_src)
+  if_id = find_node_id_by_kind_and_line(filled_tree, "stmt_if", 12)
+  t.assert(if_id > 0, "located stmt_if node")
+
+  r_unwrap = lsp.handle_projectional_edit(uri, filled_src, "unwrap", if_id, "")
+  t.assert_eq_bool(json.obj_get_bool(r_unwrap, "ok") ?? false, true, "unwrap ok")
+  unwrapped_src = json.obj_get_str(r_unwrap, "source") ?? ""
+  t.assert(!str.contains(unwrapped_src, "if x > 0"), "unwrap removes if wrapper")
+  t.assert(str.contains(unwrapped_src, "v = x + 1"), "unwrap preserves inner statement")
+
+  r_bad = lsp.handle_projectional_edit(uri, src, "nonexistent_op", stmt_id, "")
+  t.assert_eq_bool(json.obj_get_bool(r_bad, "ok") ?? true, false, "unknown op fails cleanly")
+end
+
+def test_lsp_existing_features_no_regression() -> Void
+  uri = "file:///tmp/lsp_proj_classic.hln"
+  src = make_sample_source()
+  overlay = StrMap.new()
+  overlay.set("/tmp/lsp_proj_classic.hln", src)
+
+  syms = lsp.handle_document_symbols(uri, src)
+  sym_s = json.stringify(syms)
+  t.assert(str.contains(sym_s, "\"Point\""), "documentSymbol includes Point")
+  t.assert(str.contains(sym_s, "\"Status\""), "documentSymbol includes Status")
+  t.assert(str.contains(sym_s, "\"compute\""), "documentSymbol includes compute")
+  t.assert(str.contains(sym_s, "\"main\""), "documentSymbol includes main")
+
+  # Line 16 (0-based): `  r = compute(20)`, col 7 -> `compute`
+  def_res = lsp.handle_definition(uri, src, 16, 7, overlay)
+  def_s = json.stringify(def_res)
+  t.assert(str.contains(def_s, "\"line\":10"), "definition jumps to compute on 0-based line 10")
+
+  hov_res = lsp.handle_hover(uri, src, 16, 7, overlay)
+  hov_s = json.stringify(hov_res)
+  t.assert(str.contains(hov_s, "def compute(x: I64) -> I64"), "hover returns compute signature")
+
+  comp_res = lsp.handle_completion(uri, src, 16, 9, overlay)
+  comp_s = json.stringify(comp_res)
+  t.assert(str.contains(comp_s, "\"compute\""), "completion suggests compute")
+end
+
+def test_lsp_stdio_jsonrpc_protocol() -> Void
+  lsp_bin = env.get("HL_LSP_BIN") ?? "build/bin/hl-lsp"
+  if !fs.is_executable(lsp_bin)
+    return
+  end
+
+  spawn_res = process.spawn_piped(lsp_bin, Array[String].new())
+  t.assert(result.is_ok(spawn_res), "spawn hl-lsp binary")
+  match spawn_res
+  when .err(_)
+    return
+  when .ok(child)
+    rdr = PipeLspReader.new(child.stdout)
+    uri = "file:///tmp/lsp_proj_e2e_test.hln"
+    src = make_sample_source()
+    hsrc = make_hole_source()
+    bad_src = "def broken() -> I64\n  x: I64 = \"wrong\"\n  x\nend\n"
+
+    # 1. initialize (declare workspace.applyEdit = true)
+    init_req = json.j_obj([
+        JsonField.new("jsonrpc", json.j_str("2.0")),
+        JsonField.new("id", json.j_int(1)),
+        JsonField.new("method", json.j_str("initialize")),
+        JsonField.new("params", json.j_obj([
+              JsonField.new("capabilities", json.j_obj([
+                    JsonField.new("workspace", json.j_obj([
+                          JsonField.new("applyEdit", json.j_bool(true))
+                        ]))
+                  ]))
+            ]))
+      ])
+    _ = child.stdin.write_str(frame_lsp_msg(init_req))
+    init_resp = rdr.read_json_msg()
+    t.assert(init_resp != nil, "initialize response received")
+    if init_resp != nil
+      ir = json.stringify(init_resp)
+      t.assert(str.contains(ir, "\"selectionRangeProvider\":true"), "capability selectionRangeProvider")
+      t.assert(str.contains(ir, "\"codeActionProvider\":true"), "capability codeActionProvider")
+      t.assert(str.contains(ir, "\"h.projectionalEdit\""), "capability executeCommand h.projectionalEdit")
+      t.assert(str.contains(ir, "\"hoverProvider\":true"), "capability hoverProvider intact")
+      t.assert(str.contains(ir, "\"definitionProvider\":true"), "capability definitionProvider intact")
+      t.assert(str.contains(ir, "\"documentSymbolProvider\":true"), "capability documentSymbolProvider intact")
+    end
+
+    # 2. initialized + didOpen (clean file -> 0 diagnostics)
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("initialized")),
+            JsonField.new("params", json.j_obj([]))
+          ])))
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didOpen")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("languageId", json.j_str("h")),
+                        JsonField.new("version", json.j_int(1)),
+                        JsonField.new("text", json.j_str(src))
+                      ]))
+                ]))
+          ])))
+    d_clean = rdr.read_json_msg()
+    t.assert(d_clean != nil, "clean publishDiagnostics received")
+    if d_clean != nil
+      t.assert(str.contains(json.stringify(d_clean), "\"diagnostics\":[]"), "clean file has 0 diagnostics")
+    end
+
+    # 3. didChange with holes -> proj-hole warning diagnostics
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(2))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(hsrc))])
+                      ]))
+                ]))
+          ])))
+    d_holes = rdr.read_json_msg()
+    t.assert(d_holes != nil, "holes publishDiagnostics received")
+    if d_holes != nil
+      dh_s = json.stringify(d_holes)
+      t.assert(str.contains(dh_s, "\"code\":\"proj-hole\""), "hole diagnostic code proj-hole")
+      t.assert(str.contains(dh_s, "\"source\":\"hlproj\""), "hole diagnostic source hlproj")
+      t.assert(str.contains(dh_s, "\"severity\":2"), "hole diagnostic severity warning (2)")
+    end
+
+    # 4. didChange with normal type error -> hlc error diagnostic
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(3))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(bad_src))])
+                      ]))
+                ]))
+          ])))
+    d_err = rdr.read_json_msg()
+    t.assert(d_err != nil, "type error publishDiagnostics received")
+    if d_err != nil
+      de_s = json.stringify(d_err)
+      t.assert(str.contains(de_s, "\"source\":\"hlc\""), "normal error keeps source hlc")
+      t.assert(str.contains(de_s, "\"severity\":1"), "normal error keeps severity 1")
+    end
+
+    # 5. Restore clean source for requests
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(4))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(src))])
+                      ]))
+                ]))
+          ])))
+    _ = rdr.read_json_msg()
+
+    # 6. textDocument/selectionRange
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(2)),
+            JsonField.new("method", json.j_str("textDocument/selectionRange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("positions", json.j_arr([
+                        json.j_obj([
+                            JsonField.new("line", json.j_int(11)),
+                            JsonField.new("character", json.j_int(6))
+                          ])
+                      ]))
+                ]))
+          ])))
+    sel_resp = rdr.read_json_msg()
+    t.assert(sel_resp != nil and str.contains(json.stringify(sel_resp), "\"parent\":"), "stdio selectionRange returns parent chain")
+
+    # 7. textDocument/codeAction
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(3)),
+            JsonField.new("method", json.j_str("textDocument/codeAction")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("range", json.j_obj([
+                        JsonField.new("start", json.j_obj([
+                              JsonField.new("line", json.j_int(11)),
+                              JsonField.new("character", json.j_int(4))
+                            ])),
+                        JsonField.new("end", json.j_obj([
+                              JsonField.new("line", json.j_int(11)),
+                              JsonField.new("character", json.j_int(4))
+                            ]))
+                      ])),
+                  JsonField.new("context", json.j_obj([
+                        JsonField.new("diagnostics", json.j_arr([]))
+                      ]))
+                ]))
+          ])))
+    ca_resp = rdr.read_json_msg()
+    t.assert(ca_resp != nil and str.contains(json.stringify(ca_resp), "Wrap statement in if"), "stdio codeAction returns Wrap statement in if")
+
+    # 8. h/projectionalView & h/projectionalTree
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(4)),
+            JsonField.new("method", json.j_str("h/projectionalView")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("mode", json.j_str("outline")),
+                  JsonField.new("showIds", json.j_bool(true))
+                ]))
+          ])))
+    pv_resp = rdr.read_json_msg()
+    t.assert(pv_resp != nil and str.contains(json.stringify(pv_resp), "\"mode\":\"outline\""), "stdio h/projectionalView outline")
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(5)),
+            JsonField.new("method", json.j_str("h/projectionalTree")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))]))
+                ]))
+          ])))
+    pt_resp = rdr.read_json_msg()
+    stmt_id: I32 = 0
+    if pt_resp != nil
+      res_v = json.obj_get(pt_resp, "result")
+      if res_v != nil
+        stmt_id = find_node_id_by_kind_and_line(res_v, "stmt_var", 12)
+      end
+    end
+    t.assert(stmt_id > 0, "stdio h/projectionalTree located stmt_var node")
+
+    # 9. workspace/executeCommand -> triggers workspace/applyEdit + command result
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(6)),
+            JsonField.new("method", json.j_str("workspace/executeCommand")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("command", json.j_str("h.projectionalEdit")),
+                  JsonField.new("arguments", json.j_arr([
+                        json.j_str(uri),
+                        json.j_str("wrap_if"),
+                        json.j_int(stmt_id.to_i64),
+                        json.j_str("")
+                      ]))
+                ]))
+          ])))
+    apply_req = rdr.read_json_msg()
+    t.assert(apply_req != nil and (json.obj_get_str(apply_req, "method") ?? "") == "workspace/applyEdit", "executeCommand emits workspace/applyEdit")
+    exec_resp = rdr.read_json_msg()
+    t.assert(exec_resp != nil and str.contains(json.stringify(exec_resp), "\"ok\":true"), "executeCommand returns ok:true")
+
+    # Send client response to workspace/applyEdit to verify server ignores response frames cleanly
+    if apply_req != nil
+      areq_id = json.obj_get(apply_req, "id")
+      if areq_id != nil
+        _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+                JsonField.new("jsonrpc", json.j_str("2.0")),
+                JsonField.new("id", areq_id),
+                JsonField.new("result", json.j_obj([JsonField.new("applied", json.j_bool(true))]))
+              ])))
+      end
+    end
+
+    # 10. h/projectionalEdit & h/projectionalHoles
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(7)),
+            JsonField.new("method", json.j_str("h/projectionalEdit")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("op", json.j_str("wrap_while")),
+                  JsonField.new("nodeId", json.j_int(stmt_id.to_i64)),
+                  JsonField.new("arg", json.j_str(""))
+                ]))
+          ])))
+    pe_resp = rdr.read_json_msg()
+    t.assert(pe_resp != nil and str.contains(json.stringify(pe_resp), "while __hole_expr__"), "stdio h/projectionalEdit wrap_while")
+
+    # Switch buffer to hole_source and query h/projectionalHoles
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(5))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(hsrc))])
+                      ]))
+                ]))
+          ])))
+    _ = rdr.read_json_msg()
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(8)),
+            JsonField.new("method", json.j_str("h/projectionalHoles")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))]))
+                ]))
+          ])))
+    ph_resp = rdr.read_json_msg()
+    t.assert(ph_resp != nil and str.contains(json.stringify(ph_resp), "\"hole_sort\":\"Expr\""), "stdio h/projectionalHoles returns holes")
+
+    # 11. Restore clean source and verify existing hover/definition/completion/documentSymbol over stdio
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(6))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(src))])
+                      ]))
+                ]))
+          ])))
+    _ = rdr.read_json_msg()
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(9)),
+            JsonField.new("method", json.j_str("textDocument/hover")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("position", json.j_obj([
+                        JsonField.new("line", json.j_int(16)),
+                        JsonField.new("character", json.j_int(7))
+                      ]))
+                ]))
+          ])))
+    hov_resp = rdr.read_json_msg()
+    t.assert(hov_resp != nil and str.contains(json.stringify(hov_resp), "def compute(x: I64) -> I64"), "stdio hover intact")
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(10)),
+            JsonField.new("method", json.j_str("textDocument/definition")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("position", json.j_obj([
+                        JsonField.new("line", json.j_int(16)),
+                        JsonField.new("character", json.j_int(7))
+                      ]))
+                ]))
+          ])))
+    def_resp = rdr.read_json_msg()
+    t.assert(def_resp != nil and str.contains(json.stringify(def_resp), "\"line\":10"), "stdio definition intact")
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(11)),
+            JsonField.new("method", json.j_str("textDocument/completion")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("position", json.j_obj([
+                        JsonField.new("line", json.j_int(16)),
+                        JsonField.new("character", json.j_int(9))
+                      ]))
+                ]))
+          ])))
+    comp_resp = rdr.read_json_msg()
+    t.assert(comp_resp != nil and str.contains(json.stringify(comp_resp), "\"compute\""), "stdio completion intact")
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(12)),
+            JsonField.new("method", json.j_str("textDocument/documentSymbol")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))]))
+                ]))
+          ])))
+    ds_resp = rdr.read_json_msg()
+    t.assert(ds_resp != nil and str.contains(json.stringify(ds_resp), "\"Point\""), "stdio documentSymbol intact")
+
+    # 11b. UTF-16 multi-byte line positions (emoji surrogate pair + CJK) and show_ids alias
+    u16_src = "def greet() -> I64\n  # 😀漢\n  label = \"😀漢\" + __hole_expr__\n  0\nend\n"
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("textDocument/didChange")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([
+                        JsonField.new("uri", json.j_str(uri)),
+                        JsonField.new("version", json.j_int(7))
+                      ])),
+                  JsonField.new("contentChanges", json.j_arr([
+                        json.j_obj([JsonField.new("text", json.j_str(u16_src))])
+                      ]))
+                ]))
+          ])))
+    d_u16 = rdr.read_json_msg()
+    t.assert(d_u16 != nil, "utf16 publishDiagnostics received")
+    if d_u16 != nil
+      du_s = json.stringify(d_u16)
+      t.assert(str.contains(du_s, "\"code\":\"proj-hole\""), "utf16 hole diagnostic emitted")
+      # Line 2: '  label = "😀漢" + __hole_expr__' -> 2+5+3+1+2(emoji)+1(CJK)+1+3 = UTF-16 col 18
+      t.assert(str.contains(du_s, "\"character\":18"), "utf16 hole start column accounts for surrogate pair")
+    end
+
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(14)),
+            JsonField.new("method", json.j_str("h/projectionalView")),
+            JsonField.new("params", json.j_obj([
+                  JsonField.new("textDocument", json.j_obj([JsonField.new("uri", json.j_str(uri))])),
+                  JsonField.new("mode", json.j_str("outline")),
+                  JsonField.new("show_ids", json.j_bool(true))
+                ]))
+          ])))
+    pv_snake = rdr.read_json_msg()
+    t.assert(pv_snake != nil and str.contains(json.stringify(pv_snake), "[#"), "h/projectionalView accepts show_ids snake_case param")
+
+    # 12. shutdown + exit
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("id", json.j_int(13)),
+            JsonField.new("method", json.j_str("shutdown")),
+            JsonField.new("params", json.j_null())
+          ])))
+    _ = rdr.read_json_msg()
+    _ = child.stdin.write_str(frame_lsp_msg(json.j_obj([
+            JsonField.new("jsonrpc", json.j_str("2.0")),
+            JsonField.new("method", json.j_str("exit")),
+            JsonField.new("params", json.j_null())
+          ])))
+    child.close_pipes()
+    wres = child.wait()
+    match wres
+    when .ok(code)
+      t.assert_eq_i64(code.to_i64, 0, "hl-lsp exited cleanly with status 0")
+    when .err(_)
+      t.fail("wait on hl-lsp child failed")
+    end
+  end
+end

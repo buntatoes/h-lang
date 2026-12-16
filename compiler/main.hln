@@ -13,7 +13,7 @@ import pkg_archive
 import pkg
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
 end
 
 @[cfg(not(no_llvm))]
@@ -1756,6 +1756,7 @@ def main() -> I32
   freestanding_mode = false
   locked_mode = false
   offline_mode = false
+  strict_memory = false
   def_file = ""
   run_after = false
   test_mode = false
@@ -1776,6 +1777,8 @@ def main() -> I32
       locked_mode = true
     elsif arg == "--offline"
       offline_mode = true
+    elsif arg == "--strict-memory"
+      strict_memory = true
     elsif arg == "--emit-llvm"
       emit_llvm = true
     elsif arg == "--emit-c"
@@ -2007,10 +2010,10 @@ def main() -> I32
         if !debug_info and mcfg_t.debug
           debug_info = true
         end
-        if !no_gc_mode and mcfg_t.nogc
+        if !no_gc_mode and mcfg_t.effective_nogc()
           no_gc_mode = true
         end
-        if !freestanding_mode and mcfg_t.freestanding
+        if !freestanding_mode and mcfg_t.effective_freestanding()
           freestanding_mode = true
           no_gc_mode = true
         end
@@ -2025,6 +2028,13 @@ def main() -> I32
         if !pkg.resolve_project_dependencies_ex(proj_dir, locked_mode, offline_mode, true, !locked_mode, dep_names, dep_dirs, perr_t)
           tmsg = perr_t.msg ?? "dependency resolution failed"
           os.eputs("hlc test: #{tmsg}")
+          return 1
+        end
+        mem_target_t = manifest.mf_build_memory_target(mcfg_t, no_gc_mode, freestanding_mode, strict_memory)
+        mem_err_t = PkgErrBox.new()
+        if !pkg.verify_project_memory_requirements(proj_dir, mcfg_t, mem_target_t, true, dep_names, dep_dirs, mem_err_t)
+          tmmsg = mem_err_t.msg ?? "dependency memory requirement mismatch"
+          os.eputs("hlc test: #{tmmsg}")
           return 1
         end
         link_ti_t = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
@@ -2066,10 +2076,10 @@ def main() -> I32
       if !debug_info and mcfg.debug
         debug_info = true
       end
-      if !no_gc_mode and mcfg.nogc
+      if !no_gc_mode and mcfg.effective_nogc()
         no_gc_mode = true
       end
-      if !freestanding_mode and mcfg.freestanding
+      if !freestanding_mode and mcfg.effective_freestanding()
         freestanding_mode = true
         no_gc_mode = true
       end
@@ -2084,6 +2094,13 @@ def main() -> I32
       if !pkg.resolve_project_dependencies_ex(mproj, locked_mode, offline_mode, false, !locked_mode, dep_names, dep_dirs, perr)
         pmsg = perr.msg ?? "dependency resolution failed"
         os.eputs("hlc: #{pmsg}")
+        return 1
+      end
+      mem_target_b = manifest.mf_build_memory_target(mcfg, no_gc_mode, freestanding_mode, strict_memory)
+      mem_err_b = PkgErrBox.new()
+      if !pkg.verify_project_memory_requirements(mproj, mcfg, mem_target_b, false, dep_names, dep_dirs, mem_err_b)
+        bmmsg = mem_err_b.msg ?? "dependency memory requirement mismatch"
+        os.eputs("hlc: #{bmmsg}")
         return 1
       end
       link_ti_b = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())

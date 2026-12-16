@@ -15,3 +15,12 @@ Editor integrations for the H programming language. For live diagnostics, go-to-
 | **Kate / KDE** | [`kate/`](kate/) | KSyntaxHighlighting `h.xml` | `#` comment config | `lspclient.json` snippet | CLI `hlfmt` |
 | **Micro** | [`micro/`](micro/) | `h.yaml` | — | — | CLI `hlfmt` |
 | **Tree-sitter** | [`tree-sitter-h/`](tree-sitter-h/) | Shared grammar + `queries/*.scm` | `indents.scm` + `folds.scm` + `locals.scm` | — | — |
+
+## Projectional Editing (`hlproj` + `hl-lsp`)
+
+`hlproj` provides structured AST viewing (`outline`, `tree`, `table`, `source`, `json`), hole navigation, structural edits (`wrap`, `unwrap`, hole filling, node movement), and an interactive terminal editor (`hlproj edit`). `hl-lsp` exposes the same projection engine over standard LSP (`textDocument/selectionRange`, `textDocument/codeAction`, `workspace/executeCommand` with `h.projectionalEdit`, and hole warning diagnostics) plus custom requests (`h/projectionalView`, `h/projectionalTree`, `h/projectionalHoles`, `h/projectionalEdit`).
+
+- **Neovim** ([`neovim/`](neovim/)): `:HProjView [mode]`, `:HProjEdit`, `:HProjWrap <if|while|arena|match>`, `:HProjUnwrap`, `:HProjNextHole` (uses `hl-lsp` with automatic `hlproj` fallback).
+- **Vim** ([`vim/`](vim/)): `:HProjView [mode]`, `:HProjEdit`, `:HProjApply <op> [node] [arg]` via `hlproj`.
+- **Emacs** ([`emacs/`](emacs/)): `h-proj-view` (`C-c C-p v`), `h-proj-apply` (`C-c C-p a`), `h-proj-next-hole` (`C-c C-p h`) via `hlproj`, plus `eglot` support for `hl-lsp`.
+- **VS Code** ([`vscode/`](vscode/)): Contributes `hlproj` task/command definitions and settings alongside `hl-lsp` code actions and selection ranges.
