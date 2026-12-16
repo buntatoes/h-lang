@@ -70,7 +70,11 @@ end
 
 @[nogc]
 def decoded_max_len(enc_len: Usize) -> Usize
-  ((enc_len + 3) / 4) * 3
+  q = enc_len / 4
+  if (enc_len & 3) == 0
+    return q * 3
+  end
+  q * 3 + 3
 end
 
 @[nogc]

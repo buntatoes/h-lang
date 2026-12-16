@@ -414,20 +414,227 @@ def parse_toml_int_digits(tok: String, start: Usize, base: U64) -> Result[U64, S
   Result[U64, String].ok(acc)
 end
 
-def toml_pow10(n: I64) -> F64
-  pow10: F64 = 1.0
-  base10: F64 = 10.0
-  rem = n
-  while rem > 0
-    if (rem & 1) != 0
-      pow10 *= base10
-    end
-    rem = rem >> 1
-    if rem > 0
-      base10 *= base10
+struct TomlU128
+  hi: U64
+  lo: U64
+end
+
+struct TomlFp128
+  hi: U64
+  lo: U64
+  exp2: I64
+end
+
+@[nogc]
+def toml_mul64(a: U64, b: U64) -> TomlU128
+  a0 = a & 0xFFFFFFFF
+  a1 = a >> 32
+  b0 = b & 0xFFFFFFFF
+  b1 = b >> 32
+  p00 = a0 * b0
+  p01 = a0 * b1
+  p10 = a1 * b0
+  p11 = a1 * b1
+  mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+  lo = (p00 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32)
+  hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+  TomlU128.new(hi, lo)
+end
+
+@[nogc]
+def toml_mul128_norm(a: TomlFp128, b: TomlFp128) -> TomlFp128
+  hh = toml_mul64(a.hi, b.hi)
+  hl = toml_mul64(a.hi, b.lo)
+  lh = toml_mul64(a.lo, b.hi)
+  ll = toml_mul64(a.lo, b.lo)
+
+  w1 = ll.hi + hl.lo
+  c1: U64 = 0
+  if w1 < ll.hi
+    c1 += 1
+  end
+  w1b = w1 + lh.lo
+  if w1b < w1
+    c1 += 1
+  end
+  w1 = w1b
+
+  w2 = hh.lo + hl.hi
+  c2: U64 = 0
+  if w2 < hh.lo
+    c2 += 1
+  end
+  w2b = w2 + lh.hi
+  if w2b < w2
+    c2 += 1
+  end
+  w2c = w2b + c1
+  if w2c < w2b
+    c2 += 1
+  end
+  w2 = w2c
+
+  w3 = hh.hi + c2
+  exp2 = a.exp2 + b.exp2 + 128
+
+  if (w3 & 0x8000000000000000) == 0
+    w3 = (w3 << 1) | (w2 >> 63)
+    w2 = (w2 << 1) | (w1 >> 63)
+    w1 = (w1 << 1) | (ll.lo >> 63)
+    exp2 -= 1
+  end
+
+  if (w1 & 0x8000000000000000) != 0
+    w2 += 1
+    if w2 == 0
+      w3 += 1
+      if w3 == 0
+        w3 = 0x8000000000000000
+        exp2 += 1
+      end
     end
   end
-  pow10
+
+  TomlFp128.new(w3, w2, exp2)
+end
+
+@[nogc]
+def toml_pow10_pos_fp128(k: I64) -> TomlFp128
+  if k == 0
+    return TomlFp128.new(0xA000000000000000, 0x0000000000000000, -124)
+  elsif k == 1
+    return TomlFp128.new(0xC800000000000000, 0x0000000000000000, -121)
+  elsif k == 2
+    return TomlFp128.new(0x9C40000000000000, 0x0000000000000000, -114)
+  elsif k == 3
+    return TomlFp128.new(0xBEBC200000000000, 0x0000000000000000, -101)
+  elsif k == 4
+    return TomlFp128.new(0x8E1BC9BF04000000, 0x0000000000000000, -74)
+  elsif k == 5
+    return TomlFp128.new(0x9DC5ADA82B70B59D, 0xF020000000000000, -21)
+  elsif k == 6
+    return TomlFp128.new(0xC2781F49FFCFA6D5, 0x3CBF6B71C76B25FB, 85)
+  elsif k == 7
+    return TomlFp128.new(0x93BA47C980E98CDF, 0xC66F336C36B10137, 298)
+  end
+  TomlFp128.new(0xAA7EEBFB9DF9DE8D, 0xDDBB901B98FEEAB8, 723)
+end
+
+@[nogc]
+def toml_pow10_neg_fp128(k: I64) -> TomlFp128
+  if k == 0
+    return TomlFp128.new(0xCCCCCCCCCCCCCCCC, 0xCCCCCCCCCCCCCCCD, -131)
+  elsif k == 1
+    return TomlFp128.new(0xA3D70A3D70A3D70A, 0x3D70A3D70A3D70A4, -134)
+  elsif k == 2
+    return TomlFp128.new(0xD1B71758E219652B, 0xD3C36113404EA4A9, -141)
+  elsif k == 3
+    return TomlFp128.new(0xABCC77118461CEFC, 0xFDC20D2B36BA7C3D, -154)
+  elsif k == 4
+    return TomlFp128.new(0xE69594BEC44DE15B, 0x4C2EBE687989A9B4, -181)
+  elsif k == 5
+    return TomlFp128.new(0xCFB11EAD453994BA, 0x67DE18EDA5814AF2, -234)
+  elsif k == 6
+    return TomlFp128.new(0xA87FEA27A539E9A5, 0x3F2398D747B36224, -340)
+  elsif k == 7
+    return TomlFp128.new(0xDDD0467C64BCE4A0, 0xAC7CB3F6D05DDBDF, -553)
+  end
+  TomlFp128.new(0xC0314325637A1939, 0xFA911155FEFB5309, -978)
+end
+
+@[nogc]
+def toml_scale_dec_f64(sig: U64, exp10: I64) -> F64
+  if sig == 0
+    return 0.0
+  end
+  if exp10 > 310
+    return math.f64_pos_inf()
+  end
+  if exp10 < -345
+    return 0.0
+  end
+
+  hi = sig
+  exp2: I64 = -64
+  while (hi & 0x8000000000000000) == 0
+    hi = hi << 1
+    exp2 -= 1
+  end
+  fp = TomlFp128.new(hi, 0, exp2)
+
+  if exp10 > 0
+    rem = exp10
+    k: I64 = 0
+    while rem > 0
+      if (rem & 1) != 0
+        fp = toml_mul128_norm(fp, toml_pow10_pos_fp128(k))
+      end
+      rem = rem >> 1
+      k += 1
+    end
+  elsif exp10 < 0
+    rem = -exp10
+    k: I64 = 0
+    while rem > 0
+      if (rem & 1) != 0
+        fp = toml_mul128_norm(fp, toml_pow10_neg_fp128(k))
+      end
+      rem = rem >> 1
+      k += 1
+    end
+  end
+
+  e2 = fp.exp2 + 127
+  if e2 > 1023
+    return math.f64_pos_inf()
+  end
+
+  if e2 < -1022
+    shift = -1011 - e2
+    if shift > 64
+      return 0.0
+    end
+    m: U64 = 0
+    rb: U64 = 0
+    sticky = false
+    if shift == 64
+      rb = (fp.hi >> 63) & 1
+      sticky = ((fp.hi & 0x7FFFFFFFFFFFFFFF) != 0) or (fp.lo != 0)
+    else
+      m = fp.hi >> shift.to_u64
+      rb = (fp.hi >> (shift - 1).to_u64) & 1
+      low_mask = (1.to_u64 << (shift - 1).to_u64) - 1
+      sticky = ((fp.hi & low_mask) != 0) or (fp.lo != 0)
+    end
+    if rb != 0 and (sticky or (m & 1) != 0)
+      m += 1
+    end
+    return bitcast[F64](m)
+  end
+
+  m = fp.hi >> 11
+  rb = (fp.hi >> 10) & 1
+  sticky = ((fp.hi & 0x3FF) != 0) or (fp.lo != 0)
+  if rb != 0 and (sticky or (m & 1) != 0)
+    m += 1
+    if m == (1.to_u64 << 53)
+      m = 1.to_u64 << 52
+      e2 += 1
+      if e2 > 1023
+        return math.f64_pos_inf()
+      end
+    end
+  end
+
+  bits = ((e2 + 1023).to_u64 << 52) | (m & 0x000FFFFFFFFFFFFF)
+  bitcast[F64](bits)
+end
+
+def toml_pow10(n: I64) -> F64
+  if n <= 0
+    return 1.0
+  end
+  toml_scale_dec_f64(1, n)
 end
 
 def parse_toml_number(tok: String) -> Result[TomlValue, String]
@@ -510,8 +717,12 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
     return Result[TomlValue, String].err("invalid TOML float '#{tok}'")
   end
   int_start = pos
-  val: F64 = 0.0
-  int_extra_exp: I64 = 0
+  sig: U64 = 0
+  sig_digits: I64 = 0
+  sig_exp: I64 = 0
+  seen_d20 = false
+  sig_d20: U8 = 0
+  sig_tail_nz = false
   prev_under = false
   int_digits: Usize = 0
   while pos < tok.len and ((tok[pos] >= '0' and tok[pos] <= '9') or tok[pos] == '_')
@@ -523,10 +734,22 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
       prev_under = true
     else
       prev_under = false
-      if int_digits < 250
-        val = val * 10.0 + (c - '0').to_f64
-      elsif int_extra_exp < 100000
-        int_extra_exp += 1
+      if sig_digits == 0
+        if c != '0'
+          sig = (c - '0').to_u64
+          sig_digits = 1
+        end
+      elsif sig_digits < 19
+        sig = sig * 10 + (c - '0').to_u64
+        sig_digits += 1
+      else
+        if !seen_d20
+          sig_d20 = c - '0'
+          seen_d20 = true
+        elsif c != '0'
+          sig_tail_nz = true
+        end
+        sig_exp += 1
       end
       int_digits += 1
     end
@@ -544,8 +767,6 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
     if pos >= tok.len or tok[pos] < '0' or tok[pos] > '9'
       return Result[TomlValue, String].err("expected digit after '.' in TOML float '#{tok}'")
     end
-    frac: F64 = 0.0
-    frac_pow: F64 = 1.0
     prev_under_f = false
     while pos < tok.len and ((tok[pos] >= '0' and tok[pos] <= '9') or tok[pos] == '_')
       c = tok[pos]
@@ -556,9 +777,23 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
         prev_under_f = true
       else
         prev_under_f = false
-        if frac_pow < 100000000000000000000.0
-          frac = frac * 10.0 + (c - '0').to_f64
-          frac_pow *= 10.0
+        if sig_digits == 0
+          if c != '0'
+            sig = (c - '0').to_u64
+            sig_digits = 1
+          end
+          sig_exp -= 1
+        elsif sig_digits < 19
+          sig = sig * 10 + (c - '0').to_u64
+          sig_digits += 1
+          sig_exp -= 1
+        else
+          if !seen_d20
+            sig_d20 = c - '0'
+            seen_d20 = true
+          elsif c != '0'
+            sig_tail_nz = true
+          end
         end
       end
       pos += 1
@@ -566,7 +801,6 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
     if prev_under_f
       return Result[TomlValue, String].err("trailing '_' in TOML float '#{tok}'")
     end
-    val += frac / frac_pow
   end
 
   exp_neg = false
@@ -590,7 +824,7 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
         prev_under_e = true
       else
         prev_under_e = false
-        if exp < 100000
+        if exp < 1000000000
           exp = exp * 10 + (c - '0').to_i64
         end
       end
@@ -605,40 +839,17 @@ def parse_toml_number(tok: String) -> Result[TomlValue, String]
     return Result[TomlValue, String].err("invalid TOML float '#{tok}'")
   end
 
-  signed_exp: I64 = exp
-  if exp_neg
-    signed_exp = -exp
-  end
-  signed_exp += int_extra_exp
-  eff_neg = false
-  eff_exp: I64 = signed_exp
-  if signed_exp < 0
-    eff_neg = true
-    eff_exp = -signed_exp
-  end
-  if eff_exp > 1000
-    eff_exp = 1000
-  end
-  if val != 0.0 and eff_exp > 0
-    if eff_neg
-      while eff_exp > 0 and val != 0.0
-        step = eff_exp
-        if step > 308
-          step = 308
-        end
-        val /= toml_pow10(step)
-        eff_exp -= step
-      end
-    else
-      while eff_exp > 0 and !math.is_inf_f64(val)
-        step = eff_exp
-        if step > 308
-          step = 308
-        end
-        val *= toml_pow10(step)
-        eff_exp -= step
-      end
+  val: F64 = 0.0
+  if sig != 0
+    if seen_d20 and (sig_d20 > 5 or (sig_d20 == 5 and (sig_tail_nz or (sig & 1) != 0)))
+      sig += 1
     end
+    signed_exp: I64 = exp
+    if exp_neg
+      signed_exp = -exp
+    end
+    total_exp = sig_exp + signed_exp
+    val = toml_scale_dec_f64(sig, total_exp)
   end
 
   if math.is_inf_f64(val) or math.is_nan_f64(val)
@@ -1503,22 +1714,22 @@ def stringify_table_section(entries: Array[TomlEntry], prefix: String, out: Arra
     sub = as_table(e.val)
     if sub != nil
       has_direct = false
+      has_child_section = false
       si: Usize = 0
       while si < sub.len
         sv = sub[si].val
-        if as_table(sv) == nil and !is_aot_value(sv)
+        if as_table(sv) != nil or is_aot_value(sv)
+          has_child_section = true
+        else
           match sv
           when .tnull
-            si += 1
-            next
           else
             has_direct = true
-            break
           end
         end
         si += 1
       end
-      if has_direct or sub.len == 0
+      if has_direct or !has_child_section
         if out.len > 0
           out.push('\n')
         end

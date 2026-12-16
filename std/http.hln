@@ -823,7 +823,11 @@ def http_request(
   if method.len == 0 or http_has_ctl_or_space(method) or path.len == 0 or http_has_ctl_or_space(path) or http_has_ctl_or_space(host) or http_has_crlf_or_nul(content_type)
     return Result[HttpResponse, String].err("invalid control or whitespace character in HTTP request parameters")
   end
-  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
+  host_hdr = host
+  if str.contains(host, ":") and !(host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
+    host_hdr = "[#{host}]"
+  end
+  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host_hdr}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
   if extra_headers != nil
     seen = StrMap.new()
     ks = extra_headers.all_keys()
@@ -1613,7 +1617,13 @@ def request_url(
         if next_url.host != cur_url.host or next_url.scheme != cur_url.scheme or next_url.port != cur_url.port
           keep_auth = false
         end
-        if resp.status == 303 or ((resp.status == 301 or resp.status == 302) and cur_method == "POST")
+        if resp.status == 303
+          if cur_method != "HEAD"
+            cur_method = "GET"
+          end
+          empty_b: Array[U8] = Array[U8].new()
+          cur_body = empty_b.as_slice
+        elsif (resp.status == 301 or resp.status == 302) and cur_method == "POST"
           cur_method = "GET"
           empty_b: Array[U8] = Array[U8].new()
           cur_body = empty_b.as_slice

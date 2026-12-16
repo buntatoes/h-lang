@@ -383,6 +383,17 @@ def canon_path_lsp(p: String) -> String
   p
 end
 
+def hex_digit_upper_lsp(v: U8) -> U8
+  if v < 10
+    return '0' + v
+  end
+  'A' + (v - 10)
+end
+
+def is_uri_path_unreserved_lsp(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '.' or b == '_' or b == '~' or b == '/'
+end
+
 def path_to_uri_lsp(p: String) -> String
   if str.starts_with(p, "file://")
     return p
@@ -393,9 +404,15 @@ def path_to_uri_lsp(p: String) -> String
   while i < cp.len
     b = cp[i]
     if b == '\\'
-      norm.push('/')
-    else
+      b = '/'
+    end
+    is_drive_colon = (b == ':' and i == 1 and ((cp[0] >= 'A' and cp[0] <= 'Z') or (cp[0] >= 'a' and cp[0] <= 'z')))
+    if is_uri_path_unreserved_lsp(b) or is_drive_colon
       norm.push(b)
+    else
+      norm.push('%')
+      norm.push(hex_digit_upper_lsp((b >> 4) & 0x0F))
+      norm.push(hex_digit_upper_lsp(b & 0x0F))
     end
     i += 1
   end

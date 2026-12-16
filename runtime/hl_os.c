@@ -661,8 +661,8 @@ int64_t hl_exe_path(char *buf, size_t cap) {
     buf[cap - 1] = '\0';
     return (int64_t)strlen(buf);
 #else
-    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
-    if (n < 0 || (size_t)n >= cap - 1) return -1;
+    ssize_t n = readlink("/proc/self/exe", buf, cap);
+    if (n < 0 || (size_t)n >= cap) return -1;
     buf[n] = '\0';
     return (int64_t)n;
 #endif
@@ -2362,8 +2362,10 @@ int64_t hl_file_seek(int64_t handle, int64_t offset, int32_t whence) {
     int fd = hl_validate_fd_handle(handle);
     if (fd < 0) return -EBADF;
     int w = SEEK_SET;
-    if (whence == 1) w = SEEK_CUR;
+    if (whence == 0) w = SEEK_SET;
+    else if (whence == 1) w = SEEK_CUR;
     else if (whence == 2) w = SEEK_END;
+    else return -EINVAL;
     off_t pos = lseek(fd, (off_t)offset, w);
     if (pos < 0) return hl_neg_errno();
     return (int64_t)pos;
@@ -2429,9 +2431,9 @@ int32_t hl_fs_symlink(const char *target, const char *link_path) {
 
 int64_t hl_fs_readlink(const char *path, char *buf, size_t cap) {
     if (!path || !buf || cap < 2) return -EINVAL;
-    ssize_t n = readlink(path, buf, cap - 1);
+    ssize_t n = readlink(path, buf, cap);
     if (n < 0) return hl_neg_errno();
-    if ((size_t)n >= cap - 1) return -ENAMETOOLONG;
+    if ((size_t)n >= cap) return -ENAMETOOLONG;
     buf[n] = '\0';
     return (int64_t)n;
 }

@@ -313,13 +313,40 @@ def format_source(src: String) -> String
       prev_blank = false
       scan_ml = scan_code_tokens_ml(raw_ml, true)
       in_multiline_str = scan_ml.in_str
+      pdelta_ml = count_paren_delta(scan_ml.toks)
+      paren_depth += pdelta_ml
+      if paren_depth < 0
+        paren_depth = 0
+      end
       if !in_multiline_str
-        pdelta_ml = count_paren_delta(scan_ml.toks)
-        paren_depth += pdelta_ml
-        if paren_depth < 0
-          paren_depth = 0
-        end
         prev_bs_cont = has_trailing_backslash_ex(raw_ml, true)
+      else
+        prev_bs_cont = false
+      end
+      ti_ml: Usize = 0
+      while ti_ml < scan_ml.toks.len
+        if !(ti_ml > 0 and scan_ml.toks[ti_ml - 1] == ".")
+          if scan_ml.toks[ti_ml] == "do"
+            match_stack.push(false)
+            iface_stack.push(false)
+            indent += 1
+          elsif scan_ml.toks[ti_ml] == "match"
+            match_stack.push(true)
+            iface_stack.push(false)
+            indent += 1
+          elsif scan_ml.toks[ti_ml] == "end"
+            if indent > 0
+              indent -= 1
+            end
+            if match_stack.len > 0
+              _ = match_stack.pop
+            end
+            if iface_stack.len > 0
+              _ = iface_stack.pop
+            end
+          end
+        end
+        ti_ml += 1
       end
       li += 1
       next
@@ -367,7 +394,7 @@ def format_source(src: String) -> String
         fw = first_word(raw.slice(ap_i, raw.len).to_string)
       end
     end
-    while fw == "mut" or fw == "pub"
+    while fw == "mut" or fw == "pub" or fw == "priv"
       ap_i += fw.len
       while ap_i < raw.len and (raw[ap_i] == ' ' or raw[ap_i] == '\t')
         ap_i += 1

@@ -52,12 +52,26 @@ class GzipReader
     if cm != 8
       return Result[Bool, String].err("unsupported gzip compression method #{cm}")
     end
+    if (flg & 0xE0) != 0
+      return Result[Bool, String].err("invalid gzip reserved header flags")
+    end
+    has_hcrc = (flg & 2) != 0
+    if has_hcrc
+      @crc.reset()
+      @crc.update_byte(id1.to_u8)
+      @crc.update_byte(id2.to_u8)
+      @crc.update_byte(cm.to_u8)
+      @crc.update_byte(flg.to_u8)
+    end
     # Skip MTIME (4), XFL (1), OS (1).
     k: I32 = 0
     while k < 6
       b = self.pull_byte()?
       if b < 0
         return Result[Bool, String].err("truncated gzip header metadata")
+      end
+      if has_hcrc
+        @crc.update_byte(b.to_u8)
       end
       k += 1
     end
@@ -69,11 +83,19 @@ class GzipReader
       if xl0 < 0 or xl1 < 0
         return Result[Bool, String].err("truncated gzip FEXTRA length")
       end
+      if has_hcrc
+        @crc.update_byte(xl0.to_u8)
+        @crc.update_byte(xl1.to_u8)
+      end
       xlen = xl0 | (xl1 << 8)
       xi: I32 = 0
       while xi < xlen
-        if self.pull_byte()? < 0
+        xb = self.pull_byte()?
+        if xb < 0
           return Result[Bool, String].err("truncated gzip FEXTRA data")
+        end
+        if has_hcrc
+          @crc.update_byte(xb.to_u8)
         end
         xi += 1
       end
@@ -85,6 +107,9 @@ class GzipReader
         b = self.pull_byte()?
         if b < 0
           return Result[Bool, String].err("truncated gzip FNAME")
+        end
+        if has_hcrc
+          @crc.update_byte(b.to_u8)
         end
         if b == 0
           break
@@ -99,16 +124,26 @@ class GzipReader
         if b < 0
           return Result[Bool, String].err("truncated gzip FCOMMENT")
         end
+        if has_hcrc
+          @crc.update_byte(b.to_u8)
+        end
         if b == 0
           break
         end
       end
     end
 
-    # FHCRC (bit 1): 2-byte header CRC16.
-    if (flg & 2) != 0
-      if self.pull_byte()? < 0 or self.pull_byte()? < 0
+    # FHCRC (bit 1): 2-byte header CRC16 (low 16 bits of CRC32 over header bytes).
+    if has_hcrc
+      hc0 = self.pull_byte()?
+      hc1 = self.pull_byte()?
+      if hc0 < 0 or hc1 < 0
         return Result[Bool, String].err("truncated gzip FHCRC")
+      end
+      want_hcrc: U32 = hc0.to_u32 | (hc1.to_u32 << 8)
+      got_hcrc: U32 = @crc.finish() & 0xFFFF
+      if got_hcrc != want_hcrc
+        return Result[Bool, String].err("gzip header CRC16 mismatch")
       end
     end
 

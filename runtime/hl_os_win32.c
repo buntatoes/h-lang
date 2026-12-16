@@ -2666,7 +2666,8 @@ int64_t hl_fs_temp_dir(char *buf, size_t cap) {
         if (n == 3 && wtmp[1] == L':') break;
         wtmp[--n] = L'\0';
     }
-    int ulen = WideCharToMultiByte(CP_UTF8, 0, wtmp, -1, buf, (int)cap, NULL, NULL);
+    int ccap = cap > (size_t)INT_MAX ? INT_MAX : (int)cap;
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wtmp, -1, buf, ccap, NULL, NULL);
     if (ulen <= 0) return hl_win_neg_err();
     return (int64_t)(ulen - 1);
 }

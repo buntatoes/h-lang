@@ -71,6 +71,9 @@ end
 
 def extension(path: String) -> String
   base = basename(path)
+  if base == "." or base == ".."
+    return ""
+  end
   i = base.len
   while i > 0
     i -= 1
@@ -86,6 +89,9 @@ end
 
 def stem(path: String) -> String
   base = basename(path)
+  if base == "." or base == ".."
+    return base
+  end
   i = base.len
   while i > 0
     i -= 1

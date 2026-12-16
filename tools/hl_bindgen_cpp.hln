@@ -1449,8 +1449,14 @@ def eval_enum_expr(raw: String, prev_items: Array[CppEnumItem]) -> I64?
       elsif op_kind == "&"
         return lhs & rhs
       elsif op_kind == "<<"
+        if rhs < 0 or rhs >= 64
+          return nil
+        end
         return lhs << rhs
       elsif op_kind == ">>"
+        if rhs < 0 or rhs >= 64
+          return nil
+        end
         return lhs >> rhs
       elsif op_kind == "+"
         return lhs + rhs
@@ -1562,15 +1568,20 @@ def preprocess_header(src: String, insts: Array[InstSpec]) -> String
     if c == '/' and i + 1 < src.len and src[i + 1] == '*'
       i += 2
       out.push(' ')
+      closed_blk = false
       while i + 1 < src.len
         if src[i] == '*' and src[i + 1] == '/'
           i += 2
+          closed_blk = true
           break
         end
         if src[i] == '\n'
           out.push('\n')
         end
         i += 1
+      end
+      if !closed_blk
+        i = src.len
       end
       next
     end

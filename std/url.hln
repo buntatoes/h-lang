@@ -70,8 +70,20 @@ def parse_port_str(s: String) -> U16?
   nil
 end
 
+def trim_url_ows(raw: String) -> String
+  lo: Usize = 0
+  hi: Usize = raw.len
+  while lo < hi and (raw[lo] == ' ' or raw[lo] == '\t')
+    lo += 1
+  end
+  while hi > lo and (raw[hi - 1] == ' ' or raw[hi - 1] == '\t')
+    hi -= 1
+  end
+  raw.slice(lo, hi).to_string
+end
+
 def parse(raw: String) -> Result[Url, String]
-  s = str.trim(raw)
+  s = trim_url_ows(raw)
   ci: Usize = 0
   while ci < s.len
     b = s[ci]
@@ -217,10 +229,40 @@ def base_dir_path(p: String) -> String
   "/"
 end
 
+def has_uri_scheme(s: String) -> Bool
+  if s.len < 2
+    return false
+  end
+  c0 = s[0]
+  if !((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z'))
+    return false
+  end
+  i: Usize = 1
+  while i < s.len
+    c = s[i]
+    if c == ':'
+      return true
+    end
+    if !((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '+' or c == '-' or c == '.')
+      return false
+    end
+    i += 1
+  end
+  false
+end
+
 def resolve_redirect(base: Url, location: String) -> Result[Url, String]
-  loc = str.trim(location)
+  loc = trim_url_ows(location)
   if loc.len == 0
     return Result[Url, String].err("empty redirect Location header")
+  end
+  li: Usize = 0
+  while li < loc.len
+    lb = loc[li]
+    if lb <= 32 or lb == 127
+      return Result[Url, String].err("invalid control or whitespace byte in redirect Location")
+    end
+    li += 1
   end
   loc_low = str.to_lower(loc)
   if str.starts_with(loc_low, "http://") or str.starts_with(loc_low, "https://")
@@ -237,6 +279,9 @@ def resolve_redirect(base: Url, location: String) -> Result[Url, String]
   end
   if loc[0] == '?'
     return parse("#{base.origin()}#{base.path}#{loc}")
+  end
+  if has_uri_scheme(loc)
+    return parse(loc)
   end
   dir = base_dir_path(base.path)
   parse("#{base.origin()}#{dir}#{loc}")

@@ -1,0 +1,659 @@
+import test
+import math
+import toml
+import base64
+import path
+import fs
+import str
+import result
+import time
+import thread
+import net
+import http
+import url
+import "std/compress/gzip" as gzip
+import "std/compress/bzip2" as bzip2
+import "std/compress/zip" as zip
+import "std/hash/crc32" as crc32
+import "../tools/hlfmt" as hlfmt
+import "../tools/hl_bindgen_cpp" as bindgen_cpp
+import "../tools/hl_lsp" as lsp
+
+extern "C" def c_hl_file_seek(handle: I64, offset: I64, whence: I32) -> I64 = "hl_file_seek"
+extern "C" def c_hl_fs_readlink(p: Ptr[U8], buf: Ptr[U8], cap: Usize) -> I64 = "hl_fs_readlink"
+extern "C" def c_hl_exe_path(buf: Ptr[U8], cap: Usize) -> I64 = "hl_exe_path"
+
+def str_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def hex_to_bytes(h: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i + 1 < h.len
+    c0 = h[i]
+    c1 = h[i + 1]
+    v0: U8 = 0
+    if c0 >= '0' and c0 <= '9'
+      v0 = c0 - '0'
+    elsif c0 >= 'a' and c0 <= 'f'
+      v0 = c0 - 'a' + 10
+    elsif c0 >= 'A' and c0 <= 'F'
+      v0 = c0 - 'A' + 10
+    end
+    v1: U8 = 0
+    if c1 >= '0' and c1 <= '9'
+      v1 = c1 - '0'
+    elsif c1 >= 'a' and c1 <= 'f'
+      v1 = c1 - 'a' + 10
+    elsif c1 >= 'A' and c1 <= 'F'
+      v1 = c1 - 'A' + 10
+    end
+    out.push((v0 << 4) | v1)
+    i += 2
+  end
+  out
+end
+
+def test_toml_float_precision_and_subnormal_exponents() -> Void
+  # Fractional digits past 20 decimal places must not be dropped.
+  match toml.parse("a = 0.000000000000000000001e25\nb = 0.000000000000000000001\nc = 0.000_000_000_000_000_000_001e25\nd = 1000000000000000000000e-20\n")
+  when .ok(doc)
+    fa = toml.get_f64(doc, "a")
+    test.assert(fa != nil, "toml a parsed as float")
+    if fa != nil
+      test.assert(math.abs_f64(fa - 10000.0) < 0.000001, "0.000000000000000000001e25 == 10000.0")
+    end
+    fb = toml.get_f64(doc, "b")
+    test.assert(fb != nil, "toml b parsed as float")
+    if fb != nil
+      scaled_b = fb * toml.toml_pow10(21)
+      test.assert(scaled_b > 0.99 and scaled_b < 1.01, "0.000000000000000000001 == 1e-21")
+    end
+    fc = toml.get_f64(doc, "c")
+    test.assert(fc != nil, "toml c parsed as float")
+    if fc != nil
+      test.assert(math.abs_f64(fc - 10000.0) < 0.000001, "underscored 1e-21 * 1e25 == 10000.0")
+    end
+    fd = toml.get_f64(doc, "d")
+    test.assert(fd != nil, "toml d parsed as float")
+    if fd != nil
+      test.assert(math.abs_f64(fd - 10.0) < 0.000001, "1000000000000000000000e-20 == 10.0")
+    end
+  when .err(e)
+    test.fail("toml float parse failed: #{e}")
+  end
+
+  # Many leading fractional zeros compensated by positive exponent (>308 zeros).
+  zeros = ""
+  zi: I32 = 0
+  while zi < 349
+    zeros = zeros + "0"
+    zi += 1
+  end
+  doc_str = "x = 0.#{zeros}1e350\n"
+  match toml.parse(doc_str)
+  when .ok(doc)
+    fx = toml.get_f64(doc, "x")
+    test.assert(fx != nil, "toml x with 349 fractional zeros parsed")
+    if fx != nil
+      test.assert(math.abs_f64(fx - 1.0) < 0.000001, "0.(349 zeros)1e350 == 1.0")
+    end
+  when .err(e)
+    test.fail("toml 349-zero float parse failed: #{e}")
+  end
+
+  # Zero significand with huge exponent must stay 0.0, not overflow.
+  match toml.parse("z = 0.0e999999\nnz = -0.0\n")
+  when .ok(doc)
+    fz = toml.get_f64(doc, "z")
+    test.assert(fz != nil and fz == 0.0, "0.0e999999 == 0.0")
+    fnz = toml.get_f64(doc, "nz")
+    test.assert(fnz != nil and bitcast[U64](fnz) == 0x8000000000000000.to_u64, "-0.0 preserves negative zero sign bit")
+  when .err(e)
+    test.fail("toml zero exponent parse failed: #{e}")
+  end
+
+  # Multiline basic & literal string quote thresholds (TOML 1.0: 3..5 valid, 6+ error).
+  match toml.parse("a = \"\"\"\"\"\"\nb = \"\"\"\"\"\"\"\nc = \"\"\"\"\"\"\"\"\nd = ''''''\ne = '''''''\nf = ''''''''\n")
+  when .ok(doc)
+    test.assert_eq_str(toml.get_str(doc, "a") ?? "ERR", "", "multiline 6 quotes -> empty")
+    test.assert_eq_str(toml.get_str(doc, "b") ?? "ERR", "\"", "multiline 7 quotes -> one quote")
+    test.assert_eq_str(toml.get_str(doc, "c") ?? "ERR", "\"\"", "multiline 8 quotes -> two quotes")
+    test.assert_eq_str(toml.get_str(doc, "d") ?? "ERR", "", "literal multiline 6 quotes -> empty")
+    test.assert_eq_str(toml.get_str(doc, "e") ?? "ERR", "'", "literal multiline 7 quotes -> one quote")
+    test.assert_eq_str(toml.get_str(doc, "f") ?? "ERR", "''", "literal multiline 8 quotes -> two quotes")
+  when .err(e)
+    test.fail("toml multiline quote edge cases failed: #{e}")
+  end
+  test.assert(result.is_err(toml.parse("bad = \"\"\"\"\"\"\"\"\"\n")), "multiline 9 quotes rejected")
+  test.assert(result.is_err(toml.parse("bad = '''''''''\n")), "literal multiline 9 quotes rejected")
+end
+
+def test_toml_stringify_tnull_only_subtable() -> Void
+  # A subtable containing only tnull entries must still emit its [section] header.
+  sub_entries = [TomlEntry.new("gone", TomlValue.tnull)]
+  root = toml.t_table([
+    TomlEntry.new("title", toml.t_str("demo")),
+    TomlEntry.new("empty_like", toml.t_table(sub_entries))
+  ])
+  out = toml.stringify(root)
+  test.assert(str.contains(out, "[empty_like]"), "stringify emits [empty_like] header for tnull-only subtable")
+  match toml.parse(out)
+  when .ok(reparsed)
+    sub = toml.get(reparsed, "empty_like")
+    test.assert(sub != nil and toml.as_table(sub) != nil, "reparsed TOML preserves empty_like subtable")
+  when .err(e)
+    test.fail("reparse stringified TOML failed: #{e}")
+  end
+end
+
+def test_base64_overflow_and_padding() -> Void
+  # decoded_max_len must not overflow Usize near Usize.max.
+  umax: Usize = 0.to_usize - 1.to_usize
+  test.assert_eq_u64(base64.decoded_max_len(umax).to_u64, 0xC000000000000000.to_u64, "decoded_max_len(Usize.max) does not wrap to 0")
+  test.assert_eq_u64(base64.decoded_max_len(umax - 1).to_u64, 0xC000000000000000.to_u64, "decoded_max_len(Usize.max - 1) does not wrap")
+  test.assert_eq_u64(base64.decoded_max_len(umax - 2).to_u64, 0xC000000000000000.to_u64, "decoded_max_len(Usize.max - 2) does not wrap")
+  test.assert_eq_u64(base64.decoded_max_len(0).to_u64, 0, "decoded_max_len(0) == 0")
+  test.assert_eq_u64(base64.decoded_max_len(1).to_u64, 3, "decoded_max_len(1) == 3")
+  test.assert_eq_u64(base64.decoded_max_len(4).to_u64, 3, "decoded_max_len(4) == 3")
+  test.assert_eq_u64(base64.decoded_max_len(5).to_u64, 6, "decoded_max_len(5) == 6")
+
+  # Invalid length / padding combinations.
+  test.assert(result.is_err(base64.decode_url("=")), "url rejects single '='")
+  test.assert(result.is_err(base64.decode_url("==")), "url rejects '=='")
+  test.assert(result.is_err(base64.decode_url("===")), "url rejects '==='")
+  test.assert(result.is_err(base64.decode_url("====")), "url rejects '===='")
+  test.assert(result.is_err(base64.decode_url("A=")), "url rejects 'A='")
+  test.assert(result.is_err(base64.decode_url("A==")), "url rejects 'A=='")
+  test.assert(result.is_err(base64.decode_url("A===")), "url rejects 'A==='")
+  test.assert(result.is_err(base64.decode_url("AAAA=")), "url rejects 'AAAA='")
+  test.assert(result.is_err(base64.decode_url("AAAA==")), "url rejects 'AAAA=='")
+  test.assert(result.is_err(base64.decode("A===")), "std rejects 'A==='")
+  test.assert(result.is_err(base64.decode("AA==AA==")), "std rejects mid '=='")
+end
+
+def test_math_ieee754_and_lcm() -> Void
+  # abs_f64(-0.0) must clear sign bit to +0.0.
+  neg_zero = bitcast[F64](0x8000000000000000.to_u64)
+  pos_inf = math.f64_pos_inf()
+  neg_inf = -pos_inf
+  nan_v = math.f64_nan()
+
+  az = math.abs_f64(neg_zero)
+  test.assert_eq_u64(bitcast[U64](az), 0.to_u64, "abs_f64(-0.0) clears sign bit")
+
+  # atan2_f64(-0.0, -1.0) must return -pi, not +pi.
+  at_neg = math.atan2_f64(neg_zero, -1.0)
+  test.assert(at_neg < 0.0 and math.abs_f64(at_neg + math.pi) < 0.000000000001, "atan2_f64(-0.0, -1.0) == -pi")
+  at_pos = math.atan2_f64(0.0, -1.0)
+  test.assert(at_pos > 0.0 and math.abs_f64(at_pos - math.pi) < 0.000000000001, "atan2_f64(+0.0, -1.0) == +pi")
+  at_nz_p = math.atan2_f64(neg_zero, 1.0)
+  test.assert_eq_u64(bitcast[U64](at_nz_p), 0x8000000000000000.to_u64, "atan2_f64(-0.0, +1.0) == -0.0")
+
+  # pow_f64 IEEE 754 special cases.
+  test.assert(math.pow_f64(-1.0, pos_inf) == 1.0, "pow_f64(-1.0, +inf) == 1.0")
+  test.assert(math.pow_f64(-1.0, neg_inf) == 1.0, "pow_f64(-1.0, -inf) == 1.0")
+  test.assert(math.pow_f64(1.0, nan_v) == 1.0, "pow_f64(1.0, NaN) == 1.0")
+  test.assert(math.pow_f64(nan_v, 0.0) == 1.0, "pow_f64(NaN, 0.0) == 1.0")
+  test.assert(math.is_inf_f64(math.pow_f64(-2.0, pos_inf)) and math.pow_f64(-2.0, pos_inf) > 0.0, "pow_f64(-2.0, +inf) == +inf")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(-2.0, neg_inf)), 0.to_u64, "pow_f64(-2.0, -inf) == +0.0")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(-0.5, pos_inf)), 0.to_u64, "pow_f64(-0.5, +inf) == +0.0")
+  test.assert(math.is_inf_f64(math.pow_f64(-0.5, neg_inf)) and math.pow_f64(-0.5, neg_inf) > 0.0, "pow_f64(-0.5, -inf) == +inf")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_inf, 0.5)) and math.pow_f64(neg_inf, 0.5) > 0.0, "pow_f64(-inf, 0.5) == +inf")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(neg_inf, -0.5)), 0.to_u64, "pow_f64(-inf, -0.5) == +0.0")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_inf, 3.0)) and math.pow_f64(neg_inf, 3.0) < 0.0, "pow_f64(-inf, 3.0) == -inf")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_inf, 2.0)) and math.pow_f64(neg_inf, 2.0) > 0.0, "pow_f64(-inf, 2.0) == +inf")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(neg_inf, -3.0)), 0x8000000000000000.to_u64, "pow_f64(-inf, -3.0) == -0.0")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(neg_inf, -2.0)), 0.to_u64, "pow_f64(-inf, -2.0) == +0.0")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(neg_zero, 3.0)), 0x8000000000000000.to_u64, "pow_f64(-0.0, 3.0) == -0.0")
+  test.assert_eq_u64(bitcast[U64](math.pow_f64(neg_zero, 2.0)), 0.to_u64, "pow_f64(-0.0, 2.0) == +0.0")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_zero, -3.0)) and math.pow_f64(neg_zero, -3.0) < 0.0, "pow_f64(-0.0, -3.0) == -inf")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_zero, -2.0)) and math.pow_f64(neg_zero, -2.0) > 0.0, "pow_f64(-0.0, -2.0) == +inf")
+  test.assert(math.is_inf_f64(math.pow_f64(neg_zero, neg_inf)) and math.pow_f64(neg_zero, neg_inf) > 0.0, "pow_f64(-0.0, -inf) == +inf")
+
+  # lcm overflow saturation & I64.min safety.
+  i64_max: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+  i64_min: I64 = 0x8000000000000000.to_u64.to_i64
+  test.assert_eq_i64(math.lcm(0, 5), 0, "lcm(0, 5) == 0")
+  test.assert_eq_i64(math.lcm(12, 18), 36, "lcm(12, 18) == 36")
+  test.assert_eq_i64(math.lcm(4000000001, 4000000003), i64_max, "lcm large coprimes saturate to I64.max")
+  test.assert_eq_i64(math.lcm(i64_min, -1), i64_max, "lcm(I64.min, -1) saturates to I64.max")
+  test.assert_eq_i64(math.lcm(i64_min, i64_min), i64_max, "lcm(I64.min, I64.min) saturates to I64.max")
+  test.assert_eq_i64(math.lcm(i64_min, 2), i64_max, "lcm(I64.min, 2) saturates to I64.max")
+  test.assert_eq_i64(math.pow_i64(4000000001, 1), 4000000001, "pow_i64(large, 1) succeeds without overflow")
+end
+
+def test_zip_verify_eof_repeats_error() -> Void
+  # Stored ZIP from hash_compress_test with 1 payload byte flipped so CRC32 fails.
+  zip_hex = "504b030414000000000087a3855d000000000000000000000000070000007375626469722f504b030414000000000087a3855d7b0b46be15000000150000000a000000524541444d452e747874726561646d65207061796c6f61642073746f726564504b030414000000080087a3855d5a9fd17b1b000000d00200000f000000626f6f742f64697374726f2e69736f73763130308cf70cf68f0f708cf4f1777489771e15191519b22200504b0102140314000000000087a3855d000000000000000000000000070000000000000000001000fd41000000007375626469722f504b0102140314000000000087a3855d7b0b46be15000000150000000a0000000000000000000000800125000000524541444d452e747874504b0102140314000000080087a3855d5a9fd17b1b000000d00200000f0000000000000000000000800162000000626f6f742f64697374726f2e69736f504b05060000000003000300aa000000aa0000000000"
+  zbytes = hex_to_bytes(zip_hex)
+  # Offset of "readme payload stored" is 37 + 30 + 10 = 77; flip first payload byte.
+  zbytes[77] = zbytes[77] ^ 0x01
+  tmp_path = path.join(fs.temp_dir(), "hl_zip_verify_eof_#{time.now_ns()}.zip")
+  test.assert(fs.write_bytes(tmp_path, zbytes.as_slice), "write corrupted zip")
+  defer fs.remove(tmp_path)
+
+  match zip.open_file(tmp_path)
+  when .ok(za)
+    defer za.close()
+    ent = za.find_entry("README.txt")
+    test.assert(ent != nil, "found README.txt entry")
+    if ent != nil
+      match za.open_entry(ent)
+      when .ok(rdr)
+        defer rdr.close()
+        buf = StaticArray[U8, 64].zero()
+        r1 = rdr.read(buf.as_slice)
+        test.assert(result.is_ok(r1), "initial payload read returns bytes")
+        # Next read hits EOF and detects CRC mismatch.
+        r2 = rdr.read(buf.as_slice)
+        test.assert(result.is_err(r2), "first EOF check detects CRC mismatch")
+        # Subsequent read / verify_eof must NOT silently succeed.
+        r3 = rdr.read(buf.as_slice)
+        test.assert(result.is_err(r3), "second EOF check still reports CRC mismatch")
+        v2 = rdr.verify_eof()
+        test.assert(result.is_err(v2), "repeated verify_eof still reports CRC mismatch")
+      when .err(e)
+        test.fail("open_entry failed: #{e}")
+      end
+    end
+  when .err(e)
+    test.fail("zip.open_file failed: #{e}")
+  end
+end
+
+class TestBitWriter
+  out: Array[U8]
+  cur: U8
+  nbits: I32
+
+  def initialize()
+    @out = Array[U8].new()
+    @cur = 0
+    @nbits = 0
+  end
+
+  def push_bits(val: U64, n: I32) -> Void
+    i = n - 1
+    while i >= 0
+      bit = ((val >> i.to_u64) & 1).to_u8
+      @cur = (@cur << 1) | bit
+      @nbits += 1
+      if @nbits == 8
+        @out.push(@cur)
+        @cur = 0
+        @nbits = 0
+      end
+      i -= 1
+    end
+  end
+
+  def finish() -> Array[U8]
+    if @nbits > 0
+      @out.push(@cur << (8 - @nbits).to_u8)
+      @cur = 0
+      @nbits = 0
+    end
+    @out
+  end
+end
+
+def test_bzip2_kraft_and_delta_range() -> Void
+  # 1. Over-subscribed Huffman code lengths must be rejected by BzHuffTree.build.
+  ht = BzHuffTree.new()
+  over1 = StaticArray[U8, 4].zero()
+  over1[0] = 1
+  over1[1] = 1
+  over1[2] = 1
+  test.assert(!ht.build(over1.as_slice, 3), "BzHuffTree rejects over-subscribed [1, 1, 1]")
+
+  over2 = StaticArray[U8, 4].zero()
+  over2[0] = 1
+  over2[1] = 1
+  over2[2] = 2
+  over2[3] = 2
+  test.assert(!ht.build(over2.as_slice, 4), "BzHuffTree rejects over-subscribed [1, 1, 2, 2]")
+
+  good = StaticArray[U8, 4].zero()
+  good[0] = 1
+  good[1] = 2
+  good[2] = 2
+  test.assert(ht.build(good.as_slice, 3), "BzHuffTree accepts valid [1, 2, 2]")
+  test.assert(!ht.build(good.as_slice, 0), "BzHuffTree rejects alpha_size == 0")
+  test.assert(!ht.build(good.as_slice, 5), "BzHuffTree rejects alpha_size > lens.len")
+  big_lens = StaticArray[U8, 260].zero()
+  bi: Usize = 0
+  while bi < 260
+    big_lens[bi] = 9
+    bi += 1
+  end
+  test.assert(!ht.build(big_lens.as_slice, 259), "BzHuffTree rejects alpha_size > 258")
+
+  # 2. Crafted bzip2 stream where Huffman delta wanders curr from 1 -> 0 -> 1.
+  bw = TestBitWriter.new()
+  bw.push_bits(0x425A6831, 32) # "BZh1"
+  bw.push_bits(0x314159265359, 48) # block magic
+  bw.push_bits(0, 32) # block CRC (0 bytes)
+  bw.push_bits(0, 1)  # randomised = 0
+  bw.push_bits(0, 24) # orig_ptr = 0
+  bw.push_bits(0x8000, 16) # in_use16: group 0
+  bw.push_bits(0x8000, 16) # in_use[0]: byte 0 -> alpha_size = 3
+  bw.push_bits(2, 3)  # num_trees = 2
+  bw.push_bits(1, 15) # num_selectors = 1
+  bw.push_bits(0, 1)  # selector 0 -> tree 0
+  # Tree 0: curr=1, then -1 (curr=0, invalid!) +1 (curr=1), stop -> len 1; +1 -> len 2; stop -> len 2.
+  bw.push_bits(1, 5)
+  bw.push_bits(28, 5) # sym 0: 11100 -> (1,1)->0, (1,0)->1, 0->done
+  bw.push_bits(4, 3)  # sym 1: 100 -> (1,0)->2, 0->done
+  bw.push_bits(0, 1)  # sym 2: 0->done (len 2)
+  # Tree 1: valid [1, 2, 2]
+  bw.push_bits(1, 5)
+  bw.push_bits(0, 1)
+  bw.push_bits(4, 3)
+  bw.push_bits(0, 1)
+  # Block symbols: EOB (sym 2 = 11 binary)
+  bw.push_bits(3, 2)
+  # End-of-stream magic + CRC
+  bw.push_bits(0x177245385090, 48)
+  bw.push_bits(0, 32)
+  bad_bz = bw.finish()
+  test.assert(result.is_err(bzip2.decompress_slice(bad_bz.as_slice)), "bzip2 rejects out-of-range Huffman delta excursion (curr=0)")
+end
+
+def test_gzip_reserved_flg_bits() -> Void
+  raw = str_to_bytes("gzip flag test")
+  gz = gzip.compress(raw.as_slice)
+  test.assert(result.is_ok(gzip.decompress_slice(gz.as_slice)), "valid gzip decompresses")
+  # RFC 1952 section 2.3.1: reserved FLG bits (0xE0) must be zero.
+  gz[3] = gz[3] | 0x20
+  test.assert(result.is_err(gzip.decompress_slice(gz.as_slice)), "gzip rejects reserved FLG bit 5")
+  gz[3] = (gz[3] & 0x1F) | 0x80
+  test.assert(result.is_err(gzip.decompress_slice(gz.as_slice)), "gzip rejects reserved FLG bit 7")
+
+  # RFC 1952 section 2.3.1: FHCRC must match low 16 bits of header CRC32.
+  gz_base = gzip.compress(raw.as_slice)
+  hdr = Array[U8].new()
+  hi: Usize = 0
+  while hi < 10
+    hdr.push(gz_base[hi])
+    hi += 1
+  end
+  # Set FHCRC (0x02) + FNAME (0x08) and append "a.txt\0".
+  hdr[3] = hdr[3] | 0x0A
+  hdr.push('a')
+  hdr.push('.')
+  hdr.push('t')
+  hdr.push('x')
+  hdr.push('t')
+  hdr.push(0)
+  hcrc = crc32.checksum(hdr.as_slice) & 0xFFFF
+  gz_fhcrc = Array[U8].new()
+  hj: Usize = 0
+  while hj < hdr.len
+    gz_fhcrc.push(hdr[hj])
+    hj += 1
+  end
+  gz_fhcrc.push((hcrc & 0xFF).to_u8)
+  gz_fhcrc.push(((hcrc >> 8) & 0xFF).to_u8)
+  hk: Usize = 10
+  while hk < gz_base.len
+    gz_fhcrc.push(gz_base[hk])
+    hk += 1
+  end
+  match gzip.decompress_slice(gz_fhcrc.as_slice)
+  when .ok(dec)
+    test.assert_eq_str(String.from_bytes(dec.as_slice.ptr, dec.len), "gzip flag test", "gzip valid FHCRC decompresses cleanly")
+  when .err(e)
+    test.fail("gzip valid FHCRC failed: #{e}")
+  end
+  gz_fhcrc[hdr.len] = gz_fhcrc[hdr.len] ^ 1
+  test.assert(result.is_err(gzip.decompress_slice(gz_fhcrc.as_slice)), "gzip rejects invalid FHCRC")
+end
+
+def test_path_dotdot_ext_and_stem() -> Void
+  test.assert_eq_str(path.extension(".."), "", "path.extension('..') == ''")
+  test.assert_eq_str(path.extension("/foo/bar/.."), "", "path.extension('/foo/bar/..') == ''")
+  test.assert_eq_str(path.extension("."), "", "path.extension('.') == ''")
+  test.assert_eq_str(path.stem(".."), "..", "path.stem('..') == '..'")
+  test.assert_eq_str(path.stem("/foo/bar/.."), "..", "path.stem('/foo/bar/..') == '..'")
+  test.assert_eq_str(path.stem("."), ".", "path.stem('.') == '.'")
+  test.assert_eq_str(path.extension(".gitignore"), "", "path.extension('.gitignore') == ''")
+  test.assert_eq_str(path.stem(".gitignore"), ".gitignore", "path.stem('.gitignore') == '.gitignore'")
+end
+
+def test_http_303_preserves_head_and_ipv6_host() -> Void
+  # Verify 303 See Other preserves HEAD method on loopback server.
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    seen_ch = Channel[String].new()
+    srv = thread.spawn(fn() -> Void do
+      seen = ""
+      req_n: I32 = 0
+      while req_n < 2
+        match ln.accept()
+        when .ok(conn)
+          match conn.read_str(2048)
+          when .ok(head)
+            if req_n == 0
+              _ = conn.write_str("HTTP/1.1 303 See Other\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            else
+              seen = head
+              _ = conn.write_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+            end
+          when .err(_)
+          end
+          conn.close()
+        when .err(_)
+          break
+        end
+        req_n += 1
+      end
+      _ = seen_ch.send(seen)
+    end)
+
+    empty_b = Array[U8].new()
+    r = http.request_url("HEAD", "http://127.0.0.1:#{port}/start", empty_b.as_slice, "text/plain", nil, 5000, 5, false)
+    _ = srv.join()
+    req2 = seen_ch.recv() ?? ""
+    seen_ch.close()
+    seen_ch.destroy()
+
+    test.assert(result.is_ok(r), "HEAD 303 redirect succeeds")
+    test.assert(str.starts_with(req2, "HEAD /target HTTP/1.1"), "303 redirect preserves HEAD method")
+  when .err(e)
+    test.fail("tcp_listen 127.0.0.1 failed: #{e}")
+  end
+
+  # Verify http_request brackets IPv6 host in Host header when ::1 loopback is available.
+  match net.tcp_listen("::1", 0)
+  when .ok(ln6)
+    defer ln6.close()
+    port6 = ln6.local_port()
+    host_ch = Channel[String].new()
+    srv6 = thread.spawn(fn() -> Void do
+      got = ""
+      match ln6.accept()
+      when .ok(conn)
+        match conn.read_str(2048)
+        when .ok(head6)
+          got = head6
+          _ = conn.write_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        when .err(_)
+        end
+        conn.close()
+      when .err(_)
+      end
+      _ = host_ch.send(got)
+    end)
+    r6 = http.http_request("::1", port6, "GET", "/v6", "", "text/plain", nil)
+    _ = srv6.join()
+    req6 = host_ch.recv() ?? ""
+    host_ch.close()
+    host_ch.destroy()
+    test.assert(result.is_ok(r6), "http_request to ::1 succeeds")
+    test.assert(str.contains(req6, "Host: [::1]:#{port6}\r\n"), "http_request brackets IPv6 Host header")
+  when .err(_)
+    # Skip IPv6 loopback test only if host lacks ::1.
+  end
+end
+
+@[cfg(not(os = "windows"))]
+def test_runtime_os_seek_and_readlink_exact_fit() -> Void
+  tmp_dir = path.join(fs.temp_dir(), "hl_rt_os_test_#{time.now_ns()}")
+  test.assert(fs.mkdir_all(tmp_dir), "mkdir tmp_dir")
+  defer fs.remove_all(tmp_dir)
+
+  fpath = path.join(tmp_dir, "seek.txt")
+  test.assert(fs.write_file(fpath, "abcdef"), "write seek.txt")
+  match fs.open_read(fpath)
+  when .ok(f)
+    defer f.close()
+    # Invalid whence must fail with negative error, not default to SEEK_SET.
+    bad_pos = c_hl_file_seek(f.handle, 3, 99)
+    test.assert(bad_pos < 0, "hl_file_seek rejects invalid whence 99")
+    bad_neg = c_hl_file_seek(f.handle, 3, -1)
+    test.assert(bad_neg < 0, "hl_file_seek rejects invalid whence -1")
+    ok_pos = c_hl_file_seek(f.handle, 3, 0)
+    test.assert_eq_i64(ok_pos, 3, "hl_file_seek accepts valid SEEK_SET")
+  when .err(e)
+    test.fail("open_read failed: #{e}")
+  end
+
+  # Exact-fit readlink buffer: target "hello" (len 5) must fit in cap == 6 (5 + NUL).
+  linkp = path.join(tmp_dir, "sym")
+  test.assert(fs.symlink("hello", linkp), "create symlink to 'hello'")
+  buf = StaticArray[U8, 16].zero()
+  n_exact = c_hl_fs_readlink(linkp.cstr, buf.as_slice.ptr, 6)
+  test.assert_eq_i64(n_exact, 5, "hl_fs_readlink succeeds with exact-fit cap == target_len + 1")
+  test.assert_eq_str(String.from_bytes(buf.as_slice.ptr, 5), "hello", "hl_fs_readlink exact-fit contents")
+  n_short = c_hl_fs_readlink(linkp.cstr, buf.as_slice.ptr, 5)
+  test.assert(n_short < 0, "hl_fs_readlink rejects cap == target_len")
+
+  # Exact-fit hl_exe_path buffer on Linux.
+  big_buf = StaticArray[U8, 4096].zero()
+  exe_len = c_hl_exe_path(big_buf.as_slice.ptr, 4096)
+  test.assert(exe_len > 0, "hl_exe_path returns positive length")
+  if exe_len > 0 and exe_len < 4095
+    exact_buf = StaticArray[U8, 4096].zero()
+    n_exe_exact = c_hl_exe_path(exact_buf.as_slice.ptr, exe_len.to_usize + 1)
+    test.assert_eq_i64(n_exe_exact, exe_len, "hl_exe_path succeeds with exact-fit cap == exe_len + 1")
+  end
+end
+
+def test_tools_hlfmt_bindgen_and_lsp() -> Void
+  # hlfmt: @[nogc] priv def and priv mut def must open indented blocks.
+  src_priv = "@[nogc] priv def helper(x: I64) -> I64\n  x + 1\nend\n\npriv mut def bump(v: I64) -> I64\n  v + 2\nend\n"
+  test.assert_eq_str(hlfmt.format_source(src_priv), src_priv, "hlfmt preserves block indent for @[nogc] priv def and priv mut def")
+
+  # hlfmt: multiline string closing line with trailing `do` must indent block body.
+  src_ml_do = "def f() -> Void\n  run(\"line1\nline2\") do |x|\n    puts(x)\n  end\nend\n"
+  test.assert_eq_str(hlfmt.format_source(src_ml_do), src_ml_do, "hlfmt indents body after multiline string closing with do")
+
+  # hlfmt: multiline string close + reopen on same line preserves paren_depth and idempotency.
+  src_ml_reopen = "def g() -> Void\n  a = foo(\"line1\nline2\") + \"line3\nline4\"\n  b = 1\nend\n"
+  fmt_reopen = hlfmt.format_source(src_ml_reopen)
+  test.assert_eq_str(fmt_reopen, src_ml_reopen, "hlfmt preserves paren_depth across multiline close+reopen")
+  test.assert_eq_str(hlfmt.format_source(fmt_reopen), fmt_reopen, "hlfmt multiline close+reopen is idempotent")
+
+  # hlfmt: multiline closing line opening a match pushes match_stack properly.
+  src_ml_match = "def h(k: I64) -> I64\n  x = foo(\"a\nb\") + match k\n  when 1\n    10\n  else\n    20\n  end\n  x\nend\n"
+  fmt_match = hlfmt.format_source(src_ml_match)
+  test.assert_eq_str(fmt_match, src_ml_match, "hlfmt tracks match opened on multiline string closing line")
+  test.assert_eq_str(hlfmt.format_source(fmt_match), fmt_match, "hlfmt multiline match is idempotent")
+
+  # hl_bindgen_cpp: unterminated block comment must not leak final character.
+  insts = Array[InstSpec].new()
+  pre = bindgen_cpp.preprocess_header("int ok(); /* unterminated }", insts)
+  test.assert(!str.contains(pre, "}"), "preprocess_header does not leak last char of unterminated block comment")
+
+  # hl_bindgen_cpp: out-of-range shift counts in enum expressions return nil instead of UB.
+  empty_e = Array[CppEnumItem].new()
+  test.assert(bindgen_cpp.eval_enum_expr("1 << 64", empty_e) == nil, "eval_enum_expr rejects shift >= 64")
+  test.assert(bindgen_cpp.eval_enum_expr("1 << -1", empty_e) == nil, "eval_enum_expr rejects negative shift")
+  test.assert(bindgen_cpp.eval_enum_expr("1 >> 64", empty_e) == nil, "eval_enum_expr rejects right shift >= 64")
+
+  # hl_lsp: path_to_uri_lsp percent-encodes spaces, %, #, ? so uri_to_path round-trips cleanly.
+  weird_path = "/tmp/my dir/a%20b#1?x.hln"
+  u = lsp.path_to_uri_lsp(weird_path)
+  test.assert(!str.contains(u, " "), "path_to_uri_lsp encodes spaces")
+  test.assert_eq_str(lsp.uri_to_path(u), weird_path, "uri_to_path(path_to_uri_lsp(p)) round-trips special chars")
+  test.assert_eq_str(lsp.path_to_uri_lsp("/tmp/plain.hln"), "file:///tmp/plain.hln", "path_to_uri_lsp preserves plain POSIX paths")
+  test.assert_eq_str(lsp.path_to_uri_lsp("C:\\work\\a b.hln"), "file:///C:/work/a%20b.hln", "path_to_uri_lsp preserves Windows drive colon and encodes spaces")
+end
+
+def test_url_resolve_redirect_schemes_and_ctrl() -> Void
+  match url.parse("https://example.com/pkg/index.html")
+  when .ok(base)
+    test.assert(result.is_err(url.resolve_redirect(base, "ftp://example.com/file")), "resolve_redirect rejects ftp:// scheme instead of treating as relative path")
+    test.assert(result.is_err(url.resolve_redirect(base, "file:///etc/passwd")), "resolve_redirect rejects file:/// scheme")
+    test.assert(result.is_err(url.resolve_redirect(base, "javascript:alert(1)")), "resolve_redirect rejects javascript: scheme")
+    test.assert(result.is_err(url.resolve_redirect(base, "#bad\r\nX: 1")), "resolve_redirect rejects control bytes in fragment location")
+    test.assert(result.is_err(url.resolve_redirect(base, "#frag\r\n")), "resolve_redirect rejects trailing CRLF")
+    test.assert(result.is_err(url.resolve_redirect(base, "\r\nhttps://example.com/x")), "resolve_redirect rejects leading CRLF")
+    test.assert(result.is_err(url.resolve_redirect(base, "mailto:a@example.com")), "resolve_redirect rejects mailto: scheme")
+    test.assert(result.is_err(url.resolve_redirect(base, "data:text/plain,hi")), "resolve_redirect rejects data: scheme")
+    test.assert(result.is_err(url.parse("https://example.com/a\r\n")), "url.parse rejects trailing CRLF")
+    test.assert(result.is_ok(url.parse("  https://example.com/ok\t ")), "url.parse trims HTTP OWS SP/HTAB")
+    match url.resolve_redirect(base, "sub/file.tar.gz")
+    when .ok(u_rel)
+      test.assert_eq_str(u_rel.to_string(), "https://example.com/pkg/sub/file.tar.gz", "resolve_redirect preserves relative path")
+    when .err(e)
+      test.fail("relative redirect failed: #{e}")
+    end
+  when .err(e)
+    test.fail("base url.parse failed: #{e}")
+  end
+end
+
+def test_toml_extreme_float_boundaries() -> Void
+  match toml.parse("dmax = 1.7976931348623157e308\nnear = 1.797693134862315e308\ndmin = 2.2250738585072014e-308\nsub2 = 1e-323\nsub1 = 5e-324\nrnd = 1.999999999999999999999\nbig = 99999999999999999999999999999.0\n")
+  when .ok(doc)
+    dmax = toml.get_f64(doc, "dmax")
+    test.assert(dmax != nil, "DBL_MAX parses cleanly")
+    if dmax != nil
+      test.assert_eq_u64(bitcast[U64](dmax), 0x7FEFFFFFFFFFFFFF, "DBL_MAX exact IEEE-754 bits")
+    end
+    near = toml.get_f64(doc, "near")
+    test.assert(near != nil, "1.797693134862315e308 parses cleanly")
+    if near != nil
+      test.assert(!math.is_inf_f64(near), "1.797693134862315e308 is finite")
+    end
+    dmin = toml.get_f64(doc, "dmin")
+    test.assert(dmin != nil, "DBL_MIN parses cleanly")
+    if dmin != nil
+      test.assert_eq_u64(bitcast[U64](dmin), 0x0010000000000000, "DBL_MIN exact IEEE-754 bits")
+    end
+    sub2 = toml.get_f64(doc, "sub2")
+    test.assert(sub2 != nil, "1e-323 subnormal parses cleanly")
+    if sub2 != nil
+      test.assert_eq_u64(bitcast[U64](sub2), 2, "1e-323 exact subnormal bits")
+    end
+    sub1 = toml.get_f64(doc, "sub1")
+    test.assert(sub1 != nil, "5e-324 min subnormal parses cleanly")
+    if sub1 != nil
+      test.assert_eq_u64(bitcast[U64](sub1), 1, "5e-324 exact min subnormal bits")
+    end
+    rnd = toml.get_f64(doc, "rnd")
+    test.assert(rnd != nil, "1.999999999999999999999 parses cleanly")
+    if rnd != nil
+      test.assert_eq_u64(bitcast[U64](rnd), bitcast[U64](2.0), "20th-digit rounding produces 2.0")
+    end
+    big = toml.get_f64(doc, "big")
+    test.assert(big != nil, ">19-digit integer float parses cleanly")
+    if big != nil
+      test.assert_eq_u64(bitcast[U64](big), bitcast[U64](toml.toml_pow10(29)), "29-digit nines rounds to exact 1e29")
+    end
+  when .err(e)
+    test.fail("toml extreme float parse failed: #{e}")
+  end
+  test.assert(result.is_err(toml.parse("over = 1.7976931348623159e308\n")), "1.7976931348623159e308 overflows F64")
+end

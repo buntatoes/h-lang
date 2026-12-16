@@ -83,7 +83,6 @@ class ZipEntryReader
     if @verified
       return Result[Bool, String].ok(true)
     end
-    @verified = true
     if @read_total != @want_size
       return Result[Bool, String].err("zip entry size mismatch: got #{@read_total}, want #{@want_size}")
     end
@@ -91,6 +90,7 @@ class ZipEntryReader
     if got_crc != @want_crc
       return Result[Bool, String].err("zip entry CRC32 mismatch")
     end
+    @verified = true
     Result[Bool, String].ok(true)
   end
 
