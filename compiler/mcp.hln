@@ -579,6 +579,8 @@ def mcp_build_tools_list(allow_exec: Bool) -> McpJson
   p_bld.put("static_lib", mcp_prop_bool("Build static archive (--static-lib)"))
   p_bld.put("no_gc", mcp_prop_bool("Build with --no-gc"))
   p_bld.put("freestanding", mcp_prop_bool("Build with --freestanding"))
+  p_bld.put("cfg", mcp_prop_str_arr("Optional --cfg feature flags"))
+  p_bld.put("include_dirs", mcp_prop_str_arr("Optional -I module search directories"))
   p_bld.put("cert_out", mcp_prop_str("Optional .hlcert.json output path"))
   p_bld.put("cert_key", mcp_prop_str("Optional Ed25519 private seed file or 64-char hex seed for signing cert_out"))
   tools.add(mcp_make_tool_def("hl_build", "Compile an H target without executing the resulting binary, optionally emitting an Ed25519-signed proof certificate.", p_bld, ["path"]))
@@ -988,6 +990,52 @@ def mcp_call_verify_cert(args: McpJson, mcp_root: String) -> McpJson
               if cep.len > 0 and mcp_resolve_root_confined(cep, mcp_root) == nil
                 return mcp_tool_error("certificate compiler.entry_path '#{cep}' is outside configured --mcp-root '#{mcp_root}'")
               end
+              inc_n = cnode.get("include_dirs")
+              if inc_n != nil and inc_n.kind == 5
+                ici: Usize = 0
+                while ici < inc_n.items.len
+                  if inc_n.items[ici].kind == 4
+                    inc_p = inc_n.items[ici].str_val
+                    if inc_p.len > 0 and mcp_resolve_root_confined(inc_p, mcp_root) == nil
+                      return mcp_tool_error("certificate compiler.include_dirs entry '#{inc_p}' is outside configured --mcp-root '#{mcp_root}'")
+                    end
+                  end
+                  ici += 1
+                end
+              end
+              deps_n = cnode.get("dependencies")
+              if deps_n != nil and deps_n.kind == 5
+                dpi: Usize = 0
+                while dpi < deps_n.items.len
+                  if deps_n.items[dpi].kind == 6
+                    dp_dir = deps_n.items[dpi].get_str("dir", "")
+                    if dp_dir.len > 0 and mcp_resolve_root_confined(dp_dir, mcp_root) == nil
+                      return mcp_tool_error("certificate dependency dir '#{dp_dir}' is outside configured --mcp-root '#{mcp_root}'")
+                    end
+                  end
+                  dpi += 1
+                end
+              end
+            end
+          end
+          snode = parsed_cert.get("source_merkle")
+          if snode != nil and snode.kind == 6
+            hl_p = snode.get_str("h_lock_path", "")
+            if hl_p.len > 0 and mcp_resolve_root_confined(hl_p, mcp_root) == nil
+              return mcp_tool_error("certificate source_merkle.h_lock_path '#{hl_p}' is outside configured --mcp-root '#{mcp_root}'")
+            end
+            mnode = snode.get("modules")
+            if mnode != nil and mnode.kind == 5
+              mi_v: Usize = 0
+              while mi_v < mnode.items.len
+                if mnode.items[mi_v].kind == 6
+                  mp_v = mnode.items[mi_v].get_str("path", "")
+                  if mp_v.len > 0 and mcp_resolve_root_confined(mp_v, mcp_root) == nil
+                    return mcp_tool_error("certificate source_merkle module '#{mp_v}' is outside configured --mcp-root '#{mcp_root}'")
+                  end
+                end
+                mi_v += 1
+              end
             end
           end
           if art_p.len == 0
@@ -1127,6 +1175,18 @@ def mcp_call_build(args: McpJson, mcp_root: String) -> McpJson
   if tgt.len > 0
     argv.push("--target")
     argv.push(tgt)
+  end
+  cfi_b: Usize = 0
+  while cfi_b < u.cfg_flags.len
+    argv.push("--cfg")
+    argv.push(u.cfg_flags[cfi_b])
+    cfi_b += 1
+  end
+  ini_b: Usize = 0
+  while ini_b < u.inc_dirs.len
+    argv.push("-I")
+    argv.push(u.inc_dirs[ini_b])
+    ini_b += 1
   end
   if out_path.len > 0
     argv.push("-o")

@@ -215,7 +215,7 @@ void hl_gc_collect(void) {
             break;
         }
     }
-    if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+    if (hl_mem_profile_is_trace() != 0) {
         uint64_t hms = (dur + 5000ULL) / 10000ULL;
         char live_s[32];
         hl_c_fmt_compact_bytes(hl_c_atomic_load64(&g_c_gc_live_bytes), live_s, sizeof(live_s));
@@ -264,6 +264,7 @@ size_t hl_cstr_len(const char *s) {
 }
 
 const char *hl_read_file(const char *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
     if (!path) return NULL;
     FILE *f = (FILE *)hl_os_fopen_utf8(path, "rb");
     if (!f) return NULL;
@@ -281,8 +282,12 @@ const char *hl_read_file(const char *path, size_t *out_len) {
     for (;;) {
         size_t rem = cap - len;
         if (rem == 0) {
+            if (cap > (SIZE_MAX >> 1) - 1) {
+                fclose(f);
+                return NULL;
+            }
             size_t new_cap = cap * 2;
-            if (new_cap <= cap) {
+            if (new_cap <= cap || new_cap >= SIZE_MAX) {
                 fclose(f);
                 return NULL;
             }
@@ -368,6 +373,10 @@ void hl_gc_set_thread_tlab(HlGcTlabView *tv) {
     (void)tv;
 }
 
+void hl_gc_unregister_tlab_view(HlGcTlabView *tv) {
+    (void)tv;
+}
+
 void hl_gc_notify_multithreaded(void) {
 }
 
@@ -421,7 +430,10 @@ void *hl_array_push_slot(HlArray *arr, size_t elem_size) {
     size_t esz = elem_size > 0 ? elem_size : 1;
     if (arr->len >= arr->cap || arr->data == NULL) {
         size_t new_cap = arr->cap == 0 ? 4 : hl_checked_mul_size(arr->cap, 2);
-        if (new_cap <= arr->len) new_cap = arr->len + 1;
+        if (new_cap <= arr->len) {
+            if (arr->len >= SIZE_MAX) hl_panic("array allocation size overflow");
+            new_cap = arr->len + 1;
+        }
         void *new_data = hl_gc_alloc(hl_checked_mul_size(new_cap, esz));
         if (arr->len > 0 && arr->data != NULL) {
             memcpy(new_data, arr->data, hl_checked_mul_size(arr->len, esz));
@@ -439,7 +451,10 @@ void *hl_array_push_slot_atomic(HlArray *arr, size_t elem_size) {
     size_t esz = elem_size > 0 ? elem_size : 1;
     if (arr->len >= arr->cap || arr->data == NULL) {
         size_t new_cap = arr->cap == 0 ? 4 : hl_checked_mul_size(arr->cap, 2);
-        if (new_cap <= arr->len) new_cap = arr->len + 1;
+        if (new_cap <= arr->len) {
+            if (arr->len >= SIZE_MAX) hl_panic("array allocation size overflow");
+            new_cap = arr->len + 1;
+        }
         void *new_data = hl_gc_alloc_atomic(hl_checked_mul_size(new_cap, esz));
         if (arr->len > 0 && arr->data != NULL) {
             memcpy(new_data, arr->data, hl_checked_mul_size(arr->len, esz));
@@ -453,10 +468,9 @@ void *hl_array_push_slot_atomic(HlArray *arr, size_t elem_size) {
 }
 
 void *hl_array_pop_slot(HlArray *arr, size_t elem_size) {
-    if (!arr || arr->len == 0) return NULL;
+    if (!arr || arr->len == 0 || arr->data == NULL) return NULL;
     size_t esz = elem_size > 0 ? elem_size : 1;
     arr->len -= 1;
-    if (arr->data == NULL) return NULL;
     return (uint8_t *)arr->data + arr->len * esz;
 }
 
@@ -490,7 +504,7 @@ static void hl_c_retire_arena_block_bytes(size_t used) {
                 if (cur == 0ULL) {
                     (void)hl_c_atomic_add64(&g_mem_arena_unrec_count, 1ULL);
                 }
-                if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+                if (hl_mem_profile_is_trace() != 0) {
                     uint64_t old_tot = hl_c_atomic_load64(&g_mem_arena_rec_bytes) + old_unrec;
                     uint64_t new_tot = old_tot + rem;
                     if (rem >= 65536ULL || (old_tot >> 20) != (new_tot >> 20)) {
@@ -542,7 +556,7 @@ void hl_mem_profile_record_heap_alloc(size_t bytes) {
     uint64_t b = bytes > 0 ? (uint64_t)bytes : 1ULL;
     uint64_t old_b = hl_c_atomic_add64(&g_mem_heap_bytes, b);
     uint64_t old_c = hl_c_atomic_add64(&g_mem_heap_count, 1ULL);
-    if (hl_c_atomic_load32(&g_mem_prof_trace) != 0) {
+    if (hl_mem_profile_is_trace() != 0) {
         uint64_t new_b = old_b + b;
         if (b >= 65536ULL || (old_b >> 20) != (new_b >> 20)) {
             char sz_s[32];
@@ -804,6 +818,7 @@ const char *hl_i64_to_str_len(int64_t val, size_t *out_len) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%" PRId64, val);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(tmp)) n = (int)(sizeof(tmp) - 1);
     char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
     if (n > 0) memcpy(buf, tmp, (size_t)n);
     buf[n] = '\0';
@@ -815,6 +830,7 @@ const char *hl_u64_to_str_len(uint64_t val, size_t *out_len) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, val);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(tmp)) n = (int)(sizeof(tmp) - 1);
     char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
     if (n > 0) memcpy(buf, tmp, (size_t)n);
     buf[n] = '\0';
@@ -826,6 +842,7 @@ const char *hl_f64_to_str_len(double val, size_t *out_len) {
     char tmp[64];
     int n = snprintf(tmp, sizeof(tmp), "%.15g", val);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(tmp)) n = (int)(sizeof(tmp) - 1);
     char *buf = (char *)hl_gc_alloc_atomic((size_t)n + 1);
     if (n > 0) memcpy(buf, tmp, (size_t)n);
     buf[n] = '\0';
@@ -852,8 +869,9 @@ const char *hl_str_from_bytes(const char *ptr, size_t len) {
 
 bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len) {
     if (a_len != b_len) return false;
-    if (a_len == 0 || a_ptr == b_ptr) return true;
+    if (a_len == 0) return true;
     if (!a_ptr || !b_ptr) return false;
+    if (a_ptr == b_ptr) return true;
     return memcmp(a_ptr, b_ptr, a_len) == 0;
 }
 

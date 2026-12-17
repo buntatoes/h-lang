@@ -188,6 +188,9 @@ end
 
 @[nogc]
 def hl_read_file(path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  if out_len != nil
+    out_len.* = 0
+  end
   if path == nil
     return nil
   end
@@ -360,6 +363,10 @@ def hl_array_push_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
         new_cap = hl_checked_mul_usize(arr.cap, 2)
       end
       if new_cap <= arr.len
+        usize_max: Usize = ~(0.to_usize)
+        if arr.len >= usize_max
+          hl_panic("array allocation size overflow")
+        end
         new_cap = arr.len + 1
       end
       new_data = hl_gc_alloc(hl_checked_mul_usize(new_cap, esz))
@@ -396,6 +403,10 @@ def hl_array_push_slot_atomic(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]
         new_cap = hl_checked_mul_usize(arr.cap, 2)
       end
       if new_cap <= arr.len
+        usize_max: Usize = ~(0.to_usize)
+        if arr.len >= usize_max
+          hl_panic("array allocation size overflow")
+        end
         new_cap = arr.len + 1
       end
       new_data = hl_gc_alloc_atomic(hl_checked_mul_usize(new_cap, esz))
@@ -425,15 +436,16 @@ def hl_array_pop_slot(arr: Ptr[HlArray]?, elem_size: Usize) -> Ptr[Void]?
     if arr.len == 0
       return nil
     end
+    d = arr.data
+    if d == nil
+      return nil
+    end
     esz = elem_size
     if esz == 0
       esz = 1
     end
     arr.len = arr.len - 1
-    d = arr.data
-    if d != nil
-      return d.as_ptr[U8]().offset((arr.len * esz).to_i64).as_ptr[Void]()
-    end
+    return d.as_ptr[U8]().offset((arr.len * esz).to_i64).as_ptr[Void]()
   end
   nil
 end
@@ -1112,6 +1124,9 @@ def hl_f64_to_str_len(val: F64, out_len: Ptr[Usize]?) -> Ptr[U8]
   if n < 0
     n = 0
   end
+  if n > 63
+    n = 63
+  end
   nu = n.to_usize
   raw = hl_gc_alloc_atomic(nu + 1)
   buf = raw.as_ptr[U8]()
@@ -1166,6 +1181,9 @@ def hl_str_eq_len(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) 
   end
   if a_ptr != nil
     if b_ptr != nil
+      if a_ptr == b_ptr
+        return true
+      end
       return c_memcmp(a_ptr.as_ptr[Void](), b_ptr.as_ptr[Void](), a_len) == 0
     end
   end

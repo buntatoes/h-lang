@@ -158,6 +158,7 @@ class Parser
   err_line: I64
   err_col: I64
   temp_id: I64
+  paren_expr_depth: I32
 
   def initialize(@tokens: Array[Token])
     @pos = 0
@@ -165,6 +166,13 @@ class Parser
     @err_line = 0
     @err_col = 0
     @temp_id = 0
+    @paren_expr_depth = 0
+  end
+
+  def skip_expr_newlines() -> Void
+    if @paren_expr_depth > 0
+      self.skip_newlines()
+    end
   end
 
   def next_ca_temp() -> String
@@ -1550,12 +1558,15 @@ class Parser
   end
 
   def parse_block_until_end() -> Array[Stmt]
+    saved_pd = @paren_expr_depth
+    @paren_expr_depth = 0
     stmts = Array[Stmt].new()
     self.skip_seps()
     while !self.is_block_stop(self.cur().kind) and !self.has_err()
       stmts.push(self.parse_stmt())
       self.skip_seps()
     end
+    @paren_expr_depth = saved_pd
     stmts
   end
 
@@ -1975,9 +1986,11 @@ class Parser
 
   def parse_coalesce() -> Expr
     lhs = self.parse_range()
+    self.skip_expr_newlines()
     if self.cur().kind == TokenKind.qq
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_coalesce()
       return ast.expr_binary(BinOp.coalesce, lhs, rhs, ln)
     end
@@ -1986,9 +1999,11 @@ class Parser
 
   def parse_range() -> Expr
     lhs = self.parse_or()
+    self.skip_expr_newlines()
     if self.cur().kind == TokenKind.dot_dot or self.cur().kind == TokenKind.dot_dot_eq
       ln = self.cur().line
       incl = (self.advance().kind == TokenKind.dot_dot_eq)
+      self.skip_newlines()
       rhs = self.parse_or()
       return ast.expr_range(lhs, rhs, incl, ln)
     end
@@ -1997,9 +2012,14 @@ class Parser
 
   def parse_or() -> Expr
     lhs = self.parse_and()
-    while self.cur().kind == TokenKind.kw_or or self.cur().kind == TokenKind.or_or
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.kw_or and self.cur().kind != TokenKind.or_or
+        break
+      end
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_and()
       lhs = ast.expr_binary(BinOp.or_op, lhs, rhs, ln)
     end
@@ -2008,9 +2028,14 @@ class Parser
 
   def parse_and() -> Expr
     lhs = self.parse_bit_or()
-    while self.cur().kind == TokenKind.kw_and or self.cur().kind == TokenKind.and_and
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.kw_and and self.cur().kind != TokenKind.and_and
+        break
+      end
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_bit_or()
       lhs = ast.expr_binary(BinOp.and_op, lhs, rhs, ln)
     end
@@ -2019,9 +2044,14 @@ class Parser
 
   def parse_bit_or() -> Expr
     lhs = self.parse_bit_xor()
-    while self.cur().kind == TokenKind.pipe
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.pipe
+        break
+      end
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_bit_xor()
       lhs = ast.expr_binary(BinOp.bit_or, lhs, rhs, ln)
     end
@@ -2030,9 +2060,14 @@ class Parser
 
   def parse_bit_xor() -> Expr
     lhs = self.parse_bit_and()
-    while self.cur().kind == TokenKind.caret
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.caret
+        break
+      end
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_bit_and()
       lhs = ast.expr_binary(BinOp.bit_xor, lhs, rhs, ln)
     end
@@ -2041,9 +2076,14 @@ class Parser
 
   def parse_bit_and() -> Expr
     lhs = self.parse_equality()
-    while self.cur().kind == TokenKind.amp
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.amp
+        break
+      end
       ln = self.cur().line
       _ = self.advance()
+      self.skip_newlines()
       rhs = self.parse_equality()
       lhs = ast.expr_binary(BinOp.bit_and, lhs, rhs, ln)
     end
@@ -2052,9 +2092,14 @@ class Parser
 
   def parse_equality() -> Expr
     lhs = self.parse_comparison()
-    while self.cur().kind == TokenKind.eq_eq or self.cur().kind == TokenKind.bang_eq
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.eq_eq and self.cur().kind != TokenKind.bang_eq
+        break
+      end
       ln = self.cur().line
       k = self.advance().kind
+      self.skip_newlines()
       rhs = self.parse_comparison()
       if k == TokenKind.eq_eq
         lhs = ast.expr_binary(BinOp.eq, lhs, rhs, ln)
@@ -2068,19 +2113,24 @@ class Parser
   def parse_comparison() -> Expr
     lhs = self.parse_shift()
     while true
+      self.skip_expr_newlines()
       k = self.cur().kind
       ln = self.cur().line
       if k == TokenKind.lt
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.lt, lhs, self.parse_shift(), ln)
       elsif k == TokenKind.lt_eq
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.lte, lhs, self.parse_shift(), ln)
       elsif k == TokenKind.gt
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.gt, lhs, self.parse_shift(), ln)
       elsif k == TokenKind.gt_eq
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.gte, lhs, self.parse_shift(), ln)
       else
         break
@@ -2091,9 +2141,14 @@ class Parser
 
   def parse_shift() -> Expr
     lhs = self.parse_term()
-    while self.cur().kind == TokenKind.shl or self.cur().kind == TokenKind.shr
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.shl and self.cur().kind != TokenKind.shr
+        break
+      end
       ln = self.cur().line
       k = self.advance().kind
+      self.skip_newlines()
       rhs = self.parse_term()
       if k == TokenKind.shl
         lhs = ast.expr_binary(BinOp.shl, lhs, rhs, ln)
@@ -2106,9 +2161,14 @@ class Parser
 
   def parse_term() -> Expr
     lhs = self.parse_factor()
-    while self.cur().kind == TokenKind.plus or self.cur().kind == TokenKind.minus
+    while true
+      self.skip_expr_newlines()
+      if self.cur().kind != TokenKind.plus and self.cur().kind != TokenKind.minus
+        break
+      end
       ln = self.cur().line
       k = self.advance().kind
+      self.skip_newlines()
       rhs = self.parse_factor()
       if k == TokenKind.plus
         lhs = ast.expr_binary(BinOp.add, lhs, rhs, ln)
@@ -2122,16 +2182,20 @@ class Parser
   def parse_factor() -> Expr
     lhs = self.parse_unary()
     while true
+      self.skip_expr_newlines()
       k = self.cur().kind
       ln = self.cur().line
       if k == TokenKind.star
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.mul, lhs, self.parse_unary(), ln)
       elsif k == TokenKind.slash
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.div, lhs, self.parse_unary(), ln)
       elsif k == TokenKind.percent
         _ = self.advance()
+        self.skip_newlines()
         lhs = ast.expr_binary(BinOp.mod, lhs, self.parse_unary(), ln)
       else
         break
@@ -2164,6 +2228,8 @@ class Parser
   def parse_arg_list() -> Array[Expr]
     args = Array[Expr].new()
     _ = self.expect(TokenKind.lparen, "expected '('")
+    saved_pd = @paren_expr_depth
+    @paren_expr_depth += 1
     self.skip_newlines()
     while self.cur().kind != TokenKind.rparen and self.cur().kind != TokenKind.eof and !self.has_err()
       args.push(self.parse_expr())
@@ -2175,6 +2241,7 @@ class Parser
         break
       end
     end
+    @paren_expr_depth = saved_pd
     _ = self.expect(TokenKind.rparen, "expected ')'")
     args
   end
@@ -2505,7 +2572,12 @@ class Parser
 
     if t.kind == TokenKind.lparen
       _ = self.advance()
+      saved_pd = @paren_expr_depth
+      @paren_expr_depth += 1
+      self.skip_newlines()
       inner = self.parse_expr()
+      self.skip_newlines()
+      @paren_expr_depth = saved_pd
       _ = self.expect(TokenKind.rparen, "expected ')'")
       return inner
     end

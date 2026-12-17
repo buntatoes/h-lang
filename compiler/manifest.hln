@@ -837,7 +837,10 @@ def parse_inline_dep_table(dep_name: String, dir_path: String, body: String) -> 
 end
 
 def mf_parse_dep_kv(dep_name: String, dclean: String, rhs_raw: String) -> DepSpec?
-  if rhs_raw.len >= 2 and rhs_raw[0] == '{' and rhs_raw[rhs_raw.len - 1] == '}'
+  if rhs_raw.len > 0 and rhs_raw[0] == '{'
+    if rhs_raw.len < 2 or rhs_raw[rhs_raw.len - 1] != '}'
+      return nil
+    end
     tbody = mf_trim(rhs_raw.slice(1, rhs_raw.len - 1).to_string)
     return parse_inline_dep_table(dep_name, dclean, tbody)
   end

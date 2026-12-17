@@ -1,0 +1,222 @@
+import "std/test" as t
+import "std/arena_util" as au
+import "std/map" as map
+import "std/nogc_collections" as nc
+import "std/archive/tar" as tar
+import "std/fs" as fs
+import "std/time" as time
+import "std/result" as result
+import "../tools/hlfmt" as hlfmt
+import "../tools/hl_bindgen_cpp" as bindgen_cpp
+import "../tools/hl_bindgen_v" as bindgen_v
+
+def append_tar_octal(hdr: Array[U8], off: Usize, width: Usize, val: U64) -> Void
+  digits = width - 1
+  v = val
+  i = digits
+  while i > 0
+    i -= 1
+    hdr[off + i] = ('0'.to_u64 + (v & 7)).to_u8
+    v = v >> 3
+  end
+  hdr[off + digits] = 0
+end
+
+def make_minimal_tar(entry_name: String) -> Array[U8]
+  raw = Array[U8].new()
+  i: Usize = 0
+  while i < 512
+    raw.push(0)
+    i += 1
+  end
+  ni: Usize = 0
+  while ni < entry_name.len and ni < 100
+    raw[ni] = entry_name[ni]
+    ni += 1
+  end
+  append_tar_octal(raw, 100, 8, 420)
+  append_tar_octal(raw, 124, 12, 0)
+  ci: Usize = 148
+  while ci < 156
+    raw[ci] = ' '
+    ci += 1
+  end
+  raw[156] = '0'
+  raw[257] = 'u'
+  raw[258] = 's'
+  raw[259] = 't'
+  raw[260] = 'a'
+  raw[261] = 'r'
+  raw[262] = 0
+  raw[263] = '0'
+  raw[264] = '0'
+  csum: U64 = 0
+  k: Usize = 0
+  while k < 512
+    csum += raw[k].to_u64
+    k += 1
+  end
+  append_tar_octal(raw, 148, 7, csum)
+  raw[155] = ' '
+  z: Usize = 0
+  while z < 1024
+    raw.push(0)
+    z += 1
+  end
+  raw
+end
+
+def test_arena_util_large_float_bounds() -> Void
+  pos_str = ""
+  neg_str = ""
+  with_arena(256) do |a|
+    big_pos: F64 = 18446744073709551615.0 * 1024.0
+    ab1 = au.arena_buf_init(a, 64)
+    ab1.append_f64(big_pos, 2)
+    pos_str = ab1.to_gc_string()
+
+    ab2 = au.arena_buf_init(a, 64)
+    ab2.append_f64(-big_pos, 2)
+    neg_str = ab2.to_gc_string()
+  end
+  t.assert_eq_str(pos_str, "18446744073709551615.00", "clamped large positive float formats safely")
+  t.assert_eq_str(neg_str, "-18446744073709551615.00", "clamped large negative float formats safely")
+end
+
+def test_map_str_key_tombstones() -> Void
+  m = StrKeyMap[I64].new()
+  i: I64 = 0
+  while i < 40
+    m.set("k_#{i}", i)
+    i += 1
+  end
+  i = 0
+  while i < 40
+    t.assert(m.remove("k_#{i}"), "remove inserted key succeeds")
+    i += 1
+  end
+  t.assert_eq_u64(m.len().to_u64, 0, "StrKeyMap empty after removing all keys")
+  t.assert(m.get("missing_after_tombstones") == nil, "get on tombstone-heavy map terminates and returns nil")
+  t.assert(!m.has("missing_after_tombstones"), "has on tombstone-heavy map returns false")
+  t.assert(!m.remove("missing_after_tombstones"), "remove missing key returns false")
+end
+
+def test_nogc_copy_slice_overlap() -> Void
+  buf = Array[I64].new()
+  i: I64 = 0
+  while i < 8
+    buf.push(i + 1)
+    i += 1
+  end
+  sl = buf.as_slice
+  # Forward overlap (dst > src) must copy backwards to preserve source data
+  n1 = nc.copy_slice[I64](sl.slice(2, 7), sl.slice(0, 5))
+  t.assert_eq_u64(n1.to_u64, 5, "copy_slice forward overlap returns copied length")
+  t.assert_eq_i64(buf[2], 1, "forward overlap elem 2")
+  t.assert_eq_i64(buf[3], 2, "forward overlap elem 3")
+  t.assert_eq_i64(buf[4], 3, "forward overlap elem 4")
+  t.assert_eq_i64(buf[5], 4, "forward overlap elem 5")
+  t.assert_eq_i64(buf[6], 5, "forward overlap elem 6")
+
+  # Backward overlap (dst < src)
+  n2 = nc.copy_slice[I64](sl.slice(0, 4), sl.slice(3, 7))
+  t.assert_eq_u64(n2.to_u64, 4, "copy_slice backward overlap returns copied length")
+  t.assert_eq_i64(buf[0], 2, "backward overlap elem 0")
+  t.assert_eq_i64(buf[3], 5, "backward overlap elem 3")
+end
+
+def test_tar_trailing_slash_symlink_base_dir() -> Void
+  base = "/tmp/hl_fix_tar_sym_#{time.now_ns()}"
+  _ = fs.remove_all(base)
+  t.assert(fs.mkdir_all("#{base}/real_dir"), "create temp directory for tar test")
+  defer fs.remove_all(base)
+
+  sym_dir = "#{base}/sym_dir"
+  t.assert(fs.symlink("#{base}/real_dir", sym_dir), "create symlinked destination directory")
+
+  chk = tar.tar_check_no_symlinks("#{sym_dir}/", "ok.txt")
+  t.assert(result.is_err(chk), "tar_check_no_symlinks rejects trailing-slash symlink base_dir")
+
+  raw = make_minimal_tar("pwn.txt")
+  res = tar.extract_tar(raw.as_slice, "#{sym_dir}/", false)
+  t.assert(result.is_err(res), "extract_tar rejects trailing-slash symlink destination")
+  t.assert(!fs.exists("#{base}/real_dir/pwn.txt"), "file was not written through symlinked destination")
+
+  ok_res = tar.extract_tar(raw.as_slice, "#{base}/real_dir/", false)
+  t.assert(result.is_ok(ok_res), "extract_tar succeeds on real directory with trailing slash")
+  t.assert(fs.exists("#{base}/real_dir/pwn.txt"), "expected file extracted into real directory")
+end
+
+def test_bindgen_cpp_inline_ns_and_nested_inst() -> Void
+  hdr = "inline namespace v1 {\n  struct Widget {\n    int x;\n    int get() const;\n  };\n  template<typename T>\n  int size_of_box(T v);\n}\n// @hl-instantiate v1::size_of_box<Vec<Pair<int, int>>>\n"
+  classes = Array[CppClass].new()
+  enums = Array[CppEnum].new()
+  free_fns = Array[CppFreeFn].new()
+  templates = Array[CppTemplateFn].new()
+  insts = Array[InstSpec].new()
+  bindgen_cpp.parse_header(hdr, classes, enums, free_fns, templates, insts)
+
+  t.assert_eq_u64(classes.len.to_u64, 1, "inline namespace struct parsed instead of skipped as block")
+  if classes.len == 1
+    t.assert_eq_str(classes[0].name, "Widget", "inline namespace class name parsed")
+    t.assert_eq_str(classes[0].ns, "v1", "inline namespace name recorded cleanly")
+  end
+  t.assert_eq_u64(insts.len.to_u64, 1, "template instantiation parsed")
+  if insts.len == 1
+    t.assert_eq_str(insts[0].fn_name, "v1::size_of_box", "instantiation function name parsed")
+    t.assert_eq_str(insts[0].cpp_ty, "Vec<Pair<int, int>>", "nested template instantiation preserves inner angle brackets")
+  end
+end
+
+def test_hlfmt_attr_string_brackets() -> Void
+  src1 = "@[export(\"bad]sym\")] def foo() -> I64\n  x = 1\n  x\nend\n"
+  t.assert_eq_str(hlfmt.format_source(src1), src1, "hlfmt preserves indentation when @[export] contains unbalanced ']' in string")
+
+  src2 = "@[export(\"open[sym\")] def bar() -> I64\n  y = 2\n  y\nend\n"
+  t.assert_eq_str(hlfmt.format_source(src2), src2, "hlfmt preserves indentation when @[export] contains unbalanced '[' in string")
+end
+
+def test_bindgen_v_fixes() -> Void
+  # 1. Escaped quotes inside delimiter / comma / char helpers
+  s1 = "foo(\"a\\\")b\", 1)"
+  close_idx = bindgen_v.find_matching_delim(s1, 3, '(', ')')
+  t.assert(close_idx != nil and close_idx == s1.len - 1, "find_matching_delim ignores ')' after escaped quote")
+
+  parts = bindgen_v.split_top_level_commas("a: \"x\\\",y\", b: I64")
+  t.assert_eq_u64(parts.len.to_u64, 2, "split_top_level_commas ignores ',' inside quoted literal with escaped quote")
+
+  eq_idx = bindgen_v.find_top_level_char("a: \"x\\\"=y\" = 1", '=')
+  t.assert(eq_idx != nil and eq_idx == 11, "find_top_level_char ignores '=' inside quoted literal with escaped quote")
+
+  # 2. V -> H parser skips generic structs, interface blocks, private structs, and generic-receiver methods
+  v_src = "module mymod\n\npub struct Box[T] {\n  val T\n}\n\npub fn (b Box[T]) get() T {\n  return b.val\n}\n\npub interface Speaker {\n  speak() string\n}\n\nstruct Helper {\n  x i64\n}\n\npub struct Point {\npub:\n  x f64\n  y f64\n}\n\npub fn add(a i64, b i64) i64 {\n  return a + b\n}\n"
+  v_info = VModuleInfo.new()
+  bindgen_v.parse_v_source(v_src, v_info)
+  t.assert_eq_u64(v_info.structs.len.to_u64, 1, "parse_v_source records only concrete pub struct Point")
+  if v_info.structs.len == 1
+    t.assert_eq_str(v_info.structs[0].name, "Point", "V struct name is Point")
+    t.assert_eq_u64(v_info.structs[0].fields.len.to_u64, 2, "Point has 2 fields")
+  end
+  t.assert_eq_u64(v_info.fns.len.to_u64, 1, "parse_v_source skips generic-receiver method Box[T].get")
+  if v_info.fns.len == 1
+    t.assert_eq_str(v_info.fns[0].v_name, "add", "V function add parsed")
+  end
+
+  # 3. H -> V parser handles interface declarations, priv decls, @[nogc] struct methods, and unsafe_var
+  h_src = "interface Printable\n  def show() -> String\n  mut def clear() -> Void\nend\n\npriv def helper(x: I64) -> I64\n  unsafe_flag = 1\n  if x > 0\n    return x + unsafe_flag\n  end\n  0\nend\n\npriv struct Hidden\n  z: I64\nend\n\npriv class Internal\n  @[nogc]\n  def m() -> I64\n    1\n  end\nend\n\n@[repr(C)]\npub struct Vec2\n  x: F64\n  @[nogc] def norm() -> F64\n    @x\n  end\n  priv def inner() -> F64\n    match @x\n    when 0.0\n      0.0\n    else\n      @x\n    end\n  end\n  y: F64\nend\n\n@[export(\"c_add\")]\npub def add(a: I64, b: I64) -> I64\n  a + b\nend\n\npub const max_items: I64 = 42\npriv const secret_val: I64 = 99\n"
+  h_info = HModuleInfo.new()
+  bindgen_v.parse_h_source(h_src, h_info)
+  t.assert_eq_u64(h_info.structs.len.to_u64, 1, "parse_h_source captures pub @[repr(C)] Vec2 after interface and priv decls")
+  if h_info.structs.len == 1
+    t.assert_eq_str(h_info.structs[0].name, "Vec2", "H struct name is Vec2")
+    t.assert_eq_u64(h_info.structs[0].fields.len.to_u64, 2, "Vec2 has x and y fields after skipping @[nogc]/priv struct methods")
+  end
+  t.assert_eq_u64(h_info.fns.len.to_u64, 1, "parse_h_source captures exported pub def add")
+  if h_info.fns.len == 1
+    t.assert_eq_str(h_info.fns[0].export_sym, "c_add", "H exported symbol c_add parsed")
+  end
+  t.assert_eq_u64(h_info.consts.len.to_u64, 1, "parse_h_source excludes priv const")
+  if h_info.consts.len == 1
+    t.assert_eq_str(h_info.consts[0].name, "max_items", "pub const max_items parsed")
+  end
+end

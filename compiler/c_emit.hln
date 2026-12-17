@@ -247,11 +247,39 @@ def ce_i64_lit(v: I64) -> String
 end
 
 def ce_is_header_extern(sym: String) -> Bool
-  sym == "printf" or sym == "memcpy" or sym == "memset" or sym == "memcmp" or sym == "malloc" or sym == "calloc" or sym == "free" or sym == "strlen" or sym == "puts" or sym == "abort"
+  match sym
+  when "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf",
+       "scanf", "fscanf", "sscanf", "puts", "fputs", "putchar", "getchar", "fputc", "fgetc", "getc", "putc", "ungetc",
+       "fgets", "fread", "fwrite", "fopen", "freopen", "fdopen", "fclose", "fflush", "fseek", "ftell", "rewind",
+       "feof", "ferror", "clearerr", "fileno", "perror", "remove", "rename", "tmpfile", "setvbuf", "setbuf",
+       "malloc", "calloc", "realloc", "free", "aligned_alloc", "abort", "exit", "_Exit", "quick_exit", "atexit", "at_quick_exit",
+       "atoi", "atol", "atoll", "atof", "strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof", "strtold",
+       "qsort", "bsearch", "abs", "labs", "llabs", "rand", "srand", "getenv", "system",
+       "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp", "strcpy", "strncpy",
+       "strcat", "strncat", "strchr", "strrchr", "strstr", "strspn", "strcspn", "strpbrk", "strtok", "strerror",
+       "strcoll", "strxfrm", "strdup", "strndup",
+       "sin", "sinf", "cos", "cosf", "tan", "tanf", "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+       "sinh", "sinhf", "cosh", "coshf", "tanh", "tanhf", "exp", "expf", "exp2", "exp2f", "expm1",
+       "log", "logf", "log2", "log2f", "log10", "log10f", "log1p", "pow", "powf", "sqrt", "sqrtf", "cbrt", "cbrtf",
+       "hypot", "hypotf", "ceil", "ceilf", "floor", "floorf", "trunc", "truncf", "round", "roundf", "nearbyint", "rint",
+       "fabs", "fabsf", "fmod", "fmodf", "remainder", "fma", "fmaf", "fmin", "fminf", "fmax", "fmaxf",
+       "copysign", "copysignf", "ldexp", "frexp", "modf", "scalbn"
+    true
+  else
+    false
+  end
 end
 
 def ce_is_mem_profile_sym(sym: String) -> Bool
   sym == "hl_mem_profile_set_enabled" or sym == "hl_mem_profile_set_trace" or sym == "hl_mem_profile_record_arena" or sym == "hl_mem_profile_record_heap_alloc" or sym == "hl_mem_profile_record_heap_free" or sym == "hl_mem_profile_dump_stderr"
+end
+
+def ce_is_freestanding_preamble_sym(sym: String) -> Bool
+  sym == "hl_bounds_check" or sym == "hl_slice_check" or sym == "hl_cstr_len" or sym == "hl_str_eq_len"
+end
+
+def ce_is_nogc_preamble_sym(sym: String) -> Bool
+  ce_is_freestanding_preamble_sym(sym) or sym == "hl_nogc_set_args" or sym == "hl_arena_create" or sym == "hl_arena_alloc" or sym == "hl_arena_destroy" or sym == "hl_puts" or sym == "hl_puts_len"
 end
 
 def ce_is_runtime_preamble_sym(sym: String) -> Bool
@@ -279,6 +307,7 @@ class CEmitter
   globals: Array[CGlobal]
   opt_types: Array[COptType]
   hdr_static_arrays: Array[CStaticArrType]
+  c_emitted_sa: Array[String]
   helper_chunks: Array[String]
   body_chunks: Array[String]
   locals: Array[CLocal]
@@ -309,6 +338,7 @@ class CEmitter
     @globals = Array[CGlobal].new()
     @opt_types = Array[COptType].new()
     @hdr_static_arrays = Array[CStaticArrType].new()
+    @c_emitted_sa = Array[String].new()
     @helper_chunks = Array[String].new()
     @body_chunks = Array[String].new()
     @locals = Array[CLocal].new()
@@ -857,6 +887,8 @@ class CEmitter
       "HlArray *"
     when .slice_t
       "HlSlice"
+    when .static_array_t
+      self.ensure_hdr_static_array(ty)
     when .ptr_t
       inn = ty.inner
       if inn != nil
@@ -1038,7 +1070,17 @@ class CEmitter
     when .named_t
       en = self.find_enum_by_type(ty)
       if en != nil
-        return self.c_type_align_bytes(ty)
+        rt_sz = en.repr_type
+        if rt_sz == "I8" or rt_sz == "U8"
+          return 1
+        elsif rt_sz == "I16" or rt_sz == "U16"
+          return 2
+        elsif rt_sz == "I64" or rt_sz == "U64"
+          return 8
+        elsif rt_sz == "Usize" or rt_sz == "Isize"
+          return pb
+        end
+        return 4
       end
       ae = self.find_agg_by_type(ty)
       if ae != nil
@@ -1867,7 +1909,18 @@ class CEmitter
       ix_rhs = ex.rhs
       if ix_lhs != nil and ix_rhs != nil
         ix_lty = ix_lhs.inferred_ty
-        if ix_lty != nil and (ix_lty.kind == TypeKind.array_t or ix_lty.kind == TypeKind.slice_t or ix_lty.kind == TypeKind.ptr_t)
+        if ix_lty != nil and (ix_lty.kind == TypeKind.array_t or ix_lty.kind == TypeKind.slice_t or ix_lty.kind == TypeKind.ptr_t or ix_lty.kind == TypeKind.static_array_t)
+          if ix_lty.kind == TypeKind.static_array_t
+            pl_sa = self.emit_place_lvalue(ix_lhs)
+            inn_sa = ix_lty.inner
+            if pl_sa != nil and inn_sa != nil
+              iv_sa = self.emit_expr_expected(ix_rhs, ast.type_simple(TypeKind.usize_t))
+              itmp_sa = self.fresh("_pl_idx")
+              self.emit_line("size_t #{itmp_sa} = #{self.ce_checked_usize_expr(iv_sa, ex.line)};")
+              self.emit_line("hl_bounds_check(#{itmp_sa}, #{ix_lty.arr_len}ULL);")
+              return CVal.new("((#{pl_sa.expr}).data[#{itmp_sa}])", inn_sa, false)
+            end
+          end
           bv_p = self.emit_expr_expected(ix_lhs, nil)
           inn_p = bv_p.ty.inner
           if inn_p != nil
@@ -2354,6 +2407,20 @@ class CEmitter
                 end
               end
             end
+            if tgt_it != nil and tgt_it.kind == TypeKind.static_array_t
+              pl_sa = self.emit_place_lvalue(tgt)
+              inn_sa = tgt_it.inner
+              if pl_sa != nil and inn_sa != nil
+                iv_sa = self.emit_expr_expected(idx_ex, ast.type_simple(TypeKind.usize_t))
+                itmp_sa = self.fresh("_idx")
+                self.emit_line("size_t #{itmp_sa} = #{self.ce_checked_usize_expr(iv_sa, st.line)};")
+                self.emit_line("hl_bounds_check(#{itmp_sa}, #{tgt_it.arr_len}ULL);")
+                vv_sa = self.emit_expr_expected(val_ex, inn_sa)
+                vc_sa = self.coerce_cval(vv_sa, inn_sa, st.line)
+                self.emit_line("(#{pl_sa.expr}).data[#{itmp_sa}] = #{vc_sa.expr};")
+                return
+              end
+            end
             bv = self.emit_expr_expected(tgt, nil)
             if bv.ty.kind == TypeKind.named_t
               ae_ia = self.find_agg_by_type(bv.ty)
@@ -2451,6 +2518,9 @@ class CEmitter
       sz_ex = st.expr
       if sz_ex != nil
         sv = self.emit_expr_expected(sz_ex, ast.type_simple(TypeKind.usize_t))
+        if @terminated or self.has_err()
+          return
+        end
         sc = self.coerce_cval(sv, ast.type_simple(TypeKind.usize_t), st.line)
         aname = self.fresh("_arena_")
         self.emit_line("{")
@@ -2535,7 +2605,9 @@ class CEmitter
           end
         else
           self.emit_cleanups_down_to(0)
-          self.emit_line("return #{self.c_zero_init(@cur_fn_ret)};")
+          rz = self.fresh("_zret")
+          self.emit_line("#{self.c_type(@cur_fn_ret)} #{rz} = #{self.c_zero_init(@cur_fn_ret)};")
+          self.emit_line("return #{rz};")
         end
       else
         if ex != nil
@@ -2792,7 +2864,7 @@ class CEmitter
             end
           end
           btmp = ""
-          if bv.ty.kind == TypeKind.string_t or bv.ty.kind == TypeKind.array_t or bv.ty.kind == TypeKind.slice_t
+          if bv.ty.kind == TypeKind.string_t or bv.ty.kind == TypeKind.array_t or bv.ty.kind == TypeKind.slice_t or bv.ty.kind == TypeKind.static_array_t
             btmp = self.fresh("_ix_base")
             self.emit_line("#{self.c_type(bv.ty)} #{btmp} = #{bv.expr};")
           end
@@ -2822,6 +2894,13 @@ class CEmitter
               self.emit_line("size_t #{itmp} = #{self.ce_checked_usize_expr(iv, e.line)};")
               self.emit_line("hl_bounds_check(#{itmp}, #{btmp}.len);")
               self.emit_line("#{ct} #{rtmp} = ((#{ct} *)(#{btmp}.ptr))[#{itmp}];")
+              return CVal.new(rtmp, inn, false)
+            elsif bv.ty.kind == TypeKind.static_array_t
+              itmp = self.fresh("_idx")
+              rtmp = self.fresh("_el")
+              self.emit_line("size_t #{itmp} = #{self.ce_checked_usize_expr(iv, e.line)};")
+              self.emit_line("hl_bounds_check(#{itmp}, #{bv.ty.arr_len}ULL);")
+              self.emit_line("#{ct} #{rtmp} = #{btmp}.data[#{itmp}];")
               return CVal.new(rtmp, inn, false)
             elsif bv.ty.kind == TypeKind.ptr_t
               rtmp = self.fresh("_pe")
@@ -2866,7 +2945,11 @@ class CEmitter
               end
             end
           end
-          if v.ty.kind == TypeKind.u8_t or v.ty.kind == TypeKind.u16_t or v.ty.kind == TypeKind.i8_t or v.ty.kind == TypeKind.i16_t
+          if ast.type_is_signed_int(v.ty)
+            ut_neg = self.c_hdr_wide_unsigned_type(v.ty)
+            return CVal.new("((#{self.c_type(v.ty)})(((#{ut_neg})0U) - ((#{ut_neg})(#{v.expr}))))", v.ty, false)
+          end
+          if v.ty.kind == TypeKind.u8_t or v.ty.kind == TypeKind.u16_t
             return CVal.new("((#{self.c_type(v.ty)})(-(#{v.expr})))", v.ty, false)
           end
           return CVal.new("(-(#{v.expr}))", v.ty, false)
@@ -3004,10 +3087,60 @@ class CEmitter
     when .match_e
       return self.emit_match(e, expected)
 
+    when .try_op
+      return self.emit_try_op_ce(e)
+
     else
       self.set_err(e.line, "--emit-c does not support this expression")
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
     end
+  end
+
+  def emit_try_op_ce(e: Expr) -> CVal
+    opd_ex = e.lhs
+    if opd_ex == nil
+      return self.dummy_val(e.inferred_ty ?? ast.type_simple(TypeKind.i64_t))
+    end
+    opd_ext: Expr = opd_ex
+    v = self.emit_expr_expected(opd_ext, nil)
+    if @terminated or self.has_err()
+      return self.dummy_val(e.inferred_ty ?? v.ty)
+    end
+    if v.ty.kind != TypeKind.opt_t
+      self.set_err(e.line, "--emit-c '?' operator currently requires an Optional value")
+      return self.dummy_val(e.inferred_ty ?? ast.type_simple(TypeKind.i64_t))
+    end
+    inner = v.ty.inner
+    if inner == nil
+      return self.dummy_val(e.inferred_ty ?? ast.type_simple(TypeKind.i64_t))
+    end
+    inn_ty: TypeRef = inner
+    ov_tmp = self.fresh("_tryo")
+    self.emit_line("#{self.c_type(v.ty)} #{ov_tmp} = #{v.expr};")
+    if self.opt_uses_npo(inn_ty)
+      self.emit_line("if (#{ov_tmp} == NULL) {")
+    else
+      self.emit_line("if (!#{ov_tmp}.has) {")
+    end
+    saved_term = @terminated
+    @terminated = false
+    self.emit_cleanups_down_to(0)
+    if @cur_fn_ret.kind == TypeKind.void_t
+      self.emit_line("return;")
+    else
+      rt_tmp = self.fresh("_tryr")
+      self.emit_line("#{self.c_type(@cur_fn_ret)} #{rt_tmp} = #{self.c_zero_init(@cur_fn_ret)};")
+      self.emit_line("return #{rt_tmp};")
+    end
+    @terminated = saved_term
+    self.emit_line("}")
+    out_tmp = self.fresh("_tryv")
+    if self.opt_uses_npo(inn_ty)
+      self.emit_line("#{self.c_type(inn_ty)} #{out_tmp} = #{ov_tmp};")
+    else
+      self.emit_line("#{self.c_type(inn_ty)} #{out_tmp} = #{ov_tmp}.val;")
+    end
+    CVal.new(out_tmp, inn_ty, false)
   end
 
   def emit_binary(e: Expr, exp: TypeRef?) -> CVal
@@ -3404,7 +3537,16 @@ class CEmitter
       return CVal.new("((#{lv.expr}) #{op} (#{rc.expr}))", bool_t, false)
     end
     res = self.fresh("_bin")
-    self.emit_line("#{self.c_type(lv.ty)} #{res} = (#{self.c_type(lv.ty)})((#{lv.expr}) #{op} (#{rc.expr}));")
+    ct_res = self.c_type(lv.ty)
+    if ast.type_is_signed_int(lv.ty) and (e.bop == BinOp.add or e.bop == BinOp.sub or e.bop == BinOp.mul)
+      ut_bin = self.c_hdr_wide_unsigned_type(lv.ty)
+      self.emit_line("#{ct_res} #{res} = (#{ct_res})(((#{ut_bin})(#{lv.expr})) #{op} ((#{ut_bin})(#{rc.expr})));")
+    elsif ast.type_is_signed_int(lv.ty) and e.bop == BinOp.shl
+      ut_sh = self.c_hdr_wide_unsigned_type(lv.ty)
+      self.emit_line("#{ct_res} #{res} = (#{ct_res})(((#{ut_sh})(#{lv.expr})) << ((uint32_t)(#{rc.expr})));")
+    else
+      self.emit_line("#{ct_res} #{res} = (#{ct_res})((#{lv.expr}) #{op} (#{rc.expr}));")
+    end
     CVal.new(res, lv.ty, false)
   end
 
@@ -3446,7 +3588,29 @@ class CEmitter
     @locals = saved_locals
   end
 
+  def c_is_ptr_like_param(ty: TypeRef) -> Bool
+    if ty.kind == TypeKind.ptr_t
+      return true
+    end
+    if ty.kind == TypeKind.fn_t and ty.fn_nogc
+      return true
+    end
+    if ty.kind == TypeKind.opt_t
+      inn = ty.inner
+      if inn != nil
+        if inn.kind == TypeKind.ptr_t
+          return true
+        end
+        if inn.kind == TypeKind.fn_t and inn.fn_nogc
+          return true
+        end
+      end
+    end
+    false
+  end
+
   def emit_fn_call(fe: CFn, recv_arg: String?, args: Array[Expr], line: I64) -> CVal
+    is_hdr_ext = fe.is_extern and !@freestanding_mode and ce_is_header_extern(fe.sym_name)
     c_args = Array[String].new()
     param_offset: Usize = 0
     if recv_arg != nil
@@ -3469,6 +3633,8 @@ class CEmitter
         end
         if fe.is_extern and fe.sym_name == "printf" and ai == 0
           c_args.push("(const char *)(#{av.expr})")
+        elsif is_hdr_ext and pt != nil and self.c_is_ptr_like_param(pt)
+          c_args.push("(void *)(#{av.expr})")
         else
           c_args.push(av.expr)
         end
@@ -3491,13 +3657,18 @@ class CEmitter
 
     if fe.ret_ty.kind == TypeKind.void_t
       self.emit_line("#{fe.c_sym}(#{arg_list});")
-      if fe.is_extern and (fe.short_name == "hl_panic" or fe.short_name == "abort" or fe.short_name == "c_abort" or fe.short_name == "exit" or fe.short_name == "c_exit" or fe.c_sym == "hl_panic" or fe.c_sym == "abort" or fe.c_sym == "exit")
+      if fe.is_extern and (fe.short_name == "hl_panic" or fe.short_name == "abort" or fe.short_name == "c_abort" or fe.short_name == "exit" or fe.short_name == "c_exit" or fe.short_name == "_Exit" or fe.short_name == "quick_exit" or fe.c_sym == "hl_panic" or fe.c_sym == "abort" or fe.c_sym == "exit" or fe.c_sym == "_Exit" or fe.c_sym == "quick_exit")
         @terminated = true
       end
       return self.dummy_val(fe.ret_ty)
     end
     rtmp = self.fresh("_r")
-    self.emit_line("#{self.c_type(fe.ret_ty)} #{rtmp} = #{fe.c_sym}(#{arg_list});")
+    ret_ct = self.c_type(fe.ret_ty)
+    if is_hdr_ext and self.c_is_ptr_like_param(fe.ret_ty)
+      self.emit_line("#{ret_ct} #{rtmp} = (#{ret_ct})(void *)(#{fe.c_sym}(#{arg_list}));")
+    else
+      self.emit_line("#{ret_ct} #{rtmp} = #{fe.c_sym}(#{arg_list});")
+    end
     CVal.new(rtmp, fe.ret_ty, false)
   end
 
@@ -3737,6 +3908,12 @@ class CEmitter
 
     if target_tname == "VaList" and e.aux == "zero" and e.args.len == 0
       return CVal.new("{0}", ast.type_simple(TypeKind.va_list_t), false)
+    end
+
+    if rty != nil and rty.kind == TypeKind.static_array_t and e.aux == "zero" and e.args.len == 0
+      st_sa = self.fresh("_saz")
+      self.emit_line("#{self.c_type(rty)} #{st_sa} = {0};")
+      return CVal.new(st_sa, rty, false)
     end
 
     if target_tname == "Heap" and !@freestanding_mode
@@ -3995,7 +4172,37 @@ class CEmitter
       end
     end
 
+    # StaticArray[T, N] `.as_slice` needs addressable storage when possible
+    if e.text == "as_slice" and e.args.len == 0
+      lhs_ty_sa = lhs.inferred_ty
+      if lhs_ty_sa != nil and lhs_ty_sa.kind == TypeKind.static_array_t
+        inn_sa = lhs_ty_sa.inner
+        if inn_sa != nil
+          pl_sa = self.emit_place_lvalue(lhs)
+          if pl_sa != nil
+            sl_sa = self.fresh("_asl")
+            self.emit_line("HlSlice #{sl_sa} = { (void *)(#{pl_sa.expr}).data, #{lhs_ty_sa.arr_len}ULL };")
+            return CVal.new(sl_sa, ast.type_slice(inn_sa), false)
+          end
+        end
+      end
+    end
+
     recv = self.emit_expr_expected(lhs, nil)
+
+    if recv.ty.kind == TypeKind.static_array_t
+      if e.text == "len" and e.args.len == 0
+        return CVal.new("((size_t)#{recv.ty.arr_len}ULL)", ast.type_simple(TypeKind.usize_t), false)
+      end
+      inn_sa2 = recv.ty.inner
+      if inn_sa2 != nil and e.text == "as_slice" and e.args.len == 0
+        tmp_sa2 = self.fresh("_sat")
+        sl_sa2 = self.fresh("_asl")
+        self.emit_line("#{self.c_type(recv.ty)} #{tmp_sa2} = #{recv.expr};")
+        self.emit_line("HlSlice #{sl_sa2} = { (void *)#{tmp_sa2}.data, #{recv.ty.arr_len}ULL };")
+        return CVal.new(sl_sa2, ast.type_slice(inn_sa2), false)
+      end
+    end
 
     # Arena methods (`a.alloc[T]()`, `a.alloc_slice[T](n)`)
     if recv.ty.kind == TypeKind.arena_t
@@ -5301,7 +5508,9 @@ class CEmitter
 
     if !@terminated
       if fe.ret_ty.kind != TypeKind.void_t
-        self.emit_line("return #{self.c_zero_init(fe.ret_ty)};")
+        fz = self.fresh("_zret")
+        self.emit_line("#{self.c_type(fe.ret_ty)} #{fz} = #{self.c_zero_init(fe.ret_ty)};")
+        self.emit_line("return #{fz};")
       end
     end
     self.emit("}\n\n")
@@ -5687,6 +5896,11 @@ class CEmitter
       end
       oi += 1
     end
+    sai_c: Usize = 0
+    while sai_c < @hdr_static_arrays.len
+      self.emit_type_deps_topo(@hdr_static_arrays[sai_c].ty, emitted_aggs, emitted_opts, hdr, false)
+      sai_c += 1
+    end
     hdr.push("\n")
 
     # Class struct bodies
@@ -5718,9 +5932,18 @@ class CEmitter
     while fi < @fns.len
       fe = @fns[fi]
       if fe.is_extern
-        skip_mp = @mem_profile_mode and ce_is_mem_profile_sym(fe.sym_name)
+        skip_hdr = !@freestanding_mode and ce_is_header_extern(fe.sym_name)
+        skip_rt = false
+        if @freestanding_mode
+          skip_rt = ce_is_freestanding_preamble_sym(fe.sym_name)
+        elsif @no_gc_mode
+          skip_rt = ce_is_nogc_preamble_sym(fe.sym_name)
+        else
+          skip_rt = ce_is_runtime_preamble_sym(fe.sym_name)
+        end
+        skip_mp = @mem_profile_mode and !@freestanding_mode and ce_is_mem_profile_sym(fe.sym_name)
         skip_man = !@no_gc_mode and !@freestanding_mode and (fe.sym_name == "hl_manual_alloc" or fe.sym_name == "hl_manual_free")
-        if !ce_is_header_extern(fe.sym_name) and !ce_is_runtime_preamble_sym(fe.sym_name) and !skip_mp and !skip_man
+        if !skip_hdr and !skip_rt and !skip_mp and !skip_man
           dup = false
           si: Usize = 0
           while si < seen_ext.len
@@ -5987,6 +6210,42 @@ class CEmitter
         gi += 1
       end
       return nil
+    when .type_call
+      en_tc: CEnum? = nil
+      ity_ec = e.inferred_ty
+      if ity_ec != nil
+        en_tc = self.find_enum_by_type(ity_ec)
+      end
+      if en_tc == nil
+        saved_m_tc = @cur_mod_id
+        @cur_mod_id = mod_id
+        if e.mod_alias.len > 0
+          qmid_tc = self.find_import_mod(e.mod_alias)
+          if qmid_tc >= 0
+            en_tc = self.find_enum_in_mod(qmid_tc, e.text)
+          end
+        else
+          en_tc = self.find_enum_in_mod(mod_id, e.text)
+        end
+        @cur_mod_id = saved_m_tc
+      end
+      if en_tc != nil
+        vi_tc: Usize = 0
+        while vi_tc < en_tc.decl.variants.len
+          if en_tc.decl.variants[vi_tc].name == e.aux
+            dv_tc: I64 = vi_tc.to_i64
+            if vi_tc < en_tc.disc_vals.len
+              dv_tc = en_tc.disc_vals[vi_tc]
+            end
+            if en_tc.repr_type == "U64" or en_tc.repr_type == "Usize" or en_tc.repr_type == "U32" or en_tc.repr_type == "U16" or en_tc.repr_type == "U8"
+              return "((#{self.enum_c_repr_type(en_tc.repr_type)})(#{dv_tc.to_u64}ULL))"
+            end
+            return "((#{self.enum_c_repr_type(en_tc.repr_type)})(#{ce_i64_lit(dv_tc)}))"
+          end
+          vi_tc += 1
+        end
+      end
+      return nil
     when .unary
       lo = e.lhs
       if lo == nil
@@ -6103,6 +6362,17 @@ class CEmitter
       end
       return "((#{lstr}) #{op_s} (#{rstr}))"
     when .chain
+      if e.aux == "mod_global"
+        gi_mg: Usize = 0
+        while gi_mg < @globals.len
+          g_mg = @globals[gi_mg]
+          if g_mg.owner_mod == e.int_val.to_i32 and g_mg.name == e.resolved_sym
+            return g_mg.c_sym
+          end
+          gi_mg += 1
+        end
+        return nil
+      end
       lo = e.lhs
       if lo == nil
         return nil
@@ -6216,36 +6486,84 @@ class CEmitter
     hdr.push("#pragma once\n")
     hdr.push("#include <stdarg.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n")
     hdr.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+    hdr.push("#ifndef HL_RUNTIME_TYPES_DEFINED\n")
+    hdr.push("#define HL_RUNTIME_TYPES_DEFINED 1\n")
     hdr.push("typedef struct HlArena HlArena;\n")
     hdr.push("typedef struct HlArray { void *data; size_t len; size_t cap; } HlArray;\n")
     hdr.push("typedef struct HlString { uint8_t *ptr; size_t len; } HlString;\n")
     hdr.push("typedef struct HlSlice { void *ptr; size_t len; } HlSlice;\n")
-    hdr.push("typedef struct HlFn { void *fn_ptr; void *env_ptr; } HlFn;\n\n")
+    hdr.push("typedef struct HlFn { void *fn_ptr; void *env_ptr; } HlFn;\n")
+    hdr.push("#endif\n\n")
+    hdr.push("#ifndef HL_BIT_HELPERS_DEFINED\n")
+    hdr.push("#define HL_BIT_HELPERS_DEFINED 1\n")
     hdr.push("static inline uint64_t __hl_rotl_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x << k) | (x >> ((uint32_t)bits - k))) & m; }\n")
     hdr.push("static inline uint64_t __hl_rotr_u(uint64_t x, uint32_t s, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); uint32_t k = s % (uint32_t)bits; x &= m; if (k == 0) return x; return ((x >> k) | (x << ((uint32_t)bits - k))) & m; }\n")
     hdr.push("static inline uint64_t __hl_clz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int c = 0; for (int i = bits - 1; i >= 0; i--) { if ((x >> i) & 1ULL) break; c++; } return (uint64_t)c; }\n")
     hdr.push("static inline uint64_t __hl_ctz_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; if (x == 0) return (uint64_t)bits; int c = 0; while ((x & 1ULL) == 0ULL) { x >>= 1; c++; } return (uint64_t)c; }\n")
     hdr.push("static inline uint64_t __hl_popcnt_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t c = 0; while (x) { c += x & 1ULL; x >>= 1; } return c; }\n")
     hdr.push("static inline uint64_t __hl_bswap_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; int nb = bits / 8; uint64_t r = 0; for (int i = 0; i < nb; i++) { r = (r << 8) | ((x >> (i * 8)) & 0xffULL); } return r; }\n")
-    hdr.push("static inline uint64_t __hl_bitrev_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t r = 0; for (int i = 0; i < bits; i++) { r = (r << 1) | ((x >> i) & 1ULL); } return r; }\n\n")
+    hdr.push("static inline uint64_t __hl_bitrev_u(uint64_t x, int bits) { uint64_t m = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL); x &= m; uint64_t r = 0; for (int i = 0; i < bits; i++) { r = (r << 1) | ((x >> i) & 1ULL); } return r; }\n")
+    hdr.push("#endif\n\n")
 
     body_h = Array[String].new()
 
     ei = 0
     while ei < @enums.len
       en = @enums[ei]
-      body_h.push("typedef #{self.enum_c_repr_type(en.repr_type)} #{en.c_sym};\n")
-      body_h.push("enum {\n")
-      vi: Usize = 0
-      while vi < en.decl.variants.len
-        dv: I64 = vi.to_i64
-        if vi < en.disc_vals.len
-          dv = en.disc_vals[vi]
+      repr_c_ty = self.enum_c_repr_type(en.repr_type)
+      body_h.push("typedef #{repr_c_ty} #{en.c_sym};\n")
+      is_u_repr = (en.repr_type == "U8" or en.repr_type == "U16" or en.repr_type == "U32" or en.repr_type == "U64" or en.repr_type == "Usize")
+      fits_int32 = true
+      vi_chk: Usize = 0
+      while vi_chk < en.decl.variants.len
+        dv_chk: I64 = vi_chk.to_i64
+        if vi_chk < en.disc_vals.len
+          dv_chk = en.disc_vals[vi_chk]
         end
-        body_h.push("  #{en.c_sym}_#{en.decl.variants[vi].name} = #{dv},\n")
-        vi += 1
+        if is_u_repr
+          if dv_chk.to_u64 > 2147483647
+            fits_int32 = false
+            break
+          end
+        else
+          if dv_chk < -2147483648 or dv_chk > 2147483647
+            fits_int32 = false
+            break
+          end
+        end
+        vi_chk += 1
       end
-      body_h.push("};\n\n")
+      if fits_int32
+        body_h.push("enum {\n")
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          dv: I64 = vi.to_i64
+          if vi < en.disc_vals.len
+            dv = en.disc_vals[vi]
+          end
+          body_h.push("  #{en.c_sym}_#{en.decl.variants[vi].name} = #{dv},\n")
+          vi += 1
+        end
+        body_h.push("};\n\n")
+      else
+        vi: Usize = 0
+        while vi < en.decl.variants.len
+          dv: I64 = vi.to_i64
+          if vi < en.disc_vals.len
+            dv = en.disc_vals[vi]
+          end
+          ev_sym = "#{en.c_sym}_#{en.decl.variants[vi].name}"
+          val_s = ""
+          if is_u_repr
+            val_s = "#{dv.to_u64}ULL"
+          else
+            val_s = ce_i64_lit(dv)
+          end
+          body_h.push("#ifndef #{ev_sym}\n#define #{ev_sym} ((#{repr_c_ty})(#{val_s}))\n#endif\n")
+          vi += 1
+        end
+        body_h.push("\n")
+      end
       ei += 1
     end
 
@@ -6317,7 +6635,7 @@ class CEmitter
     ai = 0
     while ai < @aggs.len
       a = @aggs[ai]
-      if !a.decl.is_class
+      if !a.decl.is_class and !a.decl.is_priv
         @cur_mod_id = a.owner_mod
         fi_r: Usize = 0
         while fi_r < a.decl.fields.len
@@ -6419,6 +6737,33 @@ class CEmitter
   end
 
   def emit_type_deps_topo(ty: TypeRef, em_aggs: Array[Bool], em_opts: Array[Bool], out: Array[String], for_header: Bool) -> Void
+    if !for_header and ty.kind == TypeKind.static_array_t
+      sa_name = self.ensure_hdr_static_array(ty)
+      already_sa = false
+      sai_k: Usize = 0
+      while sai_k < @c_emitted_sa.len
+        if @c_emitted_sa[sai_k] == sa_name
+          already_sa = true
+          break
+        end
+        sai_k += 1
+      end
+      if already_sa
+        return
+      end
+      @c_emitted_sa.push(sa_name)
+      inn_sa = ty.inner
+      if inn_sa != nil
+        self.emit_type_deps_topo(inn_sa, em_aggs, em_opts, out, false)
+        @cur_mod_id = 0
+        if ty.arr_len == 0
+          out.push("typedef struct #{sa_name} { uint8_t _empty; } #{sa_name};\n")
+        else
+          out.push("typedef struct #{sa_name} { #{self.c_type(inn_sa)} data[#{ty.arr_len}]; } #{sa_name};\n")
+        end
+      end
+      return
+    end
     cur = ty
     while cur.kind == TypeKind.static_array_t
       inn_sa = cur.inner

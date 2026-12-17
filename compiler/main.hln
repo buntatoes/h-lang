@@ -2718,6 +2718,38 @@ def main() -> I32
     return 0
   end
 
+  if emit_c_header_path.len > 0
+    ce_hdr = CEmitter.new()
+    ce_hdr.set_target_info(tc.target_info)
+    if freestanding_mode
+      ce_hdr.enable_freestanding()
+    elsif no_gc_mode
+      ce_hdr.enable_no_gc()
+    end
+    c_hdr_src = ce_hdr.emit_c_header(tc, loader.mods, symbol_prefix)
+    ce_hdr_err = ce_hdr.err_msg
+    if c_hdr_src == nil or ce_hdr_err != nil
+      if ce_hdr_err != nil
+        os.eputs(ce_hdr_err)
+      else
+        os.eputs("hlc: C header emission failed")
+      end
+      return 1
+    end
+    if c_hdr_src != nil
+      if os.write_file(emit_c_header_path, c_hdr_src) != 0
+        os.eputs("hlc: failed to write '#{emit_c_header_path}'")
+        return 1
+      end
+    end
+    if !emit_c and !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
+      if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "c_header", emit_c_header_path, cert_key_arg)
+        return 1
+      end
+      return 0
+    end
+  end
+
   if emit_c
     ce = CEmitter.new()
     ce.set_target_info(tc.target_info)
@@ -2755,33 +2787,6 @@ def main() -> I32
       end
       _ = os.c_printf("%s", c_src.cstr)
       if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "check_only", "", cert_key_arg)
-        return 1
-      end
-      return 0
-    end
-  end
-
-  if emit_c_header_path.len > 0
-    ce_hdr = CEmitter.new()
-    ce_hdr.set_target_info(tc.target_info)
-    if freestanding_mode
-      ce_hdr.enable_freestanding()
-    elsif no_gc_mode
-      ce_hdr.enable_no_gc()
-    end
-    c_hdr_src = ce_hdr.emit_c_header(tc, loader.mods, symbol_prefix)
-    if c_hdr_src == nil
-      os.eputs("hlc: C header emission failed")
-      return 1
-    end
-    if c_hdr_src != nil
-      if os.write_file(emit_c_header_path, c_hdr_src) != 0
-        os.eputs("hlc: failed to write '#{emit_c_header_path}'")
-        return 1
-      end
-    end
-    if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
-      if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "c_header", emit_c_header_path, cert_key_arg)
         return 1
       end
       return 0

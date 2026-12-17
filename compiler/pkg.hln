@@ -396,6 +396,13 @@ def resolve_project_dependencies_ex(
         di += 1
         next
       end
+      if existing_idx >= 0 and patch == nil and d.kind != 0
+        prev_origin_e = out_urls[existing_idx.to_usize]
+        if prev_origin_e != dep_origin
+          err.fail("conflicting dependency sources for '#{d.name}': '#{prev_origin_e}' vs '#{dep_origin}'")
+          return false
+        end
+      end
 
       if patch == nil and d.kind != 0
         le = lf.find_by_name(d.name)

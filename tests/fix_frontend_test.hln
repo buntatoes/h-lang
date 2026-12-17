@@ -1,0 +1,542 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/env" as env
+import "std/process" as proc
+
+def clean_ws(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def join_lines(lines: Array[String]) -> String
+  str.join(lines, "\n") + "\n"
+end
+
+def locate_hlc_bin() -> String
+  from_env = env.get("HLC")
+  if from_env != nil
+    if from_env.len > 0 and fs.exists(from_env)
+      return from_env
+    end
+  end
+  exe_sfx = ""
+  if Target.is_windows
+    exe_sfx = ".exe"
+  end
+  out_dir = env.get("OUT_DIR")
+  if out_dir != nil and out_dir.len > 0
+    cand_out = "#{out_dir}/bin/hlc#{exe_sfx}"
+    if fs.exists(cand_out)
+      return cand_out
+    end
+  end
+  build_dir = env.get("BUILD_DIR")
+  if build_dir != nil and build_dir.len > 0
+    cand_bd = "#{build_dir}/bin/hlc#{exe_sfx}"
+    if fs.exists(cand_bd)
+      return cand_bd
+    end
+  end
+  if fs.exists("build-self/bin/hlc#{exe_sfx}")
+    return "build-self/bin/hlc#{exe_sfx}"
+  end
+  if fs.exists("build/bin/hlc#{exe_sfx}")
+    return "build/bin/hlc#{exe_sfx}"
+  end
+  lp = proc.look_path("hlc#{exe_sfx}")
+  if lp != nil
+    return lp
+  end
+  ""
+end
+
+def run_hlc_args(hlc: String, args: Array[String], label: String) -> proc.ProcessOutput
+  res = proc.capture(hlc, args)
+  match res
+  when .ok(out)
+    return out
+  when .err(msg)
+    t.assert(false, "failed to invoke hlc for #{label}: #{msg}")
+    return proc.ProcessOutput.new(1, "", msg)
+  end
+end
+
+def compile_snippet(hlc: String, ws: String, slug: String, extra_flags: Array[String], code: String) -> proc.ProcessOutput
+  src_path = "#{ws}/#{slug}.hln"
+  obj_path = "#{ws}/#{slug}.o"
+  t.assert(fs.write_file(src_path, code), "write snippet #{slug}")
+  argv = Array[String].new()
+  i: Usize = 0
+  while i < extra_flags.len
+    argv.push(extra_flags[i])
+    i += 1
+  end
+  argv.push("-c")
+  argv.push(src_path)
+  argv.push("-o")
+  argv.push(obj_path)
+  run_hlc_args(hlc, argv, slug)
+end
+
+def check_snippet(hlc: String, ws: String, slug: String, code: String) -> proc.ProcessOutput
+  src_path = "#{ws}/#{slug}.hln"
+  t.assert(fs.write_file(src_path, code), "write check snippet #{slug}")
+  run_hlc_args(hlc, ["check", src_path], slug)
+end
+
+def combined_diag(out: proc.ProcessOutput) -> String
+  if out.stderr.len > 0 and out.stdout.len > 0
+    return "#{out.stderr}\n#{out.stdout}"
+  elsif out.stderr.len > 0
+    return out.stderr
+  end
+  out.stdout
+end
+
+# --- Region checker block scoping fixtures ---
+
+def region_if_else_reuse(cond: Bool) -> I64
+  if cond
+    p = Heap.alloc[I64]()
+    p.* = 11
+    v = p.*
+    Heap.free(p)
+    return v
+  else
+    out: I64 = 0
+    with_arena(64) do |a|
+      p = a.alloc[I64]()
+      p.* = 22
+      out = p.*
+    end
+    return out
+  end
+end
+
+def region_if_ret_reuse(cond: Bool) -> I64
+  if cond
+    p = Heap.alloc[I64]()
+    p.* = 31
+    v = p.*
+    Heap.free(p)
+    v
+  else
+    out: I64 = 0
+    with_arena(64) do |a|
+      p = a.alloc[I64]()
+      p.* = 42
+      out = p.*
+    end
+    out
+  end
+end
+
+def region_while_and_for_reuse(n: I64) -> I64
+  sum: I64 = 0
+  i: I64 = 0
+  while i < n
+    if i % 2 == 0
+      p = Heap.alloc[I64]()
+      p.* = i + 1
+      sum += p.*
+      Heap.free(p)
+    else
+      with_arena(64) do |a|
+        p = a.alloc[I64]()
+        p.* = i + 10
+        sum += p.*
+      end
+    end
+    i += 1
+  end
+  items = [1, 2]
+  for x in items
+    if x == 1
+      p = Heap.alloc[I64]()
+      p.* = 100
+      sum += p.*
+      Heap.free(p)
+    else
+      with_arena(64) do |a|
+        p = a.alloc[I64]()
+        p.* = 200
+        sum += p.*
+      end
+    end
+  end
+  sum
+end
+
+# --- Generic inference and @[nogc] StaticArray fixtures ---
+
+extern "C" def strlen(s: Ptr[U8]) -> Usize
+
+def gen_cstr_len[T](tag: T, s: Ptr[U8]) -> I64
+  _ = tag
+  strlen(s).to_i64
+end
+
+@[nogc]
+def gen_nogc_pick_u8[T](x: T, a: StaticArray[U8, 2]) -> I64
+  x_i = x.to_i64
+  x_i + a[0].to_i64 + a[1].to_i64
+end
+
+@[nogc]
+def gen_nogc_sum3[T](a: StaticArray[T, 3]) -> T
+  a[0] + a[1] + a[2]
+end
+
+@[nogc]
+def gen_nogc_driver() -> I64
+  gen_nogc_pick_u8(10, [3, 4]) + gen_nogc_sum3([5, 6, 7])
+end
+
+def gen_opt_id[T](x: T?) -> T?
+  x
+end
+
+def gen_opt_ptr_present[T](p: Ptr[T]?) -> Bool
+  p != nil
+end
+
+def gen_nil_first[T](a: T?, b: T) -> T
+  a ?? b
+end
+
+# --- Const eval & enum discriminant fixtures ---
+
+@[repr(I64)]
+enum SignedI64Min
+  lit_neg = -9223372036854775808
+  pos = 1
+end
+
+@[repr(U64)]
+enum HighU64Auto
+  a = 9223372036854775807
+  b
+end
+
+enum ShortCircuitEnum
+  a = match (true or (1 / 0 == 0))
+  when true
+    7
+  else
+    9
+  end
+  b = match (false and (1 / 0 == 0))
+  when true
+    11
+  else
+    13
+  end
+end
+
+def test_region_block_scoping_no_leak() -> Void
+  t.assert_eq_i64(region_if_else_reuse(true), 11, "if-then Heap.alloc with same name as else arena")
+  t.assert_eq_i64(region_if_else_reuse(false), 22, "if-else arena reuse without false leak")
+  t.assert_eq_i64(region_if_ret_reuse(true), 31, "if-ret then branch")
+  t.assert_eq_i64(region_if_ret_reuse(false), 42, "if-ret else branch")
+  t.assert_eq_i64(region_while_and_for_reuse(2), 312, "while and for block local scoping in region checker")
+
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_fix_fe_reg_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create region test ws")
+  defer clean_ws(ws)
+
+  out_esc = compile_snippet(
+    hlc,
+    ws,
+    "while_next_escape",
+    Array[String].new(),
+    join_lines([
+      "def leak_loop() -> Void",
+      "  saved: Ptr[I64]? = nil",
+      "  i: I64 = 0",
+      "  while i < 2",
+      "    with_arena(64) do |a|",
+      "      p = a.alloc[I64]()",
+      "      if i == 0",
+      "        saved = p",
+      "        next",
+      "      end",
+      "    end",
+      "    i += 1",
+      "  end",
+      "  _ = saved",
+      "end",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_esc.status != 0, "genuine while-next arena escape still rejected")
+  t.assert(str.contains(combined_diag(out_esc), "cannot outlive its 'with_arena' block"), "escape diag preserved")
+end
+
+def test_generics_opt_ptr_str_and_static_array() -> Void
+  t.assert_eq_i64(gen_cstr_len(1, "hello"), 5, "generic arg str_lit converts to Ptr[U8]")
+  t.assert_eq_i64(gen_nogc_driver(), 35, "@[nogc] generic StaticArray literals and inference")
+
+  oi = gen_opt_id(42)
+  t.assert_eq_i64(oi ?? 0, 42, "unify T? parameter with non-optional I64 arg")
+
+  v: I64 = 99
+  t.assert(gen_opt_ptr_present(&v), "unify Ptr[T]? parameter with non-optional Ptr[I64] arg")
+  t.assert(!gen_opt_ptr_present[I64](nil), "explicit type arg with nil for Ptr[T]?")
+  t.assert_eq_i64(gen_nil_first(nil, 77), 77, "leading nil arg does not poison inference for later T arg")
+
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_fix_fe_gen_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create gen test ws")
+  defer clean_ws(ws)
+
+  no_flags = Array[String].new()
+
+  out_nogc_arr = compile_snippet(
+    hlc,
+    ws,
+    "nogc_gen_dyn_arr",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def take_dyn[T](a: Array[T]) -> Usize",
+      "  a.len",
+      "end",
+      "@[nogc]",
+      "def run() -> Usize",
+      "  take_dyn([1, 2])",
+      "end"
+    ])
+  )
+  t.assert(out_nogc_arr.status != 0, "@[nogc] generic Array[T] literal still rejected")
+  t.assert(str.contains(combined_diag(out_nogc_arr), "array literal allocates on the GC heap and is forbidden in @[nogc]"), "GC array literal diag intact")
+
+  out_sa_len = compile_snippet(
+    hlc,
+    ws,
+    "gen_sa_len_mismatch",
+    no_flags,
+    join_lines([
+      "@[nogc]",
+      "def pick2[T](x: T, a: StaticArray[U8, 2]) -> U8",
+      "  _ = x",
+      "  a[0]",
+      "end",
+      "@[nogc]",
+      "def run() -> U8",
+      "  pick2(1, [1, 2, 3])",
+      "end"
+    ])
+  )
+  t.assert(out_sa_len.status != 0, "StaticArray length mismatch through generic call rejected")
+  t.assert(str.contains(combined_diag(out_sa_len), "StaticArray literal length mismatch"), "StaticArray length mismatch diag intact")
+end
+
+def test_const_eval_short_circuit_and_enum_bounds() -> Void
+  t.assert_eq_i64(SignedI64Min.lit_neg.to_i64(), -9223372036854775807 - 1, "I64 enum accepts -9223372036854775808 literal")
+  t.assert_eq_i64(SignedI64Min.pos.to_i64(), 1, "I64 min enum pos variant")
+  t.assert(HighU64Auto.a.to_u64() == 9223372036854775807.to_u64(), "U64 enum at i64_max")
+  t.assert(HighU64Auto.b.to_u64() == 9223372036854775808.to_u64(), "U64 enum auto-increments past i64_max")
+  t.assert_eq_i64(ShortCircuitEnum.a.to_i64(), 7, "enum disc short-circuit or skips 1/0")
+  t.assert_eq_i64(ShortCircuitEnum.b.to_i64(), 13, "enum disc short-circuit and skips 1/0")
+
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_fix_fe_const_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create const test ws")
+  defer clean_ws(ws)
+
+  out_sc_ok = check_snippet(
+    hlc,
+    ws,
+    "sc_static_assert_ok",
+    join_lines([
+      "const z: I64 = 0",
+      "static_assert(!(false and (1 / 0 == 0)), \"and short-circuits\")",
+      "static_assert(true or (1 / 0 == 0), \"or short-circuits\")",
+      "static_assert(z == 0 or (100 / z > 0), \"const guard short-circuits\")",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert_eq(out_sc_ok.status.to_i64, 0, "hlc check passes short-circuit static_asserts")
+
+  out_sc_fail = check_snippet(
+    hlc,
+    ws,
+    "sc_static_assert_false",
+    join_lines([
+      "static_assert(false and (1 / 0 == 0), \"expected false\")",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_sc_fail.status != 0, "false short-circuit static_assert evaluates to false")
+  t.assert(str.contains(combined_diag(out_sc_fail), "static_assert failed: expected false"), "false short-circuit triggers failed assertion rather than non-const")
+
+  out_bad_u64 = compile_snippet(
+    hlc,
+    ws,
+    "bad_u64_neg_min",
+    Array[String].new(),
+    join_lines([
+      "@[repr(U64)]",
+      "enum BadU64",
+      "  a = -9223372036854775808",
+      "end",
+      "def main() -> I32",
+      "  0",
+      "end"
+    ])
+  )
+  t.assert(out_bad_u64.status != 0, "U64 enum still rejects negative i64_min literal")
+  t.assert(str.contains(combined_diag(out_bad_u64), "out of range for U64"), "U64 out of range diag preserved")
+end
+
+def test_lexer_hex_underscore_and_char_literals() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_fix_fe_lex_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all(ws), "create lex test ws")
+  defer clean_ws(ws)
+
+  no_flags = Array[String].new()
+
+  out_ok = compile_snippet(
+    hlc,
+    ws,
+    "lex_valid",
+    no_flags,
+    join_lines([
+      "def ok() -> I64",
+      "  q: U8 = '\\''",
+      "  h: I64 = 0x1_0 + 0xFF_FF",
+      "  q.to_i64 + h",
+      "end"
+    ])
+  )
+  t.assert_eq(out_ok.status.to_i64, 0, "valid escaped single quote and hex underscores compile")
+
+  out_hex_us = compile_snippet(
+    hlc,
+    ws,
+    "lex_hex_us",
+    no_flags,
+    join_lines([
+      "def bad() -> I64",
+      "  0x_1",
+      "end"
+    ])
+  )
+  t.assert(out_hex_us.status != 0, "0x_1 rejected by lexer")
+  t.assert(str.contains(combined_diag(out_hex_us), "expected hexadecimal digit after '0x'"), "0x_1 reports expected hex digit")
+
+  out_empty_ch = compile_snippet(
+    hlc,
+    ws,
+    "lex_empty_char",
+    no_flags,
+    join_lines([
+      "def bad() -> U8",
+      "  ''",
+      "end"
+    ])
+  )
+  t.assert(out_empty_ch.status != 0, "empty char literal rejected")
+  t.assert(str.contains(combined_diag(out_empty_ch), "empty char literal"), "empty char literal diag")
+
+  out_triple_ch = compile_snippet(
+    hlc,
+    ws,
+    "lex_triple_char",
+    no_flags,
+    join_lines([
+      "def bad() -> U8",
+      "  '''",
+      "end"
+    ])
+  )
+  t.assert(out_triple_ch.status != 0, "triple single quote rejected")
+  t.assert(str.contains(combined_diag(out_triple_ch), "empty char literal"), "triple quote reports empty char literal")
+end
+
+def test_parser_multiline_parens_and_binary_ops() -> Void
+  x = (
+    10 +
+    20
+  )
+  y = (
+    (10 + 20)
+    * 2
+  )
+  sum = 1 +
+    2 +
+    3
+  if x == 30 and
+     y == 60
+    t.assert_eq_i64(sum, 6, "multiline parens, leading paren ops, and trailing binary continuations")
+  else
+    t.assert(false, "multiline and condition evaluation")
+  end
+end
+
+def test_manifest_malformed_inline_dep_table() -> Void
+  hlc = locate_hlc_bin()
+  t.assert(hlc.len > 0, "locate hlc binary")
+  if hlc.len == 0
+    return
+  end
+
+  ws = "#{fs.temp_dir()}/hl_fix_fe_pkg_#{proc.pid()}"
+  clean_ws(ws)
+  t.assert(fs.mkdir_all("#{ws}/unclosed/src"), "create unclosed pkg dir")
+  t.assert(fs.mkdir_all("#{ws}/trailing/src"), "create trailing pkg dir")
+  defer clean_ws(ws)
+
+  main_src = "def main() -> I32\n  0\nend\n"
+  t.assert(fs.write_file("#{ws}/unclosed/src/main.hln", main_src), "write unclosed main")
+  t.assert(fs.write_file(
+    "#{ws}/unclosed/h.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.hln\"\n\n[dependencies]\nfoo = { path = \"../foo\"\n"
+  ), "write unclosed h.toml")
+
+  out_u = run_hlc_args(hlc, ["build", "#{ws}/unclosed", "-c", "-o", "#{ws}/unclosed/out.o"], "unclosed inline table")
+  t.assert(out_u.status != 0, "unclosed inline dependency table rejected")
+  t.assert(str.contains(combined_diag(out_u), "invalid dependency specification for 'foo'"), "unclosed table does not treat '{ ...' as directory path")
+
+  t.assert(fs.write_file("#{ws}/trailing/src/main.hln", main_src), "write trailing main")
+  t.assert(fs.write_file(
+    "#{ws}/trailing/h.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.hln\"\n\n[dependencies]\nfoo = { git = \"https://example.com/a.git\", tag = \"v1.0\" } extra\n"
+  ), "write trailing h.toml")
+
+  out_t = run_hlc_args(hlc, ["build", "#{ws}/trailing", "-c", "-o", "#{ws}/trailing/out.o"], "trailing junk inline table")
+  t.assert(out_t.status != 0, "trailing junk after inline dependency table rejected")
+  t.assert(str.contains(combined_diag(out_t), "invalid dependency specification for 'foo'"), "trailing junk triggers invalid dependency specification")
+end

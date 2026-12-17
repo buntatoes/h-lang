@@ -1,0 +1,730 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/env" as env
+import "std/process" as process
+import "../compiler/manifest" as mf
+import "../compiler/pkg_archive" as pa
+import "../compiler/pkg" as pk
+import "../compiler/cert" as cert
+import "../compiler/mcp_json" as mj
+
+struct EmptyUnit
+end
+
+@[align(32)]
+struct Aligned32Box
+  a: I64
+  b: I64
+end
+
+struct BigIndirectParam
+  v0: I64
+  v1: I64
+  v2: I64
+  v3: I64
+  v4: I64
+  v5: I64
+  v6: I64
+  v7: I64
+end
+
+g_empty_lit: EmptyUnit = EmptyUnit {}
+g_empty_new: EmptyUnit = EmptyUnit.new()
+g_aligned32: Aligned32Box = Aligned32Box.new(11, 22)
+
+def locate_hlc_bin() -> String
+  env_hlc = env.get("HLC")
+  if env_hlc != nil and env_hlc.len > 0 and fs.is_executable(env_hlc)
+    return env_hlc
+  end
+  if fs.is_executable("build/bin/hlc")
+    return "build/bin/hlc"
+  end
+  if fs.is_executable("build-self/bin/hlc")
+    return "build-self/bin/hlc"
+  end
+  found = process.look_path("hlc")
+  if found != nil
+    return found
+  end
+  "build/bin/hlc"
+end
+
+def read_pipe_all(f: File) -> String
+  out = Array[U8].new()
+  chunk = StaticArray[U8, 4096].zero()
+  while true
+    match f.read(chunk.as_slice)
+    when .err(_)
+      break
+    when .ok(n)
+      if n == 0
+        break
+      end
+      i: Usize = 0
+      while i < n
+        out.push(chunk[i])
+        i += 1
+      end
+    end
+  end
+  out.as_slice.to_string
+end
+
+def run_mcp_session(hlc: String, extra_args: Array[String], requests: Array[String]) -> Array[String]
+  argv = Array[String].new()
+  argv.push("--mcp")
+  ai: Usize = 0
+  while ai < extra_args.len
+    argv.push(extra_args[ai])
+    ai += 1
+  end
+
+  payload = ""
+  ri: Usize = 0
+  while ri < requests.len
+    payload = payload + requests[ri] + "\n"
+    ri += 1
+  end
+
+  lines = Array[String].new()
+  sp = process.spawn_piped(hlc, argv)
+  match sp
+  when .err(se)
+    t.assert(false, "spawn_piped hlc --mcp failed: #{se}")
+  when .ok(child)
+    _ = child.stdin.write_str(payload)
+    child.stdin.close()
+    out_text = read_pipe_all(child.stdout)
+    child.stdout.close()
+    child.stderr.close()
+    match child.wait()
+    when .ok(code)
+      t.assert_eq_i64(code.to_i64, 0, "hlc --mcp exit code 0")
+    when .err(we)
+      t.assert(false, "wait error: #{we}")
+    end
+
+    raw_lines = str.split(out_text, '\n')
+    li: Usize = 0
+    while li < raw_lines.len
+      trimmed = str.trim(raw_lines[li])
+      if trimmed.len > 0
+        lines.push(trimmed)
+      end
+      li += 1
+    end
+  end
+  lines
+end
+
+def run_capturing_indirect_param(p: BigIndirectParam, bx: Aligned32Box) -> Fn(I64) -> I64
+  fn(k: I64) -> I64 do
+    p.v0 + p.v7 + bx.a + bx.b + k
+  end
+end
+
+@[nogc]
+def invoke_nogc_cb(x: I64, cb: Fn(I64) -> I64) -> I64
+  cb(x)
+end
+
+@[nogc]
+def check_stack_closure_aligned(bx: Aligned32Box, d: I64) -> I64
+  invoke_nogc_cb(d, fn(k: I64) -> I64 do
+    bx.a * 10 + bx.b + k
+  end)
+end
+
+def test_llvm_empty_struct_global_and_closure_captures() -> Void
+  _ = g_empty_lit
+  _ = g_empty_new
+  t.assert_eq_u64(sizeof[EmptyUnit]().to_u64, 1, "EmptyUnit size is 1")
+  t.assert_eq_u64(sizeof[Aligned32Box]().to_u64, 32, "Aligned32Box size is 32")
+  t.assert_eq_u64(alignof[Aligned32Box]().to_u64, 32, "Aligned32Box align is 32")
+  t.assert_eq_i64(g_aligned32.a + g_aligned32.b, 33, "global Aligned32Box values")
+  t.assert_eq_u64(((&g_aligned32).to_usize % 32).to_u64, 0, "global Aligned32Box 32B aligned")
+
+  big = BigIndirectParam.new(10, 1, 2, 3, 4, 5, 6, 90)
+  ab = Aligned32Box.new(5, 7)
+  clos = run_capturing_indirect_param(big, ab)
+  t.assert_eq_i64(clos(8), 120, "escaping closure reads indirect struct param and Aligned32Box")
+
+  # Test short-circuiting static_assert matches typechecker
+  static_assert(!(false and (1 / 0 == 0)), "const and short-circuits rhs")
+  static_assert(true or (1 / 0 == 0), "const or short-circuits rhs")
+  stk_res = check_stack_closure_aligned(ab, 3)
+  t.assert_eq_i64(stk_res, 60, "stack @[nogc] closure captures Aligned32Box cleanly")
+end
+
+def test_c_backend_libc_externs_ub_and_try_op() -> Void
+  hlc = locate_hlc_bin()
+  ws = "#{fs.temp_dir()}/h_fix_c_backend_ws"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create C backend temp dir")
+
+  src = "import \"std/arena_util\"\n\n" + \
+    "extern \"C\" def malloc(sz: Usize) -> Ptr[Void] = \"malloc\"\n" + \
+    "extern \"C\" def free(p: Ptr[Void]) -> Void = \"free\"\n" + \
+    "extern \"C\" def strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = \"strcmp\"\n" + \
+    "extern \"C\" def memmove(dst: Ptr[Void], src: Ptr[Void], n: Usize) -> Ptr[Void] = \"memmove\"\n" + \
+    "extern \"C\" def strtol(s: Ptr[U8], endptr: Ptr[Ptr[U8]], base: I32) -> I64 = \"strtol\"\n" + \
+    "extern \"C\" def getenv(name: Ptr[U8]) -> Ptr[U8]? = \"getenv\"\n" + \
+    "extern \"C\" def fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = \"fopen\"\n" + \
+    "extern \"C\" def fclose(fp: Ptr[Void]) -> I32 = \"fclose\"\n" + \
+    "extern \"C\" def qsort(base: Ptr[Void], nmemb: Usize, size: Usize, cmp: @[nogc] Fn(Ptr[Void], Ptr[Void]) -> I32) -> Void = \"qsort\"\n" + \
+    "extern \"C\" def sqrt(x: F64) -> F64 = \"sqrt\"\n\n" + \
+    "struct PairRes\n" + \
+    "  a: I64\n" + \
+    "  b: I64\n" + \
+    "end\n\n" + \
+    "@[nogc]\n" + \
+    "def cmp_i32(pa: Ptr[Void], pb: Ptr[Void]) -> I32\n" + \
+    "  va = (bitcast[Ptr[I32]](pa)).*\n" + \
+    "  vb = (bitcast[Ptr[I32]](pb)).*\n" + \
+    "  if va < vb\n    return -1\n  elsif va > vb\n    return 1\n  end\n  0\nend\n\n" + \
+    "g_trace: I64 = 0\n\n" + \
+    "def bump(k: I64) -> Void\n" + \
+    "  g_trace = g_trace * 10 + k\n" + \
+    "end\n\n" + \
+    "def try_opt_with_cleanups(opt: I64?) -> I64?\n" + \
+    "  defer bump(9)\n" + \
+    "  with_arena(256) do |ar|\n" + \
+    "    defer bump(7)\n" + \
+    "    p = ar.alloc[I64]()\n" + \
+    "    p.* = opt?\n" + \
+    "    return p.* + 1\n" + \
+    "  end\n" + \
+    "  nil\n" + \
+    "end\n\n" + \
+    "def ret_struct_empty_exit(flag: Bool) -> PairRes\n" + \
+    "  if !flag\n    return PairRes.zero()\n  end\n" + \
+    "  PairRes.new(3, 4)\n" + \
+    "end\n\n" + \
+    "def neg_i64(x: I64) -> I64\n  -x\nend\n\n" + \
+    "def main() -> I32\n" + \
+    "  if strcmp(\"abc\".cstr, \"abc\".cstr) != 0\n    return 1\n  end\n" + \
+    "  endp: Ptr[U8] = \"x\".cstr\n" + \
+    "  parsed = strtol(\"42z\".cstr, &endp, 10)\n" + \
+    "  if parsed != 42 or endp[0] != 'z'\n    return 2\n  end\n" + \
+    "  fp = fopen(\"/dev/null\".cstr, \"r\".cstr)\n" + \
+    "  if fp == nil\n    return 3\n  end\n" + \
+    "  if fp != nil\n    _ = fclose(fp)\n  end\n" + \
+    "  _ = getenv(\"PATH\".cstr)\n" + \
+    "  buf = bitcast[Ptr[I32]](malloc(16))\n" + \
+    "  buf[0] = 30\n  buf[1] = 10\n  buf[2] = 40\n  buf[3] = 20\n" + \
+    "  _ = memmove(bitcast[Ptr[Void]](buf), bitcast[Ptr[Void]](buf), 16)\n" + \
+    "  qsort(bitcast[Ptr[Void]](buf), 4, 4, &cmp_i32)\n" + \
+    "  if buf[0] != 10 or buf[1] != 20 or buf[2] != 30 or buf[3] != 40\n    free(bitcast[Ptr[Void]](buf))\n    return 4\n  end\n" + \
+    "  free(bitcast[Ptr[Void]](buf))\n" + \
+    "  if sqrt(9.0) != 3.0\n    return 5\n  end\n" + \
+    "  r_none = try_opt_with_cleanups(nil)\n" + \
+    "  if r_none != nil or g_trace != 79\n    return 6\n  end\n" + \
+    "  r_some = try_opt_with_cleanups(41)\n" + \
+    "  if r_some == nil or r_some != 42 or g_trace != 7979\n    return 7\n  end\n" + \
+    "  zst = ret_struct_empty_exit(false)\n" + \
+    "  if zst.a != 0 or zst.b != 0\n    return 8\n  end\n" + \
+    "  i64min = -9223372036854775807 - 1\n" + \
+    "  if neg_i64(i64min) != i64min\n    return 9\n  end\n" + \
+    "  neg1: I32 = -1\n" + \
+    "  sh = neg1 << 2\n" + \
+    "  if sh != -4\n    return 10\n  end\n" + \
+    "  sarr = StaticArray[I32, 4].zero()\n" + \
+    "  sarr[0] = 100\n  sarr[3] = 250\n" + \
+    "  ssl = sarr.as_slice\n" + \
+    "  if sarr.len != 4 or ssl.len != 4 or sarr[0] != 100 or ssl[3] != 250\n    return 11\n  end\n" + \
+    "  0\nend\n"
+
+  app_hln = "#{ws}/c_app.hln"
+  app_bin = "#{ws}/c_app_bin"
+  app_c = "#{ws}/c_app.c"
+  t.assert(fs.write_file(app_hln, src), "write C backend test source")
+
+  res_emit = process.capture(hlc, [app_hln, "--emit-c", "-o", app_c])
+  match res_emit
+  when .ok(eo)
+    t.assert_eq_i64(eo.status.to_i64, 0, "--emit-c succeeds: #{eo.stderr}")
+  when .err(ee)
+    t.assert(false, "--emit-c spawn failed: #{ee}")
+  end
+
+  res_bld = process.capture(hlc, [app_hln, "--backend", "c", "-o", app_bin])
+  match res_bld
+  when .ok(bo)
+    t.assert_eq_i64(bo.status.to_i64, 0, "--backend c compile succeeds: #{bo.stderr}")
+  when .err(be)
+    t.assert(false, "--backend c spawn failed: #{be}")
+  end
+
+  res_run = process.capture(app_bin, Array[String].new())
+  match res_run
+  when .ok(ro)
+    t.assert_eq_i64(ro.status.to_i64, 0, "--backend c binary exited 0 (libc externs + try_op + defer + arena + signed wrap)")
+  when .err(re)
+    t.assert(false, "run c_app_bin failed: #{re}")
+  end
+
+  # Freestanding C emission MUST retain extern prototype even for libc symbol names (no <string.h> included)
+  fs_hln = "#{ws}/fs_ext.hln"
+  fs_c = "#{ws}/fs_ext.c"
+  fs_src = "extern \"C\" def memcpy(d: Ptr[Void], s: Ptr[Void], n: Usize) -> Ptr[Void] = \"memcpy\"\n\n@[export(\"fs_copy\")]\ndef fs_copy(d: Ptr[Void], s: Ptr[Void], n: Usize) -> Ptr[Void]\n  memcpy(d, s, n)\nend\n"
+  t.assert(fs.write_file(fs_hln, fs_src), "write freestanding extern test")
+  res_fs = process.capture(hlc, [fs_hln, "--freestanding", "--emit-c", "-o", fs_c])
+  match res_fs
+  when .ok(fso)
+    t.assert_eq_i64(fso.status.to_i64, 0, "--freestanding --emit-c succeeds: #{fso.stderr}")
+    fs_txt = fs.read_file(fs_c) ?? ""
+    t.assert(str.contains(fs_txt, "memcpy("), "freestanding C emits prototype/call cleanly")
+    t.assert(!str.contains(fs_txt, "#include <string.h>"), "freestanding C omits hosted libc headers")
+  when .err(fse)
+    t.assert(false, "freestanding --emit-c spawn failed: #{fse}")
+  end
+
+  _ = fs.remove_all(ws)
+end
+
+def test_c_header_emitter_and_cli_combination() -> Void
+  hlc = locate_hlc_bin()
+  ws = "#{fs.temp_dir()}/h_fix_chead_ws"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create C header test dir")
+
+  mod_b_src = "const base_flag: U64 = 0x100000000\n\n@[export(\"lib_b_add\")]\ndef lib_b_add(a: U64, b: U64) -> U64\n  a + b\nend\n"
+  mod_a_src = "import \"mod_b\" as mb\n\n" + \
+    "priv struct HiddenSimdBox\n" + \
+    "  vec: Simd[F32, 4]\n" + \
+    "end\n\n" + \
+    "@[repr(U64)]\n" + \
+    "enum BigFlags\n" + \
+    "  low = 1\n" + \
+    "  high = 0x100000005\n" + \
+    "end\n\n" + \
+    "const combined_flag: U64 = mb.base_flag + 5\n\n" + \
+    "@[export(\"use_hidden_simd\")]\n" + \
+    "def use_hidden_simd(v: F32) -> U64\n" + \
+    "  box = HiddenSimdBox.new(Simd[F32, 4].splat(v))\n" + \
+    "  if box.vec[0] > 0.0\n    return BigFlags.high.to_u64\n  end\n  combined_flag\nend\n"
+
+  mod_b_hln = "#{ws}/mod_b.hln"
+  mod_a_hln = "#{ws}/mod_a.hln"
+  mod_c_hln = "#{ws}/mod_c.hln"
+  mod_b_h = "#{ws}/mod_b.h"
+  mod_a_h = "#{ws}/mod_a.h"
+  mod_a_obj = "#{ws}/mod_a.o"
+  mod_c_c = "#{ws}/mod_c.c"
+  mod_c_h = "#{ws}/mod_c.h"
+
+  mod_c_src = "@[export(\"mc_inc\")]\ndef mc_inc(x: I32) -> I32\n  x + 1\nend\n"
+
+  t.assert(fs.write_file(mod_b_hln, mod_b_src), "write mod_b.hln")
+  t.assert(fs.write_file(mod_a_hln, mod_a_src), "write mod_a.hln")
+  t.assert(fs.write_file(mod_c_hln, mod_c_src), "write mod_c.hln")
+
+  # Emit header B alone
+  rb = process.capture(hlc, [mod_b_hln, "--emit-c-header", mod_b_h])
+  match rb
+  when .ok(rbo)
+    t.assert_eq_i64(rbo.status.to_i64, 0, "--emit-c-header mod_b.h status 0: #{rbo.stderr}")
+  when .err(_)
+    t.assert(false, "--emit-c-header mod_b spawn failed")
+  end
+
+  # Emit LLVM object + --emit-c-header for mod_a (containing private Simd struct + 64-bit enum + imported const)
+  ra = process.capture(hlc, [mod_a_hln, "-I", ws, "-c", "-o", mod_a_obj, "--emit-c-header", mod_a_h])
+  match ra
+  when .ok(rao)
+    t.assert_eq_i64(rao.status.to_i64, 0, "-c + --emit-c-header mod_a status 0: #{rao.stderr}")
+  when .err(_)
+    t.assert(false, "-c + --emit-c-header spawn failed")
+  end
+
+  # Emit --emit-c AND --emit-c-header together in one CLI invocation
+  rc_comb = process.capture(hlc, [mod_c_hln, "--emit-c", "-o", mod_c_c, "--emit-c-header", mod_c_h])
+  match rc_comb
+  when .ok(rco)
+    t.assert_eq_i64(rco.status.to_i64, 0, "--emit-c + --emit-c-header combined status 0: #{rco.stderr}")
+  when .err(_)
+    t.assert(false, "combined --emit-c + --emit-c-header spawn failed")
+  end
+
+  t.assert(fs.exists(mod_a_obj) and fs.exists(mod_a_h) and fs.exists(mod_b_h) and fs.exists(mod_c_c) and fs.exists(mod_c_h), "LLVM obj, C source, and all C headers created")
+  ah_txt = fs.read_file(mod_a_h) ?? ""
+  t.assert(str.contains(ah_txt, "HL_RUNTIME_TYPES_DEFINED"), "header guards shared runtime typedefs")
+  t.assert(!str.contains(ah_txt, "HiddenSimdBox"), "private Simd struct omitted cleanly without error")
+  t.assert(str.contains(ah_txt, "E_main__BigFlags_high"), "64-bit enum constant emitted")
+  t.assert(str.contains(ah_txt, "G_main__combined_flag"), "cross-module constant emitted")
+
+  # Compile a C11 consumer including ALL generated headers with -std=c11 -Wall -Wextra -Werror
+  c_consumer = "#{ws}/consumer.c"
+  c_obj = "#{ws}/consumer.o"
+  c_code = "#include \"mod_a.h\"\n#include \"mod_b.h\"\n#include \"mod_c.h\"\n" + \
+    "_Static_assert(E_main__BigFlags_high == 0x100000005ULL, \"64-bit enum match\");\n" + \
+    "_Static_assert(G_main__combined_flag == 0x100000005ULL, \"cross-mod const match\");\n" + \
+    "uint64_t check_hdrs(void) { return E_main__BigFlags_low + G_mod_b__base_flag + G_main__base_flag; }\n"
+  t.assert(fs.write_file(c_consumer, c_code), "write multi-header C11 consumer")
+
+  cc_cmd = process.look_path("gcc") ?? (process.look_path("clang") ?? "cc")
+  rc_cc = process.capture(cc_cmd, ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", ws, "-c", c_consumer, "-o", c_obj])
+  match rc_cc
+  when .ok(cco)
+    t.assert_eq_i64(cco.status.to_i64, 0, "multi-header C11 compilation with -Werror passed: #{cco.stderr}")
+  when .err(_)
+    t.assert(false, "C compiler spawn failed")
+  end
+
+  # Verify --emit-c-header reports detailed CEmitter error when public API has unsupported Interface
+  bad_hln = "#{ws}/bad_iface.hln"
+  bad_h = "#{ws}/bad_iface.h"
+  t.assert(fs.write_file(bad_hln, "interface I\n  def f() -> I32\nend\n@[export(\"bad_fn\")]\ndef bad_fn(x: I) -> I32\n  x.f()\nend\n"), "write unsupported header source")
+  rb_err = process.capture(hlc, [bad_hln, "--emit-c-header", bad_h])
+  match rb_err
+  when .ok(eo)
+    t.assert(eo.status != 0, "--emit-c-header fails on unsupported public Interface")
+    t.assert(str.contains(eo.stderr, "does not support"), "--emit-c-header prints detailed CEmitter error reason")
+  when .err(_)
+    t.assert(false, "bad_iface spawn failed")
+  end
+
+  _ = fs.remove_all(ws)
+end
+
+def test_cert_merkle_replay_and_mcp_root_confinement() -> Void
+  hlc = locate_hlc_bin()
+  ws = "#{fs.temp_dir()}/h_fix_cert_mcp_ws"
+  out_ws = "#{fs.temp_dir()}/h_fix_cert_mcp_outside"
+  _ = fs.remove_all(ws)
+  _ = fs.remove_all(out_ws)
+  t.assert(fs.mkdir_all(ws) and fs.mkdir_all(out_ws), "create cert/mcp workspaces")
+  t.assert(fs.mkdir_all("#{ws}/inc"), "create inc dir")
+
+  outside_hln = "#{out_ws}/secret.hln"
+  t.assert(fs.write_file(outside_hln, "def secret() -> I32\n  99\nend\n"), "write outside secret.hln")
+
+  sub_hln = "#{ws}/inc/helper_cfg.hln"
+  sub_src = "@[cfg(feat_x)]\ndef feat_val() -> I32\n  42\nend\n\n@[cfg(not(feat_x))]\ndef feat_val() -> I32\n  7\nend\n"
+  t.assert(fs.write_file(sub_hln, sub_src), "write inc/helper_cfg.hln")
+
+  main_hln = "#{ws}/app_cfg.hln"
+  main_src = "import \"helper_cfg\" as hc\n\ndef main() -> I32\n  hc.feat_val()\nend\n"
+  t.assert(fs.write_file(main_hln, main_src), "write app_cfg.hln")
+
+  cert_path = "#{ws}/app.hlcert.json"
+  chk = process.capture(hlc, ["check", main_hln, "-I", "#{ws}/inc", "--cfg", "feat_x", "--emit-cert", cert_path])
+  match chk
+  when .ok(co)
+    t.assert_eq_i64(co.status.to_i64, 0, "emit multi-module cert status 0: #{co.stderr}")
+  when .err(_)
+    t.assert(false, "emit cert spawn failed")
+  end
+
+  ver = process.capture(hlc, ["verify-cert", cert_path])
+  match ver
+  when .ok(vo)
+    t.assert_eq_i64(vo.status.to_i64, 0, "verify-cert passes on valid cert: #{vo.stderr}")
+  when .err(_)
+    t.assert(false, "verify-cert spawn failed")
+  end
+
+  # Test tampered unsigned certificate whose source_merkle omits helper_cfg.hln (even with recomputed SHA-256/merkle root)
+  ctext = fs.read_file(cert_path) ?? ""
+  parsed = mj.mcp_json_parse(ctext)
+  t.assert(parsed != nil, "parse emitted cert JSON")
+  if parsed != nil
+    sm_n = parsed.get("source_merkle")
+    if sm_n != nil
+      mods_n = sm_n.get("modules")
+      if mods_n != nil
+        kept_m = mj.mj_arr()
+        new_tr = "hlc-merkle-v1\n"
+        mi_k: Usize = 0
+        while mi_k < mods_n.items.len
+          mp_k = mods_n.items[mi_k].get_str("path", "")
+          if !str.contains(mp_k, "helper_cfg.hln")
+            kept_m.add(mods_n.items[mi_k])
+            mb_k = mods_n.items[mi_k].get_int("bytes", 0)
+            mh_k = mods_n.items[mi_k].get_str("sha256", "")
+            new_tr = "#{new_tr}mod:#{mp_k}:#{mb_k}:#{mh_k}\n"
+          end
+          mi_k += 1
+        end
+        sm_n.put("modules", kept_m)
+        sm_n.put("module_count", mj.mj_int(kept_m.items.len.to_i64))
+        sm_n.put("merkle_root_sha256", mj.mj_str(cert.cert_sha256_str(new_tr)))
+        parsed.put("source_merkle", sm_n)
+        unsig = mj.mj_clone_without_keys(parsed, "certificate_sha256", "signature")
+        unsig.put("certificate_sha256", mj.mj_str(cert.cert_sha256_str(mj.mcp_json_canonical(unsig))))
+        omitted_cert = "#{ws}/omitted_mod.hlcert.json"
+        t.assert(fs.write_file(omitted_cert, mj.mcp_json_stringify_pretty(unsig)), "write omitted-module cert")
+        vr_om = cert.verify_proof_certificate(omitted_cert, "", false, "")
+        t.assert(!vr_om.ok, "verify-cert rejects source_merkle omitting replayed dependency")
+        t.assert(str.contains(vr_om.err_msg, "does not match replayed module graph"), "mismatch error explains omitted module: #{vr_om.err_msg}")
+      end
+    end
+  end
+
+  # Test MCP hl_verify_cert blocks certificate referencing outside source_merkle module under --mcp-root
+  # Test MCP hl_build forwards cfg + include_dirs to child hlc build
+  forged_cert = "#{ws}/outside_ref.hlcert.json"
+  # Point source_merkle module path to outside secret file (fails confinement check in hl_verify_cert)
+  forged_txt = str.replace_all(ctext, "#{ws}/inc/helper_cfg.hln", "../h_fix_cert_mcp_outside/secret.hln")
+  t.assert(fs.write_file(forged_cert, forged_txt), "write forged outside-ref cert")
+
+  reqs = Array[String].new()
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_verify_cert\",\"arguments\":{\"cert_path\":\"outside_ref.hlcert.json\"}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_build\",\"arguments\":{\"path\":\"app_cfg.hln\",\"emit_obj_only\":true,\"output\":\"out/app_cfg.o\",\"cfg\":[\"feat_x\"],\"include_dirs\":[\"inc\"]}}}")
+  resps = run_mcp_session(hlc, ["--mcp-root", ws], reqs)
+  t.assert_eq_u64(resps.len.to_u64, 3, "3 MCP responses received")
+  if resps.len == 3
+    t.assert(str.contains(resps[1], "outside configured --mcp-root"), "hl_verify_cert rejects source_merkle path outside --mcp-root")
+    t.assert(str.contains(resps[2], "\"isError\":false"), "hl_build forwards cfg and include_dirs cleanly")
+    t.assert(fs.exists("#{ws}/out/app_cfg.o"), "hl_build produced object file")
+  end
+
+  _ = fs.remove_all(ws)
+  _ = fs.remove_all(out_ws)
+end
+
+def push_u16_le(dst: Array[U8], v: U16) -> Void
+  dst.push((v & 0xFF).to_u8)
+  dst.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(dst: Array[U8], v: U32) -> Void
+  dst.push((v & 0xFF).to_u8)
+  dst.push(((v >> 8) & 0xFF).to_u8)
+  dst.push(((v >> 16) & 0xFF).to_u8)
+  dst.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_str_bytes(dst: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    dst.push(s[i])
+    i += 1
+  end
+end
+
+def build_zip_with_symlink() -> Array[U8]
+  # Entry 0: POSIX symlink "pkg/link_sym" -> "/etc/passwd" (mode 0xA1FF, ver_hi 3)
+  # Entry 1: Regular file "pkg/real.hln" -> "def ok() -> I32\n  1\nend\n"
+  n0 = "pkg/link_sym"
+  d0 = "/etc/passwd"
+  n1 = "pkg/real.hln"
+  d1 = "def ok() -> I32\n  1\nend\n"
+
+  d0_b = Array[U8].new()
+  push_str_bytes(d0_b, d0)
+  d1_b = Array[U8].new()
+  push_str_bytes(d1_b, d1)
+  crc0 = pa.pa_crc32(d0_b.as_slice)
+  crc1 = pa.pa_crc32(d1_b.as_slice)
+
+  out = Array[U8].new()
+
+  # Local header 0
+  lh0 = out.len.to_u32
+  push_u32_le(out, 0x04034b50)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc0)
+  push_u32_le(out, d0.len.to_u32)
+  push_u32_le(out, d0.len.to_u32)
+  push_u16_le(out, n0.len.to_u16)
+  push_u16_le(out, 0)
+  push_str_bytes(out, n0)
+  push_str_bytes(out, d0)
+
+  # Local header 1
+  lh1 = out.len.to_u32
+  push_u32_le(out, 0x04034b50)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc1)
+  push_u32_le(out, d1.len.to_u32)
+  push_u32_le(out, d1.len.to_u32)
+  push_u16_le(out, n1.len.to_u16)
+  push_u16_le(out, 0)
+  push_str_bytes(out, n1)
+  push_str_bytes(out, d1)
+
+  cd_off = out.len.to_u32
+
+  # CD entry 0 (ver_made_by: 0x031E -> ver_hi = 3, mode = 0xA1FF)
+  push_u32_le(out, 0x02014b50)
+  push_u16_le(out, 0x031E)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc0)
+  push_u32_le(out, d0.len.to_u32)
+  push_u32_le(out, d0.len.to_u32)
+  push_u16_le(out, n0.len.to_u16)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, 0xA1FF0000)
+  push_u32_le(out, lh0)
+  push_str_bytes(out, n0)
+
+  # CD entry 1 (regular file mode 0x81A4)
+  push_u32_le(out, 0x02014b50)
+  push_u16_le(out, 0x031E)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc1)
+  push_u32_le(out, d1.len.to_u32)
+  push_u32_le(out, d1.len.to_u32)
+  push_u16_le(out, n1.len.to_u16)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, 0x81A40000)
+  push_u32_le(out, lh1)
+  push_str_bytes(out, n1)
+
+  cd_sz = out.len.to_u32 - cd_off
+
+  # EOCD
+  push_u32_le(out, 0x06054b50)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 2)
+  push_u16_le(out, 2)
+  push_u32_le(out, cd_sz)
+  push_u32_le(out, cd_off)
+  push_u16_le(out, 0)
+
+  out
+end
+
+def build_tar_v7_dir_archive() -> Array[U8]
+  # Header 0: v7 directory "top/sub/" with typeflag '0' (0x30) and size 0
+  # Header 1: regular file "top/sub/item.hln" with content "x" (1 byte)
+  raw = Array[U8].new()
+  ti: Usize = 0
+  while ti < 2560
+    raw.push(0)
+    ti += 1
+  end
+
+  # Entry 0 at 0..512
+  push_str_at(raw, 0, "top/sub/")
+  push_str_at(raw, 100, "0000755")
+  push_str_at(raw, 108, "0000000")
+  push_str_at(raw, 116, "0000000")
+  push_str_at(raw, 124, "00000000000")
+  push_str_at(raw, 136, "00000000000")
+  raw[156] = '0'
+  push_str_at(raw, 257, "ustar  ")
+  write_tar_checksum(raw, 0)
+
+  # Entry 1 at 512..1024, payload at 1024..1536
+  push_str_at(raw, 512, "top/sub/item.hln")
+  push_str_at(raw, 612, "0000644")
+  push_str_at(raw, 620, "0000000")
+  push_str_at(raw, 628, "0000000")
+  push_str_at(raw, 636, "00000000001")
+  push_str_at(raw, 648, "00000000000")
+  raw[668] = '0'
+  push_str_at(raw, 769, "ustar  ")
+  write_tar_checksum(raw, 512)
+  raw[1024] = 'x'
+  raw
+end
+
+def push_str_at(buf: Array[U8], off: Usize, s: String) -> Void
+  i: Usize = 0
+  while i < s.len and off + i < buf.len
+    buf[off + i] = s[i]
+    i += 1
+  end
+end
+
+def write_tar_checksum(buf: Array[U8], hdr_off: Usize) -> Void
+  fi: Usize = 0
+  while fi < 8
+    buf[hdr_off + 148 + fi] = ' '
+    fi += 1
+  end
+  sum: U64 = 0
+  i: Usize = 0
+  while i < 512
+    sum += buf[hdr_off + i].to_u64
+    i += 1
+  end
+  d: Usize = 6
+  v = sum
+  while d > 0
+    d -= 1
+    buf[hdr_off + 148 + d] = ('0'.to_u64 + (v & 7)).to_u8
+    v = v >> 3
+  end
+  buf[hdr_off + 154] = 0
+  buf[hdr_off + 155] = ' '
+end
+
+def test_pkg_archive_symlink_and_conflict_before_fetch() -> Void
+  ws = "#{fs.temp_dir()}/h_fix_pkg_ws"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create pkg test workspace")
+
+  # 1. ZIP POSIX symlink entry skipped while regular files extract normally
+  zbytes = build_zip_with_symlink()
+  zdest = "#{ws}/zip_out"
+  zerr = pa.PkgErrBox.new()
+  t.assert(pa.pkg_extract_archive(zbytes.as_slice, zdest, zerr), "extract ZIP skipping symlink entry")
+  t.assert(!fs.exists("#{zdest}/link_sym"), "POSIX symlink entry was not materialized")
+  t.assert(fs.is_file("#{zdest}/real.hln"), "regular file extracted cleanly")
+
+  # 1b. v7 tar directory entry (typeflag '0' with trailing slash, size 0)
+  tbytes = build_tar_v7_dir_archive()
+  tdest = "#{ws}/tar_out"
+  terr = pa.PkgErrBox.new()
+  t.assert(pa.pkg_extract_archive(tbytes.as_slice, tdest, terr), "extract v7 tar dir entry")
+  t.assert(fs.is_dir("#{tdest}/sub"), "v7 tar directory materialized")
+  t.assert(fs.is_file("#{tdest}/sub/item.hln"), "file under v7 tar directory materialized")
+
+  # 2. Conflict between two remote dependency URLs detected before remote fetch/cache miss
+  proj = "#{ws}/proj_conflict"
+  dep_a = "#{ws}/dep_a"
+  dep_b = "#{ws}/dep_b"
+  t.assert(fs.mkdir_all(proj) and fs.mkdir_all(dep_a) and fs.mkdir_all(dep_b), "mkdir conflict dirs")
+  t.assert(fs.write_file("#{dep_a}/h.toml", "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { url = \"https://example.invalid/a.tar.gz\" }\n"), "write dep_a h.toml")
+  t.assert(fs.write_file("#{dep_b}/h.toml", "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { url = \"https://example.invalid/b.tar.gz\" }\n"), "write dep_b h.toml")
+  t.assert(fs.write_file("#{proj}/h.toml", "[package]\nname = \"proj_conflict\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_a = \"../dep_a\"\ndep_b = \"../dep_b\"\n"), "write root h.toml")
+
+  # Pre-populate cache for dep_a's shared URL and lock it so dep_a succeeds offline
+  cache_root = mf.detect_pkg_cache_dir()
+  fake_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  fake_cdir = mf.cached_pkg_dir_ex(cache_root, "shared", "https://example.invalid/a.tar.gz", "", fake_sha)
+  t.assert(fs.mkdir_all(fake_cdir), "mkdir cached shared dir")
+  t.assert(fs.write_file("#{fake_cdir}/h.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n"), "write cached shared h.toml")
+  t.assert(fs.write_file("#{fake_cdir}/.hl_ok", "#{fake_sha}\n"), "write cached shared .hl_ok")
+  t.assert(fs.write_file("#{proj}/h.lock", "[[package]]\nname = \"shared\"\nurl = \"https://example.invalid/a.tar.gz\"\nsha256 = \"#{fake_sha}\"\n"), "write h.lock")
+
+  names = Array[String].new()
+  dirs = Array[String].new()
+  perr = pa.PkgErrBox.new()
+  ok = pk.resolve_project_dependencies_ex(proj, false, true, false, false, names, dirs, perr)
+  t.assert(!ok, "conflicting transitive dependency sources rejected")
+  emsg = perr.msg ?? ""
+  t.assert(str.contains(emsg, "conflicting dependency sources for 'shared'"), "conflict detected before offline/network fetch on second URL: #{emsg}")
+
+  _ = fs.remove_all(fake_cdir)
+  _ = fs.remove_all(ws)
+end

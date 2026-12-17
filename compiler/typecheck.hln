@@ -1193,6 +1193,7 @@ class TypeChecker
   cert_arena_scopes: I64
   cert_region_passes: I64
   cert_region_checked_fns: I64
+  suppress_array_lit_gc: Bool
 
   def initialize()
     @mods = Array[ModuleAst].new()
@@ -1272,6 +1273,7 @@ class TypeChecker
     @cert_arena_scopes = 0
     @cert_region_passes = 0
     @cert_region_checked_fns = 0
+    @suppress_array_lit_gc = false
   end
 
   def enable_no_gc() -> Void
@@ -2985,6 +2987,9 @@ class TypeChecker
     when .unary
       opd = e.lhs
       if opd != nil and (e.uop == UnaryOp.bit_not or e.uop == UnaryOp.neg)
+        if e.uop == UnaryOp.neg and opd.kind == ExprKind.int_lit and opd.inferred_ty == nil and opd.int_val == (-9223372036854775807 - 1)
+          return false
+        end
         return self.expr_is_unsigned_const_d(opd, depth + 1)
       end
       return false
@@ -3027,6 +3032,9 @@ class TypeChecker
     when .char_lit
       return TypeKind.u8_t
     when .ident
+      if self.find_local(e.text) != nil
+        return nil
+      end
       gv = self.find_global(e.text)
       if gv != nil and gv.is_const and !gv.is_extern and ast.type_is_int(gv.ty)
         return gv.ty.kind
@@ -3286,7 +3294,9 @@ class TypeChecker
         bv_c = self.try_eval_const_int_d(e.args[0], depth + 1)
         if bv_c != nil
           tb_c = self.resolve_type(e.type_args[0], e.line)
-          return self.tc_mask_const_i64(bv_c, tb_c.kind)
+          if ast.type_is_int(tb_c) or tb_c.kind == TypeKind.bool_t
+            return self.tc_mask_const_i64(bv_c, tb_c.kind)
+          end
         end
         return nil
       end
@@ -3338,6 +3348,38 @@ class TypeChecker
                 return 0
               end
             end
+          end
+          if e.bop == BinOp.and_op
+            lv_sc = self.try_eval_const_int_d(l, depth + 1)
+            if lv_sc != nil
+              if lv_sc == 0
+                return 0
+              end
+              rv_sc = self.try_eval_const_int_d(r, depth + 1)
+              if rv_sc != nil
+                if rv_sc != 0
+                  return 1
+                end
+                return 0
+              end
+            end
+            return nil
+          end
+          if e.bop == BinOp.or_op
+            lv_sc = self.try_eval_const_int_d(l, depth + 1)
+            if lv_sc != nil
+              if lv_sc != 0
+                return 1
+              end
+              rv_sc = self.try_eval_const_int_d(r, depth + 1)
+              if rv_sc != nil
+                if rv_sc != 0
+                  return 1
+                end
+                return 0
+              end
+            end
+            return nil
           end
           lv = self.try_eval_const_int_d(l, depth + 1)
           rv = self.try_eval_const_int_d(r, depth + 1)
@@ -4777,6 +4819,8 @@ class TypeChecker
                 high_unsigned = true
               end
             end
+          elsif !vd.has_val and is_u64_repr and dv < 0
+            high_unsigned = true
           end
           ok_rng = false
           if repr_disp == "I8"
@@ -5209,7 +5253,7 @@ class TypeChecker
     if self.is_err_ty(actual)
       return
     end
-    if pat.kind == TypeKind.named_t and pat.type_args.len == 0
+    if pat.kind == TypeKind.named_t and pat.type_args.len == 0 and pat.mod_alias.len == 0
       i: Usize = 0
       while i < tp_names.len
         if tp_names[i] == pat.name
@@ -5244,6 +5288,13 @@ class TypeChecker
           end
           return
         end
+      end
+      return
+    end
+    if pat.kind == TypeKind.opt_t and actual.kind != TypeKind.opt_t
+      pi_opt = pat.inner
+      if pi_opt != nil
+        self.unify(pi_opt, actual, tp_names, bound_vals)
       end
       return
     end
@@ -7584,18 +7635,20 @@ class TypeChecker
           end
         end
       end
-      self.mark_gc_detail(
-        e.line,
-        "[",
-        "array literal",
-        "array literal allocates on the GC heap and is forbidden in @[nogc]",
-        "array literal allocates on the GC heap and is forbidden in --no-gc mode",
-        "array literal allocates on the GC heap and is forbidden in --freestanding mode",
-        "untyped '[...]' constructs a dynamic GC-managed 'Array[T]' (annotate ': StaticArray[T, N]' for fixed stack storage)",
-        "use 'StaticArray[T, N]' for fixed sizes, 'ArenaVec[T]' / 'a.alloc_slice[T](n)' inside 'with_arena' ('std/arena_util'), or 'RawVec[T]' / 'Heap.alloc_slice[T](n)' in 'std/nogc_collections'",
-        "use 'StaticArray[T, N]' for fixed sizes, 'Simd[T, N]', 'Slice[T]', or 'FixedBuf' ('std/arena_util') over caller/static storage",
-        -1
-      )
+      if !@suppress_array_lit_gc
+        self.mark_gc_detail(
+          e.line,
+          "[",
+          "array literal",
+          "array literal allocates on the GC heap and is forbidden in @[nogc]",
+          "array literal allocates on the GC heap and is forbidden in --no-gc mode",
+          "array literal allocates on the GC heap and is forbidden in --freestanding mode",
+          "untyped '[...]' constructs a dynamic GC-managed 'Array[T]' (annotate ': StaticArray[T, N]' for fixed stack storage)",
+          "use 'StaticArray[T, N]' for fixed sizes, 'ArenaVec[T]' / 'a.alloc_slice[T](n)' inside 'with_arena' ('std/arena_util'), or 'RawVec[T]' / 'Heap.alloc_slice[T](n)' in 'std/nogc_collections'",
+          "use 'StaticArray[T, N]' for fixed sizes, 'Simd[T, N]', 'Slice[T]', or 'FixedBuf' ('std/arena_util') over caller/static storage",
+          -1
+        )
+      end
       elem_ty = ast.type_simple(TypeKind.i64_t)
       has_et = false
       if inner_exp != nil
@@ -8747,6 +8800,7 @@ class TypeChecker
     end
     rargs = Array[TypeRef].new()
     pre_tys = Array[TypeRef].new()
+    arg_had_err = Array[Bool].new()
     used_pre = false
     if explicit_targs.len > 0
       i: Usize = 0
@@ -8761,11 +8815,18 @@ class TypeChecker
       end
       ai: Usize = 0
       while ai < args.len
+        dlen_before = @diags.len
         if args[ai].kind == ExprKind.nil_lit
           pre_tys.push(@err_ty)
+        elsif args[ai].kind == ExprKind.array_lit
+          prev_sup = @suppress_array_lit_gc
+          @suppress_array_lit_gc = true
+          pre_tys.push(self.check_expr(args[ai], nil))
+          @suppress_array_lit_gc = prev_sup
         else
           pre_tys.push(self.check_expr(args[ai], nil))
         end
+        arg_had_err.push(@diags.len > dlen_before)
         ai += 1
       end
       tp_names = Array[String].new()
@@ -8780,7 +8841,27 @@ class TypeChecker
       while pi < pre_tys.len and pi < gf.decl.params.len
         pt = gf.decl.params[pi].ty
         if pt != nil
-          self.unify(pt, pre_tys[pi], tp_names, bound)
+          u_actual = pre_tys[pi]
+          aidx_u: Usize = pi
+          has_aidx_u = false
+          if recv_ty != nil
+            if pi > 0
+              aidx_u = pi - 1
+              has_aidx_u = true
+            end
+          else
+            has_aidx_u = true
+          end
+          if has_aidx_u and aidx_u < args.len and args[aidx_u].kind == ExprKind.array_lit and u_actual.kind == TypeKind.array_t
+            pt_un = pt
+            if pt_un.kind == TypeKind.opt_t
+              pt_un = pt_un.inner ?? pt_un
+            end
+            if pt_un.kind == TypeKind.static_array_t
+              u_actual = ast.type_static_array(u_actual.inner ?? @err_ty, args[aidx_u].args.len.to_u64)
+            end
+          end
+          self.unify(pt, u_actual, tp_names, bound)
         end
         pi += 1
       end
@@ -8847,15 +8928,20 @@ class TypeChecker
             arg_idx_ok = true
           end
           is_nil_defer = arg_idx_ok and aidx < args.len and args[aidx].kind == ExprKind.nil_lit
-          if !self.compatible(pt, fe.param_tys[i]) or is_nil_defer
+          is_arr_defer = arg_idx_ok and aidx < args.len and args[aidx].kind == ExprKind.array_lit and aidx < arg_had_err.len and !arg_had_err[aidx]
+          if !self.compatible(pt, fe.param_tys[i]) or is_nil_defer or is_arr_defer
             if arg_idx_ok and aidx < args.len
               aex = args[aidx]
-              if aex.kind == ExprKind.int_lit or aex.kind == ExprKind.char_lit or aex.kind == ExprKind.float_lit or aex.kind == ExprKind.nil_lit or aex.kind == ExprKind.unary
+              if aex.kind == ExprKind.int_lit or aex.kind == ExprKind.char_lit or aex.kind == ExprKind.float_lit or aex.kind == ExprKind.nil_lit or aex.kind == ExprKind.unary or aex.kind == ExprKind.str_lit or is_arr_defer
                 pt = self.check_expr(aex, fe.param_tys[i])
               end
             end
           end
-          self.check_assignable(pt, fe.param_tys[i], line)
+          if arg_idx_ok and aidx < args.len
+            self.check_assignable_ex(pt, fe.param_tys[i], line, args[aidx])
+          else
+            self.check_assignable(pt, fe.param_tys[i], line)
+          end
           if arg_idx_ok and aidx < args.len
             self.check_nogc_fn_arg(args[aidx], fe.param_tys[i], fe.is_nogc, line)
           elsif recv_ty != nil and i == 0
@@ -15171,7 +15257,14 @@ class TypeChecker
     end
   end
 
+  def reg_pop_locals_to(target_len: Usize) -> Void
+    while @reg_locals.len > target_len
+      _ = @reg_locals.pop
+    end
+  end
+
   def reg_check_stmt_list_impl(stmts: Array[Stmt], implicit_ret: Bool, ret_ty: TypeRef) -> Bool
+    saved_rl = @reg_locals.len
     need_ret = implicit_ret and (ret_ty.kind != TypeKind.void_t)
     i: Usize = 0
     while i < stmts.len
@@ -15189,16 +15282,21 @@ class TypeChecker
               self.reg_record_yield_caller_ret()
             end
           end
+          self.reg_pop_locals_to(saved_rl)
           return true
         elsif st.kind == StmtKind.if_s and st.else_body.len > 0
-          return self.reg_check_if_stmt_ret(st, true, ret_ty)
+          if_term = self.reg_check_if_stmt_ret(st, true, ret_ty)
+          self.reg_pop_locals_to(saved_rl)
+          return if_term
         end
       end
       if self.reg_check_stmt(st)
+        self.reg_pop_locals_to(saved_rl)
         return true
       end
       i += 1
     end
+    self.reg_pop_locals_to(saved_rl)
     false
   end
 

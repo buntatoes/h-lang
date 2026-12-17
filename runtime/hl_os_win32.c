@@ -1056,10 +1056,12 @@ int64_t hl_time_monotonic_ns(void) {
     LARGE_INTEGER freq;
     LARGE_INTEGER cnt;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
-    if (!QueryPerformanceCounter(&cnt)) return 0;
-    int64_t sec = cnt.QuadPart / freq.QuadPart;
-    int64_t rem = cnt.QuadPart % freq.QuadPart;
-    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+    if (!QueryPerformanceCounter(&cnt) || cnt.QuadPart <= 0) return 0;
+    uint64_t ufreq = (uint64_t)freq.QuadPart;
+    uint64_t ucnt = (uint64_t)cnt.QuadPart;
+    uint64_t sec = ucnt / ufreq;
+    uint64_t rem = ucnt % ufreq;
+    return (int64_t)(sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / ufreq);
 }
 
 void hl_time_sleep_ms(int64_t ms) {
@@ -1577,6 +1579,7 @@ static void hl_unregister_current_thread_locked(void) {
             *pp = cur->next;
             InterlockedDecrement(&g_gc_thread_count);
             if (cur->hThread != NULL) CloseHandle(cur->hThread);
+            hl_gc_unregister_tlab_view(&cur->tlab_view);
             free(cur->tls_roots);
             free(cur);
             return;
@@ -1888,7 +1891,10 @@ void hl_os_gc_stop_and_scan_ex(HlGcMarkFn mark_cb, HlGcMarkFn bump_cb) {
             hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
             continue;
         }
-        if (!t->suspended || t->hThread == NULL) continue;
+        if (!t->suspended || t->hThread == NULL) {
+            hl_win_scan_thread_tlab(t, mark_cb, bump_cb);
+            continue;
+        }
 #if defined(_MSC_VER)
         __declspec(align(16)) CONTEXT ctx;
 #else
@@ -2840,6 +2846,12 @@ int32_t hl_spawn_piped(
 
     CloseHandle(pi.hThread);
     int32_t ret_pid = hl_proc_register(pi.dwProcessId, pi.hProcess);
+    if (ret_pid < 0) {
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        return ret_pid;
+    }
     *out_stdin_h = (int64_t)(uintptr_t)in_w;
     *out_stdout_h = (int64_t)(uintptr_t)out_r;
     *out_stderr_h = (int64_t)(uintptr_t)err_r;

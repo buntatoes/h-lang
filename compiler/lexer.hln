@@ -227,7 +227,7 @@ class Lexer
       while @pos < @src.len
         c = self.peek(0)
         if c == '_'
-          if !is_hex(self.peek(1))
+          if hex_digs == 0 or !is_hex(self.peek(1))
             break
           end
         elsif !is_hex(c)
@@ -316,6 +316,15 @@ class Lexer
     end
 
     if ch == '\''
+      if self.peek(0) == '\''
+        _ = self.advance()
+        self.set_err("empty char literal")
+        return Token.new(TokenKind.char_lit, "", ln, cl)
+      end
+      if self.peek(0) == 0 or self.peek(0) == '\n'
+        self.set_err("unterminated char literal")
+        return Token.new(TokenKind.char_lit, "", ln, cl)
+      end
       c = self.advance()
       b = c
       if c == '\\'

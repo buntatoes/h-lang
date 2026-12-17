@@ -159,9 +159,18 @@ priv def fmt_f64_prec_into(dst: Ptr[U8], cap: Usize, val: F64, precision: I32) -
 
   # Split integer and rounded fractional parts safely.
   if av >= 18446744073709551615.0
-    # Clamp magnitude display for out-of-U64 floats without UB.
-    n_big = fmt_u64_into(dst.offset(pos.to_i64), 18446744073709551615)
-    pos += n_big
+    # Clamp magnitude display for out-of-U64 floats without UB or buffer overflow.
+    tmp_big = ScratchBuf32.zero()
+    n_big = fmt_u64_into(&tmp_big.data[0], 18446744073709551615)
+    if pos + n_big > cap
+      return 0
+    end
+    bi: Usize = 0
+    while bi < n_big
+      dst[pos] = tmp_big.data[bi]
+      pos += 1
+      bi += 1
+    end
     if prec > 0 and pos + 1 + prec.to_usize <= cap
       dst[pos] = '.'
       pos += 1

@@ -2,6 +2,28 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Fixed
+- **Compiler Frontend (`compiler/{typecheck,lexer,parser,manifest}.hln`, `tests/fix_frontend_test.hln`):**
+  - Restored block-local region scoping (`reg_pop_locals_to`) across branches and loops so inner `with_arena` locals do not leak into sibling scopes.
+  - Added `mod_alias.len == 0` and non-optional `T?` unification support in `unify`, deferred premature `array_lit` `@[nogc]` diagnostics in generic calls until pass-2 expected-type re-checking, and enabled `Ptr[U8]` string literals and `StaticArray[T, N]` literals in generic arguments.
+  - Short-circuited constant `and`/`or` evaluation in `try_eval_const_int_d`, required integer/bool targets in `bitcast`, checked local shadowing in `tc_const_int_kind_d`, and handled `-9223372036854775808` in `@[repr(I64)]` enums and auto-incremented `U64`/`Usize` discriminants above `I64_MAX`.
+  - Rejected leading underscores after `0x` (`0x_1`) and malformed `''`/`'''`/unterminated char literals in `compiler/lexer.hln`, allowed newlines inside parenthesized and binary expressions in `compiler/parser.hln`, and rejected unclosed/trailing-junk inline dependency tables in `compiler/manifest.hln`.
+- **Compiler Backends, Driver, Certificates, MCP & Package Manager (`compiler/{c_emit,codegen,main,cert,mcp,pkg,pkg_archive}.hln`, `tests/fix_backend_test.hln`):**
+  - Expanded `ce_is_header_extern` across `<stdio.h>`/`<stdlib.h>`/`<string.h>`/`<math.h>` with mode-aware preamble suppression (`--freestanding`/`--no-gc`) and pointer casts to eliminate C11 libc prototype collisions under `--backend c`.
+  - Lowered signed `.neg`/`+`/`-`/`*`/`<<` via unsigned arithmetic in `c_emit.hln` to avoid C11 signed overflow UB, added `Optional` `?` (`try_op`) cleanup lowering, replaced invalid `return {0};` fallbacks with typed zero-initialized locals, computed simple enum sizes from `repr_type`, and implemented full `StaticArray[T, N]` lowering.
+  - Guarded shared runtime typedefs (`HL_RUNTIME_TYPES_DEFINED`) and bit helpers (`HL_BIT_HELPERS_DEFINED`) in `--emit-c-header`, skipped `priv` value aggregates in the header pre-scan, emitted `#define` constants for 64-bit enums, handled enum variants and `mod_global` constants in `c_hdr_const_expr`, and fixed `--emit-c` + `--emit-c-header` combination and error reporting in `compiler/main.hln`.
+  - Short-circuited constant `and`/`or` in `try_eval_const_i64_cg`, fixed empty-struct global constant initialization (`try_const_global_init`), dereferenced `lv.is_va_param` and aligned stack/over-aligned closure captures in `compiler/codegen.hln`.
+  - Enforced canonical `ldr.mods` vs `source_merkle.modules` parity in `verify_proof_certificate`, extended `--mcp-root` confinement to all manifest/merkle/include/dependency paths and forwarded `--cfg`/`-I` in `mcp_call_build`, and rejected ZIP symlink entries, marked v7 tar trailing-slash directory entries, and checked dependency URL conflicts before remote fetches in `pkg_archive.hln`/`pkg.hln`.
+- **Runtime & Garbage Collector (`runtime/{hl_gc,hl_runtime}.hln`, `runtime/{hl_runtime.c,hl_runtime.h,hl_nogc_rt.c,hl_os.c,hl_os_win32.c,hl_tls.c}`, `tests/fix_runtime_test.hln`):**
+  - Prevented `slot_sz == 0` NULL returns and class size mismatches in `hl_gc__alloc_small_fast`/`hl_gc_alloc_small`, added atomic TLAB loads/stores and `hl_gc_unregister_tlab_view` before thread teardown, accounted for unconsumed ST TLAB bytes on MT transition, measured STW TLAB remainder inside the pause, and guarded unsigned `threshold` underflow and doubling overflows.
+  - Unblocked `SIGUSR1` and `SIGUSR2` at GC init and POSIX thread trampoline entry (`hl_os.c`) to prevent STW deadlocks when parent processes mask signals, wrapped child `dup2` and urandom `open` in `EINTR` loops, and normalized trailing slashes in `hl_list_dir`.
+  - Cleared `*out_len` on `hl_read_file` errors, added push/pop/NULL/formatter bounds across `hl_runtime.hln` and `hl_runtime.c`, added Win32 TLAB scan / pipe cleanup / `hl_tls_write` zero-max guards, and completed `--no-gc` archive symbols in `hl_nogc_rt.c`.
+- **Standard Library & Developer Tools (`std/{arena_util,map,nogc_collections,archive/tar}.hln`, `tools/{hlfmt,hl_bindgen_cpp,hl_bindgen_v}.hln`, `tests/fix_stdlib_tools_test.hln`):**
+  - Added capacity bounds to `fmt_f64_prec_into`, empty-table guards and bounded tombstone probing to `StrKeyMap`, overflow-safe overlap checks to `copy_slice`, and trailing-slash trimming to `tar_check_no_symlinks`.
+  - Fixed `@[...]` string quote/escape scanning in `hlfmt`, nested template depth matching and `inline namespace` parsing in `hl-bindgen-cpp`, and backslash escapes, generic receiver/interface brace tracking, and attribute/visibility stripping in `hl-bindgen-v`.
+
 ## [0.5.0] - 2026-12-17
 
 > With `0.5.0`, **H** is frozen completely across language features, syntax, and grammar. Subsequent updates will focus on bug fixes.

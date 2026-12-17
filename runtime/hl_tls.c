@@ -352,6 +352,7 @@ void *hl_tls_connect(
 int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len) {
     HlTlsConn *c = (HlTlsConn *)tls_conn;
     if (!c || c->sock < 0 || (!buf && len > 0)) return -1;
+    if (len > 0 && c->sizes.cbMaximumMessage == 0) return -1;
     size_t total = 0;
     while (total < len) {
         size_t chunk = len - total;
@@ -737,9 +738,15 @@ static int hl_ssl_wait_io(int64_t sock, int serr, int err_no) {
         int opt = (serr == HL_SSL_ERROR_WANT_READ) ? SO_RCVTIMEO : SO_SNDTIMEO;
         if (getsockopt((int)sock, SOL_SOCKET, opt, &tv, &tvlen) == 0 &&
             (tv.tv_sec > 0 || tv.tv_usec > 0)) {
-            int64_t ms = (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
-            if (ms <= 0) ms = 1;
-            timeout_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+            if (tv.tv_sec < 0) {
+                timeout_ms = 1;
+            } else if ((uint64_t)tv.tv_sec >= (uint64_t)(INT_MAX / 1000)) {
+                timeout_ms = INT_MAX;
+            } else {
+                int64_t ms = (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+                if (ms <= 0) ms = 1;
+                timeout_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+            }
         }
         for (;;) {
             int pr = poll(&pfd, 1, timeout_ms);

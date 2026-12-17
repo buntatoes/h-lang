@@ -11,6 +11,7 @@
 #include "hl_runtime.h"
 
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +19,14 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wchar.h>
 #else
+#include <fcntl.h>
 #include <time.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -395,18 +401,39 @@ int32_t hl_getpid(void) {
 }
 
 void hl_process_exit(int32_t code) {
+    fflush(NULL);
     exit((int)code);
+}
+
+int64_t hl_time_now_ns(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t unix_epoch_ticks = 116444736000000000ULL;
+    if (ticks < unix_epoch_ticks) return 0;
+    return (int64_t)((ticks - unix_epoch_ticks) * 100ULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
 int64_t hl_time_monotonic_ns(void) {
 #ifdef _WIN32
     LARGE_INTEGER freq, counter;
-    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&counter) || freq.QuadPart <= 0) {
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
         return 0;
     }
-    int64_t sec = counter.QuadPart / freq.QuadPart;
-    int64_t rem = counter.QuadPart % freq.QuadPart;
-    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+    if (!QueryPerformanceCounter(&counter) || counter.QuadPart <= 0) {
+        return 0;
+    }
+    uint64_t ufreq = (uint64_t)freq.QuadPart;
+    uint64_t ucnt = (uint64_t)counter.QuadPart;
+    uint64_t sec = ucnt / ufreq;
+    uint64_t rem = ucnt % ufreq;
+    return (int64_t)(sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / ufreq);
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -439,6 +466,198 @@ int32_t hl_puts_len(const char *ptr, size_t len) {
         (void)fwrite(ptr, 1, len, stdout);
     }
     return (int32_t)fputc('\n', stdout);
+}
+
+size_t hl_cstr_len(const char *s) {
+    return s ? strlen(s) : 0;
+}
+
+void hl_os_write_stderr(const char *data, size_t len) {
+    if (!data || len == 0) return;
+#ifdef _WIN32
+    (void)fwrite(data, 1, len, stderr);
+    (void)fflush(stderr);
+#else
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(STDERR_FILENO, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+#endif
+}
+
+void hl_os_write_stdout(const char *data, size_t len) {
+    if (data && len > 0) {
+        (void)fwrite(data, 1, len, stdout);
+    }
+}
+
+void hl_os_flush_stdout(void) {
+    (void)fflush(stdout);
+}
+
+void hl_os_write_stdout_line(const char *data, size_t len) {
+    if (data && len > 0) {
+        (void)fwrite(data, 1, len, stdout);
+    }
+    (void)fputc('\n', stdout);
+}
+
+int32_t hl_os_format_f64(double val, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    int n = snprintf(buf, cap, "%.15g", val);
+    if (n < 0) return 0;
+    if ((size_t)n >= cap) {
+        size_t max_n = cap - 1;
+        return max_n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)max_n;
+    }
+    return (size_t)n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)n;
+}
+
+void hl_panic(const char *msg) {
+    fprintf(stderr, "H runtime panic: %s\n", msg ? msg : "panic");
+    abort();
+}
+
+void hl_bounds_check(size_t index, size_t len) {
+    if (index >= len) {
+        fprintf(stderr, "H runtime panic: index %zu out of bounds for length %zu\n", index, len);
+        abort();
+    }
+}
+
+void hl_slice_check(size_t start, size_t stop, size_t len) {
+    if (start > stop || stop > len) {
+        fprintf(stderr, "H runtime panic: slice range %zu..%zu out of bounds for length %zu\n", start, stop, len);
+        abort();
+    }
+}
+
+bool hl_str_eq_len(const char *a_ptr, size_t a_len, const char *b_ptr, size_t b_len) {
+    if (a_len != b_len) return false;
+    if (a_len == 0) return true;
+    if (!a_ptr || !b_ptr) return false;
+    if (a_ptr == b_ptr) return true;
+    return memcmp(a_ptr, b_ptr, a_len) == 0;
+}
+
+#ifdef _WIN32
+typedef long (WINAPI *HlNgBCryptGenRandomFn)(void *, unsigned char *, unsigned long, unsigned long);
+typedef unsigned char (WINAPI *HlNgRtlGenRandomFn)(void *, unsigned long);
+
+static INIT_ONCE g_ng_rng_once = INIT_ONCE_STATIC_INIT;
+static HlNgBCryptGenRandomFn g_ng_rng_bcrypt = NULL;
+static HlNgRtlGenRandomFn g_ng_rng_rtl = NULL;
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+static HMODULE hl_ng_win_load_system32_dll(const wchar_t *dll_name) {
+    HMODULE m = LoadLibraryExW(dll_name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (m) return m;
+    wchar_t sysdir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sysdir, (UINT)(sizeof(sysdir) / sizeof(sysdir[0])));
+    if (n == 0 || n >= MAX_PATH) return NULL;
+    size_t dlen = wcslen(dll_name);
+    wchar_t *full = (wchar_t *)malloc(((size_t)n + 2 + dlen) * sizeof(wchar_t));
+    if (!full) return NULL;
+    memcpy(full, sysdir, (size_t)n * sizeof(wchar_t));
+    size_t pos = (size_t)n;
+    if (pos > 0 && full[pos - 1] != L'\\') {
+        full[pos++] = L'\\';
+    }
+    memcpy(full + pos, dll_name, (dlen + 1) * sizeof(wchar_t));
+    m = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    free(full);
+    return m;
+}
+
+static BOOL CALLBACK hl_ng_init_rng_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    HMODULE bm = hl_ng_win_load_system32_dll(L"bcrypt.dll");
+    if (bm) {
+        g_ng_rng_bcrypt = (HlNgBCryptGenRandomFn)(void *)GetProcAddress(bm, "BCryptGenRandom");
+    }
+    if (!g_ng_rng_bcrypt) {
+        HMODULE am = hl_ng_win_load_system32_dll(L"advapi32.dll");
+        if (am) {
+            g_ng_rng_rtl = (HlNgRtlGenRandomFn)(void *)GetProcAddress(am, "SystemFunction036");
+        }
+    }
+    return TRUE;
+}
+#endif
+
+int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
+#ifdef _WIN32
+    if (!buf && len > 0) return -ERROR_INVALID_PARAMETER;
+    if (len == 0) return 0;
+    InitOnceExecuteOnce(&g_ng_rng_once, hl_ng_init_rng_cb, NULL, NULL);
+    HlNgBCryptGenRandomFn s_bcrypt = g_ng_rng_bcrypt;
+    HlNgRtlGenRandomFn s_rtl = g_ng_rng_rtl;
+    size_t off = 0;
+    while (off < len) {
+        unsigned long chunk = (len - off > 0x40000000U) ? 0x40000000U : (unsigned long)(len - off);
+        if (s_bcrypt) {
+            if (s_bcrypt(NULL, buf + off, chunk, 2UL) != 0) return -1;
+        } else if (s_rtl) {
+            if (!s_rtl(buf + off, chunk)) return -1;
+        } else {
+            return -1;
+        }
+        off += (size_t)chunk;
+    }
+    return 0;
+#else
+    if (!buf && len > 0) return -EINVAL;
+    if (len == 0) return 0;
+    size_t off = 0;
+#if defined(__linux__)
+    while (off < len) {
+        ssize_t n = getrandom(buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) break;
+        int e = errno;
+        return e > 0 ? -e : -1;
+    }
+    if (off == len) return 0;
+#endif
+    int fd = -1;
+    do {
+        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        return e > 0 ? -e : -1;
+    }
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r > 0) {
+            off += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            int e = errno;
+            close(fd);
+            return e > 0 ? -e : -1;
+        }
+    }
+    close(fd);
+    return 0;
+#endif
 }
 
 static void hl_ng_retire_arena_block_bytes(size_t used) {
@@ -661,29 +880,36 @@ HlArena *hl_arena_create(size_t initial_cap) {
 }
 
 void *hl_arena_alloc(HlArena *arena, size_t size, size_t align) {
-    if (!arena) {
-        fprintf(stderr, "H runtime panic: null arena\n");
-        abort();
-    }
+    if (!arena || !arena->current) hl_panic("null arena");
+    const size_t max_pow2 = (SIZE_MAX >> 1) + 1;
     size_t a = align > 0 ? align : 8;
+    if (a > max_pow2) {
+        hl_panic("arena alignment overflow");
+    }
     if ((a & (a - 1)) != 0) {
         size_t p2 = 8;
-        while (p2 < a && p2 <= (SIZE_MAX >> 1)) p2 <<= 1;
+        while (p2 < a) p2 <<= 1;
         a = p2;
     }
     size_t sz = size > 0 ? size : 1;
 
     HlArenaBlock *blk = arena->current;
+    uintptr_t mask = (uintptr_t)(a - 1);
     uintptr_t base_addr = (uintptr_t)blk->data;
     uintptr_t cur_addr = base_addr + blk->used;
-    uintptr_t aligned_addr = (cur_addr + (a - 1)) & ~(uintptr_t)(a - 1);
-    size_t aligned = (size_t)(aligned_addr - base_addr);
-    if (aligned > blk->cap || sz > blk->cap - aligned) {
-        size_t def_cap = arena->default_block_size < 256 ? 256 : arena->default_block_size;
-        if (sz > SIZE_MAX - a) {
-            fprintf(stderr, "H runtime panic: arena allocation size overflow\n");
-            abort();
+    int fits = 0;
+    uintptr_t aligned_addr = 0;
+    size_t aligned = 0;
+    if (cur_addr >= base_addr && cur_addr <= UINTPTR_MAX - mask) {
+        aligned_addr = (cur_addr + mask) & ~mask;
+        aligned = (size_t)(aligned_addr - base_addr);
+        if (aligned <= blk->cap && sz <= blk->cap - aligned) {
+            fits = 1;
         }
+    }
+    if (!fits) {
+        size_t def_cap = arena->default_block_size < 256 ? 256 : arena->default_block_size;
+        if (sz > SIZE_MAX - a) hl_panic("arena allocation size overflow");
         size_t need = sz + a;
         size_t next_cap = need > def_cap ? need : def_cap;
         if (def_cap <= 524288) {
@@ -694,8 +920,14 @@ void *hl_arena_alloc(HlArena *arena, size_t size, size_t align) {
         blk = nogc_arena_new_block(blk, next_cap);
         arena->current = blk;
         base_addr = (uintptr_t)blk->data;
-        aligned_addr = (base_addr + (a - 1)) & ~(uintptr_t)(a - 1);
+        if (base_addr > UINTPTR_MAX - mask) {
+            hl_panic("arena alignment overflow");
+        }
+        aligned_addr = (base_addr + mask) & ~mask;
         aligned = (size_t)(aligned_addr - base_addr);
+        if (aligned > blk->cap || sz > blk->cap - aligned) {
+            hl_panic("arena allocation size overflow");
+        }
     }
 
     void *out = blk->data + aligned;

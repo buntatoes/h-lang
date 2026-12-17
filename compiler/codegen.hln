@@ -6981,6 +6981,38 @@ class Codegen
               end
             end
           end
+          if e.bop == BinOp.and_op
+            lv_sc = self.try_eval_const_i64_cg(l)
+            if lv_sc != nil
+              if lv_sc == 0
+                return 0
+              end
+              rv_sc = self.try_eval_const_i64_cg(r)
+              if rv_sc != nil
+                if rv_sc != 0
+                  return 1
+                end
+                return 0
+              end
+            end
+            return nil
+          end
+          if e.bop == BinOp.or_op
+            lv_sc = self.try_eval_const_i64_cg(l)
+            if lv_sc != nil
+              if lv_sc != 0
+                return 1
+              end
+              rv_sc = self.try_eval_const_i64_cg(r)
+              if rv_sc != nil
+                if rv_sc != 0
+                  return 1
+                end
+                return 0
+              end
+            end
+            return nil
+          end
           lv = self.try_eval_const_i64_cg(l)
           rv = self.try_eval_const_i64_cg(r)
           if lv != nil
@@ -7553,7 +7585,7 @@ class Codegen
                 end
                 if all_ok
                   if fvals.len == 0
-                    return llvm_c.const_named_struct(ae.ll_struct_ty, nil, 0)
+                    return llvm_c.const_null(gll)
                   end
                   return llvm_c.const_named_struct(ae.ll_struct_ty, fvals.as_slice.ptr, fvals.len.to_u32)
                 end
@@ -7600,7 +7632,7 @@ class Codegen
             end
             if all_sl_ok
               if fvals_sl.len == 0
-                return llvm_c.const_named_struct(ae_sl.ll_struct_ty, nil, 0)
+                return llvm_c.const_null(gll)
               end
               return llvm_c.const_named_struct(ae_sl.ll_struct_ty, fvals_sl.as_slice.ptr, fvals_sl.len.to_u32)
             end
@@ -11322,7 +11354,13 @@ class Codegen
       lv = self.find_local(cand_names[ci])
       if lv != nil
         cap_vars.push(lv)
-        raw = llvm_c.build_load2(@builder, self.ll_type(lv.ty), lv.alloca, lv.name.cstr)
+        raw = @void_ty
+        if lv.is_va_param
+          vp_c = llvm_c.build_load2(@builder, @ptr_ty, lv.alloca, "vap")
+          raw = llvm_c.build_load2(@builder, self.ll_type(lv.ty), vp_c, lv.name.cstr)
+        else
+          raw = llvm_c.build_load2(@builder, self.ll_type(lv.ty), lv.alloca, lv.name.cstr)
+        end
         nr = lv.narrowed
         if nr != nil
           cap_vals.push(self.emit_unwrap_opt(Val.new(raw, lv.ty), nr))
@@ -11367,10 +11405,25 @@ class Codegen
       env_ptr = llvm_c.const_null(@ptr_ty)
       if e.cl_stack_env
         env_ptr = self.emit_alloca(env_st, "cl.env")
+        max_env_al: U32 = 1
+        ci = 0
+        while ci < cap_vals.len
+          cal_e = self.type_align_bytes(cap_vals[ci].ty)
+          if cal_e > max_env_al
+            max_env_al = cal_e
+          end
+          ci += 1
+        end
+        if max_env_al > 8
+          llvm_c.set_alignment(env_ptr, max_env_al)
+        end
         ci = 0
         while ci < cap_vals.len
           gep = llvm_c.build_struct_gep2(@builder, env_st, env_ptr, ci.to_u32, "capf")
-          _ = llvm_c.build_store(@builder, cap_vals[ci].ll, gep)
+          st_c = llvm_c.build_store(@builder, cap_vals[ci].ll, gep)
+          if self.type_align_bytes(cap_vals[ci].ty) > 8
+            llvm_c.set_alignment(st_c, 1)
+          end
           ci += 1
         end
       else
@@ -11380,7 +11433,10 @@ class Codegen
           ci = 0
           while ci < cap_vals.len
             gep = llvm_c.build_struct_gep2(@builder, env_st, env_ptr, ci.to_u32, "capf")
-            _ = llvm_c.build_store(@builder, cap_vals[ci].ll, gep)
+            st_c = llvm_c.build_store(@builder, cap_vals[ci].ll, gep)
+            if self.type_align_bytes(cap_vals[ci].ty) > 8
+              llvm_c.set_alignment(st_c, 1)
+            end
             ci += 1
           end
         end
@@ -11431,6 +11487,9 @@ class Codegen
         cll = self.ll_type(cty)
         gep = llvm_c.build_struct_gep2(@builder, env_st, env_param, ci.to_u32, "capg")
         cval = llvm_c.build_load2(@builder, cll, gep, cap_vars[ci].name.cstr)
+        if self.type_align_bytes(cty) > 8
+          llvm_c.set_alignment(cval, 1)
+        end
         slot = self.emit_alloca_ty(cty, cap_vars[ci].name)
         _ = llvm_c.build_store(@builder, cval, slot)
         @locals.push(LocalVar.new(cap_vars[ci].name, cty, slot, true, nil))

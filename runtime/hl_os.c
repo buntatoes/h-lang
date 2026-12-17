@@ -191,12 +191,13 @@ const char **hl_list_dir(const char *path, uint8_t **out_kinds, size_t *out_coun
         } else if (ent->d_type == DT_LNK) {
             k = 3;
         } else if (ent->d_type == DT_UNKNOWN) {
-            size_t flen = plen + 1 + nlen;
+            size_t need_sep = (plen > 0 && path[plen - 1] != '/') ? 1 : 0;
+            size_t flen = plen + need_sep + nlen;
             char *full = (char *)malloc(flen + 1);
             if (full) {
                 memcpy(full, path, plen);
-                full[plen] = '/';
-                memcpy(full + plen + 1, nm, nlen);
+                if (need_sep) full[plen] = '/';
+                memcpy(full + plen + need_sep, nm, nlen);
                 full[flen] = '\0';
                 int32_t lk = hl_lpath_kind(full);
                 k = lk > 0 ? (uint8_t)lk : 4;
@@ -205,12 +206,13 @@ const char **hl_list_dir(const char *path, uint8_t **out_kinds, size_t *out_coun
         }
 #else
         {
-            size_t flen = plen + 1 + nlen;
+            size_t need_sep = (plen > 0 && path[plen - 1] != '/') ? 1 : 0;
+            size_t flen = plen + need_sep + nlen;
             char *full = (char *)malloc(flen + 1);
             if (full) {
                 memcpy(full, path, plen);
-                full[plen] = '/';
-                memcpy(full + plen + 1, nm, nlen);
+                if (need_sep) full[plen] = '/';
+                memcpy(full + plen + need_sep, nm, nlen);
                 full[flen] = '\0';
                 int32_t lk = hl_lpath_kind(full);
                 k = lk > 0 ? (uint8_t)lk : 4;
@@ -459,8 +461,8 @@ int32_t hl_capture_argv(
         exec_pipe[1] = hl_child_evacuate_stdio_fd(exec_pipe[1]);
         int out_fd = hl_child_evacuate_stdio_fd(out_pipe[1]);
         int err_fd = hl_child_evacuate_stdio_fd(err_pipe[1]);
-        (void)dup2(out_fd, STDOUT_FILENO);
-        (void)dup2(err_fd, STDERR_FILENO);
+        while (dup2(out_fd, STDOUT_FILENO) < 0 && errno == EINTR) {}
+        while (dup2(err_fd, STDERR_FILENO) < 0 && errno == EINTR) {}
         if (out_fd > STDERR_FILENO) close(out_fd);
         if (err_fd > STDERR_FILENO && err_fd != out_fd) close(err_fd);
 
@@ -1336,6 +1338,7 @@ static void hl_unregister_thread_locked(pthread_t tid) {
         if (pthread_equal(cur->tid, tid)) {
             *pp = cur->next;
             __atomic_sub_fetch(&g_gc_thread_count, 1, __ATOMIC_RELAXED);
+            hl_gc_unregister_tlab_view(&cur->tlab_view);
             free(cur->tls_roots);
             free(cur);
             return;
@@ -1676,6 +1679,12 @@ static void hl_os_gc_init_locked(void) {
     hl_stw_sem_init(&g_stw_ack_sem);
     hl_stw_sem_init(&g_stw_resumed_sem);
 
+    sigset_t unblk;
+    sigemptyset(&unblk);
+    sigaddset(&unblk, SIGUSR1);
+    sigaddset(&unblk, SIGUSR2);
+    (void)pthread_sigmask(SIG_UNBLOCK, &unblk, NULL);
+
     sigemptyset(&g_resume_mask);
     (void)pthread_sigmask(SIG_SETMASK, NULL, &g_resume_mask);
     sigaddset(&g_resume_mask, SIGUSR1);
@@ -1974,6 +1983,12 @@ static void *hl_posix_thread_trampoline(void *raw) {
     HlThreadStart *st = (HlThreadStart *)raw;
     HlThreadStartFn fn = st->fn;
     void *volatile arg_keep = st->arg;
+
+    sigset_t unblk;
+    sigemptyset(&unblk);
+    sigaddset(&unblk, SIGUSR1);
+    sigaddset(&unblk, SIGUSR2);
+    (void)pthread_sigmask(SIG_UNBLOCK, &unblk, NULL);
 
     uintptr_t lo = 0;
     uintptr_t hi = 0;
@@ -2484,7 +2499,10 @@ int32_t hl_os_random_bytes(uint8_t *buf, size_t len) {
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == ENOSYS) {
-            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            int fd = -1;
+            do {
+                fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            } while (fd < 0 && errno == EINTR);
             if (fd < 0) return (int32_t)hl_neg_errno();
             while (off < len) {
                 ssize_t r = read(fd, buf + off, len - off);
@@ -2597,9 +2615,9 @@ int32_t hl_spawn_piped(
         out_p[1] = hl_child_evacuate_stdio_fd(out_p[1]);
         err_p[1] = hl_child_evacuate_stdio_fd(err_p[1]);
         exec_p[1] = hl_child_evacuate_stdio_fd(exec_p[1]);
-        (void)dup2(in_p[0], STDIN_FILENO);
-        (void)dup2(out_p[1], STDOUT_FILENO);
-        (void)dup2(err_p[1], STDERR_FILENO);
+        while (dup2(in_p[0], STDIN_FILENO) < 0 && errno == EINTR) {}
+        while (dup2(out_p[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+        while (dup2(err_p[1], STDERR_FILENO) < 0 && errno == EINTR) {}
         if (in_p[0] > STDERR_FILENO) close(in_p[0]);
         if (out_p[1] > STDERR_FILENO) close(out_p[1]);
         if (err_p[1] > STDERR_FILENO) close(err_p[1]);

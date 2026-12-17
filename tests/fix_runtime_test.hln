@@ -1,0 +1,510 @@
+import test
+import env
+import fs
+import process
+import path
+import thread
+import str
+import mem_profile
+
+extern "C" def hl_gc_alloc_small(cls: Usize, slot_sz: Usize) -> Ptr[Void]
+extern "C" def hl_gc_alloc_atomic(sz: Usize) -> Ptr[Void]
+extern "C" def hl_gc_collect() -> Void
+extern "C" def hl_read_file(file_path: Ptr[U8]?, out_len: Ptr[Usize]?) -> Ptr[U8]?
+extern "C" def hl_str_eq_len(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) -> Bool
+extern "C" def hl_f64_to_str_len(val: F64, out_len: Ptr[Usize]?) -> Ptr[U8]
+extern "C" def hl_i64_to_str_len(val: I64, out_len: Ptr[Usize]?) -> Ptr[U8]
+extern "C" def hl_u64_to_str_len(val: U64, out_len: Ptr[Usize]?) -> Ptr[U8]
+extern "C" def hl_arena_create(initial_cap: Usize) -> Ptr[Void]
+extern "C" def hl_arena_alloc(arena: Ptr[Void], size: Usize, align: Usize) -> Ptr[Void]
+extern "C" def hl_arena_destroy(arena: Ptr[Void]) -> Void
+extern "C" def hl_os_random_bytes(buf: Ptr[U8], len: Usize) -> I32
+extern "C" def hl_time_monotonic_ns() -> I64
+extern "C" def hl_time_now_ns() -> I64
+
+@[repr(C)]
+struct RawHlArray
+  data: Ptr[Void]?
+  len: Usize
+  cap: Usize
+end
+
+extern "C" def hl_array_pop_slot(arr: Ptr[RawHlArray]?, elem_size: Usize) -> Ptr[Void]?
+extern "C" def hl_array_push_slot(arr: Ptr[RawHlArray]?, elem_size: Usize) -> Ptr[Void]
+
+extern "C" def c_sigemptyset(set: Ptr[U8]) -> I32 = "sigemptyset"
+extern "C" def c_sigaddset(set: Ptr[U8], signum: I32) -> I32 = "sigaddset"
+extern "C" def c_pthread_sigmask(how: I32, set: Ptr[U8]?, oldset: Ptr[U8]?) -> I32 = "pthread_sigmask"
+
+def resolve_hlc_bin() -> String
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    c1 = "#{out_d}/bin/hlc"
+    if fs.is_executable(c1)
+      return c1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    c2 = "#{bld_d}/bin/hlc"
+    if fs.is_executable(c2)
+      return c2
+    end
+  end
+  v = env.get("HLC")
+  if v != nil and v.len > 0 and fs.is_executable(v)
+    return v
+  end
+  if fs.is_executable("build/bin/hlc")
+    return "build/bin/hlc"
+  end
+  if fs.is_executable("build-self/bin/hlc")
+    return "build-self/bin/hlc"
+  end
+  "hlc"
+end
+
+def resolve_rt_path(env_key: String, lib_name: String) -> String?
+  explicit = env.get(env_key)
+  if explicit != nil and explicit.len > 0 and fs.exists(explicit)
+    return explicit
+  end
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    p1 = "#{out_d}/lib/#{lib_name}"
+    if fs.exists(p1)
+      return p1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    p2 = "#{bld_d}/lib/#{lib_name}"
+    if fs.exists(p2)
+      return p2
+    end
+  end
+  p3 = "build/lib/#{lib_name}"
+  if fs.exists(p3)
+    return p3
+  end
+  p4 = "build-self/lib/#{lib_name}"
+  if fs.exists(p4)
+    return p4
+  end
+  nil
+end
+
+def test_gc_alloc_small_slot_edges() -> Void
+  # Requesting slot_sz=0 or mismatched slot_sz must still use the class's real slot size
+  # and never return an overlapping or NULL fast-path pointer.
+  p0 = hl_gc_alloc_small(0, 0).as_ptr[U8]()
+  p1 = hl_gc_alloc_small(8, 0).as_ptr[U8]()
+  p2 = hl_gc_alloc_small(1, 512).as_ptr[U8]()
+  p3 = hl_gc_alloc_small(9, 0).as_ptr[U8]()
+  test.assert(p0.to_usize != 0, "cls 0 slot_sz 0 should return non-nil")
+  test.assert(p1.to_usize != 0, "cls 8 slot_sz 0 should return non-nil")
+  test.assert(p2.to_usize != 0, "cls 1 mismatched slot_sz should return non-nil")
+  test.assert(p3.to_usize != 0, "cls 9 slot_sz 0 should return non-nil")
+
+  # Write full class capacities (16 bytes for cls 0/8, 32 bytes for cls 1/9) without overlap.
+  i: Usize = 0
+  while i < 16
+    p0[i] = 0xAA.to_u8
+    p1[i] = 0xBB.to_u8
+    i += 1
+  end
+  i = 0
+  while i < 32
+    p2[i] = 0xCC.to_u8
+    p3[i] = 0xDD.to_u8
+    i += 1
+  end
+  test.assert_eq_i64(p0[0].to_i64, 0xAA, "p0 first byte intact")
+  test.assert_eq_i64(p0[15].to_i64, 0xAA, "p0 last byte intact")
+  test.assert_eq_i64(p1[15].to_i64, 0xBB, "p1 last byte intact")
+  test.assert_eq_i64(p2[31].to_i64, 0xCC, "p2 last byte intact")
+  test.assert_eq_i64(p3[31].to_i64, 0xDD, "p3 last byte intact")
+  hl_gc_collect()
+end
+
+def test_gc_mt_tlab_unregister_and_mem_stats() -> Void
+  hl_gc_collect()
+  before = mem_profile.snapshot()
+
+  workers = Array[thread.Thread].new()
+  wi: I64 = 0
+  while wi < 6
+    t = thread.spawn(fn() -> Void do
+      j: I64 = 0
+      while j < 400
+        a = hl_gc_alloc_small(0, 0).as_ptr[U8]()
+        b = hl_gc_alloc_small(9, 0).as_ptr[U8]()
+        a[0] = (j & 255).to_u8
+        b[31] = ((j + 1) & 255).to_u8
+        if j % 100 == 0
+          _ = hl_gc_alloc_atomic(4096)
+        end
+        j += 1
+      end
+    end)
+    workers.push(t)
+    wi += 1
+  end
+
+  wk: Usize = 0
+  while wk < workers.len
+    test.assert(workers[wk].join(), "worker thread join must succeed")
+    wk += 1
+  end
+
+  # Trigger collection after all worker TLAB views have been unregistered on thread exit.
+  hl_gc_collect()
+  hl_gc_collect()
+  after = mem_profile.snapshot()
+  test.assert(after.gc_collections >= before.gc_collections + 2, "collections counter should advance")
+  test.assert(after.gc_alloc_bytes > before.gc_alloc_bytes, "alloc bytes should reflect MT work")
+  test.assert(after.gc_alloc_count > before.gc_alloc_count, "alloc count should reflect MT work")
+end
+
+def test_read_file_resets_out_len_on_error() -> Void
+  with_arena(128) do |a|
+    out_len = a.alloc[Usize]()
+    out_len.* = 98765
+    p_nil = hl_read_file(nil, out_len)
+    test.assert(p_nil == nil, "nil path returns nil")
+    test.assert_eq_u64(out_len.*.to_u64, 0, "nil path clears out_len")
+
+    out_len.* = 54321
+    missing = "/nonexistent_h_runtime_fix_test_99112233.txt"
+    p_miss = hl_read_file(missing.cstr, out_len)
+    test.assert(p_miss == nil, "missing file returns nil")
+    test.assert_eq_u64(out_len.*.to_u64, 0, "missing file clears out_len")
+
+    out_len.* = 11111
+    td = fs.temp_dir()
+    p_dir = hl_read_file(td.cstr, out_len)
+    test.assert(p_dir == nil, "directory path returns nil")
+    test.assert_eq_u64(out_len.*.to_u64, 0, "directory path clears out_len")
+
+    tmp_file = path.join(td, "hl_fix_read_test_#{process.pid()}.txt")
+    test.assert(fs.write_file(tmp_file, "hello_rt"), "write temp file")
+    out_len.* = 0
+    p_ok = hl_read_file(tmp_file.cstr, out_len)
+    test.assert(p_ok != nil, "valid file returns buffer")
+    test.assert_eq_u64(out_len.*.to_u64, 8, "valid file sets out_len")
+    if p_ok != nil
+      test.assert(hl_str_eq_len(p_ok, out_len.*, "hello_rt".cstr, 8), "read file content matches")
+    end
+    _ = fs.remove(tmp_file)
+  end
+end
+
+def test_array_pop_str_eq_and_fmt_edges() -> Void
+  raw = RawHlArray.new(nil, 5, 5)
+  pop_nil = hl_array_pop_slot(&raw, 8)
+  test.assert(pop_nil == nil, "pop on nil data returns nil")
+  test.assert_eq_u64(raw.len.to_u64, 5, "pop on nil data must not decrement len")
+
+  raw.len = 0
+  raw.cap = 0
+  s0 = hl_array_push_slot(&raw, 8).as_ptr[I64]()
+  s0.* = 123456
+  test.assert_eq_u64(raw.len.to_u64, 1, "push increments len")
+  popped = hl_array_pop_slot(&raw, 8)
+  test.assert(popped != nil, "pop on valid array returns slot")
+  if popped != nil
+    test.assert_eq_i64(popped.as_ptr[I64]().*, 123456, "popped value intact")
+  end
+  test.assert_eq_u64(raw.len.to_u64, 0, "pop decrements len to zero")
+  test.assert(hl_array_pop_slot(&raw, 8) == nil, "pop on empty returns nil")
+
+  test.assert(!hl_str_eq_len(nil, 5, nil, 5), "both nil non-zero length must be false")
+  test.assert(hl_str_eq_len(nil, 0, nil, 0), "zero length nil pointers compare equal")
+  s = "abcde"
+  test.assert(hl_str_eq_len(s.cstr, 5, s.cstr, 5), "identical non-nil pointer compares equal")
+  test.assert(!hl_str_eq_len(s.cstr, 5, "abcdf".cstr, 5), "different bytes compare false")
+
+  with_arena(64) do |a|
+    fl_len = a.alloc[Usize]()
+    il_len = a.alloc[Usize]()
+    ul_len = a.alloc[Usize]()
+    fp = hl_f64_to_str_len(-123456789.012345, fl_len)
+    ip = hl_i64_to_str_len(-9223372036854775807 - 1, il_len)
+    up = hl_u64_to_str_len(18446744073709551615, ul_len)
+    test.assert(fl_len.* > 0 and fl_len.* <= 63, "f64 length bounded")
+    test.assert(fp[fl_len.*] == 0, "f64 NUL terminated")
+    test.assert_eq_u64(il_len.*.to_u64, 20, "i64 min string length")
+    test.assert(ip[il_len.*] == 0, "i64 NUL terminated")
+    test.assert_eq_u64(ul_len.*.to_u64, 20, "u64 max string length")
+    test.assert(up[ul_len.*] == 0, "u64 NUL terminated")
+  end
+end
+
+def test_arena_alignment_and_block_growth() -> Void
+  ar = hl_arena_create(0)
+  p0 = hl_arena_alloc(ar, 0, 0)
+  p1 = hl_arena_alloc(ar, 7, 12)
+  test.assert(p0.to_usize != 0, "zero size arena alloc non-nil")
+  test.assert((p1.to_usize & 15) == 0, "align 12 rounds up to 16")
+  p2 = hl_arena_alloc(ar, 32, 256)
+  test.assert((p2.to_usize & 255) == 0, "256-byte alignment honored")
+  p3 = hl_arena_alloc(ar, 64, 4096).as_ptr[U8]()
+  test.assert((p3.to_usize & 4095) == 0, "4096-byte alignment honored after growth")
+  zero_ok = true
+  zi: Usize = 0
+  while zi < 64
+    if p3[zi] != 0
+      zero_ok = false
+    end
+    zi += 1
+  end
+  test.assert(zero_ok, "arena allocation must be zero-initialized")
+  hl_arena_destroy(ar)
+end
+
+def test_list_dir_trailing_slash_and_rng() -> Void
+  td = fs.temp_dir()
+  base = path.join(td, "hl_fix_dir_#{process.pid()}")
+  _ = fs.remove_all(base)
+  test.assert(fs.mkdir_all(base), "create temp dir")
+  test.assert(fs.write_file(path.join(base, "alpha.txt"), "1"), "write alpha")
+  test.assert(fs.mkdir_all(path.join(base, "sub")), "create subdir")
+
+  r_plain = fs.list_names(base)
+  r_slash = fs.list_names("#{base}/")
+  match r_plain
+  when .ok(names1)
+    test.assert_eq_u64(names1.len.to_u64, 2, "plain list_names finds 2 entries")
+    match r_slash
+    when .ok(names2)
+      test.assert_eq_u64(names2.len.to_u64, 2, "trailing-slash list_names finds 2 entries")
+      test.assert_eq_str(names2[0], names1[0], "entry 0 matches")
+      test.assert_eq_str(names2[1], names1[1], "entry 1 matches")
+    when .err(e2)
+      test.fail("trailing-slash list_names failed: #{e2}")
+    end
+  when .err(e1)
+    test.fail("plain list_names failed: #{e1}")
+  end
+
+  buf = StaticArray[U8, 32].zero()
+  rc = hl_os_random_bytes(&buf[0], 32)
+  test.assert_eq_i64(rc.to_i64, 0, "random bytes should succeed")
+  non_zero = false
+  ri: Usize = 0
+  while ri < 32
+    if buf[ri] != 0
+      non_zero = true
+    end
+    ri += 1
+  end
+  test.assert(non_zero, "random bytes should contain non-zero bytes")
+  _ = fs.remove_all(base)
+end
+
+def test_posix_sigusr1_blocked_stw_no_deadlock() -> Void
+  os_nm = env.os_name()
+  arch_nm = env.arch_name()
+  if os_nm != "linux"
+    test.assert(true, "skip Linux-specific SIGUSR1 mask test on non-Linux")
+    return
+  end
+  if arch_nm != "x86_64" and arch_nm != "aarch64"
+    test.assert(true, "skip Linux SIGUSR1 numeric mask test on other arch")
+    return
+  end
+
+  td = fs.temp_dir()
+  work_dir = path.join(td, "hl_fix_sigmask_#{process.pid()}")
+  _ = fs.remove_all(work_dir)
+  test.assert(fs.mkdir_all(work_dir), "create sigmask temp dir")
+  src = path.join(work_dir, "child.hln")
+  exe = path.join(work_dir, "child")
+  code = "import thread\n"
+  code = code + "extern \"C\" def hl_gc_alloc(sz: Usize) -> Ptr[Void]\n"
+  code = code + "extern \"C\" def hl_gc_collect() -> Void\n"
+  code = code + "def main() -> I32\n"
+  code = code + "  _ = hl_gc_alloc(64)\n"
+  code = code + "  t1 = thread.spawn(fn() -> Void do\n"
+  code = code + "    i: I64 = 0\n"
+  code = code + "    while i < 500\n"
+  code = code + "      _ = hl_gc_alloc(64)\n"
+  code = code + "      i += 1\n"
+  code = code + "    end\n"
+  code = code + "    hl_gc_collect()\n"
+  code = code + "  end)\n"
+  code = code + "  t2 = thread.spawn(fn() -> Void do\n"
+  code = code + "    i: I64 = 0\n"
+  code = code + "    while i < 500\n"
+  code = code + "      _ = hl_gc_alloc(64)\n"
+  code = code + "      i += 1\n"
+  code = code + "    end\n"
+  code = code + "    hl_gc_collect()\n"
+  code = code + "  end)\n"
+  code = code + "  hl_gc_collect()\n"
+  code = code + "  _ = t1.join()\n"
+  code = code + "  _ = t2.join()\n"
+  code = code + "  puts(\"SIGMASK_OK\")\n"
+  code = code + "  0\n"
+  code = code + "end\n"
+  test.assert(fs.write_file(src, code), "write sigmask child source")
+
+  args = Array[String].new()
+  rt_h = resolve_rt_path("HL_TEST_H_RT", "libhl_runtime_h.o")
+  if rt_h != nil
+    args.push("--runtime")
+    args.push(rt_h)
+  end
+  args.push(src)
+  args.push("-o")
+  args.push(exe)
+
+  hlc_bin = resolve_hlc_bin()
+  comp_res = process.capture(hlc_bin, args)
+  match comp_res
+  when .ok(out)
+    test.assert_eq_i64(out.status.to_i64, 0, "compile sigmask child: #{out.stderr}")
+    if out.status == 0
+      blk_set = StaticArray[U8, 128].zero()
+      old_set = StaticArray[U8, 128].zero()
+      _ = c_sigemptyset(&blk_set[0])
+      _ = c_sigaddset(&blk_set[0], 10)
+      _ = c_sigaddset(&blk_set[0], 12)
+      # Block SIGUSR1 (10) and SIGUSR2 (12) around fork/exec so the child starts
+      # with both STW signals blocked across inheritance.
+      pm_rc = c_pthread_sigmask(0, &blk_set[0], &old_set[0])
+      run_res = process.capture(exe, Array[String].new())
+      _ = c_pthread_sigmask(2, &old_set[0], nil)
+      test.assert_eq_i64(pm_rc.to_i64, 0, "pthread_sigmask block succeeded")
+      match run_res
+      when .ok(rout)
+        test.assert_eq_i64(rout.status.to_i64, 0, "sigmask child exited 0: #{rout.stderr}")
+        test.assert(str.contains(rout.stdout, "SIGMASK_OK"), "sigmask child output present")
+      when .err(re)
+        test.fail("sigmask child exec failed: #{re}")
+      end
+    end
+  when .err(ce)
+    test.fail("failed to launch hlc for sigmask child: #{ce}")
+  end
+  _ = fs.remove_all(work_dir)
+end
+
+def test_nogc_runtime_archive_completeness() -> Void
+  td = fs.temp_dir()
+  work_dir = path.join(td, "hl_fix_nogc_#{process.pid()}")
+  _ = fs.remove_all(work_dir)
+  test.assert(fs.mkdir_all(work_dir), "create nogc temp dir")
+  src = path.join(work_dir, "nogc_child.hln")
+  exe = path.join(work_dir, "nogc_child")
+  if env.os_name() == "windows"
+    exe = path.join(work_dir, "nogc_child.exe")
+  end
+
+  code = "import time\n"
+  code = code + "import result\n"
+  code = code + "import mem_profile\n"
+  code = code + "extern \"C\" def hl_os_random_bytes(buf: Ptr[U8], len: Usize) -> I32\n"
+  code = code + "extern \"C\" def hl_os_format_f64(val: F64, buf: Ptr[U8], cap: Usize) -> I32\n"
+  code = code + "extern \"C\" def hl_os_write_stdout(data: Ptr[U8], len: Usize) -> Void\n"
+  code = code + "extern \"C\" def hl_os_flush_stdout() -> Void\n"
+  code = code + "extern \"C\" def hl_cstr_len(s: Ptr[U8]?) -> Usize\n"
+  code = code + "extern \"C\" def hl_str_eq_len(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) -> Bool\n"
+  code = code + "extern \"C\" def hl_bounds_check(index: Usize, len: Usize) -> Void\n"
+  code = code + "extern \"C\" def hl_slice_check(start: Usize, stop: Usize, len: Usize) -> Void\n"
+  code = code + "extern \"C\" def hl_arena_create(cap: Usize) -> Ptr[Void]\n"
+  code = code + "extern \"C\" def hl_arena_alloc(ar: Ptr[Void], sz: Usize, al: Usize) -> Ptr[Void]\n"
+  code = code + "extern \"C\" def hl_arena_destroy(ar: Ptr[Void]) -> Void\n"
+  code = code + "extern \"C\" def hl_manual_alloc(sz: Usize) -> Ptr[Void]\n"
+  code = code + "extern \"C\" def hl_manual_free(p: Ptr[Void]) -> Void\n"
+  code = code + "@[nogc]\n"
+  code = code + "def main() -> I32\n"
+  code = code + "  t0 = time.now_ns()\n"
+  code = code + "  m0 = time.monotonic_ns()\n"
+  code = code + "  if t0 <= 0 or m0 < 0\n"
+  code = code + "    return 1\n"
+  code = code + "  end\n"
+  code = code + "  v = Result[I64, String].ok(42).expect(\"result ok\")\n"
+  code = code + "  if v != 42\n"
+  code = code + "    return 2\n"
+  code = code + "  end\n"
+  code = code + "  rng = StaticArray[U8, 16].zero()\n"
+  code = code + "  if hl_os_random_bytes(&rng[0], 16) != 0\n"
+  code = code + "    return 3\n"
+  code = code + "  end\n"
+  code = code + "  fbuf = StaticArray[U8, 64].zero()\n"
+  code = code + "  flen = hl_os_format_f64(3.5, &fbuf[0], 64)\n"
+  code = code + "  if flen <= 0\n"
+  code = code + "    return 4\n"
+  code = code + "  end\n"
+  code = code + "  if hl_cstr_len(&fbuf[0]) != flen.to_usize\n"
+  code = code + "    return 5\n"
+  code = code + "  end\n"
+  code = code + "  if hl_str_eq_len(nil, 4, nil, 4)\n"
+  code = code + "    return 6\n"
+  code = code + "  end\n"
+  code = code + "  hl_bounds_check(2, 5)\n"
+  code = code + "  hl_slice_check(1, 3, 5)\n"
+  code = code + "  ar = hl_arena_create(256)\n"
+  code = code + "  ap = hl_arena_alloc(ar, 16, 32)\n"
+  code = code + "  if (ap.to_usize & 31) != 0\n"
+  code = code + "    hl_arena_destroy(ar)\n"
+  code = code + "    return 7\n"
+  code = code + "  end\n"
+  code = code + "  hl_arena_destroy(ar)\n"
+  code = code + "  hp = hl_manual_alloc(32)\n"
+  code = code + "  hl_manual_free(hp)\n"
+  code = code + "  with_arena(256) do |wa|\n"
+  code = code + "    _ = wa.alloc[U64]()\n"
+  code = code + "  end\n"
+  code = code + "  st = mem_profile.snapshot()\n"
+  code = code + "  if st.heap_alloc_count == 0 or st.heap_free_count == 0 or st.arena_blocks_created == 0\n"
+  code = code + "    return 8\n"
+  code = code + "  end\n"
+  code = code + "  msg = \"NOGC_ALL_OK\\n\"\n"
+  code = code + "  hl_os_write_stdout(msg.cstr, msg.len)\n"
+  code = code + "  hl_os_flush_stdout()\n"
+  code = code + "  0\n"
+  code = code + "end\n"
+  test.assert(fs.write_file(src, code), "write nogc child source")
+
+  args = Array[String].new()
+  args.push("--no-gc")
+  rt_nogc = resolve_rt_path("HL_TEST_NOGC_RT", "libhl_runtime_nogc.a")
+  if rt_nogc != nil
+    args.push("--runtime")
+    args.push(rt_nogc)
+  end
+  args.push(src)
+  args.push("-o")
+  args.push(exe)
+
+  hlc_bin = resolve_hlc_bin()
+  comp_res = process.capture(hlc_bin, args)
+  match comp_res
+  when .ok(out)
+    test.assert_eq_i64(out.status.to_i64, 0, "compile nogc child: #{out.stderr}")
+    if out.status == 0
+      run_res = process.capture(exe, Array[String].new())
+      match run_res
+      when .ok(rout)
+        test.assert_eq_i64(rout.status.to_i64, 0, "nogc child exited 0 (code #{rout.status}): #{rout.stderr}")
+        test.assert(str.contains(rout.stdout, "NOGC_ALL_OK"), "nogc child stdout contains marker")
+      when .err(re)
+        test.fail("nogc child exec failed: #{re}")
+      end
+    end
+  when .err(ce)
+    test.fail("failed to launch hlc for nogc child: #{ce}")
+  end
+  _ = fs.remove_all(work_dir)
+end
+
+def test_monotonic_and_wall_clocks() -> Void
+  t1 = hl_time_monotonic_ns()
+  t2 = hl_time_monotonic_ns()
+  w1 = hl_time_now_ns()
+  test.assert(t1 > 0, "monotonic clock positive")
+  test.assert(t2 >= t1, "monotonic clock non-decreasing")
+  test.assert(w1 > 0, "wall clock positive")
+end
