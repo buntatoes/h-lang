@@ -14,6 +14,7 @@ import pkg
 
 def print_usage() -> Void
   os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--mem-profile] [--mem-trace] [--incremental] [--no-cache] [--clean-cache] [--cache-dir <dir>] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Experimental flags (opt-in, off by default): --incremental (or HL_INCREMENTAL=1), --cache-dir <dir>, --no-cache, --clean-cache")
 end
 
 g_exe_digest_ready: Bool = false
@@ -2473,7 +2474,7 @@ def main() -> I32
   env_nc = os.getenv("HL_NO_CACHE")
   env_nc_on = env_nc != nil and (env_nc == "1" or env_nc == "true")
   active_cache_dir = ""
-  if !no_cache_mode and !env_nc_on and (incremental_explicit or env_inc_on or cache_dir_opt.len > 0)
+  if !no_cache_mode and !env_nc_on and (incremental_explicit or env_inc_on)
     active_cache_dir = resolved_cache_dir
   end
 

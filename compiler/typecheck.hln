@@ -1482,7 +1482,7 @@ class TypeChecker
   end
 
   def add_err_nogc_mode(line: I64, focus: String, msg: String, help: String) -> Void
-    ns = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', and 'std/parse_nogc' are available"]
+    ns = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', and 'std/nogc_collections' are available"]
     hs = Array[String].new()
     if help.len > 0
       hs.push(help)
@@ -1536,7 +1536,7 @@ class TypeChecker
       return
     end
     if @no_gc_mode and !@freestanding_mode and !@cur_explicit_nogc
-      ns_ng = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', and 'std/parse_nogc' are available"]
+      ns_ng = ["'--no-gc' omits the garbage collector while keeping libc, so 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', and 'std/nogc_collections' are available"]
       hs_ng = Array[String].new()
       if help.len > 0
         hs_ng.push(help)
@@ -1551,7 +1551,7 @@ class TypeChecker
     if @freestanding_mode
       ns.push("'--freestanding' omits both the garbage collector and libc (malloc/free and OS I/O)")
     elsif @no_gc_mode
-      ns.push("'--no-gc' omits the garbage collector while keeping libc ('with_arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc')")
+      ns.push("'--no-gc' omits the garbage collector while keeping libc ('with_arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections')")
     end
     hs = Array[String].new()
     if @freestanding_mode and fs_help.len > 0
@@ -1661,7 +1661,7 @@ class TypeChecker
             end
           elsif d.is_nogc_mode_diag
             if d.helps.len == 0
-              d.helps.push("use '@[nogc]' stdlib modules ('std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc') instead of GC-managed stdlib APIs")
+              d.helps.push("use '@[nogc]' stdlib modules ('std/arena_util', 'std/nogc_collections') instead of GC-managed stdlib APIs")
             end
           else
             disp_std = fe.short_name
@@ -1669,7 +1669,7 @@ class TypeChecker
               disp_std = tc_op_display_name(fd.name)
             end
             d.notes.push("stdlib function '#{disp_std}' allocates on the GC heap")
-            d.helps.push("use '@[nogc]' stdlib alternatives ('std/arena_util', 'std/nogc_collections', 'std/io_nogc', 'std/parse_nogc') or pass a caller 'Arena' / 'Slice' buffer")
+            d.helps.push("use '@[nogc]' stdlib alternatives ('std/arena_util', 'std/nogc_collections') or pass a caller 'Arena' / 'Slice' buffer")
           end
         elsif fd != nil and fe.gc_checked
           disp_n = tc_op_display_name(fd.name)

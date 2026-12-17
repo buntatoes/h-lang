@@ -379,7 +379,7 @@ def diag_help_for(src: String, src_line: String, line: I64, col: I64, kind: Stri
     return "'--freestanding' omits both GC and libc; use 'StaticArray[T, N]', 'Simd[T, N]', 'Slice[T]', 'Ptr[T]', or 'FixedBuf' ('std/arena_util')"
   end
   if diag_contains(msg, "forbidden in --no-gc mode")
-    return "'--no-gc' omits the GC while keeping libc; use 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', 'std/nogc_collections', 'std/io_nogc', or 'std/parse_nogc'"
+    return "'--no-gc' omits the GC while keeping libc; use 'struct', 'with_arena' / 'Arena', 'Heap.alloc*', 'std/arena_util', or 'std/nogc_collections'"
   end
   if diag_contains(msg, "allocates on the GC heap and is forbidden in @[nogc]") or diag_contains(msg, "may allocate on the GC heap and is forbidden in @[nogc]") or diag_contains(msg, "non-@[nogc]")
     if diag_contains(msg, "string interpolation")

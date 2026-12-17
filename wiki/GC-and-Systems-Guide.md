@@ -581,12 +581,10 @@ When writing `@[nogc]`, `--no-gc`, or `--freestanding` code, use these zero-GC s
 | `std/mem_profile` | Tier 1, Tier 2, Tier 3 | `MemStats`, `MemDelta`, `snapshot()`, `diff()`, `reset()`, `set_enabled()`, `dump_stderr()`, `format_summary_buf()`, `format_delta_buf()` |
 | `std/arena_util` | Tier 1..3 (`FixedBuf` also Tier 4) | `FixedBuf`, `ArenaBuf`, `HeapRingArena`, `PingPongScratch`, `copy_to_arena()`, `copy_str_to_arena()`, `arena_concat()`, `arena_join()`, `promote_to_gc_string()`, `promote_to_gc_array()` |
 | `std/nogc_collections` | Tier 1..3 (slice algorithms also Tier 4) | `RawVec[T]`, `ArenaVec[T]`, `RingDeque[T]`, `U64Map[V]`, `ArenaU64Map[V]`, `BytesMap[V]`, `BinaryHeap[T]`, comparator and slice helpers |
-| `std/parse_nogc` | Tier 1..3 (slice scanners also Tier 4) | `ByteScanner`, `KvPair`, `HttpReqHead`, `ArenaJson`, `parse_u64()`, `parse_i64()`, `parse_f64()`, `parse_http_request_head()`, `parse_csv_row_into()`, `parse_json_arena()` |
-| `std/io_nogc` | Tier 1, Tier 2, Tier 3 | `NogcFile`, `SliceLineReader`, `NogcTcpStream`, `NogcTcpListener`, `NogcUdpSocket` |
-| `std/channel` | `GcChannel[T]` (Tier 1/2), `MpmcChan[T]` (Tier 1..3), `SpscRing[T]` (Tier 1..4) | Lock-free `SpscRing[T]` over caller `Slice[T]`, Vyukov `MpmcChan[T]` over `Heap` for POD values, and collector-traced `GcChannel[T]` for passing GC references across `std/thread` workers |
-| `std/concurrent` | Tier 1..3 (`OnceFlag`, `SeqLock[T]`, `AtomicCounter`, `WaitGroup` also Tier 4) | `OnceFlag`, `SeqLock[T]`, `AtomicCounter`, `WaitGroup`, `ConcurrentQueue[T]`, `ShardedU64Map[V]` |
 
-> **Important concurrency rule:** Backing buffers inside `SpscRing[T]`, `MpmcChan[T]`, `ConcurrentQueue[T]`, `ShardedU64Map[V]`, and `RawVec[T]` live outside the garbage collector's root set. Store only scalar types, POD value `struct`/`enum` types, or manually managed pointers in those containers; use `GcChannel[T]` whenever messages hold GC `String`, `class`, or `Array` references.
+> For zero-GC file I/O, IPv4 sockets, and arena/zero-copy protocol parsers (`io_nogc`, `parse_nogc`), see the `hl_nogc_io` package in `buntatoes/hllibs`.
+>
+> **Important GC root note:** Backing buffers inside `RawVec[T]`, `RingDeque[T]`, `U64Map[V]`, `BytesMap[V]`, and `Heap.alloc_slice` live outside the garbage collector's root set. Store only scalar types, POD value `struct`/`enum` types, or manually managed pointers in those containers; use GC-managed `Array[T]` or `std/map` whenever elements hold GC `String`, `class`, or `Array` references.
 
 ---
 

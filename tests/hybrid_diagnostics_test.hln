@@ -675,7 +675,7 @@ def test_nogc_and_freestanding_mode_mismatch_diagnostics() -> Void
   t.assert(str.contains(d_ng_cls, "forbidden in --no-gc mode"), "--no-gc class primary msg preserved")
   assert_caret_under(d_ng_cls, "class", "--no-gc class keyword")
   t.assert(str.contains(d_ng_cls, "'--no-gc' omits the garbage collector while keeping libc"), "--no-gc tier note")
-  t.assert(str.contains(d_ng_cls, "std/arena_util") and str.contains(d_ng_cls, "std/nogc_collections") and str.contains(d_ng_cls, "std/io_nogc") and str.contains(d_ng_cls, "std/parse_nogc"), "--no-gc note lists nogc stdlib modules")
+  t.assert(str.contains(d_ng_cls, "std/arena_util") and str.contains(d_ng_cls, "std/nogc_collections"), "--no-gc note lists nogc stdlib modules")
 
   # 2. --no-gc mode: Array literal, string interpolation, string concat, and GC stdlib function call
   out_ng_ops = compile_snippet(
