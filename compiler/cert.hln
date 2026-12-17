@@ -1,0 +1,1053 @@
+# Deterministic Static Safety, Region & C-ABI Proof Certificates (.hlcert.json)
+# with FIPS 180-4 SHA-256 source/artifact Merkle attestation and RFC 8032 Ed25519
+# digital signatures.
+
+import os
+import ast
+import loader
+import typecheck
+import pkg_archive
+import ed25519
+import mcp_json
+
+class CertVerifyResult
+  ok: Bool
+  signed: Bool
+  signer_pub_hex: String
+  merkle_root: String
+  cert_sha256: String
+  modules_verified: I64
+  nogc_verified: I64
+  abi_types_verified: I64
+  err_msg: String
+
+  def initialize()
+    @ok = false
+    @signed = false
+    @signer_pub_hex = ""
+    @merkle_root = ""
+    @cert_sha256 = ""
+    @modules_verified = 0
+    @nogc_verified = 0
+    @abi_types_verified = 0
+    @err_msg = ""
+  end
+end
+
+def cert_scope_statement() -> String
+  "Certifies static type soundness, non-null T? flow-narrowing, transitive @[nogc] allocation freedom, lexical with_arena region non-escape, match exhaustiveness, acyclic value types, compile-time static_assert witnesses, and target C-ABI layouts discharged by the hlc frontend verifier, bound via FIPS 180-4 SHA-256 and optional RFC 8032 Ed25519 signatures to the transitive .hln source graph and emitted artifact; does not prove arbitrary functional postconditions or formal verification of backend machine-code generation."
+end
+
+def cert_str_bytes(s: String) -> Slice[U8]
+  s.slice(0, s.len)
+end
+
+def cert_sha256_str(s: String) -> String
+  pkg_archive.pkg_sha256_hex(cert_str_bytes(s))
+end
+
+def cert_str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def cert_sort_strings(xs: Array[String]) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < xs.len
+    out.push(xs[i])
+    i += 1
+  end
+  si: Usize = 1
+  while si < out.len
+    cur = out[si]
+    sj = si
+    while sj > 0 and cert_str_less(cur, out[sj - 1])
+      out[sj] = out[sj - 1]
+      sj -= 1
+    end
+    out[sj] = cur
+    si += 1
+  end
+  out
+end
+
+def cert_format_type(t: TypeRef) -> String
+  match t.kind
+  when .void_t
+    "Void"
+  when .bool_t
+    "Bool"
+  when .i8_t
+    "I8"
+  when .i16_t
+    "I16"
+  when .i32_t
+    "I32"
+  when .i64_t
+    "I64"
+  when .isize_t
+    "Isize"
+  when .u8_t
+    "U8"
+  when .u16_t
+    "U16"
+  when .u32_t
+    "U32"
+  when .u64_t
+    "U64"
+  when .usize_t
+    "Usize"
+  when .f32_t
+    "F32"
+  when .f64_t
+    "F64"
+  when .string_t
+    "String"
+  when .arena_t
+    "Arena"
+  when .va_list_t
+    "VaList"
+  when .ptr_t
+    inn = t.inner
+    if inn != nil
+      return "Ptr[#{cert_format_type(inn)}]"
+    end
+    "Ptr[Void]"
+  when .array_t
+    inn = t.inner
+    if inn != nil
+      return "Array[#{cert_format_type(inn)}]"
+    end
+    "Array[Void]"
+  when .slice_t
+    inn = t.inner
+    if inn != nil
+      return "Slice[#{cert_format_type(inn)}]"
+    end
+    "Slice[U8]"
+  when .static_array_t
+    inn = t.inner
+    if inn != nil
+      return "StaticArray[#{cert_format_type(inn)}, #{t.arr_len}]"
+    end
+    "StaticArray"
+  when .simd_t
+    inn = t.inner
+    if inn != nil
+      return "Simd[#{cert_format_type(inn)}, #{t.arr_len}]"
+    end
+    "Simd"
+  when .opt_t
+    inn = t.inner
+    if inn != nil
+      return "#{cert_format_type(inn)}?"
+    end
+    "Void?"
+  when .fn_t
+    pfx = "Fn("
+    if t.fn_nogc
+      pfx = "@[nogc] Fn("
+    end
+    s = pfx
+    i: Usize = 0
+    while i < t.fn_params.len
+      if i > 0
+        s = s + ", "
+      end
+      s = s + cert_format_type(t.fn_params[i])
+      i += 1
+    end
+    if t.fn_variadic
+      if t.fn_params.len > 0
+        s = s + ", ..."
+      else
+        s = s + "..."
+      end
+    end
+    r = t.fn_ret
+    ret_s = "Void"
+    if r != nil
+      ret_s = cert_format_type(r)
+    end
+    "#{s}) -> #{ret_s}"
+  when .named_t, .iface_t
+    base = t.name
+    if t.type_args.len == 0
+      return base
+    end
+    s = base + "["
+    i: Usize = 0
+    while i < t.type_args.len
+      if i > 0
+        s = s + ", "
+      end
+      s = s + cert_format_type(t.type_args[i])
+      i += 1
+    end
+    s + "]"
+  end
+end
+
+def cert_format_fn_sig(fe: TcFn) -> String
+  s = "("
+  i: Usize = 0
+  while i < fe.param_tys.len
+    if i > 0
+      s = s + ", "
+    end
+    s = s + cert_format_type(fe.param_tys[i])
+    i += 1
+  end
+  if fe.is_variadic
+    if fe.param_tys.len > 0
+      s = s + ", ..."
+    else
+      s = s + "..."
+    end
+  end
+  "#{s}) -> #{cert_format_type(fe.ret_ty)}"
+end
+
+# ---------- Ed25519 Key Management ----------
+
+def cert_keygen(out_prefix: String, err_out: Array[String]) -> Bool
+  if out_prefix.len == 0
+    err_out.push("cert-keygen: missing output key prefix (use 'hlc cert-keygen -o <prefix>')")
+    return false
+  end
+  kp = ed25519.ed25519_keygen_random()
+  if kp == nil
+    err_out.push("cert-keygen: OS CSPRNG failed to generate 32-byte Ed25519 seed")
+    return false
+  end
+  seed_hex = ed25519.ed_hex_encode(kp.seed.as_slice)
+  pub_hex = ed25519.ed_hex_encode(kp.public_key.as_slice)
+
+  key_path = "#{out_prefix}.key"
+  pub_path = "#{out_prefix}.pub"
+  parent = os.parent_dir_os(key_path)
+  if parent.len > 0 and parent != "." and !os.is_dir(parent)
+    _ = os.mkdir_all(parent)
+  end
+  if os.write_file(key_path, "#{seed_hex}\n") != 0
+    err_out.push("cert-keygen: failed to write private key '#{key_path}'")
+    return false
+  end
+  os.chmod_private(key_path)
+  if os.write_file(pub_path, "#{pub_hex}\n") != 0
+    err_out.push("cert-keygen: failed to write public key '#{pub_path}'")
+    return false
+  end
+  true
+end
+
+def cert_load_key32(arg: String, label: String, err_out: Array[String]) -> Array[U8]?
+  raw_hex = arg
+  if os.file_exists(arg)
+    txt = os.read_file(arg)
+    if txt == nil
+      err_out.push("cannot read #{label} file '#{arg}'")
+      return nil
+    end
+    raw_hex = txt
+  end
+  decoded = ed25519.ed_hex_decode(raw_hex)
+  if decoded == nil
+    err_out.push("invalid Ed25519 #{label} '#{arg}' (expected a file or 64-character hex string encoding 32 bytes)")
+    return nil
+  end
+  if decoded.len != 32
+    err_out.push("invalid Ed25519 #{label} '#{arg}' (expected a file or 64-character hex string encoding 32 bytes)")
+    return nil
+  end
+  decoded
+end
+
+# ---------- Proof Obligations & Merkle Construction ----------
+
+def cert_build_obligations_json(tc: TypeChecker) -> McpJson
+  obs = mcp_json.mj_obj()
+
+  concrete_fns: I64 = 0
+  extern_fns: I64 = 0
+  nogc_entries = Array[String].new()
+  export_entries = Array[String].new()
+
+  fi: Usize = 0
+  while fi < tc.fns.len
+    fe = tc.fns[fi]
+    if fe.is_extern
+      extern_fns += 1
+    else
+      concrete_fns += 1
+      if fe.is_nogc
+        nogc_entries.push("#{fe.sym_name}#{cert_format_fn_sig(fe)}")
+      end
+      if fe.is_export
+        exp_sym = fe.export_name
+        if exp_sym.len == 0
+          exp_sym = fe.sym_name
+        end
+        export_entries.push("#{exp_sym}#{cert_format_fn_sig(fe)}")
+      end
+    end
+    fi += 1
+  end
+
+  gi: Usize = 0
+  while gi < tc.globals.len
+    gv = tc.globals[gi]
+    if gv.is_export
+      gsym = gv.export_name
+      if gsym.len == 0
+        gsym = gv.name
+      end
+      export_entries.push("global #{gsym}: #{cert_format_type(gv.ty)}")
+    end
+    gi += 1
+  end
+
+  sorted_nogc = cert_sort_strings(nogc_entries)
+  sorted_exports = cert_sort_strings(export_entries)
+
+  # 1. Type & nil soundness
+  ob_type = mcp_json.mj_obj()
+  ob_type.put("status", mcp_json.mj_str("proved"))
+  ob_type.put("modules_checked", mcp_json.mj_int(tc.mods.len.to_i64))
+  ob_type.put("functions_checked", mcp_json.mj_int(concrete_fns))
+  ob_type.put("extern_declarations_checked", mcp_json.mj_int(extern_fns))
+  ob_type.put("non_null_by_default", mcp_json.mj_bool(true))
+  ob_type.put("diagnostics_count", mcp_json.mj_int(tc.diags.len.to_i64))
+  obs.put("type_and_nil_soundness", ob_type)
+
+  # 2. @[nogc] allocation freedom
+  ob_nogc = mcp_json.mj_obj()
+  ob_nogc.put("status", mcp_json.mj_str("proved"))
+  ob_nogc.put("global_no_gc", mcp_json.mj_bool(tc.no_gc_mode))
+  ob_nogc.put("freestanding", mcp_json.mj_bool(tc.freestanding_mode))
+  ob_nogc.put("nogc_function_count", mcp_json.mj_int(sorted_nogc.len.to_i64))
+  nogc_arr = mcp_json.mj_arr()
+  ni: Usize = 0
+  while ni < sorted_nogc.len
+    nogc_arr.add(mcp_json.mj_str(sorted_nogc[ni]))
+    ni += 1
+  end
+  ob_nogc.put("verified_symbols", nogc_arr)
+  obs.put("nogc_allocation_freedom", ob_nogc)
+
+  # 3. Lexical region non-escape (Pass 2d)
+  ob_reg = mcp_json.mj_obj()
+  ob_reg.put("status", mcp_json.mj_str("proved"))
+  ob_reg.put("fixed_point_passes", mcp_json.mj_int(tc.cert_region_passes))
+  ob_reg.put("functions_verified", mcp_json.mj_int(tc.cert_region_checked_fns))
+  ob_reg.put("arena_scopes_verified", mcp_json.mj_int(tc.cert_arena_scopes))
+  ob_reg.put("escape_violations", mcp_json.mj_int(0))
+  obs.put("lexical_region_non_escape", ob_reg)
+
+  # 4. Exhaustiveness & acyclic value types
+  value_aggs: I64 = 0
+  ai_c: Usize = 0
+  while ai_c < tc.aggs.len
+    if !tc.aggs[ai_c].decl.is_class
+      value_aggs += 1
+    end
+    ai_c += 1
+  end
+  ob_pat = mcp_json.mj_obj()
+  ob_pat.put("status", mcp_json.mj_str("proved"))
+  ob_pat.put("exhaustive_matches_verified", mcp_json.mj_int(tc.cert_exhaustive_matches))
+  ob_pat.put("acyclic_value_aggregates_verified", mcp_json.mj_int(value_aggs))
+  ob_pat.put("enums_verified", mcp_json.mj_int(tc.enums.len.to_i64))
+  obs.put("pattern_and_type_well_foundedness", ob_pat)
+
+  # 5. Static assertions
+  ob_sa = mcp_json.mj_obj()
+  ob_sa.put("status", mcp_json.mj_str("proved"))
+  ob_sa.put("count", mcp_json.mj_int(tc.cert_static_asserts.len.to_i64))
+  sa_arr = mcp_json.mj_arr()
+  sai: Usize = 0
+  while sai < tc.cert_static_asserts.len
+    w = tc.cert_static_asserts[sai]
+    wo = mcp_json.mj_obj()
+    wo.put("file", mcp_json.mj_str(loader.ml_canonicalize_mod_path(w.file_path)))
+    wo.put("line", mcp_json.mj_int(w.line))
+    wo.put("message", mcp_json.mj_str(w.msg))
+    wo.put("result", mcp_json.mj_bool(true))
+    sa_arr.add(wo)
+    sai += 1
+  end
+  ob_sa.put("witnesses", sa_arr)
+  obs.put("static_assertions", ob_sa)
+
+  # 6. C-ABI layout witnesses (@[repr(C)] / @[packed] structs & unions + @[export] symbols)
+  abi_names = Array[String].new()
+  abi_indices = Array[Usize].new()
+  ai: Usize = 0
+  while ai < tc.aggs.len
+    ae = tc.aggs[ai]
+    if !ae.decl.is_class and (ae.decl.repr_c or ae.decl.is_packed)
+      abi_names.push(ae.sym_name)
+      abi_indices.push(ai)
+    end
+    ai += 1
+  end
+  # Insertion sort by sym_name for deterministic ordering
+  si: Usize = 1
+  while si < abi_names.len
+    cn = abi_names[si]
+    ci = abi_indices[si]
+    sj = si
+    while sj > 0 and cert_str_less(cn, abi_names[sj - 1])
+      abi_names[sj] = abi_names[sj - 1]
+      abi_indices[sj] = abi_indices[sj - 1]
+      sj -= 1
+    end
+    abi_names[sj] = cn
+    abi_indices[sj] = ci
+    si += 1
+  end
+
+  types_arr = mcp_json.mj_arr()
+  ti: Usize = 0
+  while ti < abi_indices.len
+    ae = tc.aggs[abi_indices[ti]]
+    lay = tc.tc_compute_agg_layout(ae)
+    to = mcp_json.mj_obj()
+    to.put("symbol", mcp_json.mj_str(ae.sym_name))
+    to.put("name", mcp_json.mj_str(ae.decl.name))
+    kind_s = "struct"
+    if ae.decl.is_union
+      kind_s = "union"
+    end
+    to.put("kind", mcp_json.mj_str(kind_s))
+    to.put("repr_c", mcp_json.mj_bool(ae.decl.repr_c))
+    to.put("packed", mcp_json.mj_bool(ae.decl.is_packed))
+    to.put("total_bytes", mcp_json.mj_u64(lay.total_bytes))
+    to.put("abi_align_bytes", mcp_json.mj_u64(lay.abi_align_bytes))
+    f_arr = mcp_json.mj_arr()
+    fld_i: Usize = 0
+    while fld_i < ae.decl.fields.len
+      f = ae.decl.fields[fld_i]
+      fo = mcp_json.mj_obj()
+      fo.put("name", mcp_json.mj_str(f.name))
+      fo.put("type", mcp_json.mj_str(cert_format_type(f.ty)))
+      boff: U64 = 0
+      bitoff: U64 = 0
+      if fld_i < lay.field_byte_offs.len
+        boff = lay.field_byte_offs[fld_i]
+      end
+      if fld_i < lay.field_abs_bits.len
+        bitoff = lay.field_abs_bits[fld_i]
+      end
+      fo.put("offset_bytes", mcp_json.mj_u64(boff))
+      fo.put("offset_bits", mcp_json.mj_u64(bitoff))
+      if f.is_bitfield
+        fo.put("bit_width", mcp_json.mj_int(f.bit_width.to_i64))
+      end
+      f_arr.add(fo)
+      fld_i += 1
+    end
+    to.put("fields", f_arr)
+    types_arr.add(to)
+    ti += 1
+  end
+
+  exp_arr = mcp_json.mj_arr()
+  ei: Usize = 0
+  while ei < sorted_exports.len
+    exp_arr.add(mcp_json.mj_str(sorted_exports[ei]))
+    ei += 1
+  end
+
+  ob_abi = mcp_json.mj_obj()
+  ob_abi.put("status", mcp_json.mj_str("proved"))
+  ob_abi.put("target_arch", mcp_json.mj_str(tc.target_info.arch))
+  ob_abi.put("target_os", mcp_json.mj_str(tc.target_info.os))
+  ob_abi.put("target_abi", mcp_json.mj_str(tc.target_info.abi))
+  ob_abi.put("ptr_bits", mcp_json.mj_int(tc.target_info.ptr_bits.to_i64))
+  ob_abi.put("abi_type_count", mcp_json.mj_int(abi_indices.len.to_i64))
+  ob_abi.put("types", types_arr)
+  ob_abi.put("exports", exp_arr)
+  obs.put("c_abi_layout_witnesses", ob_abi)
+
+  obs
+end
+
+def cert_build_merkle_json(mods: Array[ModuleAst], proj_dir: String) -> McpJson
+  paths = Array[String].new()
+  indices = Array[Usize].new()
+  mi: Usize = 0
+  while mi < mods.len
+    paths.push(loader.ml_canonicalize_mod_path(mods[mi].file_path))
+    indices.push(mi)
+    mi += 1
+  end
+  si: Usize = 1
+  while si < paths.len
+    cp = paths[si]
+    ci = indices[si]
+    sj = si
+    while sj > 0 and cert_str_less(cp, paths[sj - 1])
+      paths[sj] = paths[sj - 1]
+      indices[sj] = indices[sj - 1]
+      sj -= 1
+    end
+    paths[sj] = cp
+    indices[sj] = ci
+    si += 1
+  end
+
+  merkle_transcript = "hlc-merkle-v1\n"
+  mod_arr = mcp_json.mj_arr()
+  i: Usize = 0
+  while i < indices.len
+    m = mods[indices[i]]
+    p = paths[i]
+    h = cert_sha256_str(m.source)
+    mo = mcp_json.mj_obj()
+    mo.put("path", mcp_json.mj_str(p))
+    mo.put("bytes", mcp_json.mj_int(m.source.len.to_i64))
+    mo.put("sha256", mcp_json.mj_str(h))
+    mod_arr.add(mo)
+    merkle_transcript = "#{merkle_transcript}mod:#{p}:#{m.source.len}:#{h}\n"
+    i += 1
+  end
+
+  lock_path = ""
+  lock_sha = ""
+  if proj_dir.len > 0
+    cand_l = "#{proj_dir}/h.lock"
+    if proj_dir == "."
+      cand_l = "h.lock"
+    end
+    if os.file_exists(cand_l)
+      ltxt = os.read_file(cand_l)
+      if ltxt != nil
+        lock_path = loader.ml_canonicalize_mod_path(cand_l)
+        lock_sha = cert_sha256_str(ltxt)
+        merkle_transcript = "#{merkle_transcript}lock:#{lock_path}:#{ltxt.len}:#{lock_sha}\n"
+      end
+    end
+  end
+
+  root_sha = cert_sha256_str(merkle_transcript)
+  sm = mcp_json.mj_obj()
+  sm.put("hash_algorithm", mcp_json.mj_str("sha256"))
+  sm.put("module_count", mcp_json.mj_int(indices.len.to_i64))
+  sm.put("modules", mod_arr)
+  if lock_sha.len > 0
+    sm.put("h_lock_path", mcp_json.mj_str(lock_path))
+    sm.put("h_lock_sha256", mcp_json.mj_str(lock_sha))
+  end
+  sm.put("merkle_root_sha256", mcp_json.mj_str(root_sha))
+  sm
+end
+
+def cert_emit_json_obj(
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  entry_path: String,
+  proj_dir: String,
+  backend: String,
+  target_triple: String,
+  cpu_name: String,
+  opt_level: I32,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  cfg_flags: Array[String],
+  inc_dirs: Array[String],
+  dep_names: Array[String],
+  dep_dirs: Array[String],
+  artifact_kind: String,
+  artifact_path: String,
+  cert_key_arg: String,
+  err_out: Array[String]
+) -> McpJson?
+  seed_opt: Array[U8]? = nil
+  key_src = cert_key_arg
+  if key_src.len == 0
+    env_k = os.getenv("HLC_CERT_KEY")
+    if env_k != nil
+      if env_k.len > 0
+        key_src = env_k
+      end
+    end
+  end
+  if key_src.len > 0
+    seed_opt = cert_load_key32(key_src, "signing seed", err_out)
+    if seed_opt == nil
+      return nil
+    end
+  end
+
+  root = mcp_json.mj_obj()
+  root.put("schema", mcp_json.mj_str("hlc.proof_certificate.v1"))
+  root.put("scope_statement", mcp_json.mj_str(cert_scope_statement()))
+
+  comp = mcp_json.mj_obj()
+  comp.put("name", mcp_json.mj_str("hlc"))
+  comp.put("version", mcp_json.mj_str("0.4.2"))
+  comp.put("backend", mcp_json.mj_str(backend))
+  comp.put("entry_path", mcp_json.mj_str(loader.ml_canonicalize_mod_path(entry_path)))
+  comp.put("target_triple", mcp_json.mj_str(target_triple))
+  comp.put("resolved_arch", mcp_json.mj_str(tc.target_info.arch))
+  comp.put("resolved_os", mcp_json.mj_str(tc.target_info.os))
+  comp.put("resolved_abi", mcp_json.mj_str(tc.target_info.abi))
+  comp.put("cpu", mcp_json.mj_str(cpu_name))
+  comp.put("opt_level", mcp_json.mj_int(opt_level.to_i64))
+  comp.put("no_gc", mcp_json.mj_bool(no_gc_mode))
+  comp.put("freestanding", mcp_json.mj_bool(freestanding_mode))
+
+  sorted_cfgs = cert_sort_strings(cfg_flags)
+  cfg_arr = mcp_json.mj_arr()
+  ci: Usize = 0
+  while ci < sorted_cfgs.len
+    cfg_arr.add(mcp_json.mj_str(sorted_cfgs[ci]))
+    ci += 1
+  end
+  comp.put("cfg_flags", cfg_arr)
+
+  inc_arr = mcp_json.mj_arr()
+  ii: Usize = 0
+  while ii < inc_dirs.len
+    inc_arr.add(mcp_json.mj_str(loader.ml_canonicalize_mod_path(inc_dirs[ii])))
+    ii += 1
+  end
+  comp.put("include_dirs", inc_arr)
+
+  deps_arr = mcp_json.mj_arr()
+  di: Usize = 0
+  while di < dep_names.len and di < dep_dirs.len
+    d_obj = mcp_json.mj_obj()
+    d_obj.put("name", mcp_json.mj_str(dep_names[di]))
+    d_obj.put("dir", mcp_json.mj_str(loader.ml_canonicalize_mod_path(dep_dirs[di])))
+    deps_arr.add(d_obj)
+    di += 1
+  end
+  comp.put("dependencies", deps_arr)
+  root.put("compiler", comp)
+
+  root.put("source_merkle", cert_build_merkle_json(mods, proj_dir))
+
+  art = mcp_json.mj_obj()
+  if artifact_path.len > 0 and os.file_exists(artifact_path)
+    abytes = os.read_file_bytes(artifact_path)
+    if abytes == nil
+      err_out.push("emit-cert: failed to read compiled artifact '#{artifact_path}' for SHA-256 attestation")
+      return nil
+    end
+    art.put("kind", mcp_json.mj_str(artifact_kind))
+    art.put("path", mcp_json.mj_str(loader.ml_canonicalize_mod_path(artifact_path)))
+    art.put("bytes", mcp_json.mj_int(abytes.len.to_i64))
+    art.put("sha256", mcp_json.mj_str(pkg_archive.pkg_sha256_hex(abytes.as_slice)))
+  else
+    art.put("kind", mcp_json.mj_str("check_only"))
+  end
+  root.put("artifact", art)
+
+  root.put("obligations", cert_build_obligations_json(tc))
+
+  canon_payload = mcp_json.mcp_json_canonical(root)
+  cert_sha = cert_sha256_str(canon_payload)
+  root.put("certificate_sha256", mcp_json.mj_str(cert_sha))
+
+  if seed_opt != nil
+    pub = ed25519.ed25519_public_from_seed(seed_opt.as_slice)
+    if pub == nil
+      err_out.push("emit-cert: Ed25519 public key derivation failed")
+      return nil
+    end
+    sig_payload = "hlc.proof_certificate.v1:#{cert_sha}"
+    sig_bytes = ed25519.ed25519_sign_msg(seed_opt.as_slice, cert_str_bytes(sig_payload))
+    if sig_bytes == nil
+      err_out.push("emit-cert: Ed25519 signature generation failed")
+      return nil
+    end
+    sig_obj = mcp_json.mj_obj()
+    sig_obj.put("algorithm", mcp_json.mj_str("ed25519-sha256"))
+    sig_obj.put("domain", mcp_json.mj_str("hlc.proof_certificate.v1"))
+    sig_obj.put("public_key_hex", mcp_json.mj_str(ed25519.ed_hex_encode(pub.as_slice)))
+    sig_obj.put("signature_hex", mcp_json.mj_str(ed25519.ed_hex_encode(sig_bytes.as_slice)))
+    root.put("signature", sig_obj)
+  end
+
+  root
+end
+
+def write_proof_certificate(
+  cert_out_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  entry_path: String,
+  proj_dir: String,
+  backend: String,
+  target_triple: String,
+  cpu_name: String,
+  opt_level: I32,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  cfg_flags: Array[String],
+  inc_dirs: Array[String],
+  dep_names: Array[String],
+  dep_dirs: Array[String],
+  artifact_kind: String,
+  artifact_path: String,
+  cert_key_arg: String,
+  err_out: Array[String]
+) -> Bool
+  cobj = cert_emit_json_obj(tc, mods, entry_path, proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, artifact_kind, artifact_path, cert_key_arg, err_out)
+  if cobj == nil
+    return false
+  end
+  parent = os.parent_dir_os(cert_out_path)
+  if parent.len > 0 and parent != "." and !os.is_dir(parent)
+    _ = os.mkdir_all(parent)
+  end
+  pretty = mcp_json.mcp_json_stringify_pretty(cobj)
+  if os.write_file(cert_out_path, pretty) != 0
+    err_out.push("emit-cert: failed to write certificate '#{cert_out_path}'")
+    return false
+  end
+  true
+end
+
+# ---------- Independent Proof Certificate Replay & Verification ----------
+
+def verify_proof_certificate(
+  cert_path: String,
+  pubkey_arg: String,
+  require_sig: Bool,
+  artifact_override: String
+) -> CertVerifyResult
+  res = CertVerifyResult.new()
+  raw = os.read_file(cert_path)
+  if raw == nil
+    res.err_msg = "verify-cert: cannot read certificate file '#{cert_path}'"
+    return res
+  end
+
+  jerrs = Array[String].new()
+  root = mcp_json.mcp_json_parse_ex(raw, jerrs)
+  if root == nil
+    jmsg = "invalid JSON object"
+    if jerrs.len > 0
+      jmsg = jerrs[0]
+    end
+    res.err_msg = "verify-cert: malformed certificate '#{cert_path}': #{jmsg}"
+    return res
+  end
+  if root.kind != 6
+    res.err_msg = "verify-cert: malformed certificate '#{cert_path}': expected top-level JSON object"
+    return res
+  end
+
+  schema = root.get_str("schema", "")
+  if schema != "hlc.proof_certificate.v1"
+    res.err_msg = "verify-cert: unsupported certificate schema '#{schema}' (expected 'hlc.proof_certificate.v1')"
+    return res
+  end
+
+  recorded_sha = root.get_str("certificate_sha256", "")
+  if recorded_sha.len != 64
+    res.err_msg = "verify-cert: missing or invalid 64-char 'certificate_sha256'"
+    return res
+  end
+  res.cert_sha256 = recorded_sha
+
+  # 1. Verify canonical SHA-256 over unsigned certificate body
+  unsigned_obj = mcp_json.mj_clone_without_keys(root, "certificate_sha256", "signature")
+  recomputed_sha = cert_sha256_str(mcp_json.mcp_json_canonical(unsigned_obj))
+  if recomputed_sha != recorded_sha
+    res.err_msg = "verify-cert: certificate_sha256 mismatch (recorded #{recorded_sha}, recomputed #{recomputed_sha} — certificate contents were modified)"
+    return res
+  end
+
+  # 2. Verify RFC 8032 Ed25519 signature (if present or required)
+  pinned_pub: Array[U8]? = nil
+  if pubkey_arg.len > 0
+    kerrs = Array[String].new()
+    pinned_pub = cert_load_key32(pubkey_arg, "public key", kerrs)
+    if pinned_pub == nil
+      res.err_msg = "verify-cert: #{kerrs[0]}"
+      return res
+    end
+  end
+
+  sig_node = root.get("signature")
+  if sig_node == nil
+    if require_sig or pinned_pub != nil
+      res.err_msg = "verify-cert: certificate is unsigned, but signature verification was requested"
+      return res
+    end
+  else
+    if sig_node.kind != 6
+      res.err_msg = "verify-cert: 'signature' field must be an object"
+      return res
+    end
+    alg = sig_node.get_str("algorithm", "")
+    dom = sig_node.get_str("domain", "")
+    if alg != "ed25519-sha256" or dom != "hlc.proof_certificate.v1"
+      res.err_msg = "verify-cert: unsupported signature algorithm '#{alg}' or domain '#{dom}'"
+      return res
+    end
+    pub_hex = sig_node.get_str("public_key_hex", "")
+    sig_hex = sig_node.get_str("signature_hex", "")
+    pub_bytes = ed25519.ed_hex_decode(pub_hex)
+    sig_bytes = ed25519.ed_hex_decode(sig_hex)
+    if pub_bytes == nil
+      res.err_msg = "verify-cert: invalid 32-byte Ed25519 public_key_hex in signature"
+      return res
+    end
+    if pub_bytes.len != 32
+      res.err_msg = "verify-cert: invalid 32-byte Ed25519 public_key_hex in signature"
+      return res
+    end
+    if sig_bytes == nil
+      res.err_msg = "verify-cert: invalid 64-byte Ed25519 signature_hex in signature"
+      return res
+    end
+    if sig_bytes.len != 64
+      res.err_msg = "verify-cert: invalid 64-byte Ed25519 signature_hex in signature"
+      return res
+    end
+    if pinned_pub != nil
+      if !ed25519.ed_ct_eq(pub_bytes.as_slice, pinned_pub.as_slice)
+        res.err_msg = "verify-cert: certificate signer public key (#{pub_hex}) does not match expected --pubkey"
+        return res
+      end
+    end
+    sig_msg = "hlc.proof_certificate.v1:#{recorded_sha}"
+    if !ed25519.ed25519_verify_msg(pub_bytes.as_slice, cert_str_bytes(sig_msg), sig_bytes.as_slice)
+      res.err_msg = "verify-cert: Ed25519 signature verification failed"
+      return res
+    end
+    res.signed = true
+    res.signer_pub_hex = pub_hex
+  end
+
+  # 3. Verify transitive source Merkle tree against files on disk
+  sm = root.get("source_merkle")
+  if sm == nil
+    res.err_msg = "verify-cert: missing 'source_merkle' section"
+    return res
+  end
+  if sm.kind != 6
+    res.err_msg = "verify-cert: 'source_merkle' must be an object"
+    return res
+  end
+  mods_node = sm.get("modules")
+  if mods_node == nil
+    res.err_msg = "verify-cert: 'source_merkle.modules' must be a non-empty array"
+    return res
+  end
+  if mods_node.kind != 5 or mods_node.items.len == 0
+    res.err_msg = "verify-cert: 'source_merkle.modules' must be a non-empty array"
+    return res
+  end
+  transcript = "hlc-merkle-v1\n"
+  mi: Usize = 0
+  while mi < mods_node.items.len
+    mitem = mods_node.items[mi]
+    if mitem.kind != 6
+      res.err_msg = "verify-cert: invalid module entry in 'source_merkle.modules'"
+      return res
+    end
+    mpath = mitem.get_str("path", "")
+    mbytes = mitem.get_int("bytes", -1)
+    msha = mitem.get_str("sha256", "")
+    msrc = os.read_file(mpath)
+    if msrc == nil
+      res.err_msg = "verify-cert: missing source module '#{mpath}' referenced by certificate"
+      return res
+    end
+    actual_sha = cert_sha256_str(msrc)
+    if msrc.len.to_i64 != mbytes or actual_sha != msha
+      res.err_msg = "verify-cert: source hash mismatch for '#{mpath}' (expected #{msha}, actual #{actual_sha})"
+      return res
+    end
+    transcript = "#{transcript}mod:#{mpath}:#{msrc.len}:#{actual_sha}\n"
+    mi += 1
+  end
+  lock_path = sm.get_str("h_lock_path", "")
+  lock_sha = sm.get_str("h_lock_sha256", "")
+  if lock_sha.len > 0
+    ltxt = os.read_file(lock_path)
+    if ltxt == nil
+      res.err_msg = "verify-cert: missing lockfile '#{lock_path}' referenced by certificate"
+      return res
+    end
+    actual_lsha = cert_sha256_str(ltxt)
+    if actual_lsha != lock_sha
+      res.err_msg = "verify-cert: h.lock hash mismatch for '#{lock_path}' (expected #{lock_sha}, actual #{actual_lsha})"
+      return res
+    end
+    transcript = "#{transcript}lock:#{lock_path}:#{ltxt.len}:#{actual_lsha}\n"
+  end
+  expected_merkle = sm.get_str("merkle_root_sha256", "")
+  actual_merkle = cert_sha256_str(transcript)
+  if actual_merkle != expected_merkle
+    res.err_msg = "verify-cert: source Merkle root mismatch (expected #{expected_merkle}, actual #{actual_merkle})"
+    return res
+  end
+  res.merkle_root = actual_merkle
+  res.modules_verified = mods_node.items.len.to_i64
+
+  # 4. Verify compiled artifact SHA-256 when provided or present on disk
+  art = root.get("artifact")
+  if art != nil
+    if art.kind == 6
+      akind = art.get_str("kind", "check_only")
+      if akind != "check_only"
+        asha = art.get_str("sha256", "")
+        apath = artifact_override
+        if apath.len == 0
+          apath = art.get_str("path", "")
+        end
+        if artifact_override.len > 0 or (apath.len > 0 and os.file_exists(apath))
+          abytes = os.read_file_bytes(apath)
+          if abytes == nil
+            res.err_msg = "verify-cert: cannot read artifact '#{apath}' for SHA-256 verification"
+            return res
+          end
+          actual_asha = pkg_archive.pkg_sha256_hex(abytes.as_slice)
+          if actual_asha != asha
+            res.err_msg = "verify-cert: artifact SHA-256 mismatch for '#{apath}' (expected #{asha}, actual #{actual_asha})"
+            return res
+          end
+        end
+      elsif artifact_override.len > 0
+        res.err_msg = "verify-cert: --artifact '#{artifact_override}' supplied, but certificate has check_only artifact metadata"
+        return res
+      end
+    end
+  end
+
+  # 5. Replay frontend compiler proof obligations & C-ABI layout verification from scratch
+  comp = root.get("compiler")
+  obs_recorded = root.get("obligations")
+  if comp == nil
+    res.err_msg = "verify-cert: missing 'compiler' section"
+    return res
+  end
+  if obs_recorded == nil
+    res.err_msg = "verify-cert: missing 'obligations' section"
+    return res
+  end
+  if comp.kind != 6 or obs_recorded.kind != 6
+    res.err_msg = "verify-cert: 'compiler' and 'obligations' must be objects"
+    return res
+  end
+  entry_path = comp.get_str("entry_path", "")
+  target_triple = comp.get_str("target_triple", "")
+  no_gc_mode = comp.get_bool("no_gc", false)
+  freestanding_mode = comp.get_bool("freestanding", false)
+
+  cfg_flags = Array[String].new()
+  cfgs_node = comp.get("cfg_flags")
+  if cfgs_node != nil
+    if cfgs_node.kind == 5
+      ci: Usize = 0
+      while ci < cfgs_node.items.len
+        if cfgs_node.items[ci].kind == 4
+          cfg_flags.push(cfgs_node.items[ci].str_val)
+        end
+        ci += 1
+      end
+    end
+  end
+
+  ti_load = ast.parse_target_triple(target_triple, os.os_name(), os.arch_name())
+  ti_load.is_nogc = no_gc_mode or freestanding_mode
+  ti_load.is_freestanding = freestanding_mode
+  cfi: Usize = 0
+  while cfi < cfg_flags.len
+    ti_load.add_flag(cfg_flags[cfi])
+    cfi += 1
+  end
+
+  ldr = ModuleLoader.new()
+  ldr.set_target_info(ti_load)
+  incs_node = comp.get("include_dirs")
+  if incs_node != nil
+    if incs_node.kind == 5
+      ii: Usize = 0
+      while ii < incs_node.items.len
+        if incs_node.items[ii].kind == 4
+          ldr.add_search_dir(incs_node.items[ii].str_val)
+        end
+        ii += 1
+      end
+    end
+  end
+  deps_node = comp.get("dependencies")
+  if deps_node != nil
+    if deps_node.kind == 5
+      di: Usize = 0
+      while di < deps_node.items.len
+        d_it = deps_node.items[di]
+        if d_it.kind == 6
+          ldr.add_dep(d_it.get_str("name", ""), d_it.get_str("dir", ""))
+        end
+        di += 1
+      end
+    end
+  end
+
+  eid = ldr.load_file(entry_path, true)
+  if eid < 0 or ldr.err_msg != nil
+    lmsg = ldr.err_msg ?? "failed to load entry module"
+    res.err_msg = "verify-cert: replay module load failed: #{lmsg}"
+    return res
+  end
+
+  tc = TypeChecker.new()
+  tc.set_target_triple(target_triple)
+  cfi2: Usize = 0
+  while cfi2 < cfg_flags.len
+    tc.add_cfg_flag(cfg_flags[cfi2])
+    cfi2 += 1
+  end
+  if freestanding_mode
+    tc.enable_freestanding()
+  elsif no_gc_mode
+    tc.enable_no_gc()
+  end
+  tc.check_modules(ldr.mods)
+  if tc.has_err()
+    dmsg = "typecheck failed"
+    if tc.diags.len > 0
+      dmsg = tc.diags[0].msg
+    end
+    res.err_msg = "verify-cert: replay static verification failed: #{dmsg}"
+    return res
+  end
+
+  obs_replayed = cert_build_obligations_json(tc)
+  if mcp_json.mcp_json_canonical(obs_replayed) != mcp_json.mcp_json_canonical(obs_recorded)
+    res.err_msg = "verify-cert: replayed compiler proof obligations/ABI witnesses do not match certificate claims"
+    return res
+  end
+
+  nogc_sec = obs_replayed.get("nogc_allocation_freedom")
+  if nogc_sec != nil
+    res.nogc_verified = nogc_sec.get_int("nogc_function_count", 0)
+  end
+  abi_sec = obs_replayed.get("c_abi_layout_witnesses")
+  if abi_sec != nil
+    res.abi_types_verified = abi_sec.get_int("abi_type_count", 0)
+  end
+
+  res.ok = true
+  res
+end

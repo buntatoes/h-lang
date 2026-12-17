@@ -1,0 +1,1196 @@
+# Built-in Model Context Protocol (MCP) JSON-RPC 2.0 server for `hlc --mcp`.
+# Safe-by-default: strictly static analysis, cross-target C-ABI layout inspection,
+# C11/LLVM IR emission, compilation, and SHA-256 + Ed25519 proof certificate
+# emission/verification unless `--mcp-allow-exec` is explicitly enabled.
+
+import os
+import ast
+import loader
+import manifest
+import pkg_archive
+import pkg
+import typecheck
+import c_emit
+@[cfg(not(no_llvm))]
+import codegen
+import ed25519
+import mcp_json
+import cert
+
+@[cfg(not(no_llvm))]
+def mcp_has_llvm() -> Bool
+  true
+end
+
+@[cfg(no_llvm)]
+def mcp_has_llvm() -> Bool
+  false
+end
+
+@[cfg(not(no_llvm))]
+def mcp_emit_llvm_ir_str(
+  entry_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  cfg_flags: Array[String],
+  err_out: Array[String]
+) -> String?
+  cg = Codegen.new(entry_path)
+  defer cg.dispose()
+  cg.set_target_triple(target_triple)
+  i: Usize = 0
+  while i < cfg_flags.len
+    cg.add_cfg_flag(cfg_flags[i])
+    i += 1
+  end
+  if freestanding_mode
+    cg.enable_freestanding()
+  elsif no_gc_mode
+    cg.enable_no_gc()
+  end
+  cg.compile_checked(tc, mods)
+  cerr = cg.err_msg
+  if cerr != nil
+    err_out.push(cerr)
+    return nil
+  end
+  ir = cg.verify_and_print_ir()
+  if ir == nil
+    verr = cg.err_msg ?? "LLVM IR verification failed"
+    err_out.push(verr)
+    return nil
+  end
+  ir
+end
+
+@[cfg(no_llvm)]
+def mcp_emit_llvm_ir_str(
+  entry_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  target_triple: String,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  cfg_flags: Array[String],
+  err_out: Array[String]
+) -> String?
+  _ = entry_path
+  _ = tc
+  _ = mods
+  _ = target_triple
+  _ = no_gc_mode
+  _ = freestanding_mode
+  _ = cfg_flags
+  err_out.push("this hlc binary was built without LLVM; request format='c' instead")
+  nil
+end
+
+def mcp_has_prefix(s: String, pre: String) -> Bool
+  if s.len < pre.len
+    return false
+  end
+  s.slice(0, pre.len).to_string == pre
+end
+
+def mcp_str_contains(s: String, sub: String) -> Bool
+  if sub.len == 0
+    return true
+  end
+  if sub.len > s.len
+    return false
+  end
+  limit = s.len - sub.len
+  i: Usize = 0
+  while i <= limit
+    if s.slice(i, i + sub.len).to_string == sub
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def mcp_check_root_confined(raw_path: String, mcp_root: String) -> Bool
+  if mcp_root.len == 0
+    return true
+  end
+  root_abs = os.realpath_os(mcp_root)
+  base_root = loader.ml_canonicalize_mod_path(mcp_root)
+  if root_abs.len > 0
+    base_root = loader.ml_canonicalize_mod_path(root_abs)
+  end
+
+  cand = raw_path
+  if !(cand.len > 0 and (cand[0] == '/' or cand[0] == '\\')) and !(cand.len >= 2 and cand[1] == ':')
+    cand = "#{base_root}/#{cand}"
+  end
+  norm = loader.ml_canonicalize_mod_path(cand)
+  if norm == base_root
+    return true
+  end
+  if base_root == "/"
+    return mcp_has_prefix(norm, "/")
+  end
+  mcp_has_prefix(norm, "#{base_root}/")
+end
+
+def mcp_extract_str_array(args: McpJson, key: String) -> Array[String]
+  out = Array[String].new()
+  v = args.get(key)
+  if v != nil
+    if v.kind == 5
+      i: Usize = 0
+      while i < v.items.len
+        if v.items[i].kind == 4
+          out.push(v.items[i].str_val)
+        end
+        i += 1
+      end
+    end
+  end
+  out
+end
+
+class McpCheckedUnit
+  ok: Bool
+  entry_path: String
+  proj_dir: String
+  target_triple: String
+  no_gc: Bool
+  freestanding: Bool
+  cfg_flags: Array[String]
+  inc_dirs: Array[String]
+  dep_names: Array[String]
+  dep_dirs: Array[String]
+  loader: ModuleLoader
+  tc: TypeChecker
+  load_err: String
+
+  def initialize()
+    @ok = false
+    @entry_path = ""
+    @proj_dir = ""
+    @target_triple = ""
+    @no_gc = false
+    @freestanding = false
+    @cfg_flags = Array[String].new()
+    @inc_dirs = Array[String].new()
+    @dep_names = Array[String].new()
+    @dep_dirs = Array[String].new()
+    @loader = ModuleLoader.new()
+    @tc = TypeChecker.new()
+    @load_err = ""
+  end
+end
+
+def mcp_load_and_check(args: McpJson, mcp_root: String) -> McpCheckedUnit
+  u = McpCheckedUnit.new()
+  raw_path = args.get_str("path", "")
+  src_node = args.get("source_text")
+  has_src = false
+  src_text = ""
+  if src_node != nil
+    if src_node.kind == 4
+      has_src = true
+      src_text = src_node.str_val
+    end
+  end
+
+  if raw_path.len == 0 and !has_src
+    u.load_err = "expected 'path' (.hln file or project directory) or 'source_text'"
+    return u
+  end
+
+  if raw_path.len > 0 and mcp_root.len > 0 and !mcp_check_root_confined(raw_path, mcp_root)
+    u.load_err = "path '#{raw_path}' is outside configured --mcp-root '#{mcp_root}'"
+    return u
+  end
+
+  u.target_triple = args.get_str("target", "")
+  if u.target_triple.len == 0 and os.os_name() == "windows"
+    if os.arch_name() == "aarch64"
+      u.target_triple = "aarch64-pc-windows-msvc"
+    else
+      u.target_triple = "x86_64-pc-windows-msvc"
+    end
+  end
+  u.freestanding = args.get_bool("freestanding", false)
+  u.no_gc = args.get_bool("no_gc", false) or u.freestanding
+  u.cfg_flags = mcp_extract_str_array(args, "cfg")
+  u.inc_dirs = mcp_extract_str_array(args, "include_dirs")
+
+  input_path = raw_path
+  if input_path.len == 0
+    if mcp_root.len > 0
+      input_path = "#{loader.ml_strip_trailing_slash(mcp_root)}/__mcp_inline__.hln"
+    else
+      input_path = "__mcp_inline__.hln"
+    end
+  elsif mcp_root.len > 0 and !(input_path.len > 0 and (input_path[0] == '/' or input_path[0] == '\\')) and !(input_path.len >= 2 and input_path[1] == ':')
+    if !os.file_exists(input_path) and os.file_exists("#{loader.ml_strip_trailing_slash(mcp_root)}/#{input_path}")
+      input_path = "#{loader.ml_strip_trailing_slash(mcp_root)}/#{input_path}"
+    end
+  end
+
+  if !has_src and !loader.ml_has_suffix(input_path, ".hln") and os.file_exists("#{loader.ml_strip_trailing_slash(input_path)}/h.toml")
+    mproj = loader.ml_strip_trailing_slash(input_path)
+    u.proj_dir = mproj
+    mcfg = manifest.load_manifest_data(mproj)
+    if mcfg.found
+      merr = mcfg.err_msg
+      if merr != nil
+        u.load_err = merr
+        return u
+      end
+      if mcfg.entry.len > 0
+        if mproj == "."
+          input_path = mcfg.entry
+        else
+          input_path = "#{mproj}/#{mcfg.entry}"
+        end
+      end
+      if mcfg.nogc
+        u.no_gc = true
+      end
+      if mcfg.freestanding
+        u.freestanding = true
+        u.no_gc = true
+      end
+      src_inc = "#{mproj}/src"
+      if mproj == "."
+        src_inc = "src"
+      end
+      if os.is_dir(src_inc)
+        u.inc_dirs.push(src_inc)
+      end
+      perr = PkgErrBox.new()
+      if !pkg.resolve_project_dependencies_ex(mproj, true, true, false, false, u.dep_names, u.dep_dirs, perr)
+        u.load_err = perr.msg ?? "dependency resolution failed (run 'hlpkg sync' first)"
+        return u
+      end
+    end
+  end
+
+  u.entry_path = loader.ml_resolve_entry_path(input_path)
+  if !loader.ml_has_suffix(u.entry_path, ".hln")
+    u.load_err = "unsupported source file '#{u.entry_path}' (expected '.hln' file or directory containing h.toml)"
+    return u
+  end
+
+  ti = ast.parse_target_triple(u.target_triple, os.os_name(), os.arch_name())
+  ti.is_nogc = u.no_gc
+  ti.is_freestanding = u.freestanding
+  ci: Usize = 0
+  while ci < u.cfg_flags.len
+    ti.add_flag(u.cfg_flags[ci])
+    ci += 1
+  end
+
+  u.loader.set_target_info(ti)
+  if has_src
+    u.loader.set_overlay(u.entry_path, src_text)
+  end
+  ii: Usize = 0
+  while ii < u.inc_dirs.len
+    u.loader.add_search_dir(u.inc_dirs[ii])
+    ii += 1
+  end
+  di: Usize = 0
+  while di < u.dep_names.len and di < u.dep_dirs.len
+    u.loader.add_dep(u.dep_names[di], u.dep_dirs[di])
+    di += 1
+  end
+
+  eid = u.loader.load_file(u.entry_path, true)
+  if eid < 0 or u.loader.err_msg != nil
+    u.load_err = u.loader.err_msg ?? "failed to load '#{u.entry_path}'"
+    return u
+  end
+
+  u.tc.set_target_triple(u.target_triple)
+  ci2: Usize = 0
+  while ci2 < u.cfg_flags.len
+    u.tc.add_cfg_flag(u.cfg_flags[ci2])
+    ci2 += 1
+  end
+  if u.freestanding
+    u.tc.enable_freestanding()
+  elsif u.no_gc
+    u.tc.enable_no_gc()
+  end
+  u.tc.check_modules(u.loader.mods)
+  if !u.tc.has_err()
+    u.ok = true
+  end
+  u
+end
+
+def mcp_diags_json(u: McpCheckedUnit) -> McpJson
+  arr = mcp_json.mj_arr()
+  if u.load_err.len > 0
+    d = mcp_json.mj_obj()
+    d.put("file", mcp_json.mj_str(u.entry_path))
+    d.put("line", mcp_json.mj_int(1))
+    d.put("message", mcp_json.mj_str(u.load_err))
+    d.put("formatted", mcp_json.mj_str(u.load_err))
+    arr.add(d)
+    return arr
+  end
+  i: Usize = 0
+  while i < u.tc.diags.len
+    td = u.tc.diags[i]
+    d = mcp_json.mj_obj()
+    d.put("file", mcp_json.mj_str(td.file_path))
+    d.put("line", mcp_json.mj_int(td.line))
+    d.put("message", mcp_json.mj_str(td.msg))
+    d.put("formatted", mcp_json.mj_str(td.formatted))
+    arr.add(d)
+    i += 1
+  end
+  arr
+end
+
+# ---------- JSON Schema Helpers for tools/list ----------
+
+def mcp_prop_str(desc: String) -> McpJson
+  o = mcp_json.mj_obj()
+  o.put("type", mcp_json.mj_str("string"))
+  o.put("description", mcp_json.mj_str(desc))
+  o
+end
+
+def mcp_prop_bool(desc: String) -> McpJson
+  o = mcp_json.mj_obj()
+  o.put("type", mcp_json.mj_str("boolean"))
+  o.put("description", mcp_json.mj_str(desc))
+  o
+end
+
+def mcp_prop_int(desc: String) -> McpJson
+  o = mcp_json.mj_obj()
+  o.put("type", mcp_json.mj_str("integer"))
+  o.put("description", mcp_json.mj_str(desc))
+  o
+end
+
+def mcp_prop_str_arr(desc: String) -> McpJson
+  o = mcp_json.mj_obj()
+  o.put("type", mcp_json.mj_str("array"))
+  it = mcp_json.mj_obj()
+  it.put("type", mcp_json.mj_str("string"))
+  o.put("items", it)
+  o.put("description", mcp_json.mj_str(desc))
+  o
+end
+
+def mcp_make_tool_def(name: String, desc: String, props: McpJson, req_keys: Array[String]) -> McpJson
+  t = mcp_json.mj_obj()
+  t.put("name", mcp_json.mj_str(name))
+  t.put("description", mcp_json.mj_str(desc))
+  schema = mcp_json.mj_obj()
+  schema.put("type", mcp_json.mj_str("object"))
+  schema.put("properties", props)
+  if req_keys.len > 0
+    rarr = mcp_json.mj_arr()
+    i: Usize = 0
+    while i < req_keys.len
+      rarr.add(mcp_json.mj_str(req_keys[i]))
+      i += 1
+    end
+    schema.put("required", rarr)
+  end
+  t.put("inputSchema", schema)
+  t
+end
+
+def mcp_build_tools_list(allow_exec: Bool) -> McpJson
+  tools = mcp_json.mj_arr()
+  empty_req = Array[String].new()
+
+  # 1. hl_check
+  p_chk = mcp_json.mj_obj()
+  p_chk.put("path", mcp_prop_str("Path to .hln file or directory containing h.toml"))
+  p_chk.put("source_text", mcp_prop_str("Optional unsaved in-memory .hln source text overlay"))
+  p_chk.put("target", mcp_prop_str("Optional target triple (e.g. x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)"))
+  p_chk.put("no_gc", mcp_prop_bool("Verify under --no-gc mode"))
+  p_chk.put("freestanding", mcp_prop_bool("Verify under --freestanding mode"))
+  p_chk.put("cfg", mcp_prop_str_arr("Optional --cfg feature flags"))
+  p_chk.put("include_dirs", mcp_prop_str_arr("Optional -I module search directories"))
+  tools.add(mcp_make_tool_def("hl_check", "Run hlc frontend parser, typechecker, @[nogc] allocation checker, static_assert evaluator, and Pass 2d lexical with_arena region verifier in-memory.", p_chk, empty_req))
+
+  # 2. hl_abi_layout
+  p_abi = mcp_json.mj_obj()
+  p_abi.put("path", mcp_prop_str("Path to .hln file or project directory"))
+  p_abi.put("source_text", mcp_prop_str("Optional in-memory .hln source text"))
+  p_abi.put("target", mcp_prop_str("Target triple for C-ABI layout evaluation (e.g. x86_64-pc-windows-msvc, x86_64-unknown-freebsd)"))
+  p_abi.put("type_name", mcp_prop_str("Optional struct/union/enum name filter"))
+  p_abi.put("symbol_prefix", mcp_prop_str("Optional C header symbol prefix"))
+  p_abi.put("emit_c_header", mcp_prop_bool("Include generated C header preview"))
+  p_abi.put("no_gc", mcp_prop_bool("Enable --no-gc mode"))
+  p_abi.put("freestanding", mcp_prop_bool("Enable --freestanding mode"))
+  tools.add(mcp_make_tool_def("hl_abi_layout", "Compute exact struct/union/enum byte sizes, alignments, per-field offsets, and optional C header declarations for any target triple.", p_abi, empty_req))
+
+  # 3. hl_inspect_symbols
+  p_sym = mcp_json.mj_obj()
+  p_sym.put("path", mcp_prop_str("Path to .hln file or project directory"))
+  p_sym.put("source_text", mcp_prop_str("Optional in-memory .hln source text"))
+  p_sym.put("target", mcp_prop_str("Optional target triple"))
+  p_sym.put("filter", mcp_prop_str("Optional substring filter on symbol names"))
+  p_sym.put("only_nogc", mcp_prop_bool("Return only @[nogc] functions"))
+  p_sym.put("only_exports", mcp_prop_bool("Return only @[export] C-ABI symbols"))
+  tools.add(mcp_make_tool_def("hl_inspect_symbols", "List typed functions, methods, structs, enums, @[nogc] status, @[export] C-ABI names, and Pass 2d region escape summaries.", p_sym, empty_req))
+
+  # 4. hl_emit_ir
+  p_ir = mcp_json.mj_obj()
+  p_ir.put("path", mcp_prop_str("Path to .hln file or project directory"))
+  p_ir.put("source_text", mcp_prop_str("Optional in-memory .hln source text"))
+  p_ir.put("format", mcp_prop_str("IR format to emit: 'c' (portable C11) or 'llvm' (verified LLVM IR)"))
+  p_ir.put("target", mcp_prop_str("Optional target triple"))
+  p_ir.put("no_gc", mcp_prop_bool("Enable --no-gc mode"))
+  p_ir.put("freestanding", mcp_prop_bool("Enable --freestanding mode"))
+  p_ir.put("max_bytes", mcp_prop_int("Maximum IR text bytes to return (default 65536)"))
+  tools.add(mcp_make_tool_def("hl_emit_ir", "Emit portable C11 or verified LLVM IR in-memory for inspection without writing temporary files.", p_ir, empty_req))
+
+  # 5. hl_build
+  p_bld = mcp_json.mj_obj()
+  p_bld.put("path", mcp_prop_str("Input .hln file or project directory"))
+  p_bld.put("output", mcp_prop_str("Output path (must stay inside --mcp-root when configured)"))
+  p_bld.put("target", mcp_prop_str("Optional target triple"))
+  p_bld.put("opt_level", mcp_prop_int("Optimization level 0..3 (default 2)"))
+  p_bld.put("emit_obj_only", mcp_prop_bool("Compile object file only (-c)"))
+  p_bld.put("shared", mcp_prop_bool("Build shared library (--shared)"))
+  p_bld.put("static_lib", mcp_prop_bool("Build static archive (--static-lib)"))
+  p_bld.put("no_gc", mcp_prop_bool("Build with --no-gc"))
+  p_bld.put("freestanding", mcp_prop_bool("Build with --freestanding"))
+  p_bld.put("cert_out", mcp_prop_str("Optional .hlcert.json output path"))
+  p_bld.put("cert_key", mcp_prop_str("Optional Ed25519 private seed file or 64-char hex seed for signing cert_out"))
+  tools.add(mcp_make_tool_def("hl_build", "Compile an H target without executing the resulting binary, optionally emitting an Ed25519-signed proof certificate.", p_bld, ["path"]))
+
+  # 6. hl_emit_cert
+  p_ec = mcp_json.mj_obj()
+  p_ec.put("path", mcp_prop_str("Path to .hln file or project directory"))
+  p_ec.put("cert_out", mcp_prop_str("Optional path to write .hlcert.json on disk"))
+  p_ec.put("cert_key", mcp_prop_str("Optional Ed25519 private seed file (.key) or 64-char hex seed"))
+  p_ec.put("target", mcp_prop_str("Optional target triple"))
+  p_ec.put("no_gc", mcp_prop_bool("Verify under --no-gc mode"))
+  p_ec.put("freestanding", mcp_prop_bool("Verify under --freestanding mode"))
+  p_ec.put("cfg", mcp_prop_str_arr("Optional --cfg flags"))
+  p_ec.put("include_dirs", mcp_prop_str_arr("Optional -I module search directories"))
+  tools.add(mcp_make_tool_def("hl_emit_cert", "Discharge frontend static safety, region non-escape, static_assert, and C-ABI layout obligations and emit a SHA-256 + optional RFC 8032 Ed25519 proof certificate.", p_ec, ["path"]))
+
+  # 7. hl_verify_cert
+  p_vc = mcp_json.mj_obj()
+  p_vc.put("cert_path", mcp_prop_str("Path to .hlcert.json certificate file"))
+  p_vc.put("pubkey", mcp_prop_str("Optional Ed25519 public key file (.pub) or 64-char hex public key"))
+  p_vc.put("require_sig", mcp_prop_bool("Require valid RFC 8032 Ed25519 signature"))
+  p_vc.put("artifact_path", mcp_prop_str("Optional compiled artifact path to verify against artifact.sha256"))
+  tools.add(mcp_make_tool_def("hl_verify_cert", "Independently verify a .hlcert.json proof certificate: canonical SHA-256, RFC 8032 Ed25519 signature, transitive source Merkle hashes, artifact SHA-256, and replayed compiler proof obligations.", p_vc, ["cert_path"]))
+
+  # 8. hl_run_tests (only advertised when --mcp-allow-exec is active)
+  if allow_exec
+    p_tst = mcp_json.mj_obj()
+    p_tst.put("path", mcp_prop_str("Test file (*_test.hln) or directory"))
+    p_tst.put("no_gc", mcp_prop_bool("Run under --no-gc"))
+    tools.add(mcp_make_tool_def("hl_run_tests", "Compile and execute H unit tests via `hlc test` (enabled via --mcp-allow-exec).", p_tst, empty_req))
+  end
+
+  tools
+end
+
+# ---------- Tool Execution Handlers ----------
+
+def mcp_wrap_tool_result(payload: McpJson, is_err: Bool) -> McpJson
+  res = mcp_json.mj_obj()
+  content = mcp_json.mj_arr()
+  item = mcp_json.mj_obj()
+  item.put("type", mcp_json.mj_str("text"))
+  item.put("text", mcp_json.mj_str(mcp_json.mcp_json_stringify_line(payload)))
+  content.add(item)
+  res.put("content", content)
+  res.put("structuredContent", payload)
+  res.put("isError", mcp_json.mj_bool(is_err))
+  res
+end
+
+def mcp_tool_error(msg: String) -> McpJson
+  o = mcp_json.mj_obj()
+  o.put("ok", mcp_json.mj_bool(false))
+  o.put("error", mcp_json.mj_str(msg))
+  mcp_wrap_tool_result(o, true)
+end
+
+def mcp_call_check(args: McpJson, mcp_root: String) -> McpJson
+  u = mcp_load_and_check(args, mcp_root)
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(u.ok))
+  out.put("entry_path", mcp_json.mj_str(u.entry_path))
+  out.put("target_arch", mcp_json.mj_str(u.tc.target_info.arch))
+  out.put("target_os", mcp_json.mj_str(u.tc.target_info.os))
+  out.put("target_abi", mcp_json.mj_str(u.tc.target_info.abi))
+  out.put("modules_loaded", mcp_json.mj_int(u.loader.mods.len.to_i64))
+  out.put("functions_checked", mcp_json.mj_int(u.tc.fns.len.to_i64))
+  out.put("region_passes", mcp_json.mj_int(u.tc.cert_region_passes))
+  out.put("static_asserts_verified", mcp_json.mj_int(u.tc.cert_static_asserts.len.to_i64))
+  out.put("diagnostics", mcp_diags_json(u))
+  mcp_wrap_tool_result(out, !u.ok)
+end
+
+def mcp_call_abi_layout(args: McpJson, mcp_root: String) -> McpJson
+  u = mcp_load_and_check(args, mcp_root)
+  if !u.ok
+    out_e = mcp_json.mj_obj()
+    out_e.put("ok", mcp_json.mj_bool(false))
+    out_e.put("diagnostics", mcp_diags_json(u))
+    return mcp_wrap_tool_result(out_e, true)
+  end
+
+  filter_name = args.get_str("type_name", "")
+  types_arr = mcp_json.mj_arr()
+  i: Usize = 0
+  while i < u.tc.aggs.len
+    ae = u.tc.aggs[i]
+    if filter_name.len == 0 or ae.decl.name == filter_name or ae.sym_name == filter_name
+      lay = u.tc.tc_compute_agg_layout(ae)
+      to = mcp_json.mj_obj()
+      to.put("name", mcp_json.mj_str(ae.decl.name))
+      to.put("symbol", mcp_json.mj_str(ae.sym_name))
+      kind_s = "struct"
+      if ae.decl.is_class
+        kind_s = "class"
+      elsif ae.decl.is_union
+        kind_s = "union"
+      end
+      to.put("kind", mcp_json.mj_str(kind_s))
+      to.put("repr_c", mcp_json.mj_bool(ae.decl.repr_c))
+      to.put("packed", mcp_json.mj_bool(ae.decl.is_packed))
+      to.put("total_bytes", mcp_json.mj_u64(lay.total_bytes))
+      to.put("abi_align_bytes", mcp_json.mj_u64(lay.abi_align_bytes))
+      f_arr = mcp_json.mj_arr()
+      fi: Usize = 0
+      while fi < ae.decl.fields.len
+        f = ae.decl.fields[fi]
+        fo = mcp_json.mj_obj()
+        fo.put("name", mcp_json.mj_str(f.name))
+        fo.put("type", mcp_json.mj_str(cert.cert_format_type(f.ty)))
+        if !ae.decl.is_class
+          boff: U64 = 0
+          bitoff: U64 = 0
+          if fi < lay.field_byte_offs.len
+            boff = lay.field_byte_offs[fi]
+          end
+          if fi < lay.field_abs_bits.len
+            bitoff = lay.field_abs_bits[fi]
+          end
+          fo.put("offset_bytes", mcp_json.mj_u64(boff))
+          fo.put("offset_bits", mcp_json.mj_u64(bitoff))
+        end
+        f_arr.add(fo)
+        fi += 1
+      end
+      to.put("fields", f_arr)
+      types_arr.add(to)
+    end
+    i += 1
+  end
+
+  enums_arr = mcp_json.mj_arr()
+  ei: Usize = 0
+  while ei < u.tc.enums.len
+    en = u.tc.enums[ei]
+    if filter_name.len == 0 or en.decl.name == filter_name
+      eo = mcp_json.mj_obj()
+      eo.put("name", mcp_json.mj_str(en.decl.name))
+      eo.put("has_payload", mcp_json.mj_bool(en.has_payload))
+      eo.put("repr", mcp_json.mj_str(en.repr_type))
+      eo.put("variant_count", mcp_json.mj_int(en.decl.variants.len.to_i64))
+      enums_arr.add(eo)
+    end
+    ei += 1
+  end
+
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(true))
+  out.put("target_arch", mcp_json.mj_str(u.tc.target_info.arch))
+  out.put("target_os", mcp_json.mj_str(u.tc.target_info.os))
+  out.put("target_abi", mcp_json.mj_str(u.tc.target_info.abi))
+  out.put("ptr_bits", mcp_json.mj_int(u.tc.target_info.ptr_bits.to_i64))
+  out.put("aggregates", types_arr)
+  out.put("enums", enums_arr)
+
+  if args.get_bool("emit_c_header", false)
+    ce = CEmitter.new()
+    ce.set_target_info(u.tc.target_info)
+    if u.freestanding
+      ce.enable_freestanding()
+    elsif u.no_gc
+      ce.enable_no_gc()
+    end
+    hdr = ce.emit_c_header(u.tc, u.loader.mods, args.get_str("symbol_prefix", ""))
+    if hdr != nil
+      out.put("c_header", mcp_json.mj_str(hdr))
+    end
+  end
+
+  mcp_wrap_tool_result(out, false)
+end
+
+def mcp_call_inspect_symbols(args: McpJson, mcp_root: String) -> McpJson
+  u = mcp_load_and_check(args, mcp_root)
+  if !u.ok
+    out_e = mcp_json.mj_obj()
+    out_e.put("ok", mcp_json.mj_bool(false))
+    out_e.put("diagnostics", mcp_diags_json(u))
+    return mcp_wrap_tool_result(out_e, true)
+  end
+
+  flt = args.get_str("filter", "")
+  only_nogc = args.get_bool("only_nogc", false)
+  only_exports = args.get_bool("only_exports", false)
+
+  fns_arr = mcp_json.mj_arr()
+  i: Usize = 0
+  while i < u.tc.fns.len
+    fe = u.tc.fns[i]
+    keep = true
+    if only_nogc and !fe.is_nogc
+      keep = false
+    end
+    if only_exports and !fe.is_export
+      keep = false
+    end
+    if flt.len > 0 and !mcp_str_contains(fe.sym_name, flt) and !mcp_str_contains(fe.short_name, flt)
+      keep = false
+    end
+    if keep
+      fo = mcp_json.mj_obj()
+      fo.put("name", mcp_json.mj_str(fe.short_name))
+      fo.put("symbol", mcp_json.mj_str(fe.sym_name))
+      fo.put("signature", mcp_json.mj_str(cert.cert_format_fn_sig(fe)))
+      fo.put("is_nogc", mcp_json.mj_bool(fe.is_nogc))
+      fo.put("is_extern", mcp_json.mj_bool(fe.is_extern))
+      fo.put("is_export", mcp_json.mj_bool(fe.is_export))
+      if fe.is_export
+        exp_n = fe.export_name
+        if exp_n.len == 0
+          exp_n = fe.sym_name
+        end
+        fo.put("export_name", mcp_json.mj_str(exp_n))
+      end
+      fo.put("region_ret_param_mask", mcp_json.mj_u64(fe.reg_ret_mask))
+      fo.put("region_gc_param_mask", mcp_json.mj_u64(fe.reg_gc_mask))
+      fo.put("region_stores_escape", mcp_json.mj_bool(fe.reg_store_any))
+      fns_arr.add(fo)
+    end
+    i += 1
+  end
+
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(true))
+  out.put("function_count", mcp_json.mj_int(fns_arr.items.len.to_i64))
+  out.put("functions", fns_arr)
+  mcp_wrap_tool_result(out, false)
+end
+
+def mcp_call_emit_ir(args: McpJson, mcp_root: String) -> McpJson
+  fmt = args.get_str("format", "c")
+  if fmt != "c" and fmt != "llvm"
+    return mcp_tool_error("unsupported format '#{fmt}' (expected 'c' or 'llvm')")
+  end
+  u = mcp_load_and_check(args, mcp_root)
+  if !u.ok
+    out_e = mcp_json.mj_obj()
+    out_e.put("ok", mcp_json.mj_bool(false))
+    out_e.put("diagnostics", mcp_diags_json(u))
+    return mcp_wrap_tool_result(out_e, true)
+  end
+
+  max_b_i = args.get_int("max_bytes", 65536)
+  if max_b_i <= 0
+    max_b_i = 65536
+  end
+  max_b = max_b_i.to_usize
+
+  ir_text: String? = nil
+  errs = Array[String].new()
+  if fmt == "c"
+    ce = CEmitter.new()
+    ce.set_target_info(u.tc.target_info)
+    if u.freestanding
+      ce.enable_freestanding()
+    elsif u.no_gc
+      ce.enable_no_gc()
+    end
+    ir_text = ce.emit_checked(u.tc, u.loader.mods)
+    if ir_text == nil
+      errs.push(ce.err_msg ?? "C11 emission failed")
+    end
+  else
+    ir_text = mcp_emit_llvm_ir_str(u.entry_path, u.tc, u.loader.mods, u.target_triple, u.no_gc, u.freestanding, u.cfg_flags, errs)
+  end
+
+  if ir_text == nil
+    emsg = "IR emission failed"
+    if errs.len > 0
+      emsg = errs[0]
+    end
+    return mcp_tool_error(emsg)
+  end
+
+  total_len = ir_text.len
+  truncated = false
+  shown = ir_text
+  if shown.len > max_b
+    shown = shown.slice(0, max_b).to_string
+    truncated = true
+  end
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(true))
+  out.put("format", mcp_json.mj_str(fmt))
+  out.put("total_bytes", mcp_json.mj_int(total_len.to_i64))
+  out.put("truncated", mcp_json.mj_bool(truncated))
+  out.put("ir", mcp_json.mj_str(shown))
+  mcp_wrap_tool_result(out, false)
+end
+
+def mcp_call_emit_cert(args: McpJson, mcp_root: String) -> McpJson
+  if args.get("source_text") != nil
+    return mcp_tool_error("hl_emit_cert requires on-disk source files ('path') so the certificate can attest verifiable file SHA-256 hashes")
+  end
+  cert_out = args.get_str("cert_out", "")
+  if cert_out.len > 0 and mcp_root.len > 0 and !mcp_check_root_confined(cert_out, mcp_root)
+    return mcp_tool_error("cert_out '#{cert_out}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+
+  u = mcp_load_and_check(args, mcp_root)
+  if !u.ok
+    out_e = mcp_json.mj_obj()
+    out_e.put("ok", mcp_json.mj_bool(false))
+    out_e.put("diagnostics", mcp_diags_json(u))
+    return mcp_wrap_tool_result(out_e, true)
+  end
+
+  bname = "c"
+  if mcp_has_llvm()
+    bname = "llvm"
+  end
+  errs = Array[String].new()
+  cobj = cert.cert_emit_json_obj(
+    u.tc,
+    u.loader.mods,
+    u.entry_path,
+    u.proj_dir,
+    bname,
+    u.target_triple,
+    "",
+    2,
+    u.no_gc,
+    u.freestanding,
+    u.cfg_flags,
+    u.inc_dirs,
+    u.dep_names,
+    u.dep_dirs,
+    "check_only",
+    "",
+    args.get_str("cert_key", ""),
+    errs
+  )
+  if cobj == nil
+    emsg = "failed to emit proof certificate"
+    if errs.len > 0
+      emsg = errs[0]
+    end
+    return mcp_tool_error(emsg)
+  end
+
+  if cert_out.len > 0
+    parent = os.parent_dir_os(cert_out)
+    if parent.len > 0 and parent != "." and !os.is_dir(parent)
+      _ = os.mkdir_all(parent)
+    end
+    if os.write_file(cert_out, mcp_json.mcp_json_stringify_pretty(cobj)) != 0
+      return mcp_tool_error("failed to write certificate to '#{cert_out}'")
+    end
+  end
+
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(true))
+  if cert_out.len > 0
+    out.put("cert_path", mcp_json.mj_str(loader.ml_canonicalize_mod_path(cert_out)))
+  end
+  out.put("certificate", cobj)
+  mcp_wrap_tool_result(out, false)
+end
+
+def mcp_call_verify_cert(args: McpJson, mcp_root: String) -> McpJson
+  cpath = args.get_str("cert_path", "")
+  if cpath.len == 0
+    return mcp_tool_error("missing required 'cert_path'")
+  end
+  if mcp_root.len > 0 and !mcp_check_root_confined(cpath, mcp_root)
+    return mcp_tool_error("cert_path '#{cpath}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+  art_p = args.get_str("artifact_path", "")
+  if art_p.len > 0 and mcp_root.len > 0 and !mcp_check_root_confined(art_p, mcp_root)
+    return mcp_tool_error("artifact_path '#{art_p}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+
+  vr = cert.verify_proof_certificate(
+    cpath,
+    args.get_str("pubkey", ""),
+    args.get_bool("require_sig", false),
+    art_p
+  )
+  out = mcp_json.mj_obj()
+  out.put("verified", mcp_json.mj_bool(vr.ok))
+  out.put("certificate_sha256", mcp_json.mj_str(vr.cert_sha256))
+  out.put("merkle_root_sha256", mcp_json.mj_str(vr.merkle_root))
+  out.put("signed", mcp_json.mj_bool(vr.signed))
+  if vr.signed
+    out.put("signer_public_key_hex", mcp_json.mj_str(vr.signer_pub_hex))
+  end
+  out.put("modules_verified", mcp_json.mj_int(vr.modules_verified))
+  out.put("nogc_functions_verified", mcp_json.mj_int(vr.nogc_verified))
+  out.put("abi_types_verified", mcp_json.mj_int(vr.abi_types_verified))
+  if !vr.ok
+    out.put("error", mcp_json.mj_str(vr.err_msg))
+  end
+  mcp_wrap_tool_result(out, !vr.ok)
+end
+
+def mcp_call_build(args: McpJson, mcp_root: String) -> McpJson
+  in_path = args.get_str("path", "")
+  if in_path.len == 0
+    return mcp_tool_error("missing required 'path'")
+  end
+  if mcp_root.len > 0 and !mcp_check_root_confined(in_path, mcp_root)
+    return mcp_tool_error("path '#{in_path}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+  out_path = args.get_str("output", "")
+  if out_path.len > 0 and mcp_root.len > 0 and !mcp_check_root_confined(out_path, mcp_root)
+    return mcp_tool_error("output '#{out_path}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+  cert_out = args.get_str("cert_out", "")
+  if cert_out.len > 0 and mcp_root.len > 0 and !mcp_check_root_confined(cert_out, mcp_root)
+    return mcp_tool_error("cert_out '#{cert_out}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+
+  self_exe = os.exe_path()
+  if self_exe.len == 0
+    return mcp_tool_error("cannot determine running hlc executable path")
+  end
+
+  # Pre-check in-memory first so diagnostics return as structured JSON without spawning a child
+  u = mcp_load_and_check(args, mcp_root)
+  if !u.ok
+    out_e = mcp_json.mj_obj()
+    out_e.put("ok", mcp_json.mj_bool(false))
+    out_e.put("diagnostics", mcp_diags_json(u))
+    return mcp_wrap_tool_result(out_e, true)
+  end
+
+  argv = Array[String].new()
+  argv.push(self_exe)
+  argv.push("build")
+  argv.push(in_path)
+  opt = args.get_int("opt_level", 2)
+  if opt <= 0
+    argv.push("-O0")
+  elsif opt == 1
+    argv.push("-O1")
+  elsif opt == 2
+    argv.push("-O2")
+  else
+    argv.push("-O3")
+  end
+  if args.get_bool("emit_obj_only", false)
+    argv.push("-c")
+  elsif args.get_bool("shared", false)
+    argv.push("--shared")
+  elsif args.get_bool("static_lib", false)
+    argv.push("--static-lib")
+  end
+  if args.get_bool("freestanding", false)
+    argv.push("--freestanding")
+  elsif args.get_bool("no_gc", false)
+    argv.push("--no-gc")
+  end
+  tgt = args.get_str("target", "")
+  if tgt.len > 0
+    argv.push("--target")
+    argv.push(tgt)
+  end
+  if out_path.len > 0
+    argv.push("-o")
+    argv.push(out_path)
+  end
+  if cert_out.len > 0
+    argv.push("--emit-cert")
+    argv.push(cert_out)
+  end
+  ckey = args.get_str("cert_key", "")
+  if ckey.len > 0
+    argv.push("--cert-key")
+    argv.push(ckey)
+  end
+
+  # Note: run_argv does not execute the compiled target (we pass 'build', never '--run'),
+  # and any compiler stderr goes strictly to fd 2, preserving MCP stdout purity.
+  rc = os.run_argv(self_exe, argv)
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(rc == 0))
+  out.put("exit_code", mcp_json.mj_int(rc.to_i64))
+  if out_path.len > 0
+    out.put("output", mcp_json.mj_str(out_path))
+  end
+  if cert_out.len > 0
+    out.put("cert_path", mcp_json.mj_str(cert_out))
+  end
+  mcp_wrap_tool_result(out, rc != 0)
+end
+
+def mcp_call_run_tests(args: McpJson, mcp_root: String, allow_exec: Bool) -> McpJson
+  if !allow_exec
+    return mcp_tool_error("execution disabled by default: start hlc with '--mcp --mcp-allow-exec' to allow running compiled test binaries")
+  end
+  tpath = args.get_str("path", "tests")
+  if mcp_root.len > 0 and !mcp_check_root_confined(tpath, mcp_root)
+    return mcp_tool_error("path '#{tpath}' is outside configured --mcp-root '#{mcp_root}'")
+  end
+  self_exe = os.exe_path()
+  if self_exe.len == 0
+    return mcp_tool_error("cannot determine running hlc executable path")
+  end
+  # Run via shell redirection of child stdout -> stderr or temp log file so child `puts` NEVER writes to MCP stdout!
+  log_path = "#{loader.ml_strip_trailing_slash(os.temp_dir())}/hlc_mcp_test_#{os.getpid()}.log"
+  sh_bin = "/bin/sh"
+  if os.os_name() == "windows"
+    return mcp_tool_error("hl_run_tests subprocess output capture over MCP stdio requires POSIX /bin/sh")
+  end
+  ng_flag = ""
+  if args.get_bool("no_gc", false)
+    ng_flag = "--no-gc"
+  end
+  argv = Array[String].new()
+  argv.push(sh_bin)
+  argv.push("-c")
+  argv.push("\"$1\" test $2 \"$3\" >\"$4\" 2>&1")
+  argv.push("hlc-mcp-test")
+  argv.push(self_exe)
+  argv.push(ng_flag)
+  argv.push(tpath)
+  argv.push(log_path)
+  rc = os.run_argv(sh_bin, argv)
+  captured = os.read_file(log_path) ?? ""
+  _ = os.remove_file(log_path)
+
+  out = mcp_json.mj_obj()
+  out.put("ok", mcp_json.mj_bool(rc == 0))
+  out.put("exit_code", mcp_json.mj_int(rc.to_i64))
+  out.put("output", mcp_json.mj_str(captured))
+  mcp_wrap_tool_result(out, rc != 0)
+end
+
+# ---------- JSON-RPC 2.0 Request Dispatcher ----------
+
+def mcp_jsonrpc_ok(req_id: McpJson, res_obj: McpJson) -> McpJson
+  r = mcp_json.mj_obj()
+  r.put("jsonrpc", mcp_json.mj_str("2.0"))
+  r.put("id", req_id)
+  r.put("result", res_obj)
+  r
+end
+
+def mcp_jsonrpc_err(req_id: McpJson, code: I64, msg: String) -> McpJson
+  r = mcp_json.mj_obj()
+  r.put("jsonrpc", mcp_json.mj_str("2.0"))
+  r.put("id", req_id)
+  e = mcp_json.mj_obj()
+  e.put("code", mcp_json.mj_int(code))
+  e.put("message", mcp_json.mj_str(msg))
+  r.put("error", e)
+  r
+end
+
+def mcp_compiler_info_json(mcp_root: String, allow_exec: Bool) -> McpJson
+  info = mcp_json.mj_obj()
+  info.put("compiler", mcp_json.mj_str("hlc"))
+  info.put("version", mcp_json.mj_str("0.4.2"))
+  info.put("language", mcp_json.mj_str("H"))
+  bname = "c"
+  if mcp_has_llvm()
+    bname = "llvm"
+  end
+  info.put("backend", mcp_json.mj_str(bname))
+  info.put("host_os", mcp_json.mj_str(os.os_name()))
+  info.put("host_arch", mcp_json.mj_str(os.arch_name()))
+  info.put("mcp_root", mcp_json.mj_str(mcp_root))
+  info.put("allow_exec", mcp_json.mj_bool(allow_exec))
+  info.put("proof_certificate_schema", mcp_json.mj_str("hlc.proof_certificate.v1"))
+  info.put("signature_algorithm", mcp_json.mj_str("ed25519-sha256"))
+  info
+end
+
+def mcp_dispatch_json(req: McpJson, mcp_root: String, allow_exec: Bool) -> McpJson?
+  if req.kind != 6
+    return mcp_jsonrpc_err(mcp_json.mj_null(), -32600, "Invalid Request: expected JSON object")
+  end
+  id_node = req.get("id")
+  method = req.get_str("method", "")
+  if method.len == 0
+    if id_node == nil
+      return nil
+    end
+    return mcp_jsonrpc_err(id_node, -32600, "Invalid Request: missing 'method'")
+  end
+
+  # JSON-RPC notifications (no 'id') must not receive responses
+  if id_node == nil
+    return nil
+  end
+
+  params = req.get("params") ?? mcp_json.mj_obj()
+
+  if method == "initialize"
+    client_ver = params.get_str("protocolVersion", "2025-03-26")
+    negotiated = "2025-03-26"
+    if client_ver == "2024-11-05" or client_ver == "2025-03-26" or client_ver == "2025-06-18"
+      negotiated = client_ver
+    end
+    res = mcp_json.mj_obj()
+    res.put("protocolVersion", mcp_json.mj_str(negotiated))
+    caps = mcp_json.mj_obj()
+    tcap = mcp_json.mj_obj()
+    tcap.put("listChanged", mcp_json.mj_bool(false))
+    rcap = mcp_json.mj_obj()
+    rcap.put("listChanged", mcp_json.mj_bool(false))
+    caps.put("tools", tcap)
+    caps.put("resources", rcap)
+    res.put("capabilities", caps)
+    sinfo = mcp_json.mj_obj()
+    sinfo.put("name", mcp_json.mj_str("hlc"))
+    sinfo.put("version", mcp_json.mj_str("0.4.2"))
+    res.put("serverInfo", sinfo)
+    exec_note = "static/compile-only mode (binary execution disabled)"
+    if allow_exec
+      exec_note = "execution enabled (--mcp-allow-exec)"
+    end
+    res.put("instructions", mcp_json.mj_str("Built-in H compiler (hlc) MCP server running in #{exec_note}. Use hl_check, hl_abi_layout, hl_inspect_symbols, hl_emit_ir, hl_build, hl_emit_cert, and hl_verify_cert."))
+    return mcp_jsonrpc_ok(id_node, res)
+  end
+
+  if method == "ping"
+    return mcp_jsonrpc_ok(id_node, mcp_json.mj_obj())
+  end
+
+  if method == "tools/list"
+    res = mcp_json.mj_obj()
+    res.put("tools", mcp_build_tools_list(allow_exec))
+    return mcp_jsonrpc_ok(id_node, res)
+  end
+
+  if method == "resources/list"
+    res = mcp_json.mj_obj()
+    rarr = mcp_json.mj_arr()
+    r0 = mcp_json.mj_obj()
+    r0.put("uri", mcp_json.mj_str("hlc://compiler/info"))
+    r0.put("name", mcp_json.mj_str("H Compiler & Proof Certificate Capabilities"))
+    r0.put("mimeType", mcp_json.mj_str("application/json"))
+    rarr.add(r0)
+    res.put("resources", rarr)
+    return mcp_jsonrpc_ok(id_node, res)
+  end
+
+  if method == "resources/read"
+    uri = params.get_str("uri", "")
+    if uri != "hlc://compiler/info"
+      return mcp_jsonrpc_err(id_node, -32602, "Unknown resource URI '#{uri}'")
+    end
+    res = mcp_json.mj_obj()
+    carr = mcp_json.mj_arr()
+    c0 = mcp_json.mj_obj()
+    c0.put("uri", mcp_json.mj_str(uri))
+    c0.put("mimeType", mcp_json.mj_str("application/json"))
+    c0.put("text", mcp_json.mj_str(mcp_json.mcp_json_stringify_line(mcp_compiler_info_json(mcp_root, allow_exec))))
+    carr.add(c0)
+    res.put("contents", carr)
+    return mcp_jsonrpc_ok(id_node, res)
+  end
+
+  if method == "tools/call"
+    tname = params.get_str("name", "")
+    targs = params.get("arguments") ?? mcp_json.mj_obj()
+    if targs.kind != 6
+      return mcp_jsonrpc_err(id_node, -32602, "Invalid tool 'arguments': expected JSON object")
+    end
+    if tname == "hl_check"
+      return mcp_jsonrpc_ok(id_node, mcp_call_check(targs, mcp_root))
+    elsif tname == "hl_abi_layout"
+      return mcp_jsonrpc_ok(id_node, mcp_call_abi_layout(targs, mcp_root))
+    elsif tname == "hl_inspect_symbols"
+      return mcp_jsonrpc_ok(id_node, mcp_call_inspect_symbols(targs, mcp_root))
+    elsif tname == "hl_emit_ir"
+      return mcp_jsonrpc_ok(id_node, mcp_call_emit_ir(targs, mcp_root))
+    elsif tname == "hl_build"
+      return mcp_jsonrpc_ok(id_node, mcp_call_build(targs, mcp_root))
+    elsif tname == "hl_emit_cert"
+      return mcp_jsonrpc_ok(id_node, mcp_call_emit_cert(targs, mcp_root))
+    elsif tname == "hl_verify_cert"
+      return mcp_jsonrpc_ok(id_node, mcp_call_verify_cert(targs, mcp_root))
+    elsif tname == "hl_run_tests"
+      return mcp_jsonrpc_ok(id_node, mcp_call_run_tests(targs, mcp_root, allow_exec))
+    else
+      return mcp_jsonrpc_err(id_node, -32602, "Unknown MCP tool '#{tname}'")
+    end
+  end
+
+  mcp_jsonrpc_err(id_node, -32601, "Method not found: '#{method}'")
+end
+
+def mcp_dispatch_line(raw_line: String, mcp_root: String, allow_exec: Bool) -> String?
+  errs = Array[String].new()
+  req = mcp_json.mcp_json_parse_ex(raw_line, errs)
+  if req == nil
+    emsg = "Parse error"
+    if errs.len > 0
+      emsg = errs[0]
+    end
+    err_resp = mcp_jsonrpc_err(mcp_json.mj_null(), -32700, emsg)
+    return mcp_json.mcp_json_stringify_line(err_resp)
+  end
+  resp = mcp_dispatch_json(req, mcp_root, allow_exec)
+  if resp == nil
+    return nil
+  end
+  mcp_json.mcp_json_stringify_line(resp)
+end
+
+def run_mcp_server(mcp_root: String, allow_exec: Bool) -> I32
+  stdio = McpStdio.new()
+  while true
+    msg = stdio.read_message()
+    if msg == nil
+      break
+    end
+    errs = Array[String].new()
+    req = mcp_json.mcp_json_parse_ex(msg, errs)
+    if req == nil
+      emsg = "Parse error"
+      if errs.len > 0
+        emsg = errs[0]
+      end
+      stdio.send_message(mcp_jsonrpc_err(mcp_json.mj_null(), -32700, emsg))
+    else
+      if req.kind == 6 and req.get_str("method", "") == "exit"
+        break
+      end
+      resp = mcp_dispatch_json(req, mcp_root, allow_exec)
+      if resp != nil
+        stdio.send_message(resp)
+      end
+    end
+  end
+  0
+end

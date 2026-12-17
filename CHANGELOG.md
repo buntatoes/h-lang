@@ -2,6 +2,16 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Added
+- **Built-In Compiler MCP Server (`hlc --mcp`, `compiler/{mcp,mcp_json,loader}.hln`):**
+  - Added a self-contained Model Context Protocol server (`JSON-RPC 2.0` over single-line `stdio`, with `Content-Length` input auto-detection) directly inside the `hlc` compiler binary (both LLVM and `NO_LLVM=1` C11 bootstrap builds), requiring zero external runtime wrappers.
+  - Defaults to static analysis and compilation only (`hl_check` with optional in-memory `source_text` overlays, `hl_abi_layout` cross-target struct/union/enum layout and `--emit-c-header` inspection, `hl_inspect_symbols`, `hl_emit_ir` for C11 and LLVM IR, `hl_build`, `hl_emit_cert`, and `hl_verify_cert`), confining workspace paths when `--mcp-root <dir>` is set and gating test binary execution (`hl_run_tests`) behind `--mcp-allow-exec`.
+- **Static Safety, Region & C-ABI Proof Certificates (`--emit-cert`, `hlc check`, `hlc cert-keygen`, `hlc verify-cert`, `compiler/{cert,ed25519,typecheck}.hln`):**
+  - Added `.hlcert.json` (`hlc.proof_certificate.v1`) proof certificate generation and independent replay verification attesting `hlc` frontend type and non-null `T?` flow-narrowing soundness, transitive `@[nogc]` allocation freedom, lexical `with_arena` region non-escape fixed-point summaries, `match` exhaustiveness, acyclic value types, `static_assert` witnesses, and target C-ABI struct/union layouts, bound via FIPS 180-4 SHA-256 Merkle digests to the transitive `.hln` source graph, `h.lock`, and emitted artifact (without claiming formal verification of backend machine-code generation or arbitrary functional postconditions).
+  - Added pure-H RFC 8032 Ed25519 key generation (`hlc cert-keygen -o <prefix>`), certificate signing (`--cert-key` / `HLC_CERT_KEY`), and signature verification (`hlc verify-cert --pubkey <pub> --require-sig`), with end-to-end test suites in `tests/cert_test.hln` and `tests/mcp_test.hln`.
+
 ## [0.4.2] - 2026-12-15
 
 ### Fixed

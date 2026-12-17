@@ -295,3 +295,63 @@ end
 def chmod_exec(path: String) -> Void
   _ = c_chmod(path.cstr, 493)
 end
+
+def chmod_private(path: String) -> Void
+  _ = c_chmod(path.cstr, 384)
+end
+
+extern "C" def c_os_random_bytes(buf: Ptr[U8], len: Usize) -> I32 = "hl_os_random_bytes"
+extern "C" def c_std_handle(which: I32) -> I64 = "hl_file_std_handle"
+extern "C" def c_fd_read(fd: I64, buf: Ptr[U8], count: Usize) -> I64 = "hl_file_read"
+extern "C" def c_fd_write(fd: I64, buf: Ptr[U8], count: Usize) -> I64 = "hl_file_write"
+
+def read_file_bytes(path: String) -> Array[U8]?
+  with_arena(64) do |a|
+    len_slot = a.alloc[Usize]()
+    len_slot.* = 0
+    raw = c_read_file(path.cstr, len_slot)
+    if raw != nil
+      n = len_slot.*
+      out = Array[U8].new()
+      i: Usize = 0
+      while i < n
+        out.push(raw[i])
+        i += 1
+      end
+      return out
+    end
+  end
+  nil
+end
+
+def random_bytes(n: Usize) -> Array[U8]?
+  out = Array[U8].new()
+  if n == 0
+    return out
+  end
+  i: Usize = 0
+  while i < n
+    out.push(0)
+    i += 1
+  end
+  if c_os_random_bytes(out.as_slice.ptr, n) != 0
+    return nil
+  end
+  out
+end
+
+def stdin_handle() -> I64
+  c_std_handle(0)
+end
+
+def stdout_handle() -> I64
+  c_std_handle(1)
+end
+
+def fd_read(fd: I64, buf: Ptr[U8], count: Usize) -> I64
+  c_fd_read(fd, buf, count)
+end
+
+def fd_write(fd: I64, buf: Ptr[U8], count: Usize) -> I64
+  c_fd_write(fd, buf, count)
+end

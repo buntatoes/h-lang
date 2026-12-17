@@ -1,0 +1,193 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/json" as json
+import "std/process" as process
+import "../compiler/mcp_json" as mj
+
+def locate_hlc_mcp_bin() -> String
+  if fs.is_executable("build/bin/hlc")
+    return "build/bin/hlc"
+  end
+  if fs.is_executable("build-self/bin/hlc")
+    return "build-self/bin/hlc"
+  end
+  found = process.look_path("hlc")
+  if found != nil
+    return found
+  end
+  "build/bin/hlc"
+end
+
+def read_pipe_all(f: File) -> String
+  out = Array[U8].new()
+  chunk = StaticArray[U8, 4096].zero()
+  while true
+    match f.read(chunk.as_slice)
+    when .err(_)
+      break
+    when .ok(n)
+      if n == 0
+        break
+      end
+      i: Usize = 0
+      while i < n
+        out.push(chunk[i])
+        i += 1
+      end
+    end
+  end
+  out.as_slice.to_string
+end
+
+def run_mcp_session(extra_args: Array[String], requests: Array[String]) -> Array[String]
+  hlc = locate_hlc_mcp_bin()
+  argv = Array[String].new()
+  argv.push(hlc)
+  argv.push("--mcp")
+  ai: Usize = 0
+  while ai < extra_args.len
+    argv.push(extra_args[ai])
+    ai += 1
+  end
+
+  payload = ""
+  ri: Usize = 0
+  while ri < requests.len
+    payload = payload + requests[ri] + "\n"
+    ri += 1
+  end
+
+  lines = Array[String].new()
+  sp = process.spawn_piped(hlc, argv)
+  match sp
+  when .err(se)
+    t.assert(false, "spawn_piped hlc --mcp failed: #{se}")
+  when .ok(child)
+    _ = child.stdin.write_str(payload)
+    child.stdin.close()
+    out_text = read_pipe_all(child.stdout)
+    child.stdout.close()
+    child.stderr.close()
+    match child.wait()
+    when .ok(code)
+      t.assert_eq_i64(code.to_i64, 0, "hlc --mcp exit code 0")
+    when .err(we)
+      t.assert(false, "wait error: #{we}")
+    end
+
+    raw_lines = str.split(out_text, '\n')
+    li: Usize = 0
+    while li < raw_lines.len
+      trimmed = str.trim(raw_lines[li])
+      if trimmed.len > 0
+        lines.push(trimmed)
+      end
+      li += 1
+    end
+  end
+  lines
+end
+
+def test_mcp_tools_cross_target_abi_ir_and_static_only_policy() -> Void
+  valid_src = "@[nogc]\\ndef add_u32(a: U32, b: U32) -> U32\\n  a + b\\nend\\nstatic_assert(sizeof[U64]() == 8, \\\"u64\\\")\\n"
+  bad_nogc = "@[nogc]\\ndef bad() -> Array[I32]\\n  [1, 2, 3]\\nend\\n"
+  abi_src = "@[repr(C)]\\nstruct PtrPacket\\n  tag: U8\\n  ptr: Ptr[Void]?\\nend\\n"
+
+  reqs = Array[String].new()
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_check\",\"arguments\":{\"source_text\":\"#{valid_src}\"}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_check\",\"arguments\":{\"source_text\":\"#{bad_nogc}\"}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_abi_layout\",\"arguments\":{\"source_text\":\"#{abi_src}\",\"target\":\"x86_64-pc-windows-msvc\",\"type_name\":\"PtrPacket\",\"emit_c_header\":true}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_abi_layout\",\"arguments\":{\"source_text\":\"#{abi_src}\",\"target\":\"i686-unknown-linux-gnu\",\"type_name\":\"PtrPacket\"}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_emit_ir\",\"arguments\":{\"source_text\":\"def main() -> I32\\n  0\\nend\\n\",\"format\":\"c\"}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_run_tests\",\"arguments\":{}}}")
+
+  resps = run_mcp_session(Array[String].new(), reqs)
+  # 8 requests + 1 notification -> exactly 8 single-line JSON-RPC responses
+  t.assert_eq_u64(resps.len.to_u64, 8, "8 single-line JSON-RPC responses (notification produced none)")
+
+  i: Usize = 0
+  while i < resps.len
+    match json.parse(resps[i])
+    when .ok(_)
+      t.assert(true, "response #{i} is valid JSON")
+    when .err(je)
+      t.assert(false, "response #{i} invalid JSON: #{je}")
+    end
+    i += 1
+  end
+
+  if resps.len == 8
+    p0 = mj.mcp_json_parse(resps[0])
+    t.assert(p0 != nil, "parse initialize response")
+    if p0 != nil
+      r0 = p0.get("result")
+      t.assert(r0 != nil, "initialize result object")
+      if r0 != nil
+        t.assert_eq_str(r0.get_str("protocolVersion", ""), "2025-03-26", "negotiated protocolVersion")
+      end
+    end
+
+    t.assert(str.contains(resps[1], "\"hl_check\""), "tools/list has hl_check")
+    t.assert(str.contains(resps[1], "\"hl_abi_layout\""), "tools/list has hl_abi_layout")
+    t.assert(str.contains(resps[1], "\"hl_emit_cert\""), "tools/list has hl_emit_cert")
+    t.assert(str.contains(resps[1], "\"hl_verify_cert\""), "tools/list has hl_verify_cert")
+    t.assert(!str.contains(resps[1], "\"hl_run_tests\""), "tools/list hides hl_run_tests by default")
+
+    t.assert(str.contains(resps[2], "\"isError\":false"), "valid in-memory @[nogc] source passes")
+    t.assert(str.contains(resps[2], "\"static_asserts_verified\":1"), "static_assert counted")
+
+    t.assert(str.contains(resps[3], "\"isError\":true"), "@[nogc] allocation violation flagged")
+
+    t.assert(str.contains(resps[4], "\"total_bytes\":16"), "64-bit Win64 PtrPacket is 16 bytes")
+    t.assert(str.contains(resps[4], "\"c_header\":"), "C header preview included")
+    t.assert(str.contains(resps[5], "\"total_bytes\":8"), "32-bit x86 PtrPacket is 8 bytes")
+
+    t.assert(str.contains(resps[6], "\"isError\":false"), "in-memory C11 IR emission succeeded")
+
+    t.assert(str.contains(resps[7], "\"isError\":true"), "hl_run_tests blocked without --mcp-allow-exec")
+    t.assert(str.contains(resps[7], "execution disabled by default"), "policy message explains --mcp-allow-exec")
+  end
+end
+
+def test_mcp_live_cert_signing_and_root_confinement() -> Void
+  hlc = locate_hlc_mcp_bin()
+  ws = "#{fs.temp_dir()}/h_mcp_stdio_ws"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all(ws), "create MCP workspace")
+
+  mod_path = "#{ws}/kernel_math.hln"
+  cert_path = "#{ws}/kernel_math.hlcert.json"
+  key_pfx = "#{ws}/mcp_key"
+  mod_src = "@[repr(C)]\nstruct Vec2i\n  x: I32\n  y: I32\nend\n" + \
+    "static_assert(sizeof[Vec2i]() == 8, \"Vec2i 8B\")\n" + \
+    "@[nogc]\n@[export(\"vec2i_dot\")]\ndef vec2i_dot(a: Vec2i, b: Vec2i) -> I32\n  a.x * b.x + a.y * b.y\nend\n"
+  t.assert(fs.write_file(mod_path, mod_src), "write kernel_math.hln")
+
+  kg = process.capture(hlc, ["cert-keygen", "-o", key_pfx])
+  match kg
+  when .ok(ko)
+    t.assert_eq_i64(ko.status.to_i64, 0, "keygen status 0")
+  when .err(ke)
+    t.assert(false, "keygen error: #{ke}")
+  end
+
+  reqs = Array[String].new()
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_emit_cert\",\"arguments\":{\"path\":\"#{mod_path}\",\"cert_out\":\"#{cert_path}\",\"cert_key\":\"#{key_pfx}.key\",\"no_gc\":true}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_verify_cert\",\"arguments\":{\"cert_path\":\"#{cert_path}\",\"pubkey\":\"#{key_pfx}.pub\",\"require_sig\":true}}}")
+  reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_check\",\"arguments\":{\"path\":\"../outside_escape.hln\"}}}")
+
+  resps = run_mcp_session(["--mcp-root", ws], reqs)
+  t.assert_eq_u64(resps.len.to_u64, 4, "4 responses from --mcp-root session")
+  if resps.len == 4
+    t.assert(str.contains(resps[1], "\"isError\":false"), "hl_emit_cert succeeded over stdio")
+    t.assert(str.contains(resps[2], "\"verified\":true"), "hl_verify_cert verified Ed25519 cert over stdio")
+    t.assert(str.contains(resps[3], "outside configured --mcp-root"), "--mcp-root blocked ../ path escape")
+  end
+
+  _ = fs.remove_all(ws)
+end
