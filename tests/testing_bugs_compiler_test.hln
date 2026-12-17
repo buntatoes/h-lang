@@ -1,0 +1,624 @@
+import "std/test" as t
+
+const tb_u8_max: U8 = 255
+const tb_i64_min: I64 = -9223372036854775808
+const tb_neg_div: I64 = -5 / 2
+const tb_u64_max: U64 = 0xFFFFFFFFFFFFFFFF
+const tb_mixed_div: U8 = (-1.to_i8) / 2.to_u8
+const tb_mixed_sub_div: I32 = (255.to_u8 - 300.to_i32) / 10
+
+static_assert((255.to_u8 + 1.to_u8) == 0, "u8 binary add wraps in const eval")
+static_assert((127.to_i8 + 1.to_i8) == -128, "i8 binary add wraps in const eval")
+static_assert((0.to_u8 - 1.to_u8) == 255, "u8 binary sub wraps in const eval")
+static_assert((128.to_u8 << 1) == 0, "u8 binary shl wraps in const eval")
+static_assert((tb_u8_max + 1) == 0, "const u8 plus untyped literal wraps")
+static_assert((-1.to_u8) == 255, "u8 unary neg wraps in const eval")
+static_assert((-1.to_u8) > 0.to_u8, "u8 unary neg stays unsigned in const eval")
+static_assert(tb_neg_div == -2, "signed negative division in const eval")
+static_assert(((-1.to_i8) / 2.to_u8) == 127, "mixed i8/u8 div uses unsigned common type")
+static_assert((-1.to_i8) == 255.to_u8, "mixed i8/u8 eq compares masked values")
+static_assert(!((-1.to_i8) > 255.to_u8), "mixed i8/u8 gt uses unsigned comparison")
+static_assert(((255.to_u8 - 300.to_i32) / 10) == -4, "mixed u8/i32 sub stays signed i32")
+static_assert((255.to_u8 - 300.to_i32) < 0, "mixed u8/i32 sub compares signed")
+
+enum TbColor
+  red
+  blue
+end
+
+@[align(32)]
+struct TbAlign32
+  a: I64
+  b: I64
+  c: I64
+  d: I64
+end
+
+g_tb_defer_sum: I64 = 0
+g_tb_side_eff: I64 = 0
+
+def tb_record(v: I64) -> Void
+  g_tb_defer_sum += v
+end
+
+def tb_record_opt(v: I64?) -> Void
+  if v != nil
+    g_tb_defer_sum += v
+  else
+    g_tb_defer_sum += 1000
+  end
+end
+
+def tb_clear_opt(p: Ptr[I64?]) -> Void
+  p.* = nil
+end
+
+def tb_bump_true() -> Bool
+  g_tb_side_eff += 1
+  true
+end
+
+def tb_bump_false() -> Bool
+  g_tb_side_eff += 1
+  false
+end
+
+def tb_loop_while_narrow() -> I64
+  x: I64? = 10
+  if x != nil
+    i: I64 = 0
+    while i < 2
+      z: I64? = x
+      if z == nil
+        return 999
+      end
+      x = nil
+      i += 1
+    end
+  end
+  0
+end
+
+def tb_loop_for_narrow() -> I64
+  x: I64? = 10
+  if x != nil
+    for i in 0..2
+      _ = i
+      z: I64? = x
+      if z == nil
+        return 998
+      end
+      x = nil
+    end
+  end
+  0
+end
+
+def tb_loop_times_narrow() -> I64
+  x: I64? = 10
+  if x != nil
+    2.times do |i|
+      _ = i
+      z: I64? = x
+      if z == nil
+        return 997
+      end
+      x = nil
+    end
+  end
+  0
+end
+
+def tb_loop_each_narrow() -> I64
+  x: I64? = 10
+  items = [1, 2]
+  if x != nil
+    items.each do |it|
+      _ = it
+      z: I64? = x
+      if z == nil
+        return 996
+      end
+      x = nil
+    end
+  end
+  0
+end
+
+def tb_loop_addr_inside() -> I64
+  x: I64? = 10
+  if x != nil
+    i: I64 = 0
+    while i < 2
+      z: I64? = x
+      if z == nil
+        return 995
+      end
+      p = &x
+      p.* = nil
+      i += 1
+    end
+  end
+  0
+end
+
+def tb_deref_narrow() -> I64
+  x: I64? = 42
+  p = &x
+  if x != nil
+    p.* = nil
+    z: I64? = x
+    if z == nil
+      return 777
+    end
+  end
+  0
+end
+
+def tb_ptr_idx_narrow() -> I64
+  x: I64? = 42
+  p = &x
+  if x != nil
+    p[0] = nil
+    z: I64? = x
+    if z == nil
+      return 778
+    end
+  end
+  0
+end
+
+def tb_call_alias_narrow() -> I64
+  x: I64? = 42
+  p = &x
+  if x != nil
+    tb_clear_opt(p)
+    z: I64? = x
+    if z == nil
+      return 779
+    end
+  end
+  0
+end
+
+def tb_restore_gen_narrow() -> I64
+  x: I64? = 10
+  if x != nil
+    if x != nil and (match 1
+        when 1
+          x = nil
+          true
+        else
+          false
+        end)
+      z: I64? = x
+      if z == nil
+        return 780
+      end
+    end
+  end
+  0
+end
+
+def tb_not_and_or_narrow(a: I64?, b: I64?) -> I64
+  if !(a == nil)
+    if a == nil or b == nil
+      return -1
+    end
+    return a + b
+  end
+  -2
+end
+
+def tb_match_arm_isolation(k: I64) -> I64
+  x: I64? = 42
+  if x != nil
+    match k
+    when 1
+      x = nil
+      return 100
+    when 2
+      return x + 1
+    else
+      x = nil
+    end
+    z: I64? = x
+    if z == nil
+      return 200
+    end
+  end
+  0
+end
+
+def tb_exhaustive_match_narrow(c: TbColor, x: I64?) -> I64
+  if x == nil
+    match c
+    when .red
+      return 1
+    when .blue
+      return 2
+    end
+  end
+  x + 10
+end
+
+def tb_nested_if_term_narrow(flag: Bool, x: I64?) -> I64
+  if x == nil
+    if flag
+      return 11
+    else
+      return 22
+    end
+  end
+  x + 5
+end
+
+def tb_match_runtime_pats(x: I64, a: I64, b: I64) -> I64
+  match x
+  when a
+    10
+  when a + b
+    20
+  else
+    30
+  end
+end
+
+def tb_match_runtime_str(s: String, prefix: String) -> I64
+  match s
+  when "static"
+    1
+  when prefix + "_end"
+    2
+  else
+    3
+  end
+end
+
+def tb_defer_void_post_narrow(x: I64?) -> Void
+  if x == nil
+    return
+  end
+  defer tb_record(x + 1)
+  _ = x + 2
+end
+
+def tb_defer_match_post_narrow(k: I64, x: I64?) -> I64
+  match k
+  when 1
+    if x == nil
+      return 0
+    end
+    defer tb_record(x + 3)
+    x + 4
+  else
+    0
+  end
+end
+
+def tb_defer_arena_post_narrow(x: I64?) -> Void
+  with_arena(128) do |a|
+    _ = a
+    if x == nil
+      return
+    end
+    defer tb_record(x + 5)
+    _ = x + 6
+  end
+end
+
+def tb_defer_before_narrow(x: I64?) -> Void
+  defer tb_record_opt(x)
+  if x == nil
+    return
+  end
+  _ = x + 1
+end
+
+def tb_div_if(k: I64) -> I64
+  if (match k; when 1; return 10; else; return 20; end)
+    return 1
+  end
+  0
+end
+
+def tb_div_and(k: I64) -> I64
+  if (match k; when 1; return 11; else; return 21; end) and true
+    return 1
+  end
+  0
+end
+
+def tb_div_or(k: I64) -> I64
+  if (match k; when 1; return 12; else; return 22; end) or false
+    return 1
+  end
+  0
+end
+
+def tb_div_while(k: I64) -> I64
+  while (match k; when 1; return 13; else; return 23; end)
+    return 1
+  end
+  0
+end
+
+def tb_div_arena(k: I64) -> I64
+  with_arena(match k; when 1; return 14; else; return 24; end) do |a|
+    _ = a
+  end
+  0
+end
+
+def tb_div_deref(k: I64) -> I64
+  v: I64 = 0
+  p = &v
+  p.* = match k; when 1; return 15; else; return 25; end
+  v
+end
+
+def tb_div_idx_assign(k: I64) -> I64
+  arr = [1, 2, 3]
+  arr[match k; when 1; return 16; else; return 26; end] = 9
+  arr[0]
+end
+
+def tb_add_pair(x: I64, y: I64) -> I64
+  x + y
+end
+
+def tb_div_call_arg(k: I64) -> I64
+  tb_add_pair(match k; when 1; return 17; else; return 27; end, 5)
+end
+
+def tb_yield_aligned() -> Void
+  v = TbAlign32.new(1, 2, 3, 4)
+  yield v
+end
+
+struct TbMutOp
+  p: Ptr[I64?]
+
+  def +(other: I64) -> I64
+    @p.* = nil
+    other
+  end
+end
+
+enum TbPairE
+  pair(I64, I64)
+end
+
+class TbPairC
+  a: I64
+  b: I64
+
+  def initialize(@a: I64, @b: I64)
+  end
+end
+
+def tb_pat_clear(p: Ptr[I64?]) -> I64
+  p.* = nil
+  1
+end
+
+def tb_match_pat_assign_narrow() -> I64
+  x: I64? = 42
+  if x != nil
+    match 1
+    when (match 1; when 1; x = nil; 1; else; 2; end)
+      z: I64? = x
+      if z == nil
+        return 801
+      end
+    else
+      return 0
+    end
+  end
+  0
+end
+
+def tb_match_pat_alias_narrow() -> I64
+  x: I64? = 42
+  p = &x
+  if x != nil
+    match 2
+    when tb_pat_clear(p)
+      return 0
+    when 2
+      z: I64? = x
+      if z == nil
+        return 802
+      end
+    else
+      return 0
+    end
+  end
+  0
+end
+
+def tb_while_cond_narrow() -> I64
+  x: I64? = 42
+  i: I64 = 0
+  if x != nil
+    while i < 2 and (match i; when 1; x = nil; true; else; true; end)
+      z: I64? = x
+      if z == nil
+        return 803
+      end
+      i += 1
+    end
+  end
+  0
+end
+
+def tb_loop_op_overload_narrow() -> I64
+  x: I64? = 42
+  m = TbMutOp.new(&x)
+  if x != nil
+    i: I64 = 0
+    while i < 2
+      z: I64? = x
+      if z == nil
+        return 804
+      end
+      _ = m + 1
+      i += 1
+    end
+  end
+  0
+end
+
+def tb_loop_match_pat_narrow() -> I64
+  x: I64? = 42
+  if x != nil
+    i: I64 = 0
+    while i < 2
+      z: I64? = x
+      if z == nil
+        return 805
+      end
+      match 1
+      when (match 1; when 1; x = nil; 1; else; 2; end)
+        i += 1
+      else
+        i += 1
+      end
+    end
+  end
+  0
+end
+
+def tb_defer_addr_taken_valid(x: I64?) -> Void
+  v: I64? = x
+  p = &v
+  if v == nil
+    return
+  end
+  defer tb_record(v + 1)
+  _ = p
+end
+
+def tb_div_enum_payload(k: I64) -> I64
+  _ = TbPairE.pair(match k; when 1; return 31; else; return 41; end, 5)
+  0
+end
+
+def tb_div_class_new(k: I64) -> I64
+  _ = TbPairC.new(match k; when 1; return 32; else; return 42; end, 5)
+  0
+end
+
+def tb_div_heap_alloc_slice(k: I64) -> I64
+  _ = Heap.alloc_slice[I64](match k; when 1; return 33; else; return 43; end)
+  0
+end
+
+def tb_div_arr_push(k: I64) -> I64
+  a = Array[I64].new()
+  a.push(match k; when 1; return 34; else; return 44; end)
+  0
+end
+
+def tb_div_str_slice(k: I64) -> I64
+  s = "hello"
+  _ = s.slice(0, match k; when 1; return 35; else; return 45; end)
+  0
+end
+
+def test_narrowing_loops_and_aliasing() -> Void
+  t.assert_eq_i64(tb_loop_while_narrow(), 999, "while loop invalidates narrowing")
+  t.assert_eq_i64(tb_loop_for_narrow(), 998, "for loop invalidates narrowing")
+  t.assert_eq_i64(tb_loop_times_narrow(), 997, "times loop invalidates narrowing")
+  t.assert_eq_i64(tb_loop_each_narrow(), 996, "each loop invalidates narrowing")
+  t.assert_eq_i64(tb_loop_addr_inside(), 995, "loop with &x inside invalidates narrowing")
+  t.assert_eq_i64(tb_deref_narrow(), 777, "deref_assign invalidates addr_taken narrowing")
+  t.assert_eq_i64(tb_ptr_idx_narrow(), 778, "ptr index_assign invalidates addr_taken narrowing")
+  t.assert_eq_i64(tb_call_alias_narrow(), 779, "call invalidates addr_taken narrowing")
+  t.assert_eq_i64(tb_restore_gen_narrow(), 780, "restore_narrowings respects assign_gen")
+  t.assert_eq_i64(tb_not_and_or_narrow(10, 20), 30, "not/or narrowing both non-nil")
+  t.assert_eq_i64(tb_not_and_or_narrow(10, nil), -1, "not/or narrowing second nil")
+  t.assert_eq_i64(tb_not_and_or_narrow(nil, 20), -2, "not/or narrowing first nil")
+  t.assert_eq_i64(tb_match_pat_assign_narrow(), 801, "match pattern direct assignment invalidates narrowing")
+  t.assert_eq_i64(tb_match_pat_alias_narrow(), 802, "match pattern alias call invalidates narrowing across arms")
+  t.assert_eq_i64(tb_while_cond_narrow(), 803, "while condition mutation invalidates narrowing")
+  t.assert_eq_i64(tb_loop_op_overload_narrow(), 804, "loop operator overload mutation invalidates addr_taken narrowing")
+  t.assert_eq_i64(tb_loop_match_pat_narrow(), 805, "loop match pattern mutation invalidates narrowing")
+end
+
+def test_match_narrowing_exhaustiveness_and_patterns() -> Void
+  t.assert_eq_i64(tb_match_arm_isolation(1), 100, "match arm 1 returns")
+  t.assert_eq_i64(tb_match_arm_isolation(2), 43, "match arm 2 keeps pre-match narrowing")
+  t.assert_eq_i64(tb_match_arm_isolation(3), 200, "post-match sees else reassignment to nil")
+  t.assert_eq_i64(tb_exhaustive_match_narrow(TbColor.red, 5), 15, "exhaustive enum match without else preserves post-if narrowing")
+  t.assert_eq_i64(tb_exhaustive_match_narrow(TbColor.blue, nil), 2, "exhaustive enum match returns on nil")
+  t.assert_eq_i64(tb_nested_if_term_narrow(true, 7), 12, "nested terminating if preserves post-if narrowing")
+  t.assert_eq_i64(tb_nested_if_term_narrow(false, nil), 22, "nested terminating if else returns")
+  t.assert_eq_i64(tb_match_runtime_pats(5, 5, 3), 10, "match runtime local pattern")
+  t.assert_eq_i64(tb_match_runtime_pats(8, 5, 3), 20, "match runtime expr pattern")
+  t.assert_eq_i64(tb_match_runtime_pats(0, 5, 3), 30, "match runtime pattern does not alias 0")
+  t.assert_eq_i64(tb_match_runtime_str("static", "foo"), 1, "match const string")
+  t.assert_eq_i64(tb_match_runtime_str("foo_end", "foo"), 2, "match runtime string expr")
+  t.assert_eq_i64(tb_match_runtime_str("other", "foo"), 3, "match string else")
+end
+
+def test_defer_post_narrowing_and_cleanups() -> Void
+  g_tb_defer_sum = 0
+  tb_defer_void_post_narrow(40)
+  t.assert_eq_i64(g_tb_defer_sum, 41, "void post-if defer sees narrowed value")
+
+  g_tb_defer_sum = 0
+  r = tb_defer_match_post_narrow(1, 10)
+  t.assert_eq_i64(r, 14, "match arm return value")
+  t.assert_eq_i64(g_tb_defer_sum, 13, "match arm post-if defer sees narrowed value")
+
+  g_tb_defer_sum = 0
+  tb_defer_arena_post_narrow(20)
+  t.assert_eq_i64(g_tb_defer_sum, 25, "with_arena post-if defer sees narrowed value")
+
+  g_tb_defer_sum = 0
+  tb_defer_before_narrow(7)
+  tb_defer_before_narrow(nil)
+  t.assert_eq_i64(g_tb_defer_sum, 1007, "defer registered before narrowing uses pre-narrowing type")
+
+  g_tb_defer_sum = 0
+  tb_defer_addr_taken_valid(50)
+  t.assert_eq_i64(g_tb_defer_sum, 51, "valid defer with addr_taken narrowed local compiles and runs")
+end
+
+def test_diverging_expressions_and_target_cond() -> Void
+  t.assert_eq_i64(tb_div_if(1), 10, "diverging match in if cond")
+  t.assert_eq_i64(tb_div_and(1), 11, "diverging match in and lhs")
+  t.assert_eq_i64(tb_div_or(1), 12, "diverging match in or lhs")
+  t.assert_eq_i64(tb_div_while(1), 13, "diverging match in while cond")
+  t.assert_eq_i64(tb_div_arena(1), 14, "diverging match in with_arena size")
+  t.assert_eq_i64(tb_div_deref(1), 15, "diverging match in deref_assign rhs")
+  t.assert_eq_i64(tb_div_idx_assign(1), 16, "diverging match in index_assign index")
+  t.assert_eq_i64(tb_div_call_arg(1), 17, "diverging match in call arg")
+  t.assert_eq_i64(tb_div_enum_payload(1), 31, "diverging match in enum payload ctor")
+  t.assert_eq_i64(tb_div_class_new(1), 32, "diverging match in class new arg")
+  t.assert_eq_i64(tb_div_heap_alloc_slice(1), 33, "diverging match in Heap.alloc_slice arg")
+  t.assert_eq_i64(tb_div_arr_push(1), 34, "diverging match in Array.push arg")
+  t.assert_eq_i64(tb_div_str_slice(1), 35, "diverging match in String.slice arg")
+
+  g_tb_side_eff = 0
+  if tb_bump_true() and Target.os == "nonexistent_os"
+    t.assert(false, "unreachable branch")
+  end
+  if tb_bump_false() or Target.os == Target.os
+    t.assert(true, "reachable branch")
+  end
+  t.assert_eq_i64(g_tb_side_eff, 2, "Target short-circuit preserves runtime LHS side effects")
+
+  x_min: I64 = -9223372036854775808
+  t.assert_eq_i64(x_min, tb_i64_min, "I64 min literal matches const")
+  t.assert_eq_u64(tb_u64_max, 0xFFFFFFFFFFFFFFFF, "U64 max const")
+  t.assert_eq_i64(tb_mixed_div.to_i64, 127, "mixed i8/u8 const div matches runtime")
+  t.assert_eq_i64(tb_mixed_sub_div.to_i64, -4, "mixed u8/i32 const sub/div matches runtime")
+
+  y_sum: I64 = 0
+  tb_yield_aligned() do |al|
+    y_sum = al.a + al.b + al.c + al.d
+  end
+  t.assert_eq_i64(y_sum, 10, "yield with align(32) struct")
+end

@@ -21,9 +21,11 @@ class CLocal
   ty: TypeRef
   narrowed: TypeRef?
   assign_gen: I64
+  addr_taken: Bool
 
   def initialize(@name: String, @c_name: String, @ty: TypeRef, @narrowed: TypeRef?)
     @assign_gen = 0
+    @addr_taken = false
   end
 end
 
@@ -43,9 +45,11 @@ class CCleanup
   defer_expr: Expr?
   scope_depth: I32
   saved_locals: Array[CLocal]?
+  saved_narrowings: Array[TypeRef?]?
 
   def initialize(@is_arena: Bool, @arena_var: String, @defer_expr: Expr?, @scope_depth: I32)
     @saved_locals = nil
+    @saved_narrowings = nil
   end
 end
 
@@ -124,10 +128,14 @@ class CGlobal
   c_sym: String
   ty: TypeRef
   init_expr: Expr?
+  static_init: String?
+  is_const: Bool
   is_thread_local: Bool
   is_weak: Bool
 
   def initialize(@owner_mod: I32, @name: String, @c_sym: String, @ty: TypeRef, @init_expr: Expr?)
+    @static_init = nil
+    @is_const = false
     @is_thread_local = false
     @is_weak = false
   end
@@ -138,6 +146,14 @@ class COptType
   inner: TypeRef
 
   def initialize(@mangled: String, @inner: TypeRef)
+  end
+end
+
+class CStaticArrType
+  mangled: String
+  ty: TypeRef
+
+  def initialize(@mangled: String, @ty: TypeRef)
   end
 end
 
@@ -262,6 +278,7 @@ class CEmitter
   fns: Array[CFn]
   globals: Array[CGlobal]
   opt_types: Array[COptType]
+  hdr_static_arrays: Array[CStaticArrType]
   helper_chunks: Array[String]
   body_chunks: Array[String]
   locals: Array[CLocal]
@@ -291,6 +308,7 @@ class CEmitter
     @fns = Array[CFn].new()
     @globals = Array[CGlobal].new()
     @opt_types = Array[COptType].new()
+    @hdr_static_arrays = Array[CStaticArrType].new()
     @helper_chunks = Array[String].new()
     @body_chunks = Array[String].new()
     @locals = Array[CLocal].new()
@@ -533,6 +551,75 @@ class CEmitter
     nil
   end
 
+  def bop_to_op_method(bop: BinOp) -> String
+    match bop
+    when .add
+      "__op_add"
+    when .sub
+      "__op_sub"
+    when .mul
+      "__op_mul"
+    when .div
+      "__op_div"
+    when .mod
+      "__op_mod"
+    when .shl
+      "__op_shl"
+    when .shr
+      "__op_shr"
+    when .bit_and
+      "__op_band"
+    when .bit_or
+      "__op_bor"
+    when .bit_xor
+      "__op_bxor"
+    when .eq
+      "__op_eq"
+    when .neq
+      "__op_neq"
+    when .lt
+      "__op_lt"
+    when .lte
+      "__op_lte"
+    when .gt
+      "__op_gt"
+    when .gte
+      "__op_gte"
+    else
+      ""
+    end
+  end
+
+  def spill_agg_recv(ae: CAgg, recv: CVal) -> String
+    if ae.decl.is_class
+      ctmp = self.fresh("_cls")
+      self.emit_line("#{ae.c_sym} *#{ctmp} = #{recv.expr};")
+      return ctmp
+    end
+    stmp = self.fresh("_sv")
+    self.emit_line("#{ae.c_sym} #{stmp} = #{recv.expr};")
+    "&#{stmp}"
+  end
+
+  def emit_fn_call_cargs(fe: CFn, c_args: Array[String]) -> CVal
+    arg_list = ""
+    ci: Usize = 0
+    while ci < c_args.len
+      if ci > 0
+        arg_list = "#{arg_list}, "
+      end
+      arg_list = "#{arg_list}#{c_args[ci]}"
+      ci += 1
+    end
+    if fe.ret_ty.kind == TypeKind.void_t
+      self.emit_line("#{fe.c_sym}(#{arg_list});")
+      return self.dummy_val(fe.ret_ty)
+    end
+    rtmp = self.fresh("_op")
+    self.emit_line("#{self.c_type(fe.ret_ty)} #{rtmp} = #{fe.c_sym}(#{arg_list});")
+    CVal.new(rtmp, fe.ret_ty, false)
+  end
+
   def find_local(name: String) -> CLocal?
     i = @locals.len
     while i > 0
@@ -544,16 +631,147 @@ class CEmitter
     nil
   end
 
-  def find_global(name: String) -> CGlobal?
+  def find_global_in_mod(mid: I32, name: String) -> CGlobal?
     i: Usize = 0
     while i < @globals.len
       g = @globals[i]
-      if g.owner_mod == @cur_mod_id and g.name == name
+      if g.owner_mod == mid and g.name == name
         return g
       end
       i += 1
     end
     nil
+  end
+
+  def find_global(name: String) -> CGlobal?
+    self.find_global_in_mod(@cur_mod_id, name)
+  end
+
+  def try_emit_const_init(e: Expr, ty: TypeRef) -> String?
+    match e.kind
+    when .int_lit
+      if ast.type_is_float(ty)
+        return "((#{self.c_type(ty)})#{e.int_val})"
+      end
+      if ast.type_is_int(ty)
+        if ast.type_is_unsigned_int(ty) and e.int_val < 0
+          return "((#{self.c_type(ty)})(#{e.int_val.to_u64}ULL))"
+        end
+        if e.int_val == -9223372036854775807 - 1
+          return "((#{self.c_type(ty)})(-9223372036854775807LL - 1LL))"
+        end
+        return "((#{self.c_type(ty)})(#{e.int_val}LL))"
+      end
+      return nil
+    when .char_lit
+      if ast.type_is_int(ty)
+        return "((#{self.c_type(ty)})#{e.int_val})"
+      end
+      return nil
+    when .float_lit
+      if ast.type_is_float(ty)
+        return "((#{self.c_type(ty)})(#{e.float_val}))"
+      end
+      return nil
+    when .bool_lit
+      if ty.kind == TypeKind.bool_t
+        if e.bool_val
+          return "true"
+        end
+        return "false"
+      end
+      return nil
+    when .nil_lit
+      if ty.kind == TypeKind.ptr_t
+        return "NULL"
+      end
+      if ty.kind == TypeKind.opt_t
+        inn = ty.inner
+        if inn != nil and self.opt_uses_npo(inn)
+          return "NULL"
+        end
+      end
+      return nil
+    when .str_lit
+      esc = ce_escape_cstr(e.text)
+      if ty.kind == TypeKind.ptr_t
+        return "((uint8_t *)#{esc})"
+      end
+      if ty.kind == TypeKind.string_t
+        return "{ (uint8_t *)#{esc}, #{e.text.len}ULL }"
+      end
+      return nil
+    when .ident
+      g = self.find_global(e.text)
+      if g != nil and g.is_const
+        si = g.static_init
+        if si != nil
+          if ast.type_is_int(ty) or ast.type_is_float(ty) or ty.kind == TypeKind.bool_t
+            return "((#{self.c_type(ty)})(#{si}))"
+          end
+        end
+      end
+      return nil
+    when .unary
+      sub = e.lhs
+      if sub != nil
+        if e.uop == UnaryOp.neg and sub.kind == ExprKind.int_lit and sub.int_val == (-9223372036854775807 - 1) and ast.type_is_int(ty)
+          return "((#{self.c_type(ty)})(-9223372036854775807LL - 1LL))"
+        end
+        sv = self.try_emit_const_init(sub, ty)
+        if sv != nil
+          if e.uop == UnaryOp.neg and (ast.type_is_int(ty) or ast.type_is_float(ty))
+            return "((#{self.c_type(ty)})(-(#{sv})))"
+          end
+          if e.uop == UnaryOp.bit_not and ast.type_is_int(ty)
+            return "((#{self.c_type(ty)})(~(#{sv})))"
+          end
+          if e.uop == UnaryOp.not_op and ty.kind == TypeKind.bool_t
+            return "(!(#{sv}))"
+          end
+        end
+      end
+      return nil
+    when .binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil
+        if r != nil
+          if ast.type_is_int(ty)
+            lv = self.try_emit_const_init(l, ty)
+            rv = self.try_emit_const_init(r, ty)
+            if lv != nil
+              if rv != nil
+                ct = self.c_type(ty)
+                match e.bop
+                when .add
+                  return "((#{ct})((#{lv}) + (#{rv})))"
+                when .sub
+                  return "((#{ct})((#{lv}) - (#{rv})))"
+                when .mul
+                  return "((#{ct})((#{lv}) * (#{rv})))"
+                when .bit_and
+                  return "((#{ct})((#{lv}) & (#{rv})))"
+                when .bit_or
+                  return "((#{ct})((#{lv}) | (#{rv})))"
+                when .bit_xor
+                  return "((#{ct})((#{lv}) ^ (#{rv})))"
+                when .shl
+                  return "((#{ct})((#{lv}) << (#{rv})))"
+                when .shr
+                  return "((#{ct})((#{lv}) >> (#{rv})))"
+                else
+                  return nil
+                end
+              end
+            end
+          end
+        end
+      end
+      return nil
+    else
+      return nil
+    end
   end
 
   def find_import_mod(alias_name: String) -> I32
@@ -1005,7 +1223,154 @@ class CEmitter
     true
   end
 
+  def try_eval_target_str_ce(e: Expr) -> String?
+    if e.kind == ExprKind.str_lit
+      return e.text
+    end
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "arch"
+        return @target_info.arch
+      elsif e.aux == "os"
+        return @target_info.os
+      elsif e.aux == "abi"
+        return @target_info.abi
+      end
+    end
+    nil
+  end
+
+  def try_eval_target_int_ce(e: Expr) -> I64?
+    if e.kind == ExprKind.int_lit
+      return e.int_val
+    end
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "ptr_bits"
+        return @target_info.ptr_bits.to_i64
+      end
+    end
+    nil
+  end
+
+  def try_eval_target_cond_ce(e: Expr) -> I32
+    if e.kind == ExprKind.type_call and e.text == "Target" and e.args.len == 0
+      if e.aux == "is_windows"
+        if @target_info.os == "windows"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_linux"
+        if @target_info.os == "linux"
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_64bit"
+        if @target_info.ptr_bits == 64
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_freestanding"
+        if @target_info.is_freestanding
+          return 1
+        end
+        return 0
+      elsif e.aux == "is_nogc"
+        if @target_info.is_nogc
+          return 1
+        end
+        return 0
+      end
+      return -1
+    end
+    if e.kind == ExprKind.unary and e.uop == UnaryOp.not_op
+      l = e.lhs
+      if l != nil
+        lv = self.try_eval_target_cond_ce(l)
+        if lv == 1
+          return 0
+        elsif lv == 0
+          return 1
+        end
+      end
+      return -1
+    end
+    if e.kind == ExprKind.binary
+      l = e.lhs
+      r = e.rhs
+      if l != nil
+        if r != nil
+          if e.bop == BinOp.and_op
+            lv = self.try_eval_target_cond_ce(l)
+            if lv == 0
+              return 0
+            elsif lv == 1
+              rv = self.try_eval_target_cond_ce(r)
+              if rv == 1
+                return 1
+              elsif rv == 0
+                return 0
+              end
+            end
+            return -1
+          elsif e.bop == BinOp.or_op
+            lv = self.try_eval_target_cond_ce(l)
+            if lv == 1
+              return 1
+            elsif lv == 0
+              rv = self.try_eval_target_cond_ce(r)
+              if rv == 1
+                return 1
+              elsif rv == 0
+                return 0
+              end
+            end
+            return -1
+          elsif e.bop == BinOp.eq or e.bop == BinOp.neq
+            has_tgt = (l.kind == ExprKind.type_call and l.text == "Target") or (r.kind == ExprKind.type_call and r.text == "Target")
+            if has_tgt
+              ls = self.try_eval_target_str_ce(l)
+              rs = self.try_eval_target_str_ce(r)
+              if ls != nil
+                if rs != nil
+                  eq_s = (ls == rs)
+                  if e.bop == BinOp.neq
+                    eq_s = !eq_s
+                  end
+                  if eq_s
+                    return 1
+                  end
+                  return 0
+                end
+              end
+              li = self.try_eval_target_int_ce(l)
+              ri = self.try_eval_target_int_ce(r)
+              if li != nil
+                if ri != nil
+                  eq_i = (li == ri)
+                  if e.bop == BinOp.neq
+                    eq_i = !eq_i
+                  end
+                  if eq_i
+                    return 1
+                  end
+                  return 0
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    -1
+  end
+
   def collect_narrowings(cond: Expr, out_then: Array[CLocal], out_else: Array[CLocal]) -> Void
+    if cond.kind == ExprKind.unary and cond.uop == UnaryOp.not_op
+      sub = cond.lhs
+      if sub != nil
+        self.collect_narrowings(sub, out_else, out_then)
+      end
+      return
+    end
     if cond.kind == ExprKind.binary
       if cond.bop == BinOp.and_op
         l = cond.lhs
@@ -1015,6 +1380,17 @@ class CEmitter
         end
         if r != nil
           self.collect_narrowings(r, out_then, Array[CLocal].new())
+        end
+        return
+      end
+      if cond.bop == BinOp.or_op
+        l = cond.lhs
+        r = cond.rhs
+        if l != nil
+          self.collect_narrowings(l, Array[CLocal].new(), out_else)
+        end
+        if r != nil
+          self.collect_narrowings(r, Array[CLocal].new(), out_else)
         end
         return
       end
@@ -1047,6 +1423,50 @@ class CEmitter
     end
   end
 
+  def invalidate_addr_taken_locals_ce() -> Void
+    i: Usize = 0
+    while i < @locals.len
+      lv = @locals[i]
+      if lv.addr_taken and lv.ty.kind == TypeKind.opt_t
+        lv.narrowed = nil
+        lv.assign_gen += 1
+      end
+      i += 1
+    end
+  end
+
+  def invalidate_narrowings_for_while_ce(cond: Expr, body: Array[Stmt]) -> Void
+    has_da = typecheck.tc_expr_has_deref_assign(cond) or typecheck.tc_stmts_has_deref_assign(body)
+    i: Usize = 0
+    while i < @locals.len
+      lv = @locals[i]
+      assigned_l = typecheck.tc_expr_assigns_name(cond, lv.name) or typecheck.tc_stmts_assign_name(body, lv.name)
+      if assigned_l or (has_da and lv.addr_taken)
+        if lv.ty.kind == TypeKind.opt_t
+          lv.narrowed = nil
+          lv.assign_gen += 1
+        end
+      end
+      i += 1
+    end
+  end
+
+  def invalidate_narrowings_for_loop_ce(body: Array[Stmt]) -> Void
+    has_da = typecheck.tc_stmts_has_deref_assign(body)
+    i: Usize = 0
+    while i < @locals.len
+      lv = @locals[i]
+      assigned_l = typecheck.tc_stmts_assign_name(body, lv.name)
+      if assigned_l or (has_da and lv.addr_taken)
+        if lv.ty.kind == TypeKind.opt_t
+          lv.narrowed = nil
+          lv.assign_gen += 1
+        end
+      end
+      i += 1
+    end
+  end
+
   def apply_narrowings(list: Array[CLocal]) -> Array[CNarrowSave]
     saves = Array[CNarrowSave].new()
     i: Usize = 0
@@ -1069,7 +1489,7 @@ class CEmitter
     i: Usize = 0
     while i < @locals.len
       lv = @locals[i]
-      if lv.narrowed != nil
+      if lv.ty.kind == TypeKind.opt_t
         snaps.push(CNarrowSave.new(lv, lv.narrowed))
       end
       i += 1
@@ -1082,7 +1502,50 @@ class CEmitter
     while i > 0
       i -= 1
       s = saves[i]
-      s.lv.narrowed = s.prev
+      if s.lv.assign_gen == s.saved_gen
+        s.lv.narrowed = s.prev
+      elsif s.prev == nil
+        s.lv.narrowed = nil
+      end
+    end
+  end
+
+  def reset_narrowings_exact(snaps: Array[CNarrowSave]) -> Void
+    i: Usize = 0
+    while i < snaps.len
+      snaps[i].lv.narrowed = snaps[i].prev
+      i += 1
+    end
+  end
+
+  def emit_defer_cleanup_ce(ci: CCleanup) -> Void
+    dex = ci.defer_expr
+    if dex == nil
+      return
+    end
+    sl_prev = @locals
+    sl_saved = ci.saved_locals
+    sn_saved = ci.saved_narrowings
+    if sl_saved != nil
+      cur_n = Array[TypeRef?].new()
+      ni: Usize = 0
+      while ni < sl_saved.len
+        cur_n.push(sl_saved[ni].narrowed)
+        if sn_saved != nil and ni < sn_saved.len
+          sl_saved[ni].narrowed = sn_saved[ni]
+        end
+        ni += 1
+      end
+      @locals = sl_saved
+      _ = self.emit_expr_expected(dex, nil)
+      ni = 0
+      while ni < sl_saved.len and ni < cur_n.len
+        sl_saved[ni].narrowed = cur_n[ni]
+        ni += 1
+      end
+      @locals = sl_prev
+    else
+      _ = self.emit_expr_expected(dex, nil)
     end
   end
 
@@ -1097,16 +1560,7 @@ class CEmitter
       if ci.is_arena
         self.emit_line("if (#{ci.arena_var} && (!#{ci.arena_var}->inline_blk || #{ci.arena_var}->current != #{ci.arena_var}->inline_blk)) hl_arena_destroy(#{ci.arena_var});")
       else
-        dex = ci.defer_expr
-        if dex != nil
-          sl_prev = @locals
-          sl_saved = ci.saved_locals
-          if sl_saved != nil
-            @locals = sl_saved
-          end
-          _ = self.emit_expr_expected(dex, nil)
-          @locals = sl_prev
-        end
+        self.emit_defer_cleanup_ce(ci)
       end
     end
   end
@@ -1123,16 +1577,7 @@ class CEmitter
         if ci.is_arena
           self.emit_line("if (#{ci.arena_var} && (!#{ci.arena_var}->inline_blk || #{ci.arena_var}->current != #{ci.arena_var}->inline_blk)) hl_arena_destroy(#{ci.arena_var});")
         else
-          dex = ci.defer_expr
-          if dex != nil
-            sl_prev = @locals
-            sl_saved = ci.saved_locals
-            if sl_saved != nil
-              @locals = sl_saved
-            end
-            _ = self.emit_expr_expected(dex, nil)
-            @locals = sl_prev
-          end
+          self.emit_defer_cleanup_ce(ci)
         end
       end
     end
@@ -1290,6 +1735,16 @@ class CEmitter
 
   def emit_place_lvalue(ex: Expr) -> CVal?
     if ex.kind == ExprKind.ident
+      if ex.text == "self"
+        sa_s = @cur_self_agg
+        if sa_s != nil
+          sty_s = ast.type_named_mod(sa_s.decl.name, sa_s.owner_mod)
+          if sa_s.decl.is_class
+            return CVal.new("_self", sty_s, false)
+          end
+          return CVal.new("(*_self)", sty_s, false)
+        end
+      end
       lv = self.find_local(ex.text)
       if lv != nil
         nr = lv.narrowed
@@ -1407,6 +1862,42 @@ class CEmitter
           end
         end
       end
+    elsif ex.kind == ExprKind.index
+      ix_lhs = ex.lhs
+      ix_rhs = ex.rhs
+      if ix_lhs != nil and ix_rhs != nil
+        ix_lty = ix_lhs.inferred_ty
+        if ix_lty != nil and (ix_lty.kind == TypeKind.array_t or ix_lty.kind == TypeKind.slice_t or ix_lty.kind == TypeKind.ptr_t)
+          bv_p = self.emit_expr_expected(ix_lhs, nil)
+          inn_p = bv_p.ty.inner
+          if inn_p != nil
+            ct_p = self.c_type(inn_p)
+            if bv_p.ty.kind == TypeKind.array_t
+              btmp_p = self.fresh("_pl_base")
+              self.emit_line("#{self.c_type(bv_p.ty)} #{btmp_p} = #{bv_p.expr};")
+              iv_p = self.emit_expr_expected(ix_rhs, ast.type_simple(TypeKind.usize_t))
+              itmp_p = self.fresh("_pl_idx")
+              self.emit_line("size_t #{itmp_p} = #{self.ce_checked_usize_expr(iv_p, ex.line)};")
+              self.emit_line("hl_bounds_check(#{itmp_p}, #{btmp_p}->len);")
+              return CVal.new("(((#{ct_p} *)(#{btmp_p}->data))[#{itmp_p}])", inn_p, false)
+            elsif bv_p.ty.kind == TypeKind.slice_t
+              btmp_p = self.fresh("_pl_base")
+              self.emit_line("#{self.c_type(bv_p.ty)} #{btmp_p} = #{bv_p.expr};")
+              iv_p = self.emit_expr_expected(ix_rhs, ast.type_simple(TypeKind.usize_t))
+              itmp_p = self.fresh("_pl_idx")
+              self.emit_line("size_t #{itmp_p} = #{self.ce_checked_usize_expr(iv_p, ex.line)};")
+              self.emit_line("hl_bounds_check(#{itmp_p}, #{btmp_p}.len);")
+              return CVal.new("(((#{ct_p} *)(#{btmp_p}.ptr))[#{itmp_p}])", inn_p, false)
+            elsif bv_p.ty.kind == TypeKind.ptr_t
+              btmp_p = self.fresh("_pl_base")
+              self.emit_line("#{self.c_type(bv_p.ty)} #{btmp_p} = #{bv_p.expr};")
+              iv_p = self.emit_expr_expected(ix_rhs, ast.type_simple(TypeKind.usize_t))
+              ic_p = self.coerce_cval(iv_p, ast.type_simple(TypeKind.usize_t), ex.line)
+              return CVal.new("((#{btmp_p})[#{ic_p.expr}])", inn_p, false)
+            end
+          end
+        end
+      end
     end
     nil
   end
@@ -1414,13 +1905,55 @@ class CEmitter
   def emit_if_stmt(st: Stmt, is_tail: Bool, post_narrow: Array[CNarrowSave]) -> CVal?
     cond_ex = st.expr
     if cond_ex != nil
+      tcond = self.try_eval_target_cond_ce(cond_ex)
+      if tcond == 1
+        self.emit_stmt_block(st.then_body, is_tail)
+        return nil
+      elsif tcond == 0
+        self.emit_stmt_block(st.else_body, is_tail)
+        return nil
+      end
+
+      raw_then_n = Array[CLocal].new()
+      raw_else_n = Array[CLocal].new()
+      self.collect_narrowings(cond_ex, raw_then_n, raw_else_n)
+      cond_then_gen = Array[I64].new()
+      ti_c: Usize = 0
+      while ti_c < raw_then_n.len
+        cond_then_gen.push(raw_then_n[ti_c].assign_gen)
+        ti_c += 1
+      end
+      cond_else_gen = Array[I64].new()
+      ei_c: Usize = 0
+      while ei_c < raw_else_n.len
+        cond_else_gen.push(raw_else_n[ei_c].assign_gen)
+        ei_c += 1
+      end
+
       cv = self.emit_expr_expected(cond_ex, ast.type_simple(TypeKind.bool_t))
+      if @terminated
+        return nil
+      end
       cond_tmp = self.fresh("_cond")
       self.emit_line("bool #{cond_tmp} = #{cv.expr};")
 
       then_n = Array[CLocal].new()
+      ti_c = 0
+      while ti_c < raw_then_n.len
+        if raw_then_n[ti_c].assign_gen == cond_then_gen[ti_c]
+          then_n.push(raw_then_n[ti_c])
+        end
+        ti_c += 1
+      end
       else_n = Array[CLocal].new()
-      self.collect_narrowings(cond_ex, then_n, else_n)
+      ei_c = 0
+      while ei_c < raw_else_n.len
+        if raw_else_n[ei_c].assign_gen == cond_else_gen[ei_c]
+          else_n.push(raw_else_n[ei_c])
+        end
+        ei_c += 1
+      end
+
       base_snaps = self.snapshot_all_narrowings()
       then_gens = Array[I64].new()
       tgi: Usize = 0
@@ -1444,7 +1977,7 @@ class CEmitter
         then_base_gens.push(base_snaps[bi].lv.assign_gen)
         bi += 1
       end
-      tsaves = self.apply_narrowings(then_n)
+      _ = self.apply_narrowings(then_n)
       self.emit_stmt_block(st.then_body, is_tail)
       then_term = @terminated
       then_assigned = Array[I32].new()
@@ -1461,15 +1994,14 @@ class CEmitter
       bi = 0
       while bi < base_snaps.len
         bs = base_snaps[bi]
-        if !then_term and bs.lv.assign_gen != then_base_gens[bi] and bs.lv.narrowed == nil
+        if !then_term and bs.lv.assign_gen != then_base_gens[bi]
           cleared_in_then.push(1)
         else
           cleared_in_then.push(0)
         end
         bi += 1
       end
-      self.restore_narrowings(tsaves)
-      self.restore_narrowings(base_snaps)
+      self.reset_narrowings_exact(base_snaps)
 
       has_else = st.else_body.len > 0
       else_term = false
@@ -1494,7 +2026,7 @@ class CEmitter
           else_base_gens.push(base_snaps[bi].lv.assign_gen)
           bi += 1
         end
-        esaves = self.apply_narrowings(else_n)
+        _ = self.apply_narrowings(else_n)
         self.emit_stmt_block(st.else_body, is_tail)
         else_term = @terminated
         egi = 0
@@ -1507,13 +2039,12 @@ class CEmitter
         bi = 0
         while bi < base_snaps.len
           bs = base_snaps[bi]
-          if !else_term and bs.lv.assign_gen != else_base_gens[bi] and bs.lv.narrowed == nil
+          if !else_term and bs.lv.assign_gen != else_base_gens[bi]
             cleared_in_else[bi] = 1
           end
           bi += 1
         end
-        self.restore_narrowings(esaves)
-        self.restore_narrowings(base_snaps)
+        self.reset_narrowings_exact(base_snaps)
       end
       self.emit_line("}")
 
@@ -1525,6 +2056,7 @@ class CEmitter
         while bi < base_snaps.len
           if (!then_term and cleared_in_then[bi] != 0) or (!else_term and cleared_in_else[bi] != 0)
             base_snaps[bi].lv.narrowed = nil
+            base_snaps[bi].lv.assign_gen += 1
           end
           bi += 1
         end
@@ -1596,8 +2128,8 @@ class CEmitter
       end
       i += 1
     end
-    self.restore_narrowings(post_n)
     self.pop_and_emit_cleanups(@scope_depth)
+    self.restore_narrowings(post_n)
     @scope_depth -= 1
     while @locals.len > saved_len
       _ = @locals.pop
@@ -1778,12 +2310,19 @@ class CEmitter
       if tgt != nil
         if ex != nil
           pv = self.emit_expr_expected(tgt, nil)
+          if @terminated
+            return
+          end
           inn = pv.ty.inner
           if inn != nil
             rv = self.emit_expr_expected(ex, inn)
+            if @terminated
+              return
+            end
             cv = self.coerce_cval(rv, inn, st.line)
             self.emit_line("(*(#{pv.expr})) = #{cv.expr};")
           end
+          self.invalidate_addr_taken_locals_ce()
         end
       end
 
@@ -1794,7 +2333,44 @@ class CEmitter
       if tgt != nil
         if idx_ex != nil
           if val_ex != nil
+            tgt_it = tgt.inferred_ty
+            if tgt_it != nil and tgt_it.kind == TypeKind.named_t
+              ae_m = self.find_agg_by_type(tgt_it)
+              if ae_m != nil and !ae_m.decl.is_class
+                mfe_m = self.find_method(ae_m, "__op_index_set")
+                if mfe_m != nil and mfe_m.is_mut and mfe_m.param_tys.len == 3
+                  pl_ia = self.emit_place_lvalue(tgt)
+                  if pl_ia != nil
+                    ptmp_ia = self.fresh("_ia_self")
+                    self.emit_line("#{ae_m.c_sym} *#{ptmp_ia} = &(#{pl_ia.expr});")
+                    iv_o = self.emit_expr_expected(idx_ex, mfe_m.param_tys[1])
+                    ic_o = self.coerce_cval(iv_o, mfe_m.param_tys[1], st.line)
+                    vv_o = self.emit_expr_expected(val_ex, mfe_m.param_tys[2])
+                    vc_o = self.coerce_cval(vv_o, mfe_m.param_tys[2], st.line)
+                    _ = self.emit_fn_call_cargs(mfe_m, [ptmp_ia, ic_o.expr, vc_o.expr])
+                    self.invalidate_addr_taken_locals_ce()
+                    return
+                  end
+                end
+              end
+            end
             bv = self.emit_expr_expected(tgt, nil)
+            if bv.ty.kind == TypeKind.named_t
+              ae_ia = self.find_agg_by_type(bv.ty)
+              if ae_ia != nil
+                mfe_ia = self.find_method(ae_ia, "__op_index_set")
+                if mfe_ia != nil and mfe_ia.param_tys.len == 3
+                  recv_ia = self.spill_agg_recv(ae_ia, bv)
+                  iv_o2 = self.emit_expr_expected(idx_ex, mfe_ia.param_tys[1])
+                  ic_o2 = self.coerce_cval(iv_o2, mfe_ia.param_tys[1], st.line)
+                  vv_o2 = self.emit_expr_expected(val_ex, mfe_ia.param_tys[2])
+                  vc_o2 = self.coerce_cval(vv_o2, mfe_ia.param_tys[2], st.line)
+                  _ = self.emit_fn_call_cargs(mfe_ia, [recv_ia, ic_o2.expr, vc_o2.expr])
+                  self.invalidate_addr_taken_locals_ce()
+                  return
+                end
+              end
+            end
             btmp = ""
             if bv.ty.kind == TypeKind.array_t or bv.ty.kind == TypeKind.slice_t
               btmp = self.fresh("_ia_base")
@@ -1819,6 +2395,7 @@ class CEmitter
                 self.emit_line("((#{ct} *)(#{btmp}.ptr))[#{itmp}] = #{vc.expr};")
               elsif bv.ty.kind == TypeKind.ptr_t
                 self.emit_line("(#{bv.expr})[#{ic.expr}] = #{vc.expr};")
+                self.invalidate_addr_taken_locals_ce()
               else
                 self.set_err(st.line, "--emit-c unsupported index assignment base")
               end
@@ -1833,6 +2410,17 @@ class CEmitter
     when .while_s
       cond_ex = st.expr
       if cond_ex != nil
+        self.invalidate_narrowings_for_while_ce(cond_ex, st.then_body)
+        raw_wt = Array[CLocal].new()
+        w_else = Array[CLocal].new()
+        self.collect_narrowings(cond_ex, raw_wt, w_else)
+        wt_gen = Array[I64].new()
+        wi_c: Usize = 0
+        while wi_c < raw_wt.len
+          wt_gen.push(raw_wt[wi_c].assign_gen)
+          wi_c += 1
+        end
+
         brk_lbl = self.fresh("_brk_")
         nxt_lbl = self.fresh("_nxt_")
         self.emit_line("while (1) {")
@@ -1841,8 +2429,13 @@ class CEmitter
         self.emit_line("if (!(#{cv.expr})) goto #{brk_lbl};")
 
         w_then = Array[CLocal].new()
-        w_else = Array[CLocal].new()
-        self.collect_narrowings(cond_ex, w_then, w_else)
+        wi_c = 0
+        while wi_c < raw_wt.len
+          if raw_wt[wi_c].assign_gen == wt_gen[wi_c]
+            w_then.push(raw_wt[wi_c])
+          end
+          wi_c += 1
+        end
 
         @loops.push(CLoop.new(brk_lbl, nxt_lbl, @scope_depth))
         wsaves = self.apply_narrowings(w_then)
@@ -1886,8 +2479,8 @@ class CEmitter
           self.emit_stmt(st.then_body[bi], post_inner)
           bi += 1
         end
-        self.restore_narrowings(post_inner)
         self.pop_and_emit_cleanups(@scope_depth)
+        self.restore_narrowings(post_inner)
         @scope_depth -= 1
         while @locals.len > saved_len
           _ = @locals.pop
@@ -1900,12 +2493,15 @@ class CEmitter
       if ex != nil
         dcu = CCleanup.new(false, "", ex, @scope_depth)
         dup_cl = Array[CLocal].new()
+        dup_cn = Array[TypeRef?].new()
         dli: Usize = 0
         while dli < @locals.len
           dup_cl.push(@locals[dli])
+          dup_cn.push(@locals[dli].narrowed)
           dli += 1
         end
         dcu.saved_locals = dup_cl
+        dcu.saved_narrowings = dup_cn
         @cleanups.push(dcu)
       end
 
@@ -1930,11 +2526,13 @@ class CEmitter
       if @cur_fn_ret.kind != TypeKind.void_t
         if ex != nil
           rv = self.emit_expr_expected(ex, @cur_fn_ret)
-          cv = self.coerce_cval(rv, @cur_fn_ret, st.line)
-          rtmp = self.fresh("_ret")
-          self.emit_line("#{self.c_type(@cur_fn_ret)} #{rtmp} = #{cv.expr};")
-          self.emit_cleanups_down_to(0)
-          self.emit_line("return #{rtmp};")
+          if !@terminated
+            cv = self.coerce_cval(rv, @cur_fn_ret, st.line)
+            rtmp = self.fresh("_ret")
+            self.emit_line("#{self.c_type(@cur_fn_ret)} #{rtmp} = #{cv.expr};")
+            self.emit_cleanups_down_to(0)
+            self.emit_line("return #{rtmp};")
+          end
         else
           self.emit_cleanups_down_to(0)
           self.emit_line("return #{self.c_zero_init(@cur_fn_ret)};")
@@ -1943,8 +2541,10 @@ class CEmitter
         if ex != nil
           _ = self.emit_expr_expected(ex, nil)
         end
-        self.emit_cleanups_down_to(0)
-        self.emit_line("return;")
+        if !@terminated
+          self.emit_cleanups_down_to(0)
+          self.emit_line("return;")
+        end
       end
       @terminated = true
 
@@ -1991,6 +2591,9 @@ class CEmitter
       end
       if ast.type_is_float(ty)
         return CVal.new("((#{self.c_type(ty)})#{e.int_val})", ty, false)
+      end
+      if ast.type_is_unsigned_int(ty) and e.int_val < 0
+        return CVal.new("((#{self.c_type(ty)})(#{e.int_val.to_u64}ULL))", ty, false)
       end
       if e.int_val == -9223372036854775807 - 1
         return CVal.new("((#{self.c_type(ty)})INT64_MIN)", ty, false)
@@ -2056,10 +2659,18 @@ class CEmitter
         self.emit_line("HlString #{st0} = { (uint8_t *)\"\", 0ULL };")
         return CVal.new(st0, str_t, false)
       end
-      acc = self.emit_to_string_val(self.emit_expr_expected(e.args[0], nil))
+      a0_s = self.emit_expr_expected(e.args[0], nil)
+      if @terminated
+        return self.dummy_val(str_t)
+      end
+      acc = self.emit_to_string_val(a0_s)
       i: Usize = 1
       while i < e.args.len
-        pv = self.emit_to_string_val(self.emit_expr_expected(e.args[i], nil))
+        ai_s = self.emit_expr_expected(e.args[i], nil)
+        if @terminated
+          return self.dummy_val(str_t)
+        end
+        pv = self.emit_to_string_val(ai_s)
         acc = self.emit_str_concat(acc, pv)
         i += 1
       end
@@ -2166,6 +2777,20 @@ class CEmitter
       if lhs != nil
         if rhs != nil
           bv = self.emit_expr_expected(lhs, nil)
+          if bv.ty.kind == TypeKind.named_t
+            ae_ix = self.find_agg_by_type(bv.ty)
+            if ae_ix != nil
+              mfe_ix = self.find_method(ae_ix, "__op_index")
+              if mfe_ix != nil and mfe_ix.param_tys.len == 2
+                recv_ix = self.spill_agg_recv(ae_ix, bv)
+                iv_o = self.emit_expr_expected(rhs, mfe_ix.param_tys[1])
+                ic_o = self.coerce_cval(iv_o, mfe_ix.param_tys[1], e.line)
+                res_ix = self.emit_fn_call_cargs(mfe_ix, [recv_ix, ic_o.expr])
+                self.invalidate_addr_taken_locals_ce()
+                return res_ix
+              end
+            end
+          end
           btmp = ""
           if bv.ty.kind == TypeKind.string_t or bv.ty.kind == TypeKind.array_t or bv.ty.kind == TypeKind.slice_t
             btmp = self.fresh("_ix_base")
@@ -2216,10 +2841,57 @@ class CEmitter
           v = self.emit_expr_expected(lhs, ast.type_simple(TypeKind.bool_t))
           return CVal.new("(!(#{v.expr}))", ast.type_simple(TypeKind.bool_t), false)
         elsif e.uop == UnaryOp.neg
-          v = self.emit_expr_expected(lhs, exp)
+          u_exp = exp
+          lit_neg = lhs.inferred_ty
+          if lit_neg != nil and lit_neg.kind == TypeKind.named_t
+            u_exp = lit_neg
+          end
+          if lhs.kind == ExprKind.int_lit and lhs.int_val == (-9223372036854775807 - 1)
+            neg_ty = ast.type_simple(TypeKind.i64_t)
+            if u_exp != nil and ast.type_is_int(u_exp)
+              neg_ty = u_exp
+            end
+            return CVal.new("((#{self.c_type(neg_ty)})(-9223372036854775807LL - 1LL))", neg_ty, false)
+          end
+          v = self.emit_expr_expected(lhs, u_exp)
+          if v.ty.kind == TypeKind.named_t
+            ae_u = self.find_agg_by_type(v.ty)
+            if ae_u != nil
+              mfe_u = self.find_method(ae_u, "__op_neg")
+              if mfe_u != nil and mfe_u.param_tys.len == 1
+                recv_u = self.spill_agg_recv(ae_u, v)
+                res_un = self.emit_fn_call_cargs(mfe_u, [recv_u])
+                self.invalidate_addr_taken_locals_ce()
+                return res_un
+              end
+            end
+          end
+          if v.ty.kind == TypeKind.u8_t or v.ty.kind == TypeKind.u16_t or v.ty.kind == TypeKind.i8_t or v.ty.kind == TypeKind.i16_t
+            return CVal.new("((#{self.c_type(v.ty)})(-(#{v.expr})))", v.ty, false)
+          end
           return CVal.new("(-(#{v.expr}))", v.ty, false)
         elsif e.uop == UnaryOp.bit_not
-          v = self.emit_expr_expected(lhs, exp)
+          u_exp = exp
+          lit_bn = lhs.inferred_ty
+          if lit_bn != nil and lit_bn.kind == TypeKind.named_t
+            u_exp = lit_bn
+          end
+          v = self.emit_expr_expected(lhs, u_exp)
+          if v.ty.kind == TypeKind.named_t
+            ae_u = self.find_agg_by_type(v.ty)
+            if ae_u != nil
+              mfe_u = self.find_method(ae_u, "__op_bitnot")
+              if mfe_u != nil and mfe_u.param_tys.len == 1
+                recv_u = self.spill_agg_recv(ae_u, v)
+                res_ub = self.emit_fn_call_cargs(mfe_u, [recv_u])
+                self.invalidate_addr_taken_locals_ce()
+                return res_ub
+              end
+            end
+          end
+          if v.ty.kind == TypeKind.u8_t or v.ty.kind == TypeKind.u16_t or v.ty.kind == TypeKind.i8_t or v.ty.kind == TypeKind.i16_t
+            return CVal.new("((#{self.c_type(v.ty)})(~(#{v.expr})))", v.ty, false)
+          end
           return CVal.new("(~(#{v.expr}))", v.ty, false)
         elsif e.uop == UnaryOp.addr_of
           if e.aux == "fn"
@@ -2237,6 +2909,11 @@ class CEmitter
             if lhs.kind == ExprKind.ident
               lv_addr = self.find_local(lhs.text)
               if lv_addr != nil
+                lv_addr.addr_taken = true
+                if lv_addr.ty.kind == TypeKind.opt_t
+                  lv_addr.narrowed = nil
+                  lv_addr.assign_gen += 1
+                end
                 return CVal.new("(&(#{lv_addr.c_name}))", ast.type_ptr(lv_addr.ty), false)
               end
             end
@@ -2253,10 +2930,18 @@ class CEmitter
       return self.emit_binary(e, exp)
 
     when .call
-      return self.emit_call(e)
+      res_c = self.emit_call(e)
+      if !typecheck.tc_is_pure_builtin_call(e.text)
+        self.invalidate_addr_taken_locals_ce()
+      end
+      return res_c
 
     when .type_call
-      return self.emit_type_call(e)
+      res_tc = self.emit_type_call(e)
+      if e.text != "Target"
+        self.invalidate_addr_taken_locals_ce()
+      end
+      return res_tc
 
     when .struct_lit
       ty_sl_opt = e.inferred_ty
@@ -2303,12 +2988,18 @@ class CEmitter
       cal_ex = e.lhs
       if cal_ex != nil
         cal_v = self.emit_expr_expected(cal_ex, nil)
-        return self.emit_fnptr_call(cal_v.expr, cal_v.ty, e.args, e.line)
+        res_ec = self.emit_fnptr_call(cal_v.expr, cal_v.ty, e.args, e.line)
+        self.invalidate_addr_taken_locals_ce()
+        return res_ec
       end
       return self.dummy_val(ast.type_simple(TypeKind.i64_t))
 
     when .chain
-      return self.emit_chain(e)
+      res_ch = self.emit_chain(e)
+      if typecheck.tc_chain_may_call_or_write(e)
+        self.invalidate_addr_taken_locals_ce()
+      end
+      return res_ch
 
     when .match_e
       return self.emit_match(e, expected)
@@ -2334,7 +3025,27 @@ class CEmitter
     bool_t = ast.type_simple(TypeKind.bool_t)
 
     if e.bop == BinOp.and_op
+      raw_at = Array[CLocal].new()
+      raw_ae = Array[CLocal].new()
+      self.collect_narrowings(lhs, raw_at, raw_ae)
+      at_gen = Array[I64].new()
+      ai_g: Usize = 0
+      while ai_g < raw_at.len
+        at_gen.push(raw_at[ai_g].assign_gen)
+        ai_g += 1
+      end
       lv = self.emit_expr_expected(lhs, bool_t)
+      if @terminated
+        return self.dummy_val(bool_t)
+      end
+      and_then_n = Array[CLocal].new()
+      ai_g = 0
+      while ai_g < raw_at.len
+        if raw_at[ai_g].assign_gen == at_gen[ai_g]
+          and_then_n.push(raw_at[ai_g])
+        end
+        ai_g += 1
+      end
       al = self.fresh("_al")
       res = self.fresh("_and")
       self.emit_line("bool #{al} = #{lv.expr};")
@@ -2342,9 +3053,6 @@ class CEmitter
       self.emit_line("if (#{al}) {")
       saved_term_a = @terminated
       @terminated = false
-      and_then_n = Array[CLocal].new()
-      and_else_n = Array[CLocal].new()
-      self.collect_narrowings(lhs, and_then_n, and_else_n)
       saved_and_n = self.apply_narrowings(and_then_n)
       rv = self.emit_expr_expected(rhs, bool_t)
       self.restore_narrowings(saved_and_n)
@@ -2357,7 +3065,27 @@ class CEmitter
     end
 
     if e.bop == BinOp.or_op
+      raw_ot = Array[CLocal].new()
+      raw_oe = Array[CLocal].new()
+      self.collect_narrowings(lhs, raw_ot, raw_oe)
+      oe_gen = Array[I64].new()
+      oi_g: Usize = 0
+      while oi_g < raw_oe.len
+        oe_gen.push(raw_oe[oi_g].assign_gen)
+        oi_g += 1
+      end
       lv = self.emit_expr_expected(lhs, bool_t)
+      if @terminated
+        return self.dummy_val(bool_t)
+      end
+      or_else_n = Array[CLocal].new()
+      oi_g = 0
+      while oi_g < raw_oe.len
+        if raw_oe[oi_g].assign_gen == oe_gen[oi_g]
+          or_else_n.push(raw_oe[oi_g])
+        end
+        oi_g += 1
+      end
       ol = self.fresh("_ol")
       res = self.fresh("_or")
       self.emit_line("bool #{ol} = #{lv.expr};")
@@ -2365,9 +3093,6 @@ class CEmitter
       self.emit_line("if (!#{ol}) {")
       saved_term_o = @terminated
       @terminated = false
-      or_then_n = Array[CLocal].new()
-      or_else_n = Array[CLocal].new()
-      self.collect_narrowings(lhs, or_then_n, or_else_n)
       saved_or_n = self.apply_narrowings(or_else_n)
       rv = self.emit_expr_expected(rhs, bool_t)
       self.restore_narrowings(saved_or_n)
@@ -2381,6 +3106,9 @@ class CEmitter
 
     if e.bop == BinOp.coalesce
       lv = self.emit_raw_ident(lhs)
+      if @terminated
+        return self.dummy_val(lv.ty.inner ?? exp ?? lv.ty)
+      end
       inn = lv.ty.inner
       if inn != nil
         res = self.fresh("_qq")
@@ -2499,11 +3227,73 @@ class CEmitter
       rv = self.emit_expr_expected(rhs, op_exp)
       lv = self.emit_expr_expected(lhs, rv.ty)
     else
-      lv = self.emit_expr_expected(lhs, op_exp)
+      lhs_exp = op_exp
+      lit_bin = lhs.inferred_ty
+      if lit_bin != nil and lit_bin.kind == TypeKind.named_t
+        lhs_exp = lit_bin
+      end
+      lv = self.emit_expr_expected(lhs, lhs_exp)
+      if lv.ty.kind == TypeKind.named_t
+        ae_op = self.find_agg_by_type(lv.ty)
+        if ae_op != nil
+          op_m = self.bop_to_op_method(e.bop)
+          if op_m.len > 0
+            mfe_op = self.find_method(ae_op, op_m)
+            if mfe_op != nil and mfe_op.param_tys.len == 2
+              recv_op = self.spill_agg_recv(ae_op, lv)
+              rv_op = self.emit_expr_expected(rhs, mfe_op.param_tys[1])
+              rc_op = self.coerce_cval(rv_op, mfe_op.param_tys[1], e.line)
+              res_bop = self.emit_fn_call_cargs(mfe_op, [recv_op, rc_op.expr])
+              self.invalidate_addr_taken_locals_ce()
+              return res_bop
+            elsif e.bop == BinOp.neq
+              eq_fe = self.find_method(ae_op, "__op_eq")
+              if eq_fe != nil and eq_fe.param_tys.len == 2
+                recv_op = self.spill_agg_recv(ae_op, lv)
+                rv_op = self.emit_expr_expected(rhs, eq_fe.param_tys[1])
+                rc_op = self.coerce_cval(rv_op, eq_fe.param_tys[1], e.line)
+                eq_v = self.emit_fn_call_cargs(eq_fe, [recv_op, rc_op.expr])
+                self.invalidate_addr_taken_locals_ce()
+                return CVal.new("(!(#{eq_v.expr}))", bool_t, false)
+              end
+            end
+          end
+        end
+      end
       if ce_is_plain_num_expr(rhs) and ast.type_is_numeric(lv.ty)
         rv = self.emit_expr_expected(rhs, lv.ty)
       else
         rv = self.emit_expr_expected(rhs, nil)
+      end
+    end
+    if e.bop == BinOp.eq or e.bop == BinOp.neq
+      opt_b_v: CVal? = nil
+      raw_b_v: CVal? = nil
+      if lv.ty.kind == TypeKind.opt_t and rv.ty.kind == TypeKind.bool_t
+        l_inn_b = lv.ty.inner
+        if l_inn_b != nil and l_inn_b.kind == TypeKind.bool_t
+          opt_b_v = lv
+          raw_b_v = rv
+        end
+      elsif rv.ty.kind == TypeKind.opt_t and lv.ty.kind == TypeKind.bool_t
+        r_inn_b = rv.ty.inner
+        if r_inn_b != nil and r_inn_b.kind == TypeKind.bool_t
+          opt_b_v = rv
+          raw_b_v = lv
+        end
+      end
+      if opt_b_v != nil
+        if raw_b_v != nil
+          ot_b = self.ensure_opt_type(bool_t)
+          otmp = self.fresh("_ob")
+          rtmp_b = self.fresh("_rb")
+          self.emit_line("#{ot_b} #{otmp} = #{opt_b_v.expr};")
+          self.emit_line("bool #{rtmp_b} = #{raw_b_v.expr};")
+          if e.bop == BinOp.eq
+            return CVal.new("(#{otmp}.has && (#{otmp}.val == #{rtmp_b}))", bool_t, false)
+          end
+          return CVal.new("(!(#{otmp}.has && (#{otmp}.val == #{rtmp_b})))", bool_t, false)
+        end
       end
     end
     if ast.type_is_int(lv.ty) and ast.type_is_int(rv.ty)
@@ -2524,8 +3314,13 @@ class CEmitter
       # Ensure sub-int integer widths explicitly keep their narrowed C type before C integer promotion
       if lbw < 32 or rbw < 32
         ct_n = self.c_type(lv.ty)
-        lv = CVal.new("((#{ct_n})(#{lv.expr}))", lv.ty, false)
-        rv = CVal.new("((#{ct_n})(#{rv.expr}))", lv.ty, false)
+        if (lv.ty.kind == TypeKind.u8_t or lv.ty.kind == TypeKind.u16_t) and (e.bop == BinOp.add or e.bop == BinOp.sub or e.bop == BinOp.mul)
+          lv = CVal.new("((uint32_t)((#{ct_n})(#{lv.expr})))", lv.ty, false)
+          rv = CVal.new("((uint32_t)((#{ct_n})(#{rv.expr})))", lv.ty, false)
+        else
+          lv = CVal.new("((#{ct_n})(#{lv.expr}))", lv.ty, false)
+          rv = CVal.new("((#{ct_n})(#{rv.expr}))", lv.ty, false)
+        end
       end
     elsif ast.type_is_float(lv.ty) and ast.type_is_float(rv.ty)
       if lv.ty.kind != rv.ty.kind
@@ -2665,14 +3460,18 @@ class CEmitter
       if pidx < fe.param_tys.len
         pt = fe.param_tys[pidx]
       end
-      av = self.emit_expr_expected(args[ai], pt)
-      if pt != nil
-        av = self.coerce_cval(av, pt, line)
-      end
-      if fe.is_extern and fe.sym_name == "printf" and ai == 0
-        c_args.push("(const char *)(#{av.expr})")
+      if pt == nil and fe.is_variadic and args[ai].kind == ExprKind.str_lit
+        c_args.push("(const char *)#{ce_escape_cstr(args[ai].text)}")
       else
-        c_args.push(av.expr)
+        av = self.emit_expr_expected(args[ai], pt)
+        if pt != nil
+          av = self.coerce_cval(av, pt, line)
+        end
+        if fe.is_extern and fe.sym_name == "printf" and ai == 0
+          c_args.push("(const char *)(#{av.expr})")
+        else
+          c_args.push(av.expr)
+        end
       end
       ai += 1
     end
@@ -2718,11 +3517,15 @@ class CEmitter
       if ai < fn_ty.fn_params.len
         pt = fn_ty.fn_params[ai]
       end
-      av = self.emit_expr_expected(args[ai], pt)
-      if pt != nil
-        av = self.coerce_cval(av, pt, line)
+      if pt == nil and fn_ty.fn_variadic and args[ai].kind == ExprKind.str_lit
+        c_args.push("(const char *)#{ce_escape_cstr(args[ai].text)}")
+      else
+        av = self.emit_expr_expected(args[ai], pt)
+        if pt != nil
+          av = self.coerce_cval(av, pt, line)
+        end
+        c_args.push(av.expr)
       end
-      c_args.push(av.expr)
       ai += 1
     end
     arg_list = ""
@@ -3509,7 +4312,331 @@ class CEmitter
     self.dummy_val(ast.type_simple(TypeKind.i64_t))
   end
 
-  def resolve_pat_int(pat: MatchPat, scrut_ty: TypeRef) -> I64
+  def mask_const_i64_ce(val: I64, kind: TypeKind) -> I64
+    u = val.to_u64
+    if kind == TypeKind.u8_t or kind == TypeKind.bool_t
+      return (u & 0xFF).to_i64
+    elsif kind == TypeKind.u16_t
+      return (u & 0xFFFF).to_i64
+    elsif kind == TypeKind.u32_t or (kind == TypeKind.usize_t and @target_info.ptr_bits == 32)
+      return (u & 0xFFFFFFFF).to_i64
+    elsif kind == TypeKind.i8_t
+      w8 = u & 0xFF
+      if w8 >= 0x80
+        return w8.to_i64 - 256
+      end
+      return w8.to_i64
+    elsif kind == TypeKind.i16_t
+      w16 = u & 0xFFFF
+      if w16 >= 0x8000
+        return w16.to_i64 - 65536
+      end
+      return w16.to_i64
+    elsif kind == TypeKind.i32_t or (kind == TypeKind.isize_t and @target_info.ptr_bits == 32)
+      w32 = u & 0xFFFFFFFF
+      if w32 >= 0x80000000
+        return w32.to_i64 - 4294967296
+      end
+      return w32.to_i64
+    end
+    val
+  end
+
+  def is_const_unsigned_ce(e: Expr) -> Bool
+    it = e.inferred_ty
+    if it != nil
+      if ast.type_is_unsigned_int(it)
+        return true
+      end
+      if ast.type_is_signed_int(it)
+        return false
+      end
+    end
+    if e.kind == ExprKind.int_lit
+      return e.int_val < 0
+    end
+    if e.kind == ExprKind.ident
+      gl = self.find_global(e.text)
+      if gl != nil and ast.type_is_unsigned_int(gl.ty)
+        return true
+      end
+      return false
+    end
+    if e.kind == ExprKind.chain
+      if e.aux == "mod_global"
+        mgl = self.find_global_in_mod(e.int_val.to_i32, e.resolved_sym)
+        if mgl != nil and ast.type_is_unsigned_int(mgl.ty)
+          return true
+        end
+        return false
+      end
+      if e.args.len == 0
+        if e.text == "to_u8" or e.text == "to_u16" or e.text == "to_u32" or e.text == "to_u64" or e.text == "to_usize"
+          return true
+        end
+      end
+      return false
+    end
+    if e.kind == ExprKind.unary
+      opd = e.lhs
+      if opd != nil
+        return self.is_const_unsigned_ce(opd)
+      end
+    end
+    if e.kind == ExprKind.binary
+      bl = e.lhs
+      if bl != nil and self.is_const_unsigned_ce(bl)
+        return true
+      end
+      if e.bop != BinOp.shl and e.bop != BinOp.shr
+        br = e.rhs
+        if br != nil and self.is_const_unsigned_ce(br)
+          return true
+        end
+      end
+    end
+    false
+  end
+
+  def try_eval_const_i64_ce(e: Expr) -> I64?
+    match e.kind
+    when .int_lit, .char_lit
+      return e.int_val
+    when .bool_lit
+      if e.bool_val
+        return 1
+      end
+      return 0
+    when .ident
+      ge = self.find_global(e.text)
+      if ge != nil and ge.is_const
+        ie = ge.init_expr
+        if ie != nil
+          rv_g = self.try_eval_const_i64_ce(ie)
+          if rv_g != nil
+            return self.mask_const_i64_ce(rv_g, ge.ty.kind)
+          end
+        end
+      end
+      return nil
+    when .type_call
+      en_c: CEnum? = nil
+      ity_ec = e.inferred_ty
+      if ity_ec != nil
+        en_c = self.find_enum_by_type(ity_ec)
+      elsif e.mod_alias.len > 0
+        qmid_c = self.find_import_mod(e.mod_alias)
+        if qmid_c >= 0
+          en_c = self.find_enum_in_mod(qmid_c, e.text)
+        end
+      else
+        en_c = self.find_visible_enum(e.text)
+      end
+      if en_c != nil
+        vi: Usize = 0
+        while vi < en_c.decl.variants.len
+          if en_c.decl.variants[vi].name == e.aux
+            if vi < en_c.disc_vals.len
+              return en_c.disc_vals[vi]
+            end
+            return vi.to_i64
+          end
+          vi += 1
+        end
+      end
+      return nil
+    when .chain
+      if e.aux == "mod_global"
+        mge = self.find_global_in_mod(e.int_val.to_i32, e.resolved_sym)
+        if mge != nil and mge.is_const
+          ie = mge.init_expr
+          if ie != nil
+            saved_m = @cur_mod_id
+            @cur_mod_id = e.int_val.to_i32
+            rv = self.try_eval_const_i64_ce(ie)
+            @cur_mod_id = saved_m
+            if rv != nil
+              return self.mask_const_i64_ce(rv, mge.ty.kind)
+            end
+            return nil
+          end
+        end
+      end
+      lo_ch = e.lhs
+      if lo_ch != nil and e.args.len == 0
+        if e.text == "to_i8" or e.text == "to_i16" or e.text == "to_i32" or e.text == "to_i64" or e.text == "to_isize" or e.text == "to_u8" or e.text == "to_u16" or e.text == "to_u32" or e.text == "to_u64" or e.text == "to_usize"
+          cv_ch = self.try_eval_const_i64_ce(lo_ch)
+          if cv_ch != nil
+            if e.text == "to_u8"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.u8_t)
+            elsif e.text == "to_u16"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.u16_t)
+            elsif e.text == "to_u32"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.u32_t)
+            elsif e.text == "to_usize"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.usize_t)
+            elsif e.text == "to_i8"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.i8_t)
+            elsif e.text == "to_i16"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.i16_t)
+            elsif e.text == "to_i32"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.i32_t)
+            elsif e.text == "to_isize"
+              return self.mask_const_i64_ce(cv_ch, TypeKind.isize_t)
+            end
+            return cv_ch
+          end
+        end
+      end
+      return nil
+    when .unary
+      nl = e.lhs
+      if nl != nil
+        nv = self.try_eval_const_i64_ce(nl)
+        if nv != nil
+          et_u = e.inferred_ty
+          if e.uop == UnaryOp.neg
+            res_n = 0 - nv
+            if et_u != nil and ast.type_is_int(et_u)
+              return self.mask_const_i64_ce(res_n, et_u.kind)
+            end
+            return res_n
+          elsif e.uop == UnaryOp.bit_not
+            res_b = ~nv
+            if et_u != nil and ast.type_is_int(et_u)
+              return self.mask_const_i64_ce(res_b, et_u.kind)
+            end
+            return res_b
+          elsif e.uop == UnaryOp.not_op
+            if nv == 0
+              return 1
+            end
+            return 0
+          end
+        end
+      end
+      return nil
+    when .binary
+      bl = e.lhs
+      br = e.rhs
+      if bl != nil and br != nil
+        lv = self.try_eval_const_i64_ce(bl)
+        rv = self.try_eval_const_i64_ce(br)
+        if lv != nil and rv != nil
+          i64_min_ce: I64 = -9223372036854775807 - 1
+          et_b = e.inferred_ty
+          is_u_ce = false
+          if e.bop == BinOp.shl or e.bop == BinOp.shr
+            bl_it = bl.inferred_ty
+            if bl_it != nil and ast.type_is_int(bl_it)
+              is_u_ce = ast.type_is_unsigned_int(bl_it)
+            else
+              is_u_ce = self.is_const_unsigned_ce(bl)
+            end
+          elsif et_b != nil and ast.type_is_int(et_b)
+            is_u_ce = ast.type_is_unsigned_int(et_b)
+          else
+            is_u_ce = self.is_const_unsigned_ce(bl) or self.is_const_unsigned_ce(br)
+          end
+          clv_ce: I64 = lv
+          crv_ce: I64 = rv
+          if et_b != nil and ast.type_is_int(et_b)
+            clv_ce = self.mask_const_i64_ce(lv, et_b.kind)
+            crv_ce = self.mask_const_i64_ce(rv, et_b.kind)
+          end
+          out_ce: I64? = nil
+          match e.bop
+          when .add
+            out_ce = lv + rv
+          when .sub
+            out_ce = lv - rv
+          when .mul
+            out_ce = lv * rv
+          when .div
+            if crv_ce != 0
+              if is_u_ce
+                out_ce = (clv_ce.to_u64 / crv_ce.to_u64).to_i64
+              elsif !(clv_ce == i64_min_ce and crv_ce == -1)
+                out_ce = clv_ce / crv_ce
+              end
+            end
+          when .mod
+            if crv_ce != 0
+              if is_u_ce
+                out_ce = (clv_ce.to_u64 % crv_ce.to_u64).to_i64
+              elsif !(clv_ce == i64_min_ce and crv_ce == -1)
+                out_ce = clv_ce % crv_ce
+              end
+            end
+          when .shl
+            if rv >= 0 and rv < 64
+              out_ce = (lv.to_u64 << rv.to_u64).to_i64
+            end
+          when .shr
+            if rv >= 0 and rv < 64
+              slv_ce: I64 = lv
+              bl_it2 = bl.inferred_ty
+              if bl_it2 != nil and ast.type_is_int(bl_it2)
+                slv_ce = self.mask_const_i64_ce(lv, bl_it2.kind)
+              end
+              if is_u_ce
+                out_ce = (slv_ce.to_u64 >> rv.to_u64).to_i64
+              else
+                out_ce = slv_ce >> rv
+              end
+            end
+          when .bit_and
+            out_ce = lv & rv
+          when .bit_or
+            out_ce = lv | rv
+          when .bit_xor
+            out_ce = lv ^ rv
+          else
+            out_ce = nil
+          end
+          if out_ce != nil
+            if et_b != nil and ast.type_is_int(et_b)
+              return self.mask_const_i64_ce(out_ce, et_b.kind)
+            end
+            return out_ce
+          end
+        end
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  def try_eval_const_str_ce(e: Expr) -> String?
+    if e.kind == ExprKind.str_lit
+      return e.text
+    end
+    if e.kind == ExprKind.ident
+      ge = self.find_global(e.text)
+      if ge != nil and ge.is_const
+        ie = ge.init_expr
+        if ie != nil
+          return self.try_eval_const_str_ce(ie)
+        end
+      end
+    elsif e.kind == ExprKind.chain and e.aux == "mod_global"
+      mge = self.find_global_in_mod(e.int_val.to_i32, e.resolved_sym)
+      if mge != nil and mge.is_const
+        ie = mge.init_expr
+        if ie != nil
+          saved_m = @cur_mod_id
+          @cur_mod_id = e.int_val.to_i32
+          rs = self.try_eval_const_str_ce(ie)
+          @cur_mod_id = saved_m
+          return rs
+        end
+      end
+    end
+    nil
+  end
+
+  def try_resolve_pat_int(pat: MatchPat, scrut_ty: TypeRef) -> I64?
     if pat.is_enum_pat
       en = self.find_enum_by_type(scrut_ty)
       if en != nil
@@ -3524,24 +4651,13 @@ class CEmitter
           vi += 1
         end
       end
+      return nil
     end
     pex = pat.expr
     if pex != nil
-      if pex.kind == ExprKind.int_lit or pex.kind == ExprKind.char_lit
-        return pex.int_val
-      elsif pex.kind == ExprKind.bool_lit
-        if pex.bool_val
-          return 1
-        end
-        return 0
-      elsif pex.kind == ExprKind.unary and pex.uop == UnaryOp.neg
-        nl = pex.lhs
-        if nl != nil
-          return 0 - nl.int_val
-        end
-      end
+      return self.try_eval_const_i64_ce(pex)
     end
-    0
+    nil
   end
 
   def emit_match(e: Expr, expected: TypeRef?) -> CVal
@@ -3563,6 +4679,9 @@ class CEmitter
         res_ty = it
       end
     end
+    if @terminated
+      return self.dummy_val(res_ty)
+    end
 
     want_val = res_ty.kind != TypeKind.void_t
     mres = ""
@@ -3571,63 +4690,151 @@ class CEmitter
       self.emit_line("#{self.c_type(res_ty)} #{mres} = #{self.c_zero_init(res_ty)};")
     end
 
+    base_snaps = self.snapshot_all_narrowings()
+    surv_assigned = Array[Bool].new()
+    pat_assigned = Array[Bool].new()
+    bsi: Usize = 0
+    while bsi < base_snaps.len
+      surv_assigned.push(false)
+      pat_assigned.push(false)
+      bsi += 1
+    end
+
+    scrut_is_enum = (sv.ty.kind == TypeKind.named_t and self.find_enum_by_type(sv.ty) != nil)
+
     if sv.ty.kind == TypeKind.string_t
       stmp_s = self.fresh("_mss")
       self.emit_line("HlString #{stmp_s} = #{sv.expr};")
       saved_term_s = @terminated
       all_term_s = true
+      open_braces_s: Usize = 0
       ai_s: Usize = 0
       while ai_s < e.arms.len
         arm = e.arms[ai_s]
-        cond_parts = Array[String].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          bsi += 1
+        end
+        pat_start_gen_s = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          pat_start_gen_s.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
+        end
+        @terminated = false
+        mtmp_s = self.fresh("_mm")
+        self.emit_line("bool #{mtmp_s} = false;")
         pi_s: Usize = 0
         while pi_s < arm.patterns.len
           pat = arm.patterns[pi_s]
           pex = pat.expr
           if pex != nil
-            if pex.kind == ExprKind.str_lit
-              esc = ce_escape_cstr(pex.text)
-              if cond_parts.len > 0
-                cond_parts.push(" || ")
+            cs = self.try_eval_const_str_ce(pex)
+            if cs != nil
+              esc = ce_escape_cstr(cs)
+              self.emit_line("if (!#{mtmp_s} && hl_str_eq_len(#{stmp_s}.ptr, #{stmp_s}.len, (uint8_t *)#{esc}, #{cs.len}ULL)) #{mtmp_s} = true;")
+            else
+              self.emit_line("if (!#{mtmp_s}) {")
+              @terminated = false
+              pv_s = self.emit_expr_expected(pex, sv.ty)
+              if !@terminated
+                ptmp_s = self.fresh("_mps")
+                self.emit_line("HlString #{ptmp_s} = #{pv_s.expr};")
+                self.emit_line("if (hl_str_eq_len(#{stmp_s}.ptr, #{stmp_s}.len, #{ptmp_s}.ptr, #{ptmp_s}.len)) #{mtmp_s} = true;")
               end
-              cond_parts.push("hl_str_eq_len(#{stmp_s}.ptr, #{stmp_s}.len, (uint8_t *)#{esc}, #{pex.text.len}ULL)")
+              self.emit_line("}")
             end
           end
           pi_s += 1
         end
-        cond_str = ce_join_chunks(cond_parts)
-        if cond_str.len == 0
-          cond_str = "false"
-        end
-        if ai_s == 0
-          self.emit_line("if (#{cond_str}) {")
-        else
-          self.emit_line("} else if (#{cond_str}) {")
+        self.emit_line("if (#{mtmp_s}) {")
+        arm_start_gen_s = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          if base_snaps[bsi].lv.assign_gen != pat_start_gen_s[bsi]
+            pat_assigned[bsi] = true
+          end
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          arm_start_gen_s.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
         end
         @terminated = false
         self.emit_match_arm_body(arm.body, want_val, mres, res_ty)
         if !@terminated
           all_term_s = false
+          bsi = 0
+          while bsi < base_snaps.len
+            if pat_assigned[bsi] or base_snaps[bsi].lv.assign_gen != arm_start_gen_s[bsi]
+              surv_assigned[bsi] = true
+            end
+            bsi += 1
+          end
         end
+        self.emit_line("} else {")
+        open_braces_s += 1
         ai_s += 1
       end
       if e.has_else
-        if e.arms.len > 0
-          self.emit_line("} else {")
-        else
-          self.emit_line("{")
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          bsi += 1
+        end
+        else_start_gen_s = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          else_start_gen_s.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
         end
         @terminated = false
         self.emit_match_arm_body(e.else_body, want_val, mres, res_ty)
         if !@terminated
           all_term_s = false
+          bsi = 0
+          while bsi < base_snaps.len
+            if pat_assigned[bsi] or base_snaps[bsi].lv.assign_gen != else_start_gen_s[bsi]
+              surv_assigned[bsi] = true
+            end
+            bsi += 1
+          end
         end
-        self.emit_line("}")
       else
-        if e.arms.len > 0
-          self.emit_line("}")
-        end
         all_term_s = false
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            surv_assigned[bsi] = true
+          end
+          bsi += 1
+        end
+      end
+      while open_braces_s > 0
+        self.emit_line("}")
+        open_braces_s -= 1
+      end
+      bsi = 0
+      while bsi < base_snaps.len
+        lv_fs = base_snaps[bsi].lv
+        if surv_assigned[bsi]
+          lv_fs.narrowed = nil
+          lv_fs.assign_gen += 1
+        else
+          lv_fs.narrowed = base_snaps[bsi].prev
+        end
+        bsi += 1
       end
       if all_term_s and e.has_else
         @terminated = true
@@ -3640,60 +4847,181 @@ class CEmitter
       return self.dummy_val(res_ty)
     end
 
-    if ast.type_is_float(sv.ty)
+    use_switch = !ast.type_is_float(sv.ty)
+    seen_cases = Array[I64].new()
+    if use_switch
+      ai_c: Usize = 0
+      while ai_c < e.arms.len and use_switch
+        arm_c = e.arms[ai_c]
+        pi_c: Usize = 0
+        while pi_c < arm_c.patterns.len and use_switch
+          pat_c = arm_c.patterns[pi_c]
+          if pat_c.bindings.len > 0
+            self.set_err(e.line, "--emit-c does not support payload enum match bindings")
+            return self.dummy_val(res_ty)
+          end
+          pvo = self.try_resolve_pat_int(pat_c, sv.ty)
+          if pvo == nil
+            use_switch = false
+          else
+            pv_c: I64 = pvo
+            si_c: Usize = 0
+            while si_c < seen_cases.len
+              if seen_cases[si_c] == pv_c
+                use_switch = false
+                break
+              end
+              si_c += 1
+            end
+            seen_cases.push(pv_c)
+          end
+          pi_c += 1
+        end
+        ai_c += 1
+      end
+    end
+
+    if !use_switch
       ftmp = self.fresh("_msf")
       self.emit_line("#{self.c_type(sv.ty)} #{ftmp} = #{sv.expr};")
       saved_term_f = @terminated
       all_term_f = true
+      open_braces_f: Usize = 0
       ai_f: Usize = 0
       while ai_f < e.arms.len
         arm_f = e.arms[ai_f]
-        c_str = ""
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          bsi += 1
+        end
+        pat_start_gen_f = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          pat_start_gen_f.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
+        end
+        @terminated = false
+        mtmp_f = self.fresh("_mm")
+        self.emit_line("bool #{mtmp_f} = false;")
         pi_f: Usize = 0
         while pi_f < arm_f.patterns.len
-          pe_f = arm_f.patterns[pi_f].expr
-          if pe_f != nil
-            pv_f = self.emit_expr_expected(pe_f, sv.ty)
-            if c_str.len > 0
-              c_str = "#{c_str} || (#{ftmp} == #{pv_f.expr})"
-            else
-              c_str = "(#{ftmp} == #{pv_f.expr})"
+          pat_f = arm_f.patterns[pi_f]
+          if pat_f.is_enum_pat
+            pvo_f = self.try_resolve_pat_int(pat_f, sv.ty)
+            if pvo_f != nil
+              self.emit_line("if (!#{mtmp_f} && (#{ftmp} == (#{self.c_type(sv.ty)})(#{ce_i64_lit(pvo_f)}))) #{mtmp_f} = true;")
+            end
+          else
+            pe_f = pat_f.expr
+            if pe_f != nil
+              self.emit_line("if (!#{mtmp_f}) {")
+              @terminated = false
+              pv_f = self.emit_expr_expected(pe_f, sv.ty)
+              if !@terminated
+                pc_f = self.coerce_cval(pv_f, sv.ty, e.line)
+                self.emit_line("if (#{ftmp} == #{pc_f.expr}) #{mtmp_f} = true;")
+              end
+              self.emit_line("}")
             end
           end
           pi_f += 1
         end
-        kw_f = "if"
-        if ai_f > 0
-          kw_f = "else if"
+        self.emit_line("if (#{mtmp_f}) {")
+        arm_start_gen_f = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          if base_snaps[bsi].lv.assign_gen != pat_start_gen_f[bsi]
+            pat_assigned[bsi] = true
+          end
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          arm_start_gen_f.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
         end
-        if c_str.len == 0
-          c_str = "false"
-        end
-        self.emit_line("#{kw_f} (#{c_str}) {")
         @terminated = false
         self.emit_match_arm_body(arm_f.body, want_val, mres, res_ty)
         if !@terminated
           all_term_f = false
+          bsi = 0
+          while bsi < base_snaps.len
+            if pat_assigned[bsi] or base_snaps[bsi].lv.assign_gen != arm_start_gen_f[bsi]
+              surv_assigned[bsi] = true
+            end
+            bsi += 1
+          end
         end
-        self.emit_line("}")
+        self.emit_line("} else {")
+        open_braces_f += 1
         ai_f += 1
       end
       if e.has_else
-        if e.arms.len > 0
-          self.emit_line("else {")
-        else
-          self.emit_line("{")
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            base_snaps[bsi].lv.narrowed = nil
+          else
+            base_snaps[bsi].lv.narrowed = base_snaps[bsi].prev
+          end
+          bsi += 1
+        end
+        else_start_gen_f = Array[I64].new()
+        bsi = 0
+        while bsi < base_snaps.len
+          else_start_gen_f.push(base_snaps[bsi].lv.assign_gen)
+          bsi += 1
         end
         @terminated = false
         self.emit_match_arm_body(e.else_body, want_val, mres, res_ty)
         if !@terminated
           all_term_f = false
+          bsi = 0
+          while bsi < base_snaps.len
+            if pat_assigned[bsi] or base_snaps[bsi].lv.assign_gen != else_start_gen_f[bsi]
+              surv_assigned[bsi] = true
+            end
+            bsi += 1
+          end
         end
-        self.emit_line("}")
-      else
+      elsif !(scrut_is_enum and e.arms.len > 0)
         all_term_f = false
+        bsi = 0
+        while bsi < base_snaps.len
+          if pat_assigned[bsi]
+            surv_assigned[bsi] = true
+          end
+          bsi += 1
+        end
+      elsif all_term_f
+        if @cur_fn_ret.kind != TypeKind.void_t
+          self.emit_line("return #{self.c_zero_init(@cur_fn_ret)};")
+        else
+          self.emit_line("return;")
+        end
       end
-      if all_term_f and e.has_else
+      while open_braces_f > 0
+        self.emit_line("}")
+        open_braces_f -= 1
+      end
+      bsi = 0
+      while bsi < base_snaps.len
+        lv_ff = base_snaps[bsi].lv
+        if surv_assigned[bsi]
+          lv_ff.narrowed = nil
+          lv_ff.assign_gen += 1
+        else
+          lv_ff.narrowed = base_snaps[bsi].prev
+        end
+        bsi += 1
+      end
+      if all_term_f and (e.has_else or (scrut_is_enum and e.arms.len > 0))
         @terminated = true
       else
         @terminated = saved_term_f
@@ -3716,19 +5044,29 @@ class CEmitter
       pi: Usize = 0
       while pi < arm.patterns.len
         pat = arm.patterns[pi]
-        if pat.bindings.len > 0
-          self.set_err(e.line, "--emit-c does not support payload enum match bindings")
-          return self.dummy_val(res_ty)
-        end
-        pv = self.resolve_pat_int(pat, sv.ty)
+        pv = self.try_resolve_pat_int(pat, sv.ty) ?? 0
         self.emit_line("case #{ce_i64_lit(pv)}:")
         pi += 1
       end
       self.emit_line("{")
+      self.reset_narrowings_exact(base_snaps)
+      arm_start_gen = Array[I64].new()
+      bsi = 0
+      while bsi < base_snaps.len
+        arm_start_gen.push(base_snaps[bsi].lv.assign_gen)
+        bsi += 1
+      end
       @terminated = false
       self.emit_match_arm_body(arm.body, want_val, mres, res_ty)
       if !@terminated
         all_term = false
+        bsi = 0
+        while bsi < base_snaps.len
+          if base_snaps[bsi].lv.assign_gen != arm_start_gen[bsi]
+            surv_assigned[bsi] = true
+          end
+          bsi += 1
+        end
         self.emit_line("break;")
       end
       self.emit_line("}")
@@ -3737,19 +5075,52 @@ class CEmitter
 
     if e.has_else
       self.emit_line("default: {")
+      self.reset_narrowings_exact(base_snaps)
+      else_start_gen = Array[I64].new()
+      bsi = 0
+      while bsi < base_snaps.len
+        else_start_gen.push(base_snaps[bsi].lv.assign_gen)
+        bsi += 1
+      end
       @terminated = false
       self.emit_match_arm_body(e.else_body, want_val, mres, res_ty)
       if !@terminated
         all_term = false
+        bsi = 0
+        while bsi < base_snaps.len
+          if base_snaps[bsi].lv.assign_gen != else_start_gen[bsi]
+            surv_assigned[bsi] = true
+          end
+          bsi += 1
+        end
         self.emit_line("break;")
       end
       self.emit_line("}")
+    elsif scrut_is_enum and e.arms.len > 0
+      if all_term
+        if @cur_fn_ret.kind != TypeKind.void_t
+          self.emit_line("default: { return #{self.c_zero_init(@cur_fn_ret)}; }")
+        else
+          self.emit_line("default: { return; }")
+        end
+      end
     else
       all_term = false
     end
 
     self.emit_line("}")
-    if all_term and e.has_else
+    bsi = 0
+    while bsi < base_snaps.len
+      lv_f = base_snaps[bsi].lv
+      if surv_assigned[bsi]
+        lv_f.narrowed = nil
+        lv_f.assign_gen += 1
+      else
+        lv_f.narrowed = base_snaps[bsi].prev
+      end
+      bsi += 1
+    end
+    if all_term and (e.has_else or (scrut_is_enum and e.arms.len > 0))
       @terminated = true
     else
       @terminated = saved_term
@@ -3786,8 +5157,8 @@ class CEmitter
       end
       i += 1
     end
-    self.restore_narrowings(post_n)
     self.pop_and_emit_cleanups(@scope_depth)
+    self.restore_narrowings(post_n)
     @scope_depth -= 1
     while @locals.len > saved_len
       _ = @locals.pop
@@ -3899,7 +5270,22 @@ class CEmitter
       pidx = pi + p_offset
       pname = "_p#{pidx}"
       if pr.is_ivar
-        self.emit_line("_self->f_#{pr.name} = #{pname};")
+        iv_rhs = pname
+        if oa != nil
+          fi_iv: Usize = 0
+          while fi_iv < oa.decl.fields.len
+            fld_iv = oa.decl.fields[fi_iv]
+            if fld_iv.name == pr.name
+              if !ast.type_eql(pty, fld_iv.ty)
+                cv_iv = self.coerce_cval(CVal.new(pname, pty, false), fld_iv.ty, fd.line)
+                iv_rhs = cv_iv.expr
+              end
+              break
+            end
+            fi_iv += 1
+          end
+        end
+        self.emit_line("_self->f_#{pr.name} = #{iv_rhs};")
       end
       if pty.kind == TypeKind.va_list_t
         @locals.push(CLocal.new(pr.name, pname, pty, nil))
@@ -3962,8 +5348,14 @@ class CEmitter
       m = @mods[tg.owner_mod.to_usize]
       csym = "hlg_#{m.name}__#{tg.name}"
       cg_g = CGlobal.new(tg.owner_mod, tg.name, csym, tg.ty, tg.init_expr)
+      cg_g.is_const = tg.is_const
       cg_g.is_thread_local = tg.is_thread_local
       cg_g.is_weak = tg.is_weak
+      @cur_mod_id = tg.owner_mod
+      iex0 = tg.init_expr
+      if iex0 != nil
+        cg_g.static_init = self.try_emit_const_init(iex0, tg.ty)
+      end
       @globals.push(cg_g)
       gi += 1
     end
@@ -4054,7 +5446,7 @@ class CEmitter
           end
         end
         iex = rg.init_expr
-        if iex != nil
+        if iex != nil and rg.static_init == nil
           @locals = Array[CLocal].new()
           @cleanups = Array[CCleanup].new()
           @loops = Array[CLoop].new()
@@ -4086,7 +5478,7 @@ class CEmitter
       lgi: Usize = 0
       while lgi < @globals.len
         lg = @globals[lgi]
-        if lg.init_expr != nil or (!@no_gc_mode and self.type_may_hold_gc_ptr(lg.ty))
+        if (lg.init_expr != nil and lg.static_init == nil) or (!@no_gc_mode and self.type_may_hold_gc_ptr(lg.ty))
           need_linit = true
           break
         end
@@ -4107,7 +5499,7 @@ class CEmitter
             end
           end
           iex = rg.init_expr
-          if iex != nil
+          if iex != nil and rg.static_init == nil
             @locals = Array[CLocal].new()
             @cleanups = Array[CCleanup].new()
             @loops = Array[CLoop].new()
@@ -4162,7 +5554,7 @@ class CEmitter
       hdr.push("static inline void __hl_fs_memcpy(void *d, const void *s, size_t n) { uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s; size_t i = 0; while (i < n) { dp[i] = sp[i]; i++; } }\n")
       hdr.push("static inline void hl_bounds_check(size_t index, size_t len) { if (index >= len) __builtin_trap(); }\n")
       hdr.push("static inline void hl_slice_check(size_t start, size_t stop, size_t len) { if (start > stop || stop > len) __builtin_trap(); }\n")
-      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || (!is_signed && v > (uint64_t)SIZE_MAX) || (is_signed && (int64_t)v > (int64_t)SIZE_MAX)) hl_bounds_check(0, 0); return (size_t)v; }\n")
+      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || v > (uint64_t)SIZE_MAX) hl_bounds_check(0, 0); return (size_t)v; }\n")
       hdr.push("static inline size_t hl_cstr_len(uint8_t *s) { size_t n = 0; if (!s) return 0; while (s[n]) n++; return n; }\n")
       hdr.push("static inline bool hl_str_eq_len(uint8_t *a_ptr, size_t a_len, uint8_t *b_ptr, size_t b_len) { if (a_len != b_len) return false; size_t i = 0; while (i < a_len) { if (a_ptr[i] != b_ptr[i]) return false; i++; } return true; }\n\n")
     elsif @no_gc_mode
@@ -4177,7 +5569,7 @@ class CEmitter
       end
       hdr.push("static inline void hl_bounds_check(size_t index, size_t len) { if (index >= len) abort(); }\n")
       hdr.push("static inline void hl_slice_check(size_t start, size_t stop, size_t len) { if (start > stop || stop > len) abort(); }\n")
-      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || (!is_signed && v > (uint64_t)SIZE_MAX) || (is_signed && (int64_t)v > (int64_t)SIZE_MAX)) hl_bounds_check(0, 0); return (size_t)v; }\n")
+      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || v > (uint64_t)SIZE_MAX) hl_bounds_check(0, 0); return (size_t)v; }\n")
       hdr.push("static inline size_t __hl_checked_mul_sz(size_t a, size_t b) { if (b != 0 && a > SIZE_MAX / b) abort(); return a * b; }\n")
       hdr.push("static inline size_t hl_cstr_len(uint8_t *s) { size_t n = 0; if (!s) return 0; while (s[n]) n++; return n; }\n")
       hdr.push("static inline bool hl_str_eq_len(uint8_t *a_ptr, size_t a_len, uint8_t *b_ptr, size_t b_len) { if (a_len != b_len) return false; size_t i = 0; while (i < a_len) { if (a_ptr[i] != b_ptr[i]) return false; i++; } return true; }\n")
@@ -4228,7 +5620,7 @@ class CEmitter
       hdr.push("extern void *hl_array_pop_slot(HlArray *arr, size_t elem_size);\n")
       hdr.push("extern void hl_bounds_check(size_t index, size_t len);\n")
       hdr.push("extern void hl_slice_check(size_t start, size_t stop, size_t len);\n")
-      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || (!is_signed && v > (uint64_t)SIZE_MAX) || (is_signed && (int64_t)v > (int64_t)SIZE_MAX)) hl_bounds_check(0, 0); return (size_t)v; }\n")
+      hdr.push("static inline size_t __hl_chk_sz(uint64_t v, bool is_signed) { if ((is_signed && (int64_t)v < 0) || v > (uint64_t)SIZE_MAX) hl_bounds_check(0, 0); return (size_t)v; }\n")
       hdr.push("static inline size_t __hl_checked_mul_sz(size_t a, size_t b) { if (b != 0 && a > SIZE_MAX / b) abort(); return a * b; }\n")
       hdr.push("extern HlArena *hl_arena_create(size_t initial_cap);\n")
       hdr.push("extern void *hl_arena_alloc(HlArena *arena, size_t size, size_t align);\n")
@@ -4367,7 +5759,16 @@ class CEmitter
       if g.is_weak
         g_stor = "#ifndef _MSC_VER\n__attribute__((weak))\n#endif\n"
       end
-      hdr.push("#{g_stor}#{tl_pfx}#{self.c_type(g.ty)} #{g.c_sym};\n")
+      sinit = g.static_init
+      if sinit != nil
+        c_qual = ""
+        if g.is_const and !g.is_thread_local and !g.is_weak and !self.type_may_hold_gc_ptr(g.ty)
+          c_qual = "const "
+        end
+        hdr.push("#{g_stor}#{tl_pfx}#{c_qual}#{self.c_type(g.ty)} #{g.c_sym} = #{sinit};\n")
+      else
+        hdr.push("#{g_stor}#{tl_pfx}#{self.c_type(g.ty)} #{g.c_sym};\n")
+      end
       gi += 1
     end
     if tls_gc_lines.len > 0
@@ -4467,6 +5868,30 @@ class CEmitter
     ""
   end
 
+  def ensure_hdr_static_array(ty: TypeRef) -> String
+    m = ast.type_mangle_unique(ty)
+    i: Usize = 0
+    while i < @hdr_static_arrays.len
+      if @hdr_static_arrays[i].mangled == m
+        return "HlStaticArray_#{m}"
+      end
+      i += 1
+    end
+    @hdr_static_arrays.push(CStaticArrType.new(m, ty))
+    "HlStaticArray_#{m}"
+  end
+
+  def c_hdr_param_decl(ty: TypeRef, name: String) -> String
+    if ty.kind == TypeKind.static_array_t
+      st_name = self.ensure_hdr_static_array(ty)
+      if name.len == 0
+        return st_name
+      end
+      return "#{st_name} #{name}"
+    end
+    self.c_hdr_decl(ty, name)
+  end
+
   def c_hdr_decl(ty: TypeRef, name: String) -> String
     if ty.kind == TypeKind.static_array_t
       el = ty.inner
@@ -4489,7 +5914,11 @@ class CEmitter
       ret_s = "void"
       fr = ft.fn_ret
       if fr != nil
-        ret_s = self.c_type(fr)
+        if fr.kind == TypeKind.static_array_t
+          ret_s = self.ensure_hdr_static_array(fr)
+        else
+          ret_s = self.c_type(fr)
+        end
       end
       pp = Array[String].new()
       if ft.fn_params.len == 0
@@ -4500,7 +5929,7 @@ class CEmitter
           if pi > 0
             pp.push(", ")
           end
-          pp.push(self.c_hdr_decl(ft.fn_params[pi], ""))
+          pp.push(self.c_hdr_param_decl(ft.fn_params[pi], ""))
           pi += 1
         end
         if ft.fn_variadic
@@ -4516,13 +5945,28 @@ class CEmitter
     "#{self.c_type(ty)} #{name}"
   end
 
+  def c_hdr_wide_unsigned_type(ty: TypeRef) -> String
+    match ty.kind
+    when .i64_t, .u64_t
+      "uint64_t"
+    when .isize_t, .usize_t
+      "size_t"
+    else
+      "uint32_t"
+    end
+  end
+
   def c_hdr_const_expr(e: Expr, mod_id: I32) -> String?
     match e.kind
     when .int_lit, .char_lit
+      it_h = e.inferred_ty
+      if it_h != nil and ast.type_is_unsigned_int(it_h)
+        return "#{e.int_val.to_u64}ULL"
+      end
       if e.int_val < 0
         return "(#{ce_i64_lit(e.int_val)})"
       end
-      return "#{e.int_val}ULL"
+      return "#{e.int_val}LL"
     when .float_lit
       if e.text.len > 0
         return e.text
@@ -4548,17 +5992,29 @@ class CEmitter
       if lo == nil
         return nil
       end
+      if e.uop == UnaryOp.neg and lo.kind == ExprKind.int_lit and lo.int_val == (-9223372036854775807 - 1)
+        return "(-9223372036854775807LL - 1LL)"
+      end
       sub = self.c_hdr_const_expr(lo, mod_id)
       if sub == nil
         return nil
       end
       ss: String = sub
+      it_u = e.inferred_ty
       match e.uop
       when .neg
+        if it_u != nil and ast.type_is_int(it_u)
+          ut_u = self.c_hdr_wide_unsigned_type(it_u)
+          return "((#{self.c_type(it_u)})(((#{ut_u})0U) - ((#{ut_u})(#{ss}))))"
+        end
         return "(-(#{ss}))"
       when .not_op
         return "(!(#{ss}))"
       when .bit_not
+        if it_u != nil and ast.type_is_int(it_u)
+          ut_b = self.c_hdr_wide_unsigned_type(it_u)
+          return "((#{self.c_type(it_u)})(~((#{ut_b})(#{ss}))))"
+        end
         return "(~(#{ss}))"
       else
         return nil
@@ -4576,6 +6032,34 @@ class CEmitter
       end
       lstr: String = ls
       rstr: String = rs
+      it_b = e.inferred_ty
+      if it_b != nil and ast.type_is_int(it_b)
+        ct_b = self.c_type(it_b)
+        ut_b = self.c_hdr_wide_unsigned_type(it_b)
+        match e.bop
+        when .add
+          return "((#{ct_b})(((#{ut_b})(#{lstr})) + ((#{ut_b})(#{rstr}))))"
+        when .sub
+          return "((#{ct_b})(((#{ut_b})(#{lstr})) - ((#{ut_b})(#{rstr}))))"
+        when .mul
+          return "((#{ct_b})(((#{ut_b})(#{lstr})) * ((#{ut_b})(#{rstr}))))"
+        when .div
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) / ((#{ct_b})(#{rstr}))))"
+        when .mod
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) % ((#{ct_b})(#{rstr}))))"
+        when .shl
+          return "((#{ct_b})(((#{ut_b})(#{lstr})) << (#{rstr})))"
+        when .shr
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) >> (#{rstr})))"
+        when .bit_and
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) & ((#{ct_b})(#{rstr}))))"
+        when .bit_xor
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) ^ ((#{ct_b})(#{rstr}))))"
+        when .bit_or
+          return "((#{ct_b})(((#{ct_b})(#{lstr})) | ((#{ct_b})(#{rstr}))))"
+        else
+        end
+      end
       op_s = ""
       match e.bop
       when .add
@@ -4692,7 +6176,9 @@ class CEmitter
       if tg.is_const and !tg.is_priv and tg.init_expr != nil
         m = @mods[tg.owner_mod.to_usize]
         gsym = "G_#{m.name}__#{tg.name}"
-        @globals.push(CGlobal.new(tg.owner_mod, tg.name, gsym, tg.ty, tg.init_expr))
+        hg_c = CGlobal.new(tg.owner_mod, tg.name, gsym, tg.ty, tg.init_expr)
+        hg_c.is_const = true
+        @globals.push(hg_c)
       end
       gi_c += 1
     end
@@ -4787,7 +6273,12 @@ class CEmitter
       fe = @fns[fi]
       if !fe.is_extern and fe.sym_name != "__hl_user_main" and fe.sym_name != "main"
         @cur_mod_id = fe.owner_mod
-        ret_s = self.c_type(fe.ret_ty)
+        ret_s = ""
+        if fe.ret_ty.kind == TypeKind.static_array_t
+          ret_s = self.ensure_hdr_static_array(fe.ret_ty)
+        else
+          ret_s = self.c_type(fe.ret_ty)
+        end
         cc_a = self.c_callconv_attr(fe.callconv)
         p_parts = Array[String].new()
         if fe.param_tys.len == 0 and !fe.is_variadic
@@ -4798,7 +6289,7 @@ class CEmitter
             if pi > 0
               p_parts.push(", ")
             end
-            p_parts.push(self.c_hdr_decl(fe.param_tys[pi], ""))
+            p_parts.push(self.c_hdr_param_decl(fe.param_tys[pi], ""))
             pi += 1
           end
           if fe.is_variadic
@@ -4822,7 +6313,7 @@ class CEmitter
       fi += 1
     end
 
-    # Also register any HlOpt_* types appearing inside value struct fields
+    # Also register any HlOpt_* types appearing inside value struct fields and StaticArray wrappers
     ai = 0
     while ai < @aggs.len
       a = @aggs[ai]
@@ -4835,6 +6326,12 @@ class CEmitter
         end
       end
       ai += 1
+    end
+    sai_pre: Usize = 0
+    while sai_pre < @hdr_static_arrays.len
+      @cur_mod_id = 0
+      _ = self.c_hdr_decl(@hdr_static_arrays[sai_pre].ty, "data")
+      sai_pre += 1
     end
 
     # Emit value structs/unions and HlOpt_* in topological dependency order
@@ -4867,6 +6364,17 @@ class CEmitter
       oi_h += 1
     end
     if @opt_types.len > 0
+      body_h.push("\n")
+    end
+
+    sai_h: Usize = 0
+    while sai_h < @hdr_static_arrays.len
+      sat = @hdr_static_arrays[sai_h]
+      @cur_mod_id = 0
+      body_h.push("typedef struct HlStaticArray_#{sat.mangled} { #{self.c_hdr_decl(sat.ty, "data")}; } HlStaticArray_#{sat.mangled};\n")
+      sai_h += 1
+    end
+    if @hdr_static_arrays.len > 0
       body_h.push("\n")
     end
 
@@ -4957,7 +6465,11 @@ class CEmitter
     ot = @opt_types[oi]
     self.emit_type_deps_topo(ot.inner, em_aggs, em_opts, out, for_header)
     @cur_mod_id = 0
-    out.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_type(ot.inner)} val; } HlOpt_#{ot.mangled};\n")
+    if for_header
+      out.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_hdr_decl(ot.inner, "val")}; } HlOpt_#{ot.mangled};\n")
+    else
+      out.push("typedef struct HlOpt_#{ot.mangled} { bool has; #{self.c_type(ot.inner)} val; } HlOpt_#{ot.mangled};\n")
+    end
   end
 
   def emit_value_agg_topo(ai: Usize, em_aggs: Array[Bool], em_opts: Array[Bool], out: Array[String], for_header: Bool) -> Void

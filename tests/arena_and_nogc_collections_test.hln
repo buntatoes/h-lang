@@ -205,7 +205,8 @@ def nogc_ping_pong_scratch_suite() -> Void
   t.assert_eq_u64(scratch.cap().to_u64, 512, "PingPongScratch capacity")
 
   prev_hdr: Ptr[FrameHeader]? = nil
-  prev_vals: Slice[I64] = StaticArray[I64, 1].zero().as_slice.slice(0, 0)
+  empty_i64 = StaticArray[I64, 1].zero()
+  prev_vals: Slice[I64] = empty_i64.as_slice.slice(0, 0)
 
   frame: I64 = 0
   while frame < 64

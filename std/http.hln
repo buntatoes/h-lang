@@ -120,6 +120,9 @@ class HttpResponse
 
   def set_header(name: String, val: String) -> Void
     low = str.to_lower(name)
+    if low == "content-type"
+      @content_type = val
+    end
     i: Usize = 0
     while i < @header_names.len
       if str.to_lower(@header_names[i]) == low
@@ -820,7 +823,11 @@ def http_request(
   if method.len == 0 or http_has_ctl_or_space(method) or path.len == 0 or http_has_ctl_or_space(path) or http_has_ctl_or_space(host) or http_has_crlf_or_nul(content_type)
     return Result[HttpResponse, String].err("invalid control or whitespace character in HTTP request parameters")
   end
-  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
+  host_hdr = host
+  if str.contains(host, ":") and !(host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
+    host_hdr = "[#{host}]"
+  end
+  req = "#{method} #{path} HTTP/1.1\r\nHost: #{host_hdr}:#{port}\r\nContent-Type: #{content_type}\r\nContent-Length: #{body.len}\r\nConnection: close\r\n"
   if extra_headers != nil
     seen = StrMap.new()
     ks = extra_headers.all_keys()
@@ -888,6 +895,39 @@ def find_crlf_at(buf: Slice[U8], start: Usize) -> I64
   -1
 end
 
+def http_validate_chunk_ext(line: Slice[U8], start: Usize) -> Result[Bool, String]
+  ext_i = start
+  while ext_i < line.len
+    eb = line[ext_i]
+    if eb == '\r' or eb == '\n' or eb == 0
+      return Result[Bool, String].err("invalid control byte in chunk extension")
+    end
+    ext_i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def http_validate_chunk_trailers(trail: Slice[U8]) -> Result[Bool, String]
+  lines = http_split_crlf_lines(trail.to_string)?
+  i: Usize = 0
+  while i < lines.len
+    ln = lines[i]
+    if ln.len == 0
+      return Result[Bool, String].err("empty HTTP chunk trailer line")
+    end
+    cpos = str.index_of(ln, ":")
+    if cpos == nil
+      return Result[Bool, String].err("malformed HTTP chunk trailer line")
+    end
+    hname = ln.slice(0, cpos).to_string
+    if !http_valid_header_name(hname)
+      return Result[Bool, String].err("invalid HTTP chunk trailer header name")
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
 def parse_hex_chunk_size(line: Slice[U8]) -> Result[Usize, String]
   i: Usize = 0
   while i < line.len and (line[i] == ' ' or line[i] == '\t')
@@ -900,22 +940,18 @@ def parse_hex_chunk_size(line: Slice[U8]) -> Result[Usize, String]
   while i < line.len
     b = line[i]
     if b == ';'
-      ext_i = i + 1
-      while ext_i < line.len
-        eb = line[ext_i]
-        if eb == '\r' or eb == '\n' or eb == 0
-          return Result[Usize, String].err("invalid control byte in chunk extension")
-        end
-        ext_i += 1
-      end
+      _ = http_validate_chunk_ext(line, i + 1)?
       break
     end
     if b == ' ' or b == '\t'
       while i < line.len and (line[i] == ' ' or line[i] == '\t')
         i += 1
       end
-      if i < line.len and line[i] != ';'
-        return Result[Usize, String].err("trailing characters in chunked transfer-encoding size")
+      if i < line.len
+        if line[i] != ';'
+          return Result[Usize, String].err("trailing characters in chunked transfer-encoding size")
+        end
+        _ = http_validate_chunk_ext(line, i + 1)?
       end
       break
     end
@@ -964,9 +1000,17 @@ def try_decode_chunked_ex(buf: Slice[U8], start_pos: Usize) -> StaticArray[Usize
         end
         tr_end = find_crlf_crlf_bytes(buf.slice(after_hdr, buf.len))
         if tr_end >= 0
-          out[0] = 1
-          out[1] = after_hdr + tr_end.to_usize + 4
-          return out
+          tr_res = http_validate_chunk_trailers(buf.slice(after_hdr, after_hdr + tr_end.to_usize))
+          match tr_res
+          when .err(_)
+            out[0] = 2
+            out[1] = pos
+            return out
+          when .ok(_)
+            out[0] = 1
+            out[1] = after_hdr + tr_end.to_usize + 4
+            return out
+          end
         end
         out[0] = 0
         out[1] = pos
@@ -1015,7 +1059,9 @@ def decode_chunked_bytes(buf: Slice[U8]) -> Result[Array[U8], String]
       if buf.len - pos >= 2 and buf[pos] == '\r' and buf[pos + 1] == '\n'
         return Result[Array[U8], String].ok(out)
       end
-      if find_crlf_crlf_bytes(buf.slice(pos, buf.len)) >= 0
+      tr_end = find_crlf_crlf_bytes(buf.slice(pos, buf.len))
+      if tr_end >= 0
+        _ = http_validate_chunk_trailers(buf.slice(pos, pos + tr_end.to_usize))?
         return Result[Array[U8], String].ok(out)
       end
       return Result[Array[U8], String].err("truncated terminal HTTP chunk")
@@ -1571,7 +1617,13 @@ def request_url(
         if next_url.host != cur_url.host or next_url.scheme != cur_url.scheme or next_url.port != cur_url.port
           keep_auth = false
         end
-        if resp.status == 303 or ((resp.status == 301 or resp.status == 302) and cur_method == "POST")
+        if resp.status == 303
+          if cur_method != "HEAD"
+            cur_method = "GET"
+          end
+          empty_b: Array[U8] = Array[U8].new()
+          cur_body = empty_b.as_slice
+        elsif (resp.status == 301 or resp.status == 302) and cur_method == "POST"
           cur_method = "GET"
           empty_b: Array[U8] = Array[U8].new()
           cur_body = empty_b.as_slice

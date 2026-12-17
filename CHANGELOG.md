@@ -5,6 +5,12 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 ## [Unreleased]
 
 ### Added
+- **Built-In Compiler MCP Server (`hlc --mcp`, `compiler/{mcp,mcp_json,loader}.hln`):**
+  - Added a self-contained Model Context Protocol server (`JSON-RPC 2.0` over single-line `stdio`, with `Content-Length` input auto-detection) directly inside the `hlc` compiler binary (both LLVM and `NO_LLVM=1` C11 bootstrap builds), requiring zero external runtime wrappers.
+  - Defaults to static analysis and compilation only (`hl_check` with optional in-memory `source_text` overlays, `hl_abi_layout` cross-target struct/union/enum layout and `--emit-c-header` inspection, `hl_inspect_symbols`, `hl_emit_ir` for C11 and LLVM IR, `hl_build`, `hl_emit_cert`, and `hl_verify_cert`), anchoring relative paths and enforcing `realpath`-verified symlink confinement when `--mcp-root <dir>` is set, and gating pipe-captured test binary execution (`hl_run_tests`) behind `--mcp-allow-exec`.
+- **Static Safety, Region & C-ABI Proof Certificates (`--emit-cert`, `hlc check`, `hlc cert-keygen`, `hlc verify-cert`, `compiler/{cert,ed25519,typecheck}.hln`):**
+  - Added `.hlcert.json` (`hlc.proof_certificate.v1`) proof certificate generation and independent replay verification attesting `hlc` frontend type and non-null `T?` flow-narrowing soundness, transitive `@[nogc]` allocation freedom, lexical `with_arena` region non-escape fixed-point summaries, `match` exhaustiveness, acyclic value types, `static_assert` witnesses, and target C-ABI struct/union layouts, bound via FIPS 180-4 SHA-256 Merkle digests to the transitive `.hln` source graph, `h.lock`, and emitted artifact (without claiming formal verification of backend machine-code generation or arbitrary functional postconditions).
+  - Added pure-H RFC 8032 Ed25519 key generation (`hlc cert-keygen -o <prefix>`), certificate signing (`--cert-key` / `HLC_CERT_KEY`), and pinned signature verification (`hlc verify-cert --pubkey <pub> --require-sig` or `HLC_CERT_PUBKEY`), with end-to-end test suites in `tests/cert_test.hln` and `tests/mcp_test.hln`.
 - **Hybrid Memory Diagnostics, Region Provenance & CLI Mode Guidance (`compiler/{diag,typecheck,region,main}.hln`, `tests/hybrid_diagnostics_test.hln`):**
   - Added construct-precise `:line:col:` caret underlining (`^` / `^~~~`) and tailored `= note:` / `= help:` alternatives for `@[nogc]` rejections (string interpolation/concatenation, array literals, `class` construction, value-to-`Interface` boxing, escaping closures, and non-`@[nogc]` callees—detecting whether the callee can add `@[nogc]` or naming its first inner GC site).
   - Tracked arena open line, allocation origin line, and local provenance through `compiler/region.hln` so arena/stack escape errors identify the owning `with_arena` scope or local and suggest concrete fixes while keeping existing primary error messages unchanged.
@@ -40,6 +46,73 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 - **macOS Homebrew Build & CI Support (`scripts/{bootstrap,build-self}.sh`, `.github/workflows/ci.yml`):**
   - Added `LLVM_CONFIG` and `LLVM_RPATH` overrides and Homebrew LLVM 19–23 discovery in `scripts/bootstrap.sh` and `scripts/build-self.sh` so Homebrew macOS and Linux builds link against Homebrew `llvm` without shadowing the system `clang` driver.
   - Added a `macos-arm64` (`macos-15`) Homebrew LLVM bootstrap, test, install, and self-host verification job to `.github/workflows/ci.yml`.
+
+### Fixed
+- **Compiler Narrowing, Codegen & C Backend (`compiler/{typecheck,codegen,c_emit}.hln`, `tests/testing_bugs_compiler_test.hln`):**
+  - Tightened optional narrowing and `fn_is_nogc` tracking in `compiler/typecheck.hln`: invalidated narrowings on loop-mutated, address-taken, and operator-mutated bindings, cleared `while`-condition narrowings when reassigned inside the body, checked `saved_gen` in `restore_narrowings`, preserved and restored `match` arm and pattern-expression narrowings, treated exhaustive enum `match` expressions as terminating, fixed `defer` post-`if` narrowing, closure capture, and `addr_taken` loop/self-mutation handling, checked cross-module `priv` visibility on operator overloads, and masked mixed-width sub-64-bit constant expressions consistently.
+  - Fixed LLVM IR generation in `compiler/codegen.hln` for diverging expressions (preventing double-terminator verifier crashes), over-aligned `alloca` in `yield`/`.each` lowering, `defer` closure captures and loop/address-taken narrowing, `match` arm narrowing cleanup, mixed-width sub-64-bit constant folding, and `sizeof[VaList]() == 24` on macOS `x86_64`.
+  - Fixed C backend and header emission in `compiler/c_emit.hln`: collected `!`/`or` optional narrowings, skipped dead `Target.*` branches without bypassing runtime LHS side-effects in `and`/`or` or `1 == 0` checks, lowered non-constant integer and string `match` patterns, handled signed constants, `I64_MIN`, sub-64-bit integer promotion, and negative shifts cleanly in `--emit-c-header` and `--backend c`, and matched mixed-width sub-64-bit constant masking to the typechecker.
+- **Runtime, Standard Library & Tooling (`runtime/{hl_os,hl_os_win32}.c`, `std/{base64,http,math,path,toml,url}.hln`, `std/compress/{bzip2,gzip,zip}.hln`, `tools/{hlfmt,hl_bindgen_cpp,hl_lsp}.hln`, `tests/testing_bugs_rt_std_test.hln`):**
+  - Returned `-EINVAL` for invalid seek `whence` values and handled exact-fit buffers in `hl_fs_readlink` and `hl_exe_path` (`runtime/hl_os.c`), and clamped `hl_fs_temp_dir` length to `INT_MAX` (`runtime/hl_os_win32.c`).
+  - Upgraded `std/toml` floating-point parsing to 128-bit IEEE-754 decimal scaling (handling `DBL_MAX`, `DBL_MIN`, subnormals, 20th-digit rounding, and >20 fractional digits) and fixed serialization of subtables containing only `tnull` values.
+  - Fixed `std/base64` `decoded_max_len` `Usize` overflow, `std/math` signed-zero and IEEE-754 edge cases (`abs_f64(-0.0)`, `atan2_f64(-0.0, -1.0)`, `pow_f64`, `lcm` unsigned saturation, `pow_i64` trailing square), and `std/path` extension/stem handling for `".."`.
+  - Fixed `std/compress/zip` sticky `@verified` state on CRC or size failures, `std/compress/bzip2` Huffman Kraft checks, delta range (`1..20`), and `alpha_size` bounds (`1..258`), and `std/compress/gzip` reserved `FLG` bit (`0xE0`) rejection and `FHCRC` header checksum verification.
+  - Bracketed IPv6 `Host` headers and preserved `HEAD` on `303` redirects in `std/http`, and rejected non-HTTP schemes and leading/trailing CRLF in `std/url`.
+  - Fixed `hlfmt` indentation for `@[nogc] priv def` / `priv mut def`, multiline string close/reopen lines, and `match` block tracking; fixed unterminated block-comment leaks and shift bounds in `hl-bindgen-cpp`; and percent-encoded URIs in `hl-lsp`.
+
+## [0.4.2] - 2026-12-15
+
+### Fixed
+- **Compiler Frontend & Parser (`compiler/{parser,typecheck,main,manifest}.hln`):**
+  - Hoisted side-effecting place subexpressions (pointer dereferences, indexed targets and indices, and field receivers, including nested places and rvalue receivers such as calls, `??`, `match`, and `?`) into temporaries so compound assignments evaluate each subexpression once.
+  - Enabled `Bool? == Bool` and `Bool? != Bool` equality comparisons in both operand orders.
+  - Rejected `Void` in non-pointer value positions (`Array[Void]`, `Slice[Void]`, `StaticArray[Void, N]`, `Void?`, `Heap.alloc[Void]`, `Heap.alloc_slice[Void]`, `Arena.alloc[Void]`, `Arena.alloc_slice[Void]`, aggregate fields, enum payloads, parameters, globals, and local bindings) while keeping `Ptr[Void]` and `Ptr[Void]?` valid.
+  - Added `@[repr(...)]` discriminant range and overflow validation for enums, and evaluated generic enum discriminant expressions (`disc_expr`) during monomorphization.
+  - Propagated integer unsignedness recursively, checked shift bounds (`0 <= n < 64`), and masked sub-64-bit unary `-`/`~` results during compile-time constant evaluation.
+  - Fixed `@[nogc]` callback tracking across default arguments, regular and generic UFCS receivers, `if`/`match` branch merges, loops, and address-taken locals, and blocked widening `@[nogc] Fn` values whose parameters include unmarked non-`@[nogc]` `Fn` types.
+  - Invalidated optional narrowings and `fn_is_nogc` tracking on address-taken locals and across pointer dereference writes (`p.* = ...`), rejected writes through `&` to immutable bindings, rejected `.as_slice` on immutable or temporary `StaticArray` values, and ran region/interface-boxing checks on enum variant payloads, `StaticArray` literals, pointer dereference writes, and indexed assignments.
+  - Matched compile-time `sizeof`/`alignof` calculations for over-aligned payload enums and `@[packed]` + `@[align(N)]` structs to codegen layout.
+  - Escaped test file paths in generated `hlc test` runner sources (`escape_h_str`) and tightened `mf_is_safe_pkg_name` to reject leading dots, `..`, quotes, whitespace, and control characters in `h.toml` package names.
+- **Compiler Codegen & C Backend (`compiler/{codegen,c_emit}.hln`):**
+  - Lowered `Bool? == Bool` / `!=` comparisons in both LLVM and C backends, and coerced `@ivar` parameters on store (handling `T -> T?`, interface boxing, bitfields, and packed structs).
+  - Updated payload enum LLVM layout, alignment, and allocas so enums containing `Simd` vectors or `@[align(N)]` structs maintain their required alignment across construction, `match`, `?`, and `??`.
+  - Applied 1-byte alignment to loads and stores on packed `StaticArray`/`Simd` fields and `@[packed]` pointer dereferences, padded `@[packed]` + `@[align(N)]` structs (including bitfield structs) to their declared alignment, and sign-extended default `I32` enum bitfields on read.
+  - Tightened `StaticArray` index upper-bound proofs to verify integer types and narrowed cast widths, guarded `StaticArray` zero-initialization elision against existing, global, or address-taken counters, and excluded `const` globals from mutable place lookups.
+  - Updated LLVM constant folding for recursive unsignedness, shift bounds, and integer-width masking, looked up `?` error-conversion helpers by `fn_id` instead of raw array index, and enabled SysV64 `VaList` layout and `va_arg` lowering on macOS `x86_64`.
+  - In `--backend c` and `--emit-c-header`, narrowed sub-32-bit unary `-`/`~` and unsigned `U8`/`U16` arithmetic to prevent C integer-promotion discrepancies, passed variadic string literals as `(const char *)`, supported derived integer constants and constant/variable strings in `match` arms, fixed signed bounds checks in `__hl_chk_sz`, and wrapped `StaticArray` parameters, returns, and optional payloads in `HlStaticArray_*` structs in generated C headers.
+  - Emitted C11 static constant initializers (`static const ... = ...;`) in `compiler/c_emit.hln` for compile-time constant top-level bindings (`Int`, `Float`, `Bool`, `Char`, `String`, `Ptr`, unary/binary constant expressions, and prior `const` references) so `--no-gc --freestanding --emit-c` libraries without `main()` or constructors do not leave top-level constants zero-initialized.
+  - Lowered user-defined operator overloads (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `|`, `^`, `==`, `!=` including fallback to `!(__op_eq)`, `<`, `<=`, `>`, `>=`, unary `-`/`~`, `[]`, and `[]=` including `mut def []=` on value places) on value structs, generic structs, and classes in `compiler/c_emit.hln`, with regression tests in `scripts/test-all.sh`.
+- **Runtime, GC, OS & TLS (`runtime/{hl_gc.hln,hl_runtime.hln,hl_runtime.c,hl_os.c,hl_os_win32.c,hl_tls.c}`):**
+  - Aligned `HlGcHdr` to 16 bytes (`@[align(16)]` with a `static_assert` size check) so large GC allocations keep 16-byte payload alignment on both 64-bit and 32-bit targets.
+  - Always acquired the GC mutex/critical section in `hl_os_gc_lock` / `hl_os_gc_unlock`, separated main-thread and worker-thread stack bound queries on POSIX, and captured suspended thread SIMD/FP registers across Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), FreeBSD (`x86_64`, `aarch64`), and Windows (`arm64`).
+  - Handled zero-sized array elements safely in `hl_array_new`, `hl_array_new_atomic`, `hl_array_push_slot`, `hl_array_push_slot_atomic`, and `hl_array_pop_slot`, and added alignment and size overflow checks to `hl_arena_alloc` in both the H and C runtimes.
+  - Validated POSIX file descriptors against `INT_MAX` in `hl_net_tcp_accept`, `hl_net_tcp_send`, `hl_net_tcp_recv`, `hl_net_set_timeout`, `hl_file_truncate`, and `hl_file_is_pipe`, set `FD_CLOEXEC` and `SO_NOSIGPIPE` on created and accepted sockets, and checked `argc` multiplication overflow in `build_exec_argv` and `hl_spawn_piped`.
+  - On Windows, rejected `cmd.exe` metacharacters when spawning `.bat`/`.cmd` files, closed failed pipe-reader handles immediately in `hl_capture_argv` to prevent child deadlocks, marked sockets non-inheritable, preserved atomic append semantics when opening files with both append and truncate flags in `hl_file_open`, and loaded `bcrypt.dll` and `advapi32.dll` exclusively from System32.
+  - Enforced TLS 1.2+ on Schannel (trying TLS 1.2/1.3 with TLS 1.2 fallback) and OpenSSL (failing if setting the minimum version fails), capped Schannel encrypted receive buffers at 1 MiB, freed `server_name` on credential error, rejected unauthenticated TCP EOF before TLS `close_notify` on both backends, and honored socket `SO_RCVTIMEO`/`SO_SNDTIMEO` timeouts in OpenSSL `poll` waits.
+- **Standard Library, Package Manager & Tools (`std/{http,json,regex}.hln`, `std/archive/tar.hln`, `std/compress/zip.hln`, `compiler/{pkg,pkg_archive}.hln`, `tools/{hlfmt,hl_bindgen_cpp,hl_lsp}.hln`):**
+  - Validated control bytes in whitespace-prefixed chunk extensions and enforced chunked trailer header syntax in `std/http`, and kept `HttpResponse.content_type` in sync when `Content-Type` is updated via `set_header`.
+  - Fixed `std/json` floating-point number parsing to accumulate a 19-digit integer significand and scale by the combined exponent in bounded steps so numbers like `0.00001e310` and `1e310 * 1e-300` parse accurately while still rejecting true `F64` overflow.
+  - Prevented integer overflow when parsing braced and unbraced capture-group indices in `std/regex` replacement templates.
+  - Verified USTAR header checksums (unsigned and historical signed-byte sums) and reported errors on malformed or overflowing PAX records in `std/archive/tar`.
+  - Validated ZIP64 sentinels (`0xFFFFFFFF`/`0xFFFF`) and truncated `0x0001` extra fields in `std/compress/zip`, and bounded EOCD scanning to the actual bytes read.
+  - Fixed `hlpkg update` to read from `dev_deps` when updating a dev dependency (`compiler/pkg.hln`).
+  - Updated `compiler/pkg_archive.hln` ZIP extraction to verify EOCD comment lengths, reject ZIP64 sentinels and overlapping local file headers, and enforce a 512 MiB cumulative extracted size cap; updated package HTTP framing to parse responses incrementally (`PaWireState`), require CRLF line endings, validate chunked trailers, reject `Transfer-Encoding` + `Content-Length` conflicts, and enforce a 256 MiB response cap.
+  - Fixed `hlfmt` scanning of character literals inside `#{...}` string interpolations, single-line `if`/`def` block balancing, and trailing backslashes inside `#` comments.
+  - Fixed C/C++ operator precedence in `hl-bindgen-cpp` enum constant evaluation so `+`/`-` bind tighter than `<<`/`>>`.
+  - Converted outgoing `hl-lsp` diagnostic, document-symbol, and definition columns from UTF-8 byte offsets to UTF-16 code units.
+- **Regression Tests & Bootstrap Snapshots (`tests/audit_*_test.hln`, `tests/bugfix_regression_test.hln`, `bootstrap/`):**
+  - Added four new regression test suites covering compiler frontend (`tests/audit_frontend_test.hln`), LLVM and C backend codegen (`tests/audit_codegen_test.hln`), runtime/GC/OS (`tests/audit_runtime_test.hln`), and standard library, package archive, and developer tool fixes (`tests/audit_stdlib_tools_test.hln`), updated TAR fixture headers in `tests/bugfix_regression_test.hln` with valid USTAR checksums, and refreshed `bootstrap/hlc_seed.c` and `bootstrap/hlc_seed_nollvm.c`.
+
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **Package Shorthands (`compiler/pkg.hln`, `tests/pkg_manifest_test.hln`):**
+  - Added the remaining 12 `buntatoes/hllibs` shorthand mappings (`hl_pool`, `hl_audio`, `hl_ecs`, `hl_gamepad`, `hl_markdown`, `hl_physics`, `hl_wire`, `hl_xml`, `hl_gltf`, `hl_tui`, `hl_web`, `hl_redis` and their hyphenated aliases) to `pk_resolve_hllib_spec`.
+- **Toolchain Scripts & Build Detection (`scripts/bootstrap.sh`, `scripts/build-self.sh`, `scripts/package-freebsd.sh`, `scripts/test-all.sh`):**
+  - Added `llvm-config23`, `llvm-config22`, and `llvm-config21` candidates (including `/usr/local/bin/` paths) for FreeBSD LLVM detection.
+  - Added `OBJDUMP` probing across `objdump`, `/usr/local/bin/objdump`, and `llvm-objdump` in `scripts/test-all.sh`.
+- **Version Bump & Packaging:**
+  - Updated `hlc`, `hlpkg`, man pages, release workflow defaults, Debian changelog, and packaging scripts to `0.4.1`, and refreshed bootstrap C snapshots.
 
 ## [0.4.0] - 2026-12-10
 

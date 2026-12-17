@@ -66,6 +66,9 @@ class BzHuffTree
 
   @[nogc]
   def build(lens: Slice[U8], alpha_size: Usize) -> Bool
+    if alpha_size == 0 or alpha_size > 258 or alpha_size > lens.len
+      return false
+    end
     mn: U32 = 21
     mx: U32 = 0
     counts = StaticArray[I32, 22].zero()
@@ -88,6 +91,17 @@ class BzHuffTree
 
     if mx == 0 or mn > mx
       return false
+    end
+
+    # Reject over-subscribed canonical Huffman trees (Kraft sum > 1).
+    left: I32 = 1
+    kl: U32 = 1
+    while kl <= mx
+      left = (left << 1) - counts[kl.to_usize]
+      if left < 0
+        return false
+      end
+      kl += 1
     end
 
     @min_len = mn
@@ -480,6 +494,9 @@ class Bzip2Reader
       t: Usize = 0
       while t < num_trees
         curr = self.read_bits(5)?.to_i32
+        if curr < 1 or curr > 20
+          return Result[Bool, String].err("bzip2 Huffman code length out of range")
+        end
         s: Usize = 0
         while s < alpha_size
           while self.read_bit()? != 0
@@ -488,9 +505,9 @@ class Bzip2Reader
             else
               curr -= 1
             end
-          end
-          if curr < 1 or curr > 20
-            return Result[Bool, String].err("bzip2 Huffman code length out of range")
+            if curr < 1 or curr > 20
+              return Result[Bool, String].err("bzip2 Huffman code length out of range")
+            end
           end
           lens[s] = curr.to_u8
           s += 1

@@ -44,10 +44,7 @@ end
 
 @[nogc]
 def abs_f64(x: F64) -> F64
-  if x < 0.0
-    return -x
-  end
-  x
+  x.fabs()
 end
 
 @[nogc]
@@ -89,8 +86,10 @@ def pow_i64(base: I64, exp: I64) -> I64
     if (e & 1) != 0
       acc *= b
     end
-    b *= b
     e = e >> 1
+    if e > 0
+      b *= b
+    end
   end
   acc
 end
@@ -118,11 +117,30 @@ end
 
 @[nogc]
 def lcm(a: I64, b: I64) -> I64
-  g = gcd(a, b)
-  if g == 0
+  if a == 0 or b == 0
     return 0
   end
-  abs_i64((a / g) * b)
+  ua = a.to_u64
+  if a < 0
+    ua = 0.to_u64 - ua
+  end
+  ub = b.to_u64
+  if b < 0
+    ub = 0.to_u64 - ub
+  end
+  x = ua
+  y = ub
+  while y != 0
+    t = x % y
+    x = y
+    y = t
+  end
+  q = ua / x
+  max_i64_u: U64 = 0x7FFFFFFFFFFFFFFF.to_u64
+  if q > max_i64_u / ub
+    return max_i64_u.to_i64
+  end
+  (q * ub).to_i64
 end
 
 const pi: F64 = 3.14159265358979323846
@@ -727,7 +745,7 @@ def atan2_f64(y: F64, x: F64) -> F64
   end
   a = atan_f64(y / x)
   if x < 0.0
-    if y >= 0.0
+    if !sign_y_neg
       return a + pi
     end
     return a - pi
@@ -848,19 +866,65 @@ def ln_f64(x: F64) -> F64
 end
 
 @[nogc]
+def is_odd_int_f64(y: F64) -> Bool
+  if !is_finite_f64(y)
+    return false
+  end
+  t = y.trunc()
+  if t != y
+    return false
+  end
+  t.fabs() < 9007199254740992.0 and (t.to_i64 & 1) != 0
+end
+
+@[nogc]
 def pow_f64(base: F64, exp: F64) -> F64
-  if exp == 0.0
+  if exp == 0.0 or base == 1.0
     return 1.0
   end
   if is_nan_f64(base) or is_nan_f64(exp)
     return f64_nan()
   end
-  if base == 1.0
-    return 1.0
+  if is_inf_f64(exp)
+    ab = base.fabs()
+    if ab == 1.0
+      return 1.0
+    end
+    if (ab > 1.0 and exp > 0.0) or (ab < 1.0 and exp < 0.0)
+      return f64_pos_inf()
+    end
+    return 0.0
+  end
+  if is_inf_f64(base)
+    if base > 0.0
+      if exp > 0.0
+        return f64_pos_inf()
+      end
+      return 0.0
+    end
+    odd_inf = is_odd_int_f64(exp)
+    if exp > 0.0
+      if odd_inf
+        return -f64_pos_inf()
+      end
+      return f64_pos_inf()
+    end
+    if odd_inf
+      return bitcast[F64](0x8000000000000000.to_u64)
+    end
+    return 0.0
   end
   if base == 0.0
+    neg_zero = (bitcast[U64](base) >> 63) != 0
+    odd_z = is_odd_int_f64(exp)
     if exp > 0.0
+      if neg_zero and odd_z
+        return bitcast[F64](0x8000000000000000.to_u64)
+      end
       return 0.0
+    end
+    if neg_zero and odd_z
+      return -f64_pos_inf()
     end
     return f64_pos_inf()
   end
@@ -870,9 +934,8 @@ def pow_f64(base: F64, exp: F64) -> F64
       return f64_nan()
     end
     res = exp_f64(exp * ln_f64(0.0 - base))
-    # Negate only for odd integer exponent (large doubles are always even)
-    if t.fabs() < 9007199254740992.0 and (t.to_i64 & 1) != 0
-      return 0.0 - res
+    if is_odd_int_f64(exp)
+      return -res
     end
     return res
   end

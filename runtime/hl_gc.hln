@@ -45,16 +45,19 @@ extern "C" def hl_time_monotonic_ns() -> I64 = "hl_time_monotonic_ns"
 extern "C" def hl_mem_profile_is_trace() -> I32 = "hl_mem_profile_is_trace"
 extern "C" def hl_rt_trace_gc_collect(coll_idx: U64, pause_ns: U64, live_bytes: U64, reclaimed_bytes: U64) -> Void = "hl_rt_trace_gc_collect"
 
-# 32-byte header for large objects (> 256 bytes); guarantees 16-byte payload alignment.
+# 32-byte header for large objects (> 256 bytes); guarantees 16-byte payload alignment
+# across both 64-bit and 32-bit targets.
 # flags bit 0 (1): marked during current collection
 # flags bit 1 (2): atomic payload (contains no GC pointers)
 @[repr(C)]
+@[align(16)]
 struct HlGcHdr
   link: Ptr[HlGcHdr]?
   size: Usize
   flags: Usize
   ptr_mask: U64
 end
+static_assert(sizeof[HlGcHdr]() % 16 == 0, "HlGcHdr size must be a multiple of 16 bytes")
 
 @[repr(C)]
 struct HlGcRange

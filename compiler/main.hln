@@ -4,6 +4,7 @@ import token
 import lexer
 import ast
 import parser
+import loader
 import typecheck
 @[cfg(not(no_llvm))]
 import codegen
@@ -11,9 +12,13 @@ import c_emit
 import manifest
 import pkg_archive
 import pkg
+import ed25519
+import mcp_json
+import cert
+import mcp
 
 def print_usage() -> Void
-  os.eputs("Usage: hlc [build|run|test] [file.hln|dir] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--mem-profile] [--mem-trace] [--incremental] [--no-cache] [--clean-cache] [--cache-dir <dir>] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
+  os.eputs("Usage: hlc [build|run|test|check|cert-keygen|verify-cert] [file.hln|dir|cert.hlcert.json] [--mcp] [--mcp-root <dir>] [--mcp-allow-exec] [--emit-cert <path.hlcert.json>] [--cert-key <seed.key|hex>] [--pubkey <key.pub|hex>] [--require-sig] [--artifact <bin>] [--backend <llvm|c>] [--cfg <flag>] [--locked] [--offline] [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--mem-profile] [--mem-trace] [--incremental] [--no-cache] [--clean-cache] [--cache-dir <dir>] [--def <file.def>] [-o <out>] [-O0|-O1|-O2|-O3] [-I <dir>] [--target <triple>] [--cpu <name>] [--pic|--no-pic|--reloc <mode>] [--visibility <viz>] [--symbol-prefix <pfx>] [--linker <gnu|msvc>] [--cc <bin>] [--sysroot <dir>] [--emit-llvm] [--emit-c] [--emit-c-header <path>] [--run] [-V|--version] [-l<lib>] [-L<dir>] [<extra.o|.obj|.s|.S|.a|.lib>] [--runtime <path>]")
   os.eputs("Experimental flags (opt-in, off by default): --incremental (or HL_INCREMENTAL=1), --cache-dir <dir>, --no-cache, --clean-cache")
 end
 
@@ -330,6 +335,17 @@ def suggest_cli_flag(arg: String) -> String
     "--no-cache",
     "--clean-cache",
     "--cache-dir",
+    "--mcp",
+    "--mcp-root",
+    "--mcp-allow-exec",
+    "--emit-cert",
+    "--cert-key",
+    "--pubkey",
+    "--require-sig",
+    "--artifact",
+    "--check",
+    "--cert-keygen",
+    "--verify-cert",
     "--backend",
     "--cfg",
     "--locked",
@@ -815,209 +831,6 @@ def detect_nogc_runtime_path(h_home: String, target_triple: String, linker_opt: 
   ""
 end
 
-class ModuleLoader
-  mods: Array[ModuleAst]
-  loaded_paths: Array[String]
-  loaded_ids: Array[I32]
-  visiting: Array[String]
-  search_dirs: Array[String]
-  dep_names: Array[String]
-  dep_dirs: Array[String]
-  h_home: String
-  target_info: TargetInfo
-  err_msg: String?
-
-  def initialize()
-    @mods = Array[ModuleAst].new()
-    @loaded_paths = Array[String].new()
-    @loaded_ids = Array[I32].new()
-    @visiting = Array[String].new()
-    @search_dirs = Array[String].new()
-    @dep_names = Array[String].new()
-    @dep_dirs = Array[String].new()
-    @h_home = detect_h_home()
-    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
-    @err_msg = nil
-  end
-
-  def set_target_info(ti: TargetInfo) -> Void
-    @target_info = ti
-  end
-
-  def add_search_dir(dir: String) -> Void
-    @search_dirs.push(strip_trailing_slash(dir))
-  end
-
-  def add_dep(name: String, dir: String) -> Void
-    @dep_names.push(name)
-    @dep_dirs.push(strip_trailing_slash(dir))
-  end
-
-  def has_err() -> Bool
-    @err_msg != nil
-  end
-
-  def set_err(msg: String) -> Void
-    if @err_msg == nil
-      @err_msg = msg
-    end
-  end
-
-  def find_loaded(path: String) -> I32
-    i: Usize = 0
-    while i < @loaded_paths.len
-      if @loaded_paths[i] == path
-        return @loaded_ids[i]
-      end
-      i += 1
-    end
-    -1
-  end
-
-  def is_visiting(path: String) -> Bool
-    i: Usize = 0
-    while i < @visiting.len
-      if @visiting[i] == path
-        return true
-      end
-      i += 1
-    end
-    false
-  end
-
-  def resolve_import_path(parent_dir: String, imp_path: String) -> String
-    with_ext = imp_path
-    if !has_suffix(imp_path, ".hln")
-      with_ext = "#{imp_path}.hln"
-    end
-    # 1. Explicit [dependencies] from h.toml (including monorepo subpackage roots)
-    dep_hit = manifest.mf_resolve_dep_import_path(@dep_names, @dep_dirs, imp_path)
-    if dep_hit != nil
-      return dep_hit
-    end
-    # 2. Relative to importing file's directory
-    if parent_dir != "."
-      cand = "#{parent_dir}/#{with_ext}"
-      if os.file_exists(cand)
-        return cand
-      end
-    end
-    # 3. Relative to current working directory or absolute path
-    if os.file_exists(with_ext)
-      return with_ext
-    end
-    # 4. Extra -I search dirs
-    si: Usize = 0
-    while si < @search_dirs.len
-      cand_s = "#{@search_dirs[si]}/#{with_ext}"
-      if os.file_exists(cand_s)
-        return cand_s
-      end
-      si += 1
-    end
-    # 5. Local std/ directory
-    std_cand = "std/#{with_ext}"
-    if os.file_exists(std_cand)
-      return std_cand
-    end
-    # 6. Installed H_HOME std/ directory (and direct H_HOME/std/foo.hln for `import "std/..."`)
-    if @h_home.len > 0 and @h_home != "."
-      h_std = "#{@h_home}/std/#{with_ext}"
-      if os.file_exists(h_std)
-        return h_std
-      end
-      h_rel = "#{@h_home}/#{with_ext}"
-      if os.file_exists(h_rel)
-        return h_rel
-      end
-    end
-    with_ext
-  end
-
-  def load_file(raw_file_path: String, is_entry: Bool) -> I32
-    file_path = canonicalize_mod_path(raw_file_path)
-    existing = self.find_loaded(file_path)
-    if existing >= 0
-      return existing
-    end
-    if self.is_visiting(file_path)
-      self.set_err("cyclic import involving '#{file_path}'")
-      return -1
-    end
-
-    src = os.read_file(file_path)
-    if src == nil
-      self.set_err("hlc: cannot read file '#{file_path}'")
-      return -1
-    end
-
-    @visiting.push(file_path)
-    if src != nil
-      lex = Lexer.new(src)
-      tokens = lex.tokenize_all()
-      lerr = lex.err_msg
-      if lerr != nil
-        self.set_err(diag.format_error(file_path, src, lex.err_line, lex.err_col, "lexer error", lerr))
-        _ = @visiting.pop
-        return -1
-      end
-
-      mod_name = "main"
-      if !is_entry
-        mod_name = path_stem(file_path)
-      end
-      p = Parser.new(tokens)
-      m = p.parse_module(-1, mod_name, file_path, is_entry)
-      m.source = src
-      perr = p.err_msg
-      if perr != nil
-        self.set_err(diag.format_error(file_path, src, p.err_line, p.err_col, "parse error", perr))
-        _ = @visiting.pop
-        return -1
-      end
-
-      parent_dir = path_dirname(file_path)
-      active_imports = Array[ImportDecl].new()
-      i: Usize = 0
-      while i < m.imports.len and !self.has_err()
-        imp = m.imports[i]
-        if ast.eval_cfg(imp.cfg, @target_info)
-          child_path = self.resolve_import_path(parent_dir, imp.path)
-          child_id = self.load_file(child_path, false)
-          if child_id < 0
-            _ = @visiting.pop
-            return -1
-          end
-          active_imports.push(imp)
-          m.import_ids.push(child_id)
-        end
-        i += 1
-      end
-      m.imports = active_imports
-
-      _ = @visiting.pop
-      mid = @mods.len.to_i32
-      m.id = mid
-      if !is_entry
-        mi_chk: Usize = 0
-        while mi_chk < @mods.len
-          if @mods[mi_chk].name == m.name
-            m.name = "#{m.name}_m#{mid}"
-            break
-          end
-          mi_chk += 1
-        end
-      end
-      @mods.push(m)
-      @loaded_paths.push(file_path)
-      @loaded_ids.push(mid)
-      return mid
-    end
-    _ = @visiting.pop
-    -1
-  end
-end
-
 def split_lines_nonempty(s: String) -> Array[String]
   out = Array[String].new()
   start: Usize = 0
@@ -1391,7 +1204,17 @@ def build_static_archive(obj_path: String, extra_link: Array[String], out_path: 
           arc = os.run_argv("clang", ["--target=#{target_triple}", "-c", el, "-o", tobj])
         end
       else
-        arc = os.run_argv("gcc", ["-c", el, "-o", tobj])
+        if os.os_name() == "macos" or os.os_name() == "freebsd"
+          arc = os.run_argv("clang", ["-c", el, "-o", tobj])
+          if arc < 0
+            arc = os.run_argv("gcc", ["-c", el, "-o", tobj])
+          end
+        else
+          arc = os.run_argv("gcc", ["-c", el, "-o", tobj])
+          if arc < 0
+            arc = os.run_argv("clang", ["-c", el, "-o", tobj])
+          end
+        end
       end
       if arc != 0
         ti_f: Usize = 0
@@ -1873,6 +1696,40 @@ def compile_checked_to_obj(
   ok
 end
 
+def escape_h_str(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == '\\'
+      out.push('\\')
+      out.push('\\')
+    elsif b == '"'
+      out.push('\\')
+      out.push('"')
+    elsif b == '#'
+      out.push('\\')
+      out.push('#')
+    elsif b == '\n'
+      out.push('\\')
+      out.push('n')
+    elsif b == '\r'
+      out.push('\\')
+      out.push('r')
+    elsif b == '\t'
+      out.push('\\')
+      out.push('t')
+    elsif b == 0
+      out.push('\\')
+      out.push('0')
+    else
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
 def run_test_file(
   tfile: String,
   runtime_path: String,
@@ -1952,8 +1809,9 @@ def run_test_file(
   end
 
   tfile_imp = normalize_slashes(tfile)
+  tfile_esc = escape_h_str(tfile_imp)
   hsrc = "import \"std/test\" as _hl_t\n"
-  hsrc = hsrc + "import \"#{tfile_imp}\" as _hl_s\n\n"
+  hsrc = hsrc + "import \"#{tfile_esc}\" as _hl_s\n\n"
   hsrc = hsrc + "def main() -> I32\n"
   hsrc = hsrc + "  passed: I64 = 0\n"
   hsrc = hsrc + "  failed: I64 = 0\n"
@@ -1989,9 +1847,9 @@ def run_test_file(
   end
   if !freestanding_mode
     if no_gc_mode
-      hsrc = hsrc + "  _hl_t.report_summary(\"#{tfile_imp}\", passed, failed)\n"
+      hsrc = hsrc + "  _hl_t.report_summary(\"#{tfile_esc}\", passed, failed)\n"
     else
-      hsrc = hsrc + "  puts(\"#{tfile_imp}: \#{passed} passed, \#{failed} failed (\#{_hl_t.check_count()} checks)\")\n"
+      hsrc = hsrc + "  puts(\"#{tfile_esc}: \#{passed} passed, \#{failed} failed (\#{_hl_t.check_count()} checks)\")\n"
     end
   end
   hsrc = hsrc + "  if failed > 0\n"
@@ -2146,6 +2004,41 @@ def run_test_suite(
   0
 end
 
+def emit_cert_if_requested(
+  cert_out_path: String,
+  tc: TypeChecker,
+  mods: Array[ModuleAst],
+  entry_path: String,
+  proj_dir: String,
+  backend: String,
+  target_triple: String,
+  cpu_name: String,
+  opt_level: I32,
+  no_gc_mode: Bool,
+  freestanding_mode: Bool,
+  cfg_flags: Array[String],
+  inc_dirs: Array[String],
+  dep_names: Array[String],
+  dep_dirs: Array[String],
+  artifact_kind: String,
+  artifact_path: String,
+  cert_key_arg: String
+) -> Bool
+  if cert_out_path.len == 0
+    return true
+  end
+  cerrs = Array[String].new()
+  if !cert.write_proof_certificate(cert_out_path, tc, mods, entry_path, proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, artifact_kind, artifact_path, cert_key_arg, cerrs)
+    cmsg = "failed to write proof certificate"
+    if cerrs.len > 0
+      cmsg = cerrs[0]
+    end
+    os.eputs("hlc: #{cmsg}")
+    return false
+  end
+  true
+end
+
 def main() -> I32
   n = os.argc()
   if n < 2
@@ -2194,6 +2087,17 @@ def main() -> I32
   def_file = ""
   run_after = false
   test_mode = false
+  check_only_mode = false
+  mcp_mode = false
+  mcp_root = ""
+  mcp_allow_exec = false
+  emit_cert_path = ""
+  cert_key_arg = ""
+  cert_keygen_mode = false
+  verify_cert_mode = false
+  verify_pubkey_arg = ""
+  verify_require_sig = false
+  verify_artifact_arg = ""
 
   i: I32 = 1
   while i < n
@@ -2202,10 +2106,57 @@ def main() -> I32
       run_after = true
     elsif arg == "test"
       test_mode = true
+    elsif arg == "check" or arg == "--check"
+      check_only_mode = true
+    elsif arg == "cert-keygen" or arg == "--cert-keygen"
+      cert_keygen_mode = true
+    elsif arg == "verify-cert" or arg == "--verify-cert"
+      verify_cert_mode = true
+    elsif arg == "--mcp"
+      mcp_mode = true
+    elsif arg == "--mcp-allow-exec"
+      mcp_allow_exec = true
+    elsif arg == "--mcp-root"
+      if i + 1 >= n
+        os.eputs("hlc: expected directory path after '--mcp-root'")
+        return 1
+      end
+      i += 1
+      mcp_root = os.argv(i)
+    elsif arg == "--emit-cert"
+      if i + 1 >= n
+        os.eputs("hlc: expected output path after '--emit-cert'")
+        return 1
+      end
+      i += 1
+      emit_cert_path = os.argv(i)
+    elsif arg == "--cert-key"
+      if i + 1 >= n
+        os.eputs("hlc: expected Ed25519 private key path or 64-char hex seed after '--cert-key'")
+        return 1
+      end
+      i += 1
+      cert_key_arg = os.argv(i)
+    elsif arg == "--pubkey"
+      if i + 1 >= n
+        os.eputs("hlc: expected Ed25519 public key path or 64-char hex key after '--pubkey'")
+        return 1
+      end
+      i += 1
+      verify_pubkey_arg = os.argv(i)
+    elsif arg == "--require-sig"
+      verify_require_sig = true
+    elsif arg == "--artifact"
+      if i + 1 >= n
+        os.eputs("hlc: expected artifact path after '--artifact'")
+        return 1
+      end
+      i += 1
+      verify_artifact_arg = os.argv(i)
     elsif arg == "build"
       # default build mode
     elsif arg == "-V" or arg == "--version"
-      puts("hlc 0.4.0")
+      puts("hlc 0.4.2")
       return 0
     elsif arg == "--locked"
       locked_mode = true
@@ -2427,6 +2378,50 @@ def main() -> I32
     i += 1
   end
 
+  if mcp_mode
+    return mcp.run_mcp_server(mcp_root, mcp_allow_exec)
+  end
+
+  if cert_keygen_mode
+    kprefix = output_path
+    if kprefix.len == 0
+      kprefix = input_path
+    end
+    kerrs = Array[String].new()
+    if !cert.cert_keygen(kprefix, kerrs)
+      kmsg = "key generation failed"
+      if kerrs.len > 0
+        kmsg = kerrs[0]
+      end
+      os.eputs("hlc: #{kmsg}")
+      return 1
+    end
+    pub_txt = os.read_file("#{kprefix}.pub") ?? ""
+    if pub_txt.len > 0 and pub_txt[pub_txt.len - 1] == '\n'
+      pub_txt = pub_txt.slice(0, pub_txt.len - 1).to_string
+    end
+    puts("generated Ed25519 certificate keypair: #{kprefix}.key (private seed), #{kprefix}.pub (public=#{pub_txt})")
+    return 0
+  end
+
+  if verify_cert_mode
+    if input_path.len == 0
+      os.eputs("hlc verify-cert: missing certificate file path (.hlcert.json)")
+      return 1
+    end
+    vr = cert.verify_proof_certificate(input_path, verify_pubkey_arg, verify_require_sig, verify_artifact_arg)
+    if !vr.ok
+      os.eputs("hlc: #{vr.err_msg}")
+      return 1
+    end
+    sig_status = "unsigned"
+    if vr.signed
+      sig_status = "ed25519:#{vr.signer_pub_hex}"
+    end
+    puts("verified #{input_path} (sha256=#{vr.cert_sha256}, merkle=#{vr.merkle_root}, modules=#{vr.modules_verified}, nogc_fns=#{vr.nogc_verified}, abi_types=#{vr.abi_types_verified}, sig=#{sig_status})")
+    return 0
+  end
+
   if target_triple.len == 0 and os.os_name() == "windows"
     if os.arch_name() == "aarch64"
       target_triple = "aarch64-pc-windows-msvc"
@@ -2557,6 +2552,7 @@ def main() -> I32
     return run_test_suite(test_target, runtime_path, extra_link, inc_dirs, dep_names, dep_dirs, opt_level, debug_info, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, mem_profile_mode, mem_trace_mode, linker_opt, backend, cfg_flags, cc_opt, sysroot_opt)
   end
 
+  resolved_proj_dir = ""
   if input_path.len == 0 or (!has_suffix(input_path, ".hln") and os.file_exists("#{strip_trailing_slash(input_path)}/h.toml"))
     mproj = "."
     if input_path.len > 0
@@ -2564,6 +2560,7 @@ def main() -> I32
     end
     mcfg = manifest.load_manifest_data(mproj)
     if mcfg.found
+      resolved_proj_dir = mproj
       merr = mcfg.err_msg
       if merr != nil
         os.eputs("hlc: #{merr}")
@@ -2573,6 +2570,10 @@ def main() -> I32
         input_path = mcfg.entry
       end
       if output_path.len == 0 and !run_after and mcfg.name.len > 0
+        if !manifest.mf_is_safe_pkg_name(mcfg.name)
+          os.eputs("hlc: invalid package name '#{mcfg.name}' in h.toml")
+          return 1
+        end
         output_path = mcfg.name
       end
       if !opt_explicit and mcfg.opt >= 0
@@ -2710,6 +2711,13 @@ def main() -> I32
     return 1
   end
 
+  if check_only_mode
+    if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "check_only", "", cert_key_arg)
+      return 1
+    end
+    return 0
+  end
+
   if emit_c
     ce = CEmitter.new()
     ce.set_target_info(tc.target_info)
@@ -2740,9 +2748,15 @@ def main() -> I32
           os.eputs("hlc: failed to write '#{output_path}'")
           return 1
         end
+        if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "c_source", output_path, cert_key_arg)
+          return 1
+        end
         return 0
       end
       _ = os.c_printf("%s", c_src.cstr)
+      if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "check_only", "", cert_key_arg)
+        return 1
+      end
       return 0
     end
   end
@@ -2767,12 +2781,22 @@ def main() -> I32
       end
     end
     if !emit_obj_only and !emit_shared and !emit_static_lib and !emit_llvm and output_path.len == 0
+      if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "c_header", emit_c_header_path, cert_key_arg)
+        return 1
+      end
       return 0
     end
   end
 
   if emit_llvm
     if !emit_llvm_or_obj(entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, true, output_path, opt_level)
+      return 1
+    end
+    ir_kind = "check_only"
+    if output_path.len > 0
+      ir_kind = "llvm_ir"
+    end
+    if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, ir_kind, output_path, cert_key_arg)
       return 1
     end
     return 0
@@ -2791,6 +2815,9 @@ def main() -> I32
     end
     ok_c = compile_checked_to_obj(backend, entry_path, tc, loader.mods, target_triple, cpu_name, reloc_mode, default_visibility, symbol_prefix, no_gc_mode, freestanding_mode, emit_shared or emit_static_lib, mem_profile_mode, mem_trace_mode, debug_info, cfg_flags, obj_out, opt_level, cc_opt, sysroot_opt, active_cache_dir)
     if !ok_c
+      return 1
+    end
+    if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "object", obj_out, cert_key_arg)
       return 1
     end
     return 0
@@ -2844,6 +2871,9 @@ def main() -> I32
       os.eputs("hlc: static library archive failed for '#{final_out}'")
       return 1
     end
+    if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, "static_lib", final_out, cert_key_arg)
+      return 1
+    end
     return 0
   end
 
@@ -2851,6 +2881,22 @@ def main() -> I32
   _ = os.remove_file(obj_path)
   if link_rc != 0
     os.eputs("hlc: link failed for '#{final_out}'")
+    return 1
+  end
+
+  bin_kind = "executable"
+  if emit_shared
+    bin_kind = "shared_lib"
+  end
+  cert_art_path = final_out
+  if temp_exe
+    cert_art_path = ""
+    bin_kind = "check_only"
+  end
+  if !emit_cert_if_requested(emit_cert_path, tc, loader.mods, entry_path, resolved_proj_dir, backend, target_triple, cpu_name, opt_level, no_gc_mode, freestanding_mode, cfg_flags, inc_dirs, dep_names, dep_dirs, bin_kind, cert_art_path, cert_key_arg)
+    if temp_exe
+      _ = os.remove_file(final_out)
+    end
     return 1
   end
 
