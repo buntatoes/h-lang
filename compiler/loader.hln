@@ -1,0 +1,391 @@
+# Multi-module .hln source loader with h.toml dependency resolution and optional
+# in-memory source overlay support for `hlc --mcp`.
+
+import os
+import diag
+import token
+import lexer
+import ast
+import parser
+import manifest
+
+def ml_has_suffix(s: String, suf: String) -> Bool
+  if s.len < suf.len
+    return false
+  end
+  s.slice(s.len - suf.len, s.len).to_string == suf
+end
+
+def ml_is_sep(ch: U8) -> Bool
+  ch == '/' or ch == '\\'
+end
+
+def ml_strip_trailing_slash(path: String) -> String
+  if path.len == 3 and path[1] == ':' and ml_is_sep(path[2])
+    return path
+  end
+  if path.len > 1 and ml_is_sep(path[path.len - 1])
+    return path.slice(0, path.len - 1).to_string
+  end
+  path
+end
+
+def ml_normalize_slashes(path: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < path.len
+    if path[i] == '\\'
+      out.push('/')
+    else
+      out.push(path[i])
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def ml_canonicalize_mod_path(raw: String) -> String
+  norm = ml_normalize_slashes(raw)
+  is_abs = (norm.len > 0 and norm[0] == '/')
+  drive = ""
+  start: Usize = 0
+  if norm.len >= 2 and norm[1] == ':'
+    drive = norm.slice(0, 2).to_string
+    start = 2
+    if norm.len > 2 and norm[2] == '/'
+      is_abs = true
+      start = 3
+    end
+  elsif is_abs
+    start = 1
+  end
+  segs = Array[String].new()
+  i = start
+  while i <= norm.len
+    if i == norm.len or norm[i] == '/'
+      if i > start
+        seg = norm.slice(start, i).to_string
+        if seg == "."
+          # skip
+        elsif seg == ".."
+          if segs.len > 0 and segs[segs.len - 1] != ".."
+            _ = segs.pop
+          elsif !is_abs
+            segs.push(seg)
+          end
+        else
+          segs.push(seg)
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  out = drive
+  if is_abs
+    out = out + "/"
+  end
+  si: Usize = 0
+  while si < segs.len
+    if si > 0
+      out = out + "/"
+    end
+    out = out + segs[si]
+    si += 1
+  end
+  if out.len == 0
+    return "."
+  end
+  out
+end
+
+def ml_path_dirname(path: String) -> String
+  i = path.len
+  while i > 0
+    i -= 1
+    if ml_is_sep(path[i])
+      if i == 0
+        return "/"
+      end
+      if i == 2 and path[1] == ':'
+        return path.slice(0, 3).to_string
+      end
+      return path.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def ml_path_stem(path: String) -> String
+  start: Usize = 0
+  i = path.len
+  while i > 0
+    i -= 1
+    if ml_is_sep(path[i])
+      start = i + 1
+      break
+    end
+  end
+  base = path.slice(start, path.len).to_string
+  if ml_has_suffix(base, ".hln") and base.len > 4
+    return base.slice(0, base.len - 4).to_string
+  end
+  base
+end
+
+def ml_resolve_entry_path(raw: String) -> String
+  cleaned = ml_strip_trailing_slash(raw)
+  if ml_has_suffix(cleaned, ".hln")
+    return cleaned
+  end
+  cand = "#{cleaned}/main.hln"
+  if os.file_exists(cand)
+    return cand
+  end
+  cand_src = "#{cleaned}/src/main.hln"
+  if os.file_exists(cand_src)
+    return cand_src
+  end
+  cleaned
+end
+
+def ml_detect_h_home() -> String
+  env_home = os.getenv("H_HOME")
+  if env_home != nil
+    eh = ml_strip_trailing_slash(env_home)
+    if os.file_exists("#{eh}/std/math.hln") or os.file_exists("#{eh}/libhl_runtime_h.o") or os.file_exists("#{eh}/libhl_runtime_win.lib") or os.file_exists("#{eh}/libhl_runtime_win.a")
+      return eh
+    end
+  end
+  ep = os.exe_path()
+  if ep.len > 0
+    exe_dir = ml_path_dirname(ep)
+    parent = ml_path_dirname(exe_dir)
+    share_h = "#{parent}/share/h"
+    if os.file_exists("#{share_h}/std/math.hln") or os.file_exists("#{share_h}/libhl_runtime_h.o") or os.file_exists("#{share_h}/libhl_runtime_win.lib") or os.file_exists("#{share_h}/libhl_runtime_win.a")
+      return share_h
+    end
+    grandparent = ml_path_dirname(parent)
+    if os.file_exists("#{grandparent}/std/math.hln")
+      return grandparent
+    end
+    if os.file_exists("#{exe_dir}/std/math.hln")
+      return exe_dir
+    end
+  end
+  "."
+end
+
+class ModuleLoader
+  mods: Array[ModuleAst]
+  loaded_paths: Array[String]
+  loaded_ids: Array[I32]
+  visiting: Array[String]
+  search_dirs: Array[String]
+  dep_names: Array[String]
+  dep_dirs: Array[String]
+  h_home: String
+  target_info: TargetInfo
+  err_msg: String?
+  has_overlay: Bool
+  overlay_path: String
+  overlay_src: String
+
+  def initialize()
+    @mods = Array[ModuleAst].new()
+    @loaded_paths = Array[String].new()
+    @loaded_ids = Array[I32].new()
+    @visiting = Array[String].new()
+    @search_dirs = Array[String].new()
+    @dep_names = Array[String].new()
+    @dep_dirs = Array[String].new()
+    @h_home = ml_detect_h_home()
+    @target_info = ast.parse_target_triple("", os.os_name(), os.arch_name())
+    @err_msg = nil
+    @has_overlay = false
+    @overlay_path = ""
+    @overlay_src = ""
+  end
+
+  def set_target_info(ti: TargetInfo) -> Void
+    @target_info = ti
+  end
+
+  def set_overlay(raw_path: String, src_text: String) -> Void
+    @has_overlay = true
+    @overlay_path = ml_canonicalize_mod_path(raw_path)
+    @overlay_src = src_text
+  end
+
+  def add_search_dir(dir: String) -> Void
+    @search_dirs.push(ml_strip_trailing_slash(dir))
+  end
+
+  def add_dep(name: String, dir: String) -> Void
+    @dep_names.push(name)
+    @dep_dirs.push(ml_strip_trailing_slash(dir))
+  end
+
+  def has_err() -> Bool
+    @err_msg != nil
+  end
+
+  def set_err(msg: String) -> Void
+    if @err_msg == nil
+      @err_msg = msg
+    end
+  end
+
+  def find_loaded(path: String) -> I32
+    i: Usize = 0
+    while i < @loaded_paths.len
+      if @loaded_paths[i] == path
+        return @loaded_ids[i]
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def is_visiting(path: String) -> Bool
+    i: Usize = 0
+    while i < @visiting.len
+      if @visiting[i] == path
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def resolve_import_path(parent_dir: String, imp_path: String) -> String
+    with_ext = imp_path
+    if !ml_has_suffix(imp_path, ".hln")
+      with_ext = "#{imp_path}.hln"
+    end
+    dep_hit = manifest.mf_resolve_dep_import_path(@dep_names, @dep_dirs, imp_path)
+    if dep_hit != nil
+      return dep_hit
+    end
+    if parent_dir != "."
+      cand = "#{parent_dir}/#{with_ext}"
+      if os.file_exists(cand)
+        return cand
+      end
+    end
+    if os.file_exists(with_ext)
+      return with_ext
+    end
+    si: Usize = 0
+    while si < @search_dirs.len
+      cand_s = "#{@search_dirs[si]}/#{with_ext}"
+      if os.file_exists(cand_s)
+        return cand_s
+      end
+      si += 1
+    end
+    std_cand = "std/#{with_ext}"
+    if os.file_exists(std_cand)
+      return std_cand
+    end
+    if @h_home.len > 0 and @h_home != "."
+      h_std = "#{@h_home}/std/#{with_ext}"
+      if os.file_exists(h_std)
+        return h_std
+      end
+      h_rel = "#{@h_home}/#{with_ext}"
+      if os.file_exists(h_rel)
+        return h_rel
+      end
+    end
+    with_ext
+  end
+
+  def load_file(raw_file_path: String, is_entry: Bool) -> I32
+    file_path = ml_canonicalize_mod_path(raw_file_path)
+    existing = self.find_loaded(file_path)
+    if existing >= 0
+      return existing
+    end
+    if self.is_visiting(file_path)
+      self.set_err("cyclic import involving '#{file_path}'")
+      return -1
+    end
+
+    src: String? = nil
+    if @has_overlay and file_path == @overlay_path
+      src = @overlay_src
+    else
+      src = os.read_file(file_path)
+    end
+    if src == nil
+      self.set_err("hlc: cannot read file '#{file_path}'")
+      return -1
+    end
+
+    @visiting.push(file_path)
+    if src != nil
+      lex = Lexer.new(src)
+      tokens = lex.tokenize_all()
+      lerr = lex.err_msg
+      if lerr != nil
+        self.set_err(diag.format_error(file_path, src, lex.err_line, lex.err_col, "lexer error", lerr))
+        _ = @visiting.pop
+        return -1
+      end
+
+      mod_name = "main"
+      if !is_entry
+        mod_name = ml_path_stem(file_path)
+      end
+      p = Parser.new(tokens)
+      m = p.parse_module(-1, mod_name, file_path, is_entry)
+      m.source = src
+      perr = p.err_msg
+      if perr != nil
+        self.set_err(diag.format_error(file_path, src, p.err_line, p.err_col, "parse error", perr))
+        _ = @visiting.pop
+        return -1
+      end
+
+      parent_dir = ml_path_dirname(file_path)
+      active_imports = Array[ImportDecl].new()
+      i: Usize = 0
+      while i < m.imports.len and !self.has_err()
+        imp = m.imports[i]
+        if ast.eval_cfg(imp.cfg, @target_info)
+          child_path = self.resolve_import_path(parent_dir, imp.path)
+          child_id = self.load_file(child_path, false)
+          if child_id < 0
+            _ = @visiting.pop
+            return -1
+          end
+          active_imports.push(imp)
+          m.import_ids.push(child_id)
+        end
+        i += 1
+      end
+      m.imports = active_imports
+
+      _ = @visiting.pop
+      mid = @mods.len.to_i32
+      m.id = mid
+      if !is_entry
+        mi_chk: Usize = 0
+        while mi_chk < @mods.len
+          if @mods[mi_chk].name == m.name
+            m.name = "#{m.name}_m#{mid}"
+            break
+          end
+          mi_chk += 1
+        end
+      end
+      @mods.push(m)
+      @loaded_paths.push(file_path)
+      @loaded_ids.push(mid)
+      return mid
+    end
+    _ = @visiting.pop
+    -1
+  end
+end

@@ -16,6 +16,16 @@ class TcDiag
   end
 end
 
+class TcStaticAssertWitness
+  mod_id: I32
+  file_path: String
+  line: I64
+  msg: String
+
+  def initialize(@mod_id: I32, @file_path: String, @line: I64, @msg: String)
+  end
+end
+
 class TcLocal
   name: String
   ty: TypeRef
@@ -894,6 +904,11 @@ class TypeChecker
   reg_any_fnptr_gc_mask: U64
   reg_any_fnptr_ret_mask: U64
   reg_any_fnptr_store_any: Bool
+  cert_static_asserts: Array[TcStaticAssertWitness]
+  cert_exhaustive_matches: I64
+  cert_arena_scopes: I64
+  cert_region_passes: I64
+  cert_region_checked_fns: I64
 
   def initialize()
     @mods = Array[ModuleAst].new()
@@ -960,6 +975,11 @@ class TypeChecker
     @reg_any_fnptr_gc_mask = 0
     @reg_any_fnptr_ret_mask = 0
     @reg_any_fnptr_store_any = false
+    @cert_static_asserts = Array[TcStaticAssertWitness].new()
+    @cert_exhaustive_matches = 0
+    @cert_arena_scopes = 0
+    @cert_region_passes = 0
+    @cert_region_checked_fns = 0
   end
 
   def enable_no_gc() -> Void
@@ -6292,6 +6312,7 @@ class TypeChecker
       false
 
     when .with_arena_s
+      @cert_arena_scopes += 1
       if @freestanding_mode
         self.add_err(st.line, "'with_arena' requires libc malloc/free and is forbidden in --freestanding mode")
       end
@@ -8049,6 +8070,12 @@ class TypeChecker
           self.add_err(e.line, "static_assert condition is not a compile-time constant expression")
         elsif cv_sa == 0
           self.add_err(e.line, "static_assert failed: #{msg_sa}")
+        else
+          sa_path = ""
+          if @cur_mod_id >= 0 and @cur_mod_id.to_usize < @mods.len
+            sa_path = @mods[@cur_mod_id.to_usize].file_path
+          end
+          @cert_static_asserts.push(TcStaticAssertWitness.new(@cur_mod_id, sa_path, e.line, msg_sa))
         end
       end
       return ast.type_simple(TypeKind.void_t)
@@ -9935,6 +9962,8 @@ class TypeChecker
           surv_fn_nogc[fi_ft] = surv_fn_nogc[fi_ft] and fn_snaps[fi_ft].prev
           fi_ft += 1
         end
+      else
+        @cert_exhaustive_matches += 1
       end
 
       si_fin: Usize = 0
@@ -13690,21 +13719,27 @@ class TypeChecker
         fi += 1
       end
       if !@reg_changed
+        @cert_region_passes = (pass + 1).to_i64
         break
       end
       pass += 1
+    end
+    if @cert_region_passes == 0
+      @cert_region_passes = pass.to_i64
     end
 
     # Pass 2: Emit region diagnostics once using converged summaries
     @reg_emit_errs = true
     self.reg_check_type_arena_rules()
     self.reg_run_all_globals(true)
+    @cert_region_checked_fns = 0
     fi: Usize = 0
     while fi < @fns.len
       fe = @fns[fi]
       if !fe.is_extern and fe.ast_decl != nil
         fd = fe.ast_decl
         if fd != nil
+          @cert_region_checked_fns += 1
           @cur_mod_id = fe.owner_mod
           @subst_names = fe.subst_names
           @subst_vals = fe.subst_vals

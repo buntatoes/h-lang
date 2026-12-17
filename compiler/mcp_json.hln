@@ -1,0 +1,972 @@
+# Self-contained JSON DOM, canonical single-line & pretty serializers, and MCP JSON-RPC 2.0
+# stdio transport written within the --emit-c compiler bootstrap subset.
+
+import os
+
+# McpJson.kind tags:
+#   0 = null
+#   1 = bool
+#   2 = int (I64, plus raw representation in str_val if parsed)
+#   3 = number_raw (float/scientific raw string in str_val)
+#   4 = string
+#   5 = array
+#   6 = object
+
+class McpJson
+  kind: I32
+  bool_val: Bool
+  int_val: I64
+  str_val: String
+  items: Array[McpJson]
+  keys: Array[String]
+  vals: Array[McpJson]
+
+  def initialize(@kind: I32)
+    @bool_val = false
+    @int_val = 0
+    @str_val = ""
+    @items = Array[McpJson].new()
+    @keys = Array[String].new()
+    @vals = Array[McpJson].new()
+  end
+
+  def add(item: McpJson) -> Void
+    @items.push(item)
+  end
+
+  def put(k: String, v: McpJson) -> Void
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == k
+        @vals[i] = v
+        return
+      end
+      i += 1
+    end
+    @keys.push(k)
+    @vals.push(v)
+  end
+
+  def get(k: String) -> McpJson?
+    if @kind != 6
+      return nil
+    end
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == k
+        return @vals[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def has_key(k: String) -> Bool
+    self.get(k) != nil
+  end
+
+  def get_str(k: String, def_v: String) -> String
+    v = self.get(k)
+    if v != nil
+      if v.kind == 4
+        return v.str_val
+      end
+    end
+    def_v
+  end
+
+  def get_bool(k: String, def_v: Bool) -> Bool
+    v = self.get(k)
+    if v != nil
+      if v.kind == 1
+        return v.bool_val
+      end
+    end
+    def_v
+  end
+
+  def get_int(k: String, def_v: I64) -> I64
+    v = self.get(k)
+    if v != nil
+      if v.kind == 2
+        return v.int_val
+      end
+    end
+    def_v
+  end
+end
+
+def mj_null() -> McpJson
+  McpJson.new(0)
+end
+
+def mj_bool(b: Bool) -> McpJson
+  v = McpJson.new(1)
+  v.bool_val = b
+  v
+end
+
+def mj_int(n: I64) -> McpJson
+  v = McpJson.new(2)
+  v.int_val = n
+  v.str_val = "#{n}"
+  v
+end
+
+def mj_u64(n: U64) -> McpJson
+  v = McpJson.new(2)
+  v.int_val = n.to_i64
+  v.str_val = "#{n}"
+  v
+end
+
+def mj_str(s: String) -> McpJson
+  v = McpJson.new(4)
+  v.str_val = s
+  v
+end
+
+def mj_arr() -> McpJson
+  McpJson.new(5)
+end
+
+def mj_obj() -> McpJson
+  McpJson.new(6)
+end
+
+def mj_clone_without_keys(src: McpJson, drop1: String, drop2: String) -> McpJson
+  if src.kind != 6
+    return src
+  end
+  out = mj_obj()
+  i: Usize = 0
+  while i < src.keys.len
+    k = src.keys[i]
+    if k != drop1 and k != drop2
+      out.put(k, src.vals[i])
+    end
+    i += 1
+  end
+  out
+end
+
+# ---------- JSON Escaping & Serialization ----------
+
+def mj_push_str(dst: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    dst.push(s[i])
+    i += 1
+  end
+end
+
+def mj_push_escaped_str(dst: Array[U8], s: String) -> Void
+  hex_chars = "0123456789abcdef"
+  dst.push('"')
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == '"'
+      dst.push('\\')
+      dst.push('"')
+    elsif b == '\\'
+      dst.push('\\')
+      dst.push('\\')
+    elsif b == '\n'
+      dst.push('\\')
+      dst.push('n')
+    elsif b == '\r'
+      dst.push('\\')
+      dst.push('r')
+    elsif b == '\t'
+      dst.push('\\')
+      dst.push('t')
+    elsif b == 8
+      dst.push('\\')
+      dst.push('b')
+    elsif b == 12
+      dst.push('\\')
+      dst.push('f')
+    elsif b < 32
+      dst.push('\\')
+      dst.push('u')
+      dst.push('0')
+      dst.push('0')
+      dst.push(hex_chars[(b >> 4).to_usize])
+      dst.push(hex_chars[(b & 15).to_usize])
+    else
+      dst.push(b)
+    end
+    i += 1
+  end
+  dst.push('"')
+end
+
+def mj_str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def mj_sorted_key_indices(keys: Array[String]) -> Array[Usize]
+  idxs = Array[Usize].new()
+  i: Usize = 0
+  while i < keys.len
+    idxs.push(i)
+    i += 1
+  end
+  si: Usize = 1
+  while si < idxs.len
+    cur = idxs[si]
+    sj = si
+    while sj > 0 and mj_str_less(keys[cur], keys[idxs[sj - 1]])
+      idxs[sj] = idxs[sj - 1]
+      sj -= 1
+    end
+    idxs[sj] = cur
+    si += 1
+  end
+  idxs
+end
+
+def mj_emit_compact(dst: Array[U8], v: McpJson, sort_keys: Bool) -> Void
+  if v.kind == 0
+    mj_push_str(dst, "null")
+  elsif v.kind == 1
+    if v.bool_val
+      mj_push_str(dst, "true")
+    else
+      mj_push_str(dst, "false")
+    end
+  elsif v.kind == 2
+    if v.str_val.len > 0
+      mj_push_str(dst, v.str_val)
+    else
+      mj_push_str(dst, "#{v.int_val}")
+    end
+  elsif v.kind == 3
+    if v.str_val.len > 0
+      mj_push_str(dst, v.str_val)
+    else
+      mj_push_str(dst, "0")
+    end
+  elsif v.kind == 4
+    mj_push_escaped_str(dst, v.str_val)
+  elsif v.kind == 5
+    dst.push('[')
+    i: Usize = 0
+    while i < v.items.len
+      if i > 0
+        dst.push(',')
+      end
+      mj_emit_compact(dst, v.items[i], sort_keys)
+      i += 1
+    end
+    dst.push(']')
+  elsif v.kind == 6
+    dst.push('{')
+    if sort_keys
+      order = mj_sorted_key_indices(v.keys)
+      oi: Usize = 0
+      while oi < order.len
+        if oi > 0
+          dst.push(',')
+        end
+        idx = order[oi]
+        mj_push_escaped_str(dst, v.keys[idx])
+        dst.push(':')
+        mj_emit_compact(dst, v.vals[idx], true)
+        oi += 1
+      end
+    else
+      i: Usize = 0
+      while i < v.keys.len
+        if i > 0
+          dst.push(',')
+        end
+        mj_push_escaped_str(dst, v.keys[i])
+        dst.push(':')
+        mj_emit_compact(dst, v.vals[i], false)
+        i += 1
+      end
+    end
+    dst.push('}')
+  else
+    mj_push_str(dst, "null")
+  end
+end
+
+def mcp_json_stringify_line(v: McpJson) -> String
+  dst = Array[U8].new()
+  mj_emit_compact(dst, v, false)
+  dst.as_slice.to_string
+end
+
+def mcp_json_canonical(v: McpJson) -> String
+  dst = Array[U8].new()
+  mj_emit_compact(dst, v, true)
+  dst.as_slice.to_string
+end
+
+def mj_push_indent(dst: Array[U8], depth: Usize) -> Void
+  n = depth * 2
+  i: Usize = 0
+  while i < n
+    dst.push(' ')
+    i += 1
+  end
+end
+
+def mj_emit_pretty(dst: Array[U8], v: McpJson, depth: Usize) -> Void
+  if v.kind == 5
+    if v.items.len == 0
+      mj_push_str(dst, "[]")
+      return
+    end
+    dst.push('[')
+    dst.push('\n')
+    i: Usize = 0
+    while i < v.items.len
+      mj_push_indent(dst, depth + 1)
+      mj_emit_pretty(dst, v.items[i], depth + 1)
+      if i + 1 < v.items.len
+        dst.push(',')
+      end
+      dst.push('\n')
+      i += 1
+    end
+    mj_push_indent(dst, depth)
+    dst.push(']')
+  elsif v.kind == 6
+    if v.keys.len == 0
+      mj_push_str(dst, "{}")
+      return
+    end
+    dst.push('{')
+    dst.push('\n')
+    i: Usize = 0
+    while i < v.keys.len
+      mj_push_indent(dst, depth + 1)
+      mj_push_escaped_str(dst, v.keys[i])
+      dst.push(':')
+      dst.push(' ')
+      mj_emit_pretty(dst, v.vals[i], depth + 1)
+      if i + 1 < v.keys.len
+        dst.push(',')
+      end
+      dst.push('\n')
+      i += 1
+    end
+    mj_push_indent(dst, depth)
+    dst.push('}')
+  else
+    mj_emit_compact(dst, v, false)
+  end
+end
+
+def mcp_json_stringify_pretty(v: McpJson) -> String
+  dst = Array[U8].new()
+  mj_emit_pretty(dst, v, 0)
+  dst.push('\n')
+  dst.as_slice.to_string
+end
+
+# ---------- Recursive-Descent JSON Parser ----------
+
+class McpJsonParser
+  src: String
+  pos: Usize
+  err_msg: String?
+
+  def initialize(@src: String)
+    @pos = 0
+    @err_msg = nil
+  end
+
+  def fail(msg: String) -> Void
+    if @err_msg == nil
+      @err_msg = "JSON parse error at byte #{@pos}: #{msg}"
+    end
+  end
+
+  def skip_ws() -> Void
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+        @pos += 1
+      else
+        return
+      end
+    end
+  end
+
+  def parse_hex4() -> I32
+    if @pos + 4 > @src.len
+      self.fail("incomplete \\uXXXX escape")
+      return -1
+    end
+    acc: I32 = 0
+    i: Usize = 0
+    while i < 4
+      c = @src[@pos + i]
+      nib: I32 = -1
+      if c >= '0' and c <= '9'
+        nib = (c - '0').to_i32
+      elsif c >= 'a' and c <= 'f'
+        nib = (c - 'a').to_i32 + 10
+      elsif c >= 'A' and c <= 'F'
+        nib = (c - 'A').to_i32 + 10
+      end
+      if nib < 0
+        self.fail("invalid hex digit in \\uXXXX escape")
+        return -1
+      end
+      acc = (acc << 4) | nib
+      i += 1
+    end
+    @pos += 4
+    acc
+  end
+
+  def push_utf8_cp(out: Array[U8], cp: I32) -> Void
+    if cp < 0x80
+      out.push(cp.to_u8)
+    elsif cp < 0x800
+      out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+      out.push((0x80 | (cp & 0x3F)).to_u8)
+    elsif cp < 0x10000
+      out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+      out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+      out.push((0x80 | (cp & 0x3F)).to_u8)
+    else
+      out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+      out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+      out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+      out.push((0x80 | (cp & 0x3F)).to_u8)
+    end
+  end
+
+  def parse_string_raw() -> String?
+    if @pos >= @src.len or @src[@pos] != '"'
+      self.fail("expected '\"'")
+      return nil
+    end
+    @pos += 1
+    out = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == '"'
+        @pos += 1
+        return out.as_slice.to_string
+      end
+      if c < 32
+        self.fail("unescaped control character in string")
+        return nil
+      end
+      if c == '\\'
+        @pos += 1
+        if @pos >= @src.len
+          self.fail("unterminated escape sequence")
+          return nil
+        end
+        esc = @src[@pos]
+        @pos += 1
+        if esc == '"'
+          out.push('"')
+        elsif esc == '\\'
+          out.push('\\')
+        elsif esc == '/'
+          out.push('/')
+        elsif esc == 'b'
+          out.push(8)
+        elsif esc == 'f'
+          out.push(12)
+        elsif esc == 'n'
+          out.push('\n')
+        elsif esc == 'r'
+          out.push('\r')
+        elsif esc == 't'
+          out.push('\t')
+        elsif esc == 'u'
+          u1 = self.parse_hex4()
+          if u1 < 0
+            return nil
+          end
+          if u1 >= 0xD800 and u1 <= 0xDBFF and @pos + 2 <= @src.len and @src[@pos] == '\\' and @src[@pos + 1] == 'u'
+            @pos += 2
+            u2 = self.parse_hex4()
+            if u2 < 0
+              return nil
+            end
+            if u2 >= 0xDC00 and u2 <= 0xDFFF
+              cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+              self.push_utf8_cp(out, cp)
+            else
+              self.fail("invalid UTF-16 low surrogate")
+              return nil
+            end
+          else
+            self.push_utf8_cp(out, u1)
+          end
+        else
+          self.fail("invalid escape character")
+          return nil
+        end
+      else
+        out.push(c)
+        @pos += 1
+      end
+    end
+    self.fail("unterminated string literal")
+    nil
+  end
+
+  def parse_number() -> McpJson?
+    start = @pos
+    neg = false
+    if @pos < @src.len and @src[@pos] == '-'
+      neg = true
+      @pos += 1
+    end
+    if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+      self.fail("invalid number literal")
+      return nil
+    end
+    if @src[@pos] == '0'
+      @pos += 1
+    else
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        @pos += 1
+      end
+    end
+    is_float = false
+    if @pos < @src.len and @src[@pos] == '.'
+      is_float = true
+      @pos += 1
+      if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+        self.fail("expected fractional digits after '.'")
+        return nil
+      end
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        @pos += 1
+      end
+    end
+    if @pos < @src.len and (@src[@pos] == 'e' or @src[@pos] == 'E')
+      is_float = true
+      @pos += 1
+      if @pos < @src.len and (@src[@pos] == '+' or @src[@pos] == '-')
+        @pos += 1
+      end
+      if @pos >= @src.len or @src[@pos] < '0' or @src[@pos] > '9'
+        self.fail("expected exponent digits")
+        return nil
+      end
+      while @pos < @src.len and @src[@pos] >= '0' and @src[@pos] <= '9'
+        @pos += 1
+      end
+    end
+    raw = @src.slice(start, @pos).to_string
+    if is_float
+      vf = McpJson.new(3)
+      vf.str_val = raw
+      return vf
+    end
+    # Parse signed 64-bit integer if it fits, else preserve raw number string
+    di: Usize = start
+    if neg
+      di += 1
+    end
+    acc: U64 = 0
+    overflow = false
+    max_pos: U64 = 9223372036854775807
+    limit_u: U64 = max_pos
+    if neg
+      limit_u = max_pos + 1
+    end
+    while di < @pos
+      d = (@src[di] - '0').to_u64
+      if acc > (limit_u - d) / 10
+        overflow = true
+        break
+      end
+      acc = acc * 10 + d
+      di += 1
+    end
+    if overflow
+      vo = McpJson.new(3)
+      vo.str_val = raw
+      return vo
+    end
+    vi = McpJson.new(2)
+    if neg
+      if acc == max_pos + 1
+        vi.int_val = -9223372036854775807 - 1
+      else
+        vi.int_val = 0 - acc.to_i64
+      end
+    else
+      vi.int_val = acc.to_i64
+    end
+    vi.str_val = raw
+    vi
+  end
+
+  def parse_value(depth: I32) -> McpJson?
+    if depth > 128
+      self.fail("maximum JSON nesting depth (128) exceeded")
+      return nil
+    end
+    self.skip_ws()
+    if @pos >= @src.len
+      self.fail("unexpected end of input")
+      return nil
+    end
+    c = @src[@pos]
+    if c == '"'
+      s = self.parse_string_raw()
+      if s == nil
+        return nil
+      end
+      return mj_str(s)
+    end
+    if c == '{'
+      @pos += 1
+      obj = mj_obj()
+      self.skip_ws()
+      if @pos < @src.len and @src[@pos] == '}'
+        @pos += 1
+        return obj
+      end
+      while true
+        self.skip_ws()
+        k = self.parse_string_raw()
+        if k == nil
+          return nil
+        end
+        self.skip_ws()
+        if @pos >= @src.len or @src[@pos] != ':'
+          self.fail("expected ':' after object key")
+          return nil
+        end
+        @pos += 1
+        val = self.parse_value(depth + 1)
+        if val == nil
+          return nil
+        end
+        obj.put(k, val)
+        self.skip_ws()
+        if @pos < @src.len and @src[@pos] == ','
+          @pos += 1
+        elsif @pos < @src.len and @src[@pos] == '}'
+          @pos += 1
+          return obj
+        else
+          self.fail("expected ',' or '}' in object")
+          return nil
+        end
+      end
+    end
+    if c == '['
+      @pos += 1
+      arr = mj_arr()
+      self.skip_ws()
+      if @pos < @src.len and @src[@pos] == ']'
+        @pos += 1
+        return arr
+      end
+      while true
+        item = self.parse_value(depth + 1)
+        if item == nil
+          return nil
+        end
+        arr.add(item)
+        self.skip_ws()
+        if @pos < @src.len and @src[@pos] == ','
+          @pos += 1
+        elsif @pos < @src.len and @src[@pos] == ']'
+          @pos += 1
+          return arr
+        else
+          self.fail("expected ',' or ']' in array")
+          return nil
+        end
+      end
+    end
+    if c == 't'
+      if @pos + 4 <= @src.len and @src.slice(@pos, @pos + 4).to_string == "true"
+        @pos += 4
+        return mj_bool(true)
+      end
+      self.fail("invalid literal (expected 'true')")
+      return nil
+    end
+    if c == 'f'
+      if @pos + 5 <= @src.len and @src.slice(@pos, @pos + 5).to_string == "false"
+        @pos += 5
+        return mj_bool(false)
+      end
+      self.fail("invalid literal (expected 'false')")
+      return nil
+    end
+    if c == 'n'
+      if @pos + 4 <= @src.len and @src.slice(@pos, @pos + 4).to_string == "null"
+        @pos += 4
+        return mj_null()
+      end
+      self.fail("invalid literal (expected 'null')")
+      return nil
+    end
+    if c == '-' or (c >= '0' and c <= '9')
+      return self.parse_number()
+    end
+    self.fail("unexpected character")
+    nil
+  end
+end
+
+def mcp_json_parse_ex(src: String, err_out: Array[String]) -> McpJson?
+  p = McpJsonParser.new(src)
+  v = p.parse_value(0)
+  if v == nil
+    emsg = p.err_msg ?? "invalid JSON"
+    err_out.push(emsg)
+    return nil
+  end
+  p.skip_ws()
+  if p.pos != src.len
+    err_out.push("JSON parse error at byte #{p.pos}: unexpected trailing characters")
+    return nil
+  end
+  v
+end
+
+def mcp_json_parse(src: String) -> McpJson?
+  errs = Array[String].new()
+  mcp_json_parse_ex(src, errs)
+end
+
+# ---------- MCP JSON-RPC 2.0 Stdio Framing ----------
+
+def mj_starts_with_ci(s: String, pfx: String) -> Bool
+  if s.len < pfx.len
+    return false
+  end
+  i: Usize = 0
+  while i < pfx.len
+    a = s[i]
+    b = pfx[i]
+    if a >= 'A' and a <= 'Z'
+      a = a + 32
+    end
+    if b >= 'A' and b <= 'Z'
+      b = b + 32
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def mj_parse_nonneg_i64(raw: String) -> I64
+  start: Usize = 0
+  while start < raw.len and (raw[start] == ' ' or raw[start] == '\t')
+    start += 1
+  end
+  stop = raw.len
+  while stop > start and (raw[stop - 1] == ' ' or raw[stop - 1] == '\t' or raw[stop - 1] == '\r')
+    stop -= 1
+  end
+  if start >= stop
+    return -1
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    c = raw[i]
+    if c < '0' or c > '9'
+      return -1
+    end
+    if acc > 6710886
+      return -1
+    end
+    acc = acc * 10 + (c - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+class McpStdio
+  in_fd: I64
+  out_fd: I64
+  buf: Array[U8]
+  pos: Usize
+  use_content_length: Bool
+
+  def initialize()
+    @in_fd = os.stdin_handle()
+    @out_fd = os.stdout_handle()
+    @buf = Array[U8].new()
+    @pos = 0
+    @use_content_length = false
+  end
+
+  def fill() -> Bool
+    @buf = Array[U8].new()
+    @pos = 0
+    if @in_fd < 0
+      return false
+    end
+    chunk = Array[U8].new()
+    i: Usize = 0
+    while i < 4096
+      chunk.push(0)
+      i += 1
+    end
+    rn = os.fd_read(@in_fd, chunk.as_slice.ptr, 4096)
+    if rn <= 0
+      return false
+    end
+    ri: Usize = 0
+    while ri < rn.to_usize
+      @buf.push(chunk[ri])
+      ri += 1
+    end
+    true
+  end
+
+  def read_byte() -> I32
+    if @pos >= @buf.len
+      if !self.fill()
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  def read_line() -> String?
+    bytes = Array[U8].new()
+    while true
+      ch = self.read_byte()
+      if ch < 0
+        if bytes.len == 0
+          return nil
+        end
+        break
+      end
+      if ch == 10
+        break
+      end
+      if ch != 13
+        bytes.push(ch.to_u8)
+      end
+    end
+    bytes.as_slice.to_string
+  end
+
+  def read_exact(len: Usize) -> String?
+    if len == 0
+      return ""
+    end
+    out = Array[U8].new()
+    while out.len < len
+      if @pos < @buf.len
+        avail = @buf.len - @pos
+        need = len - out.len
+        take = avail
+        if need < take
+          take = need
+        end
+        ti: Usize = 0
+        while ti < take
+          out.push(@buf[@pos + ti])
+          ti += 1
+        end
+        @pos += take
+      else
+        if !self.fill()
+          return nil
+        end
+      end
+    end
+    out.as_slice.to_string
+  end
+
+  def read_message() -> String?
+    while true
+      line = self.read_line()
+      if line == nil
+        return nil
+      end
+      # Trim leading whitespace
+      ls: Usize = 0
+      while ls < line.len and (line[ls] == ' ' or line[ls] == '\t')
+        ls += 1
+      end
+      if ls >= line.len
+        next
+      end
+      if mj_starts_with_ci(line, "Content-Length:")
+        @use_content_length = true
+        clen = mj_parse_nonneg_i64(line.slice(15, line.len).to_string)
+        if clen < 0 or clen > 67108864
+          return nil
+        end
+        # Drain remaining header lines until empty line
+        while true
+          hline = self.read_line()
+          if hline == nil
+            return nil
+          end
+          if hline.len == 0
+            break
+          end
+        end
+        return self.read_exact(clen.to_usize)
+      end
+      @use_content_length = false
+      return line
+    end
+    nil
+  end
+
+  def write_raw(s: String) -> Void
+    if @out_fd < 0 or s.len == 0
+      return
+    end
+    total: Usize = 0
+    while total < s.len
+      rem = s.len - total
+      sub = s.slice(total, s.len).to_string
+      n = os.fd_write(@out_fd, sub.cstr, rem)
+      if n <= 0
+        return
+      end
+      total += n.to_usize
+    end
+  end
+
+  def send_message(payload: McpJson) -> Void
+    body = mcp_json_stringify_line(payload)
+    if @use_content_length
+      hdr = "Content-Length: #{body.len}\r\n\r\n"
+      self.write_raw(hdr)
+      self.write_raw(body)
+    else
+      self.write_raw(body)
+      self.write_raw("\n")
+    end
+  end
+end
