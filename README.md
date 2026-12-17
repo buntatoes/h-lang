@@ -69,6 +69,7 @@ Run it with `hlc run sample.hln` (output: `player: pos=(4, 3) len2=25 sum=15`).
 - **Native binaries and libraries:** Builds executables, shared libraries (`--shared`), and static libraries (`--static-lib`) across Linux, Windows, macOS, and FreeBSD.
 - **Direct interop:** Calls C directly, generates C11 headers (`--emit-c-header`), and includes binding generators for C++ (`hl-bindgen-cpp`) and V (`hl-bindgen-v`).
 - **Batteries included:** Ships with the `hlc` compiler, `hlpkg` package manager, `hlfmt` formatter, `hl-lsp` language server, `hlproj` projectional editor, `hlc test` runner, and a 45-module standard library.
+- **Built-in MCP server:** `hlc --mcp` runs a stdio JSON-RPC 2.0 Model Context Protocol server for static checks, C-ABI layout and symbol inspection, C11/LLVM IR emission, builds, and proof certificates, with optional `--mcp-root` path confinement and opt-in `--mcp-allow-exec` for test execution.
 
 ## Getting Started
 
