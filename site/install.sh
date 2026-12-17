@@ -11,7 +11,7 @@ usage() {
 Usage: install.sh [--version <tag>] [--prefix <dir>] [-h|--help]
 
 Installs prebuilt H compiler and tools (hlc, hlfmt, hlpkg, hl-lsp,
-hl-bindgen-cpp, hl-bindgen-v, hlcheck, hlrun) into PREFIX (default: ~/.local).
+hlproj, hl-bindgen-cpp, hl-bindgen-v, hlcheck, hlrun) into PREFIX (default: ~/.local).
 EOF
 }
 

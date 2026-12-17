@@ -1,0 +1,49 @@
+.TH HLPROJ 1 "December 2026" "H 0.5.0" "User Commands"
+.SH NAME
+hlproj \- projectional AST viewer, structural editor, and terminal workspace for H (.hln)
+.SH SYNOPSIS
+.B hlproj view
+\fIfile.hln\fR [\fB\-\-mode\fR=\fIsource|outline|tree|table|json\fR] [\fB\-\-ids\fR] [\fB\-\-holes\fR]
+.br
+.B hlproj apply
+\fIfile.hln\fR \fB\-\-op\fR=\fIoperation\fR [\fB\-\-node\fR=\fIid\fR] [\fB\-\-arg\fR=\fIval\fR] [\fB\-\-in\-place\fR]
+.br
+.B hlproj check
+\fIfile.hln\fR
+.br
+.B hlproj edit
+\fIfile.hln\fR
+.br
+.B hlproj serve
+.SH DESCRIPTION
+.B hlproj
+provides structured AST projection views (\fIsource\fR, \fIoutline\fR, \fItree\fR, \fItable\fR, and \fIjson\fR), typed hole navigation using valid H tokens, transactional AST edits with undo and redo, a dual-framed JSON-RPC 2.0 stdio daemon (\fBhlproj serve\fR), and an interactive terminal editor (\fBhlproj edit\fR with POSIX raw ANSI mode and line-mode fallback). It shares the H frontend with zero \fIlibLLVM\fR or \fIlibgc\fR dependencies.
+.SH SUBCOMMANDS
+.TP
+.B view
+Render \fIfile.hln\fR in one of five synchronized projections, optionally printing node IDs (\fB\-\-ids\fR) and unresolved typed holes (\fB\-\-holes\fR).
+.TP
+.B apply
+Run a structural edit (\fIrename\fR, \fIdelete\fR, \fIfill_hole\fR, \fIwrap_if\fR, \fIwrap_while\fR, \fIwrap_arena\fR, \fIwrap_match\fR, \fIunwrap\fR, \fImove_up\fR, \fImove_down\fR, \fIinsert_before\fR, \fIinsert_after\fR, \fIinsert_child\fR, \fItoggle_priv\fR, \fItoggle_mut\fR, \fItoggle_nogc\fR, \fIextract_let\fR, \fIundo\fR, or \fIredo\fR) and print the updated source or write in place with \fB\-\-in\-place\fR.
+.TP
+.B check
+Validate parseability and summarize AST nodes and unresolved holes in \fIfile.hln\fR.
+.TP
+.B edit
+Launch the interactive terminal editor on \fIfile.hln\fR.
+.TP
+.B serve
+Start the JSON-RPC 2.0 projectional editing server over standard input and output.
+.SH OPTIONS
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.TP
+.BR \-h ", " \-\-help
+Print usage summary and exit.
+.SH SEE ALSO
+.BR h-lang (7),
+.BR hlc (1),
+.BR hl-lsp (1)
+.SH BUGS
+Report bugs at https://github.com/buntatoes/h-lang/issues

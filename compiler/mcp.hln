@@ -1230,7 +1230,7 @@ end
 def mcp_compiler_info_json(mcp_root: String, allow_exec: Bool) -> McpJson
   info = mcp_json.mj_obj()
   info.put("compiler", mcp_json.mj_str("hlc"))
-  info.put("version", mcp_json.mj_str("0.4.2"))
+  info.put("version", mcp_json.mj_str("0.5.0"))
   info.put("language", mcp_json.mj_str("H"))
   bname = "c"
   if mcp_has_llvm()
@@ -1284,7 +1284,7 @@ def mcp_dispatch_json(req: McpJson, mcp_root: String, allow_exec: Bool) -> McpJs
     res.put("capabilities", caps)
     sinfo = mcp_json.mj_obj()
     sinfo.put("name", mcp_json.mj_str("hlc"))
-    sinfo.put("version", mcp_json.mj_str("0.4.2"))
+    sinfo.put("version", mcp_json.mj_str("0.5.0"))
     res.put("serverInfo", sinfo)
     exec_note = "static/compile-only mode (binary execution disabled)"
     if allow_exec

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Standard Library — H Wiki</title>
-  <meta name="description" content="Reference for H&#x27;s 42 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
+  <meta name="description" content="Reference for H&#x27;s 45 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
   <meta name="theme-color" content="#c91843">
   <link rel="canonical" href="https://h-lang.dev/wiki/standard-library/">
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta property="og:url" content="https://h-lang.dev/wiki/standard-library/">
   <meta property="og:title" content="Standard Library — H Wiki">
-  <meta property="og:description" content="Reference for H&#x27;s 42 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
+  <meta property="og:description" content="Reference for H&#x27;s 45 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
   <meta property="og:image" content="https://h-lang.dev/og-preview.png?v=2">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
@@ -31,7 +31,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://h-lang.dev/wiki/standard-library/">
   <meta name="twitter:title" content="Standard Library — H Wiki">
-  <meta name="twitter:description" content="Reference for H&#x27;s 42 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
+  <meta name="twitter:description" content="Reference for H&#x27;s 45 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.">
   <meta name="twitter:image" content="https://h-lang.dev/og-preview.png?v=2">
   <meta name="twitter:image:alt" content="H programming language (.hln) crimson geometric logo and overview">
   <script>
@@ -143,7 +143,7 @@
             <a class="hllib-source-link" href="https://github.com/buntatoes/h-lang/blob/main/wiki/Standard-Library.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
           </div>
 <h1>Standard Library</h1>
-<p>The <strong>H</strong> standard library lives in <code>std/</code> (<code>42</code> modules: <code>41</code> general modules plus <code>std/interop/v</code>, installed to <code>$PREFIX/share/h/std/</code> via <code>scripts/install.sh</code>) and is written in H on top of the portable C-ABI OS/TLS/FFI shims (<code>runtime/hl_os.c</code> on POSIX, <code>runtime/hl_os_win32.c</code> on Win32, <code>runtime/hl_tls.c</code>, <code>runtime/hl_ffi.c</code>). Because the module loader searches <code>std/&lt;name&gt;.hln</code> and <code>$H_HOME/std/&lt;name&gt;.hln</code> automatically, standard modules can be imported concisely or with explicit paths:</p>
+<p>The <strong>H</strong> standard library lives in <code>std/</code> (<code>45</code> modules: <code>44</code> general modules plus <code>std/interop/v</code>, installed to <code>$PREFIX/share/h/std/</code> via <code>scripts/install.sh</code>) and is written in H on top of the portable C-ABI OS/TLS/FFI shims (<code>runtime/hl_os.c</code> on POSIX, <code>runtime/hl_os_win32.c</code> on Win32, <code>runtime/hl_tls.c</code>, <code>runtime/hl_ffi.c</code>). Because the module loader searches <code>std/&lt;name&gt;.hln</code> and <code>$H_HOME/std/&lt;name&gt;.hln</code> automatically, standard modules can be imported concisely or with explicit paths:</p>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">H</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre" data-h-code="1"><code>import math
 import "std/str" as str
 import fs
@@ -282,6 +282,18 @@ import thread</code></pre></figure>
 <tr>
 <td style="text-align:left"><code>std/sync</code></td>
 <td style="text-align:left"><code>@[nogc]</code> hardware atomics (<code>AtomicI32</code>..<code>AtomicUsize</code>, <code>AtomicBool</code>), memory fences, <code>cpu_pause</code>, and <code>SpinLock</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>std/arena_util</code></td>
+<td style="text-align:left"><code>@[nogc]</code> <code>FixedBuf</code> (freestanding-safe), <code>ArenaBuf</code>, double-buffered <code>HeapRingArena</code> (<code>PingPongScratch</code>), and GC &lt;-&gt; Arena promotion/copy helpers</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>std/mem_profile</code></td>
+<td style="text-align:left"><code>@[nogc]</code> runtime memory attribution snapshots (<code>MemStats</code>, <code>MemDelta</code>), tracing toggles, and fixed-buffer summary/delta formatters</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>std/nogc_collections</code></td>
+<td style="text-align:left"><code>@[nogc]</code> containers (<code>RawVec[T]</code>, <code>ArenaVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>ArenaU64Map[V]</code>, <code>BytesMap[V]</code>, <code>BinaryHeap[T]</code>) and freestanding-safe slice algorithms (<code>sort_slice</code>, <code>binary_search_slice</code>)</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>std/ffi</code></td>
@@ -873,6 +885,15 @@ end</code></pre></figure>
 <li><strong><code>std/regex</code>:</strong> Linear-time UTF-8 Thompson NFA engine (no catastrophic backtracking; bounded nesting depth): <code>compile(pattern) -&gt; Result[Regex, String]</code>, <code>Regex</code> (<code>is_match</code>, <code>find</code>, <code>find_all</code>, <code>replace</code>, <code>replace_all</code>, <code>split</code>), and <code>class RegexMatch</code> (<code>start</code>, <code>end_idx</code>, <code>text</code>, <code>groups</code>, <code>group</code>, <code>group_count</code>).</li>
 </ul>
 <hr>
+<h2 id="stdarena_util"><code>std/arena_util</code><a class="wiki-h-anchor" href="#stdarena_util" aria-label="Section link: std/arena_util">#</a></h2>
+<p>Zero-GC (<code>@[nogc]</code>) bump buffers, growable arena string builders, double-buffered manual-heap scratch allocators, and GC &lt;-&gt; Arena transfer helpers (<code>FixedBuf</code>, <code>ArenaBuf</code>, <code>HeapRingArena</code> / <code>PingPongScratch</code>, <code>copy_to_arena</code>, <code>promote_to_gc_array</code>, <code>promote_to_gc_string</code>).</p>
+<hr>
+<h2 id="stdmem_profile"><code>std/mem_profile</code><a class="wiki-h-anchor" href="#stdmem_profile" aria-label="Section link: std/mem_profile">#</a></h2>
+<p><code>@[nogc]</code> runtime GC, arena, and manual-heap memory profiling snapshots (<code>MemStats</code>, <code>MemDelta</code>), pause-tracing toggles, and fixed-buffer or GC string summary/delta formatters.</p>
+<hr>
+<h2 id="stdnogc_collections"><code>std/nogc_collections</code><a class="wiki-h-anchor" href="#stdnogc_collections" aria-label="Section link: std/nogc_collections">#</a></h2>
+<p>Zero-GC (<code>@[nogc]</code>) containers (<code>RawVec[T]</code>, <code>ArenaVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>ArenaU64Map[V]</code>, <code>BytesMap[V]</code>, <code>BinaryHeap[T]</code>; non-freestanding) and freestanding-safe slice algorithms (<code>sort_slice</code>, <code>is_sorted_slice</code>, <code>binary_search_slice</code>, <code>lower_bound_slice</code>, <code>reverse_slice</code>, <code>fill_slice</code>, <code>copy_slice</code>, <code>dedup_sorted_slice</code>).</p>
+<hr>
 <p>Next: <a href="/wiki/foreign-interop/">Foreign Interop</a></p>
 
         </article>
@@ -945,6 +966,9 @@ end</code></pre></figure>
 <a class="hllib-toc-item" href="#allocating-string--rune-helpers-nogc--freestanding">Allocating String &amp; Rune Helpers (!nogc &amp; !freestanding)</a>
 <a class="hllib-toc-sec" href="#stdcpu">std/cpu</a>
 <a class="hllib-toc-sec" href="#stdbase64-stdcsv-stdlog-stduuid-stdtoml--stdregex">std/base64, std/csv, std/log, std/uuid, std/toml, &amp; std/regex</a>
+<a class="hllib-toc-sec" href="#stdarena_util">std/arena_util</a>
+<a class="hllib-toc-sec" href="#stdmem_profile">std/mem_profile</a>
+<a class="hllib-toc-sec" href="#stdnogc_collections">std/nogc_collections</a>
 </div>
     </aside>
   </div>

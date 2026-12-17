@@ -2,7 +2,7 @@
 
 **H** is an ahead-of-time compiler built in H with release builds targeting **Linux (`x86_64`, `aarch64`)**, **Windows (`x86_64`)**, **macOS (`arm64`)**, and **FreeBSD (`x86_64`)**, plus LLVM cross-compilation support for ARM targets (`armv7a-linux-gnueabihf`, `arm-none-eabi`) and 32-bit `i686`/Win32. It emits LLVM IR through LLVM-C (`--backend llvm`, optional via `NO_LLVM=1` / `--no-llvm`) or C11 via `compiler/c_emit.hln` (`--backend c` for the compiler subset), and links via `gcc`, `clang`, MinGW, `lld-link`, or MSVC `link.exe`. `scripts/bootstrap.sh` probes `llvm-config` from 23 down through 19 (falling back to `NO_LLVM=1` when `llvm-config` is absent). This tree is developed with LLVM 23.
 
-`hlc` runs `compiler/typecheck.hln` (no LLVM) and then either `compiler/codegen.hln` (`--backend llvm`) or `compiler/c_emit.hln` (`--backend c`). `hl-lsp` uses the same `TypeChecker`. `compiler/codegen.hln` emits LLVM IR for a program the typechecker has accepted. The collector is `runtime/hl_gc.hln`. The runtime beside it is `runtime/hl_runtime.hln`. A machine with no `hlc` builds the first one from `bootstrap/hlc_seed.c` (or `bootstrap/hlc_seed_nollvm.c` under `NO_LLVM=1`).
+`hlc` runs `compiler/loader.hln` (`ModuleLoader`), `compiler/typecheck.hln` (with `compiler/region.hln`, no LLVM), and then either `compiler/codegen.hln` (`--backend llvm`) or `compiler/c_emit.hln` (`--backend c`). `hl-lsp` uses the same `TypeChecker` alongside `tools/hlproj_core.hln`. `compiler/mcp.hln` + `compiler/mcp_json.hln` expose the built-in MCP server (`hlc --mcp`), and `compiler/cert.hln` + `compiler/ed25519.hln` emit and independently replay proof certificates (`--emit-cert`, `verify-cert`). The collector is `runtime/hl_gc.hln`. The runtime beside it is `runtime/hl_runtime.hln` (with `runtime/hl_nogc_rt.c` for `--no-gc`). A machine with no `hlc` builds the first one from `bootstrap/hlc_seed.c` (or `bootstrap/hlc_seed_nollvm.c` under `NO_LLVM=1`).
 
 ---
 
@@ -24,15 +24,16 @@
 
 ```mermaid
 flowchart LR
-    Src[".hln Source + h.toml / h.lock"] --> Loader["ModuleLoader (main.hln / LspLoader)"]
+    Src[".hln Source + h.toml / h.lock"] --> Loader["ModuleLoader (compiler/loader.hln / LspLoader)"]
     Loader --> Lex["Lexer (compiler/lexer.hln)"]
     Lex --> Parse["Parser (compiler/parser.hln)"]
-    Parse --> TC["Typechecker (compiler/typecheck.hln)<br/>H, no LLVM"]
-    TC -->|"diagnostics, no libLLVM"| LSP["hl-lsp<br/>JSON-RPC 2.0 stdio"]
+    Parse --> TC["Typechecker (compiler/typecheck.hln + region.hln)<br/>H, no LLVM"]
+    TC -->|"diagnostics + hlproj_core"| LSP["hl-lsp / hlproj<br/>JSON-RPC 2.0 stdio"]
+    TC -->|"--emit-cert / verify-cert"| Cert["Proof Certs (compiler/cert.hln + ed25519.hln)<br/>SHA-256 + Ed25519"]
     TC -->|"--backend c / --emit-c / --emit-c-header"| CE["C Emitter (compiler/c_emit.hln)<br/>C11 snapshot or .h header"]
     TC -->|"accepted program"| CG["Codegen (compiler/codegen.hln)<br/>emits LLVM IR"]
     CG --> Opt["LLVMRunPasses<br/>default&lt;O1|O2|O3&gt;<br/>(skipped at -O0 / -g)"]
-    Opt --> Obj["TargetMachine Emit (.o/.obj) + Driver Link"]
+    Opt --> Obj["TargetMachine Emit (.o/.obj) + Cache / Link"]
 ```
 
 ---
@@ -49,18 +50,19 @@ flowchart LR
     Hlc3 --> Check
 ```
 
-`make bootstrap` runs that comparison (`cmp` on linked binaries on Linux/FreeBSD, or `cmp` on compiler `-c` object files on macOS where ad-hoc Mach-O code signatures embed output filenames). It also verifies that `hlc --emit-c compiler/` writes byte-for-byte identical output to `bootstrap/hlc_seed.c` (or `bootstrap/hlc_seed_nollvm.c` when `NO_LLVM=1` is set). `make test` then runs `scripts/test-all.sh`.
+`make bootstrap` (`scripts/bootstrap.sh`) runs that comparison (`cmp` on linked binaries on Linux/FreeBSD, or `cmp` on compiler `-c` object files on macOS where ad-hoc Mach-O code signatures embed output filenames). It also verifies that `hlc --emit-c compiler/` writes byte-for-byte identical output to `bootstrap/hlc_seed.c` (or `bootstrap/hlc_seed_nollvm.c` when `NO_LLVM=1` is set), and builds the 8 pure-H tools and apps (`hlfmt`, `hl-lsp`, `hlproj`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun`), checking that none link `libgc` and none of the tools/apps link `libLLVM`. `make self` (`scripts/build-self.sh`) runs the same runtime, fixed-point, tool (`hlproj` included), and H test steps from an existing `hlc` binary. `make test` then runs `scripts/test-all.sh`.
 
 ---
 
-## 4. Runtime (`runtime/hl_runtime.hln`, `runtime/hl_gc.hln` & OS Layer)
+## 4. Runtime (`runtime/hl_runtime.hln`, `runtime/hl_gc.hln` & `runtime/hl_nogc_rt.c`)
 
-`runtime/hl_runtime.hln` and `runtime/hl_gc.hln` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on Linux/macOS/FreeBSD, `runtime/hl_os_win32.c` on Win32), TLS client (`runtime/hl_tls.c`), dynamic shared-library bridge (`runtime/hl_ffi.c`), and minimal no-GC shim (`runtime/hl_nogc_rt.c`). Allocation in normal builds goes through `hl_gc_alloc`, `hl_gc_alloc_atomic`, and `hl_gc_alloc_typed` in `runtime/hl_gc.hln`, backed by 64 KiB BIBOP slabs, per-thread TLAB bump/slot bins (`HL_GC_TLAB_CAP = 256`), atomic scalar slabs, and 64-word field pointer bitmasks alongside conservative stack/root scanning. `runtime/hl_runtime.c` remains for `bootstrap/hlc_seed.c` and `NO_LLVM=1` C bootstrap builds. Normal programs link `libhl_runtime_h.o` (POSIX) or `libhl_runtime_win.{a,lib}` (Windows) with zero `libgc`; `--no-gc` builds link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (zero `hl_gc_*` symbols); `--freestanding` builds link no runtime archive or libc.
+`runtime/hl_runtime.hln` and `runtime/hl_gc.hln` export the C ABI in `runtime/hl_runtime.h`, paired with the portable OS layer (`runtime/hl_os.c` on Linux/macOS/FreeBSD, `runtime/hl_os_win32.c` on Win32), TLS client (`runtime/hl_tls.c`), dynamic shared-library bridge (`runtime/hl_ffi.c`), and standalone no-GC runtime (`runtime/hl_nogc_rt.c`). Allocation in normal builds goes through `hl_gc_alloc`, `hl_gc_alloc_atomic`, `hl_gc_alloc_small`, and `hl_gc_alloc_typed` in `runtime/hl_gc.hln`, backed by 64 KiB BIBOP slabs, per-thread TLAB bump/slot bins (`HL_GC_TLAB_CAP = 256`), single-threaded `.bss` TLAB state (`g_hl_gc_st_*` flushed on multithreaded transition), atomic scalar slabs, and 64-word field pointer bitmasks alongside conservative stack/root scanning. `runtime/hl_runtime.c` remains for `bootstrap/hlc_seed.c` and `NO_LLVM=1` C bootstrap builds. Normal programs link `libhl_runtime_h.o` (POSIX) or `libhl_runtime_win.{a,lib}` (Windows) with zero `libgc`; `--no-gc` builds link `libhl_runtime_nogc.a` / `libhl_runtime_nogc_win.{a,lib}` (`hl_nogc_rt.c` + `hl_ffi.c`, providing `hl_nogc_set_args`, `hl_argc`/`hl_argv`, `hl_cpu_count`, `hl_cpu_arm_caps`, `hl_time_monotonic_ns`, `hl_time_sleep_ms`, `hl_manual_alloc`/`hl_manual_free`, `hl_arena_create`/`hl_arena_alloc`/`hl_arena_destroy`, and `HlMemStats` counters with zero `hl_gc_*` symbols); `--freestanding` builds link no runtime archive or libc.
 
 Exported symbol groups:
 
 - **Initialization, CLI args & host ID:** `hl_init`, `hl_init_args` (calls `hl_gc_init`), `hl_nogc_set_args`, `hl_argc`, `hl_argv`, `hl_getpid`, `hl_exe_path`, `hl_os_name`, `hl_arch_name`, `hl_process_exit`.
-- **GC allocation & TLAB/STW hooks:** `hl_gc_init`, `hl_gc_alloc`, `hl_gc_alloc_atomic`, `hl_gc_alloc_typed`, `hl_gc_notify_multithreaded`, `hl_gc_add_root`, `hl_gc_remove_root`, `hl_gc_collect`, `hl_gc_live_bytes`, `hl_gc_total_collections`, plus `hl_os_gc_stop_and_scan`, `hl_os_gc_stop_and_scan_ex`, `hl_os_gc_alloc_slab`, `hl_os_gc_free_slab`, and `hl_os_gc_tlab` in `hl_os.c` / `hl_os_win32.c`.
+- **GC allocation & TLAB/STW hooks:** `hl_gc_init`, `hl_gc_alloc`, `hl_gc_alloc_atomic`, `hl_gc_alloc_small`, `hl_gc_alloc_typed`, `hl_gc_set_thread_tlab`, `hl_gc_notify_multithreaded`, `hl_gc_add_root`, `hl_gc_remove_root`, `hl_gc_collect`, `hl_gc_live_bytes`, `hl_gc_total_collections`, `hl_gc_stats_snapshot`, `hl_gc_stats_reset`, plus `hl_os_gc_stop_and_scan`, `hl_os_gc_stop_and_scan_ex`, `hl_os_gc_alloc_slab`, `hl_os_gc_free_slab`, and `hl_os_gc_tlab` in `hl_os.c` / `hl_os_win32.c`.
+- **Memory profiling & `HlMemStats` (`--mem-profile` / `--mem-trace`):** `HlMemStats` (104-byte C struct in `hl_runtime.h` matching `MemStats` in `std/mem_profile.hln`), `hl_mem_stats_snapshot`, `hl_mem_stats_reset`, `hl_mem_profile_set_enabled`, `hl_mem_profile_is_enabled`, `hl_mem_profile_set_trace`, `hl_mem_profile_is_trace`, `hl_mem_profile_record_arena`, `hl_mem_profile_record_heap_alloc`, `hl_mem_profile_record_heap_free`, `hl_mem_profile_dump_stderr`, and `hl_rt_trace_gc_collect`. Both `hl_runtime.hln` and `hl_nogc_rt.c` inspect `HL_MEM_PROFILE=1` / `HL_MEM_TRACE=1` at startup and register an `atexit` summary dump when enabled.
 - **Growable `Array[T]` & traps:** `hl_array_new`, `hl_array_new_atomic`, `hl_array_push_slot`, `hl_array_push_slot_atomic`, `hl_array_pop_slot`, `hl_bounds_check`, and `hl_slice_check`.
 - **Scoped bump arenas & manual heap:** `hl_arena_create`, `hl_arena_alloc`, `hl_arena_destroy`, `hl_manual_alloc` (`calloc`, backing `Heap.alloc` and `Heap.alloc_slice`), `hl_manual_free` (`free`).
 - **String & formatting helpers:** `hl_cstr_len`, `hl_str_concat_len`, `hl_str_from_bytes`, `hl_str_eq_len`, `hl_i64_to_str_len`, `hl_u64_to_str_len`, `hl_f64_to_str_len`, `hl_bool_to_str_len`, `hl_puts`, `hl_puts_len`, `hl_eputs`, `hl_os_write_stdout`, `hl_os_write_stdout_line`, `hl_os_flush_stdout`, `hl_panic`.
@@ -70,12 +72,11 @@ Exported symbol groups:
 
 ## 5. Frontend Pipeline (`compiler/`)
 
-### `main.hln`, `manifest.hln`, `pkg.hln`, `os.hln` & `ModuleLoader`
+### `main.hln`, `loader.hln`, `manifest.hln`, `pkg.hln`, `os.hln` & Experimental `--incremental` Cache
 
-- Detects `H_HOME` via `$H_HOME`, `os.exe_path()`, or working directory so `hlc` runs cleanly from any directory across Linux, macOS, FreeBSD, and Windows.
-- Resolves entry points (`.hln` file, `<dir>/main.hln`, `<dir>/lib.hln`, `<dir>/src/lib.hln`, or `h.toml` manifest including path, GitHub, and tarball/zip dependencies in `h.lock` / `$H_PKG_CACHE`).
-- Loads the import graph via depth-first traversal (`load_file`), skipping imports filtered out by active `@[cfg(...)]` attributes, deduplicating via `loaded_paths`, detecting cycles via `visiting`, and searching `[dependencies]` -> relative dir -> CWD -> `-I` dirs -> `std/` -> `$H_HOME/std/`.
-- Populates `ModuleAst` nodes in topological dependency order (imported modules precede importers).
+- `compiler/loader.hln` (`ModuleLoader`): detects `H_HOME` via `$H_HOME`, `os.exe_path()`, or working directory (`ml_detect_h_home`), resolves entry points (`ml_resolve_entry_path`), loads the import graph via depth-first traversal (`load_file`), skips imports filtered out by active `@[cfg(...)]` attributes, deduplicates via `loaded_paths`, detects cycles via `visiting`, searches `[dependencies]` -> relative dir -> CWD -> `-I` dirs -> `std/` -> `$H_HOME/std/`, supports in-memory source overlays (`set_overlay`) for `hlc --mcp`, and populates `ModuleAst` nodes in topological dependency order.
+- `compiler/main.hln` + `manifest.hln` + `pkg.hln`: parses CLI flags and subcommands (`build`, `run`, `test`, `check`, `cert-keygen`, `verify-cert`), resolves `h.toml` / `[memory]` / `h.lock` dependencies and transitive `[link]` flags, and invokes compilation/linking.
+- **Opt-in experimental `--incremental` cache (`compiler/main.hln`):** Disabled by default and enabled via `--incremental` or `HL_INCREMENTAL=1` (overridden by `--no-cache` / `HL_NO_CACHE=1`, cleared with `--clean-cache`). `compute_obj_cache_key` computes a 256-bit (64-hex-char) `CacheHasher` digest over the `hlc` executable bytes (`os.exe_path()`), backend, target/CPU/reloc/visibility/symbol-prefix, `--no-gc`/`--freestanding`/`--shared`/`--mem-profile`/`--mem-trace`/`-g`/`-O*`/`--cfg` flags, entry path, and all loaded module AST sources. Cached `.o`/`.obj` artifacts are stored under `--cache-dir <dir>` / `$HL_CACHE_DIR` / `<temp>/hlc-cache` (`compile_checked_to_obj`). Caching is skipped whenever any loaded module source contains `"Embed."`.
 
 ### `lexer.hln` & `token.hln`
 
@@ -89,7 +90,7 @@ Exported symbol groups:
 - Parses operator overload method names (binary `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, unary `-`/`~`, and `[]`/`[]=`) into canonical internal names (`__op_add`, ..., `__op_neg`, `__op_bitnot`, `__op_index`, `__op_index_set`), records default parameter expressions on `Param.default_val`, parses contextual `priv` modifiers and `type Name[T] = Target` aliases (`type_aliases`), module-qualified types/patterns/constructors (`mod.TypeName`, `mod.GenType[T]`, `mod.EnumName.variant`, `when mod.EnumName.variant`), named/partial struct and union literals (`Type { field: val, ... }`), trailing `...` on top-level `def`s and `@[nogc] Fn(..., ...)` types, and indirect call expressions (`expr(args)`).
 - Resolves `[...]` ambiguity with single-token lookahead (`looks_like_type_arg_list` recognizes `TypeIdent`, `mod.TypeIdent`, `@[...]`, or `(TypeIdent...)` after `[` in postfix position for generic type arguments; anything else parses element indexing).
 - Represents types via `TypeRef` (`ast.hln`) with structural equality (`type_eql`), deterministic name mangling (`type_mangle`), and recursive generic type substitution (`type_subst`).
-- `diag.hln` formats lexer, parser, and typechecker diagnostics with `file:line:col`, source-line extraction, aligned line-number gutter, and caret (`^`) indicator.
+- `compiler/diag.hln`: formats lexer, parser, and typechecker diagnostics (`format_error`, `format_error_detail`) with `file:line:col` headers, source-line extraction (`extract_source_line`), aligned line-number gutters, construct span highlighting with `^~~~` underlines (`diag_locate_construct`), and contextual `= note:` / `= help:` hints (`diag_help_for`).
 
 ---
 
@@ -114,7 +115,13 @@ Key responsibilities:
   - Generic template instantiation, structural type argument unification, explicit `< Interface` conformance, `[T: Bound]` bounds, and runtime `Interface` vtable conformance (member + UFCS)
   - Postfix `?` validation on `Result[T, E]` (with `.into()`, `from()`, `.to_string()`, enum wrap, and `Interface` conversions), `Result[T, E]?`, and `T?` optionals
 
-`hl-lsp` links `compiler/typecheck.hln` and does not link `compiler/codegen.hln` or `libLLVM`. Its diagnostics are the typechecker's across open unsaved overlays and imported project modules. `hlc` runs codegen after that, and codegen can still reject a program. Hover, go-to-definition, document symbols, and dot/prefix completions inspect the parsed ASTs across the open file and loaded imports.
+`hl-lsp` links `compiler/typecheck.hln`, `compiler/region.hln`, and `tools/hlproj_core.hln`, and does not link `compiler/codegen.hln` or `libLLVM`. Its diagnostics are the typechecker's across open unsaved overlays and imported project modules (plus unresolved projectional hole warnings). `hlc` runs codegen after that, and codegen can still reject a program. Hover, go-to-definition, document symbols, selection ranges, `@[nogc]` code actions, projectional LSP endpoints, and dot/prefix completions inspect the parsed ASTs across the open file and loaded imports.
+
+### MCP Server, Proof Certificates & Projectional Engine
+
+- **Built-in MCP Server (`compiler/mcp.hln` & `compiler/mcp_json.hln`):** `McpJson` implements a pure-H JSON parser and canonical serializer (`mcp_json_canonical`), and `McpStdio` auto-detects `Content-Length` framing (bounded to `64 MiB`) and newline-delimited JSON over stdio. `mcp_resolve_root_confined` enforces `--mcp-root` directory confinement via `realpath`, and `hl_run_tests` stays disabled unless `--mcp-allow-exec` is passed.
+- **Proof Certificates (`compiler/cert.hln` & `compiler/ed25519.hln`):** `ed25519.hln` implements pure-H RFC 8032 Ed25519 keygen, signing, and verification alongside SHA-512 primitives. `cert.hln` builds `hlc.proof_certificate.v1` JSON documents recording frontend obligations (`cert_build_obligations_json`, fed by `TypeChecker`'s `cert_static_asserts`, `cert_exhaustive_matches`, `cert_arena_scopes`, `cert_region_passes`, and `cert_region_checked_fns`), target C-ABI layouts, sorted source/lockfile SHA-256 Merkle trees (`cert_build_merkle_json`), compiled artifact SHA-256 digests, canonical `certificate_sha256`, and optional `ed25519-sha256` signatures; `verify_proof_certificate` checks every hash/signature and replays `ModuleLoader` + `TypeChecker` from disk.
+- **Projectional AST Engine (`tools/hlproj_core.hln` & `tools/hlproj.hln`):** Builds an indexed `ProjDoc` / `ProjNode` AST with typed structural holes (`__hole_expr__`, `HoleType`, `__hole_stmt__`, `__hole_pat__`), projection view renderers (`source`, `outline`, `tree`, `table`, `json`), and undo/redo AST rewrite operations (`proj_apply_op`), consumed directly by the `hlproj` CLI/TUI/RPC binary and by `hl-lsp`.
 
 ---
 
@@ -142,6 +149,10 @@ Every function and closure body initializes two basic blocks (`entry` and `body`
 - **Scoped cleanup stack (`@cleanups` with `@scope_depth`):** Tracks `defer` expressions and `with_arena` allocations so normal exits (`pop_and_emit_cleanups`) and early exits (`return`, `break`, `next`, `?` via `emit_cleanups_down_to`) execute cleanups in strict LIFO order.
 - **`for ... in` lowering:** Lowers range loops (`start..stop`, `start..=stop`) and collection loops (`Array`, `Slice`, `StaticArray`, `String`) into zero-allocation indexed basic blocks supporting `break`, `next`, and `defer`.
 - **`yield` inlining & closure lowering:** Functions containing `yield` inline their AST directly into callers via `@active_yield`. First-class `fn(...)` closures run free-variable analysis (`scan_stmts_free` / `scan_expr_free`): zero-capture closures emit raw LLVM functions (`__hl_fn_N`), while capturing closures allocate either a stack environment (`alloca`) in `@[nogc]`/`--no-gc` functions (validated not to escape) or a GC environment struct otherwise, and emit `{ ptr __hl_closure_N, ptr env }` (with `__hl_raw_thunk_N` auto-boxing when coercing raw functions to fat `Fn`).
+- **Inline TLAB fast path (`ensure_fast_gc_small_fn` & `ensure_fast_gc_typed_small_fn`):** For small GC objects (`<= 256` bytes) when neither `--no-gc` nor `--mem-profile` is active, emits `alwaysinline` IR helpers (`__hl_fast_gc_small_c*`, `__hl_fast_gc_typed_c*`) that check `g_hl_gc_mt == 0`, pop directly from the single-threaded `.bss` bump cursors (`g_hl_gc_st_bump_cur_buf`, `g_hl_gc_st_bump_end_buf`) or slot bins (`g_hl_gc_st_counts_buf`, `g_hl_gc_st_slots_buf`), record `slot_masks` for typed classes, and fall back to `hl_gc_alloc_small` / `hl_gc_alloc_typed` when multithreaded or refilling.
+- **Branch-weight metadata (`MD_prof`):** `ensure_prof_branch_md`, `build_cond_br_likely`, and `build_cond_br_unlikely` attach LLVM `"prof"` `"branch_weights"` metadata (`2000:1` / `1:2000`) to hot/cold branches including inline TLAB checks, inline stack-arena checks, bounds/null/overflow traps, and `?` propagation paths.
+- **Conservative devirtualization (`emit_iface_method_call`):** Replaces indirect vtable loads with direct calls when `recv.concrete_ty` preserves the concrete type (`resolve_concrete_iface_target_cg`), or in closed whole-program executable builds (`!@lib_mode`, `@has_user_main`, `!@has_global_asm_flag`, and no `extern` function returning an `Interface` / `Interface?`) when a single unique aggregate or enum implementation satisfies the interface method across the program (`find_unique_iface_impl_cg`).
+- **Memory profiling instrumentation (`--mem-profile` / `--mem-trace`):** Emits `hl_mem_profile_set_enabled(1)` (and `hl_mem_profile_set_trace(1)` for `--mem-trace`) at `main` entry (both `codegen.hln` and `c_emit.hln`), plus `hl_mem_profile_record_arena`, `hl_mem_profile_record_heap_alloc`, and `hl_mem_profile_record_heap_free` around arena and manual-heap sites (bypassing inline TLAB helpers so GC allocation counters remain exact).
 - **DWARF `DIBuilder` (`-g`):** Sets `Debug Info Version = 3` and `Dwarf Version = 4`, creates per-module `DIFile`s, `DICompileUnit`, `DISubprogram`s, per-statement `DILocation`s, and `LLVMDIBuilderInsertDeclareRecordAtEnd` records for parameters and locals (temporarily clearing debug scope inside synthetic thunks/closures). Basic scalar and pointer types (`I64`, `I32`, `U8`, `F64`, `Bool`, `Ptr`) are emitted; composite struct/class DWARF types are not emitted yet.
 
 ### LLVM Optimization Passes (`LLVMRunPasses`) & Object Emission

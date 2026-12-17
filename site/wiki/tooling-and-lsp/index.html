@@ -143,16 +143,20 @@
             <a class="hllib-source-link" href="https://github.com/buntatoes/h-lang/blob/main/wiki/Tooling-and-LSP.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
           </div>
 <h1>Tooling and LSP</h1>
-<p>The <strong>H</strong> toolchain ships with the <code>hlc</code> compiler CLI (including a built-in test runner, DWARF debug support, LLVM and C backends via <code>--backend &lt;llvm|c&gt;</code>, <code>--emit-c-header</code>, and <code>--freestanding</code>), a canonical source formatter (<code>hlfmt</code>), a zero-LLVM semantic Language Server Protocol server (<code>hl-lsp</code>), a package manager (<code>hlpkg</code>), a C++ binding generator (<code>hl-bindgen-cpp</code>), a V binding generator (<code>hl-bindgen-v</code>), two standalone H applications (<code>hlcheck</code> and <code>hlrun</code>), a standalone install script (<code>scripts/install.sh</code>), and VS Code / Neovim editor integrations under <code>editors/</code>.</p>
+<p>The <strong>H</strong> toolchain ships with the <code>hlc</code> compiler CLI (including a built-in test runner, DWARF debug support, LLVM and C backends via <code>--backend &lt;llvm|c&gt;</code>, <code>--emit-c-header</code>, <code>--freestanding</code>, <code>--mcp</code>, and SHA-256 + Ed25519 proof certificates), a canonical source formatter (<code>hlfmt</code>), a zero-LLVM semantic Language Server Protocol server (<code>hl-lsp</code>), a projectional AST editor (<code>hlproj</code>), a package manager (<code>hlpkg</code>), a C++ binding generator (<code>hl-bindgen-cpp</code>), a V binding generator (<code>hl-bindgen-v</code>), two standalone H applications (<code>hlcheck</code> and <code>hlrun</code>), a standalone install script (<code>scripts/install.sh</code>), and 11 editor integrations under <code>editors/</code>.</p>
 <hr>
 <h2 id="1-hlc-compiler-cli">1. <code>hlc</code> Compiler CLI<a class="wiki-h-anchor" href="#1-hlc-compiler-cli" aria-label="Section link: 1. hlc Compiler CLI">#</a></h2>
-<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Text</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>Usage: hlc [build|run|test] [file.hln|dir] [--backend &lt;llvm|c&gt;] [--cfg &lt;flag&gt;] [--locked] [--offline]
-           [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding] [--def &lt;file.def&gt;]
-           [-o &lt;out&gt;] [-O0|-O1|-O2|-O3] [-I &lt;dir&gt;] [--target &lt;triple&gt;] [--cpu &lt;name&gt;]
-           [--pic|--no-pic|--reloc &lt;mode&gt;] [--visibility &lt;viz&gt;] [--symbol-prefix &lt;pfx&gt;]
-           [--linker &lt;gnu|msvc&gt;] [--cc &lt;bin&gt;] [--sysroot &lt;dir&gt;] [--emit-llvm] [--emit-c]
-           [--emit-c-header &lt;path&gt;] [--run] [-V|--version] [-l&lt;lib&gt;] [-L&lt;dir&gt;]
-           [&lt;extra.o|.obj|.s|.S|.a|.lib&gt;] [--runtime &lt;path&gt;]</code></pre></figure>
+<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Text</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>Usage: hlc [build|run|test|check|cert-keygen|verify-cert] [file.hln|dir|cert.hlcert.json]
+           [--mcp] [--mcp-root &lt;dir&gt;] [--mcp-allow-exec] [--emit-cert &lt;path.hlcert.json&gt;]
+           [--cert-key &lt;seed.key|hex&gt;] [--pubkey &lt;key.pub|hex&gt;] [--require-sig]
+           [--artifact &lt;bin&gt;] [--backend &lt;llvm|c&gt;] [--cfg &lt;flag&gt;] [--locked] [--offline]
+           [--strict-memory] [-g] [-c] [--shared] [--static-lib] [--no-gc] [--freestanding]
+           [--mem-profile] [--mem-trace] [--incremental] [--no-cache] [--clean-cache]
+           [--cache-dir &lt;dir&gt;] [--def &lt;file.def&gt;] [-o &lt;out&gt;] [-O0|-O1|-O2|-O3] [-I &lt;dir&gt;]
+           [--target &lt;triple&gt;] [--cpu &lt;name&gt;] [--pic|--no-pic|--reloc &lt;mode&gt;]
+           [--visibility &lt;viz&gt;] [--symbol-prefix &lt;pfx&gt;] [--linker &lt;gnu|msvc&gt;] [--cc &lt;bin&gt;]
+           [--sysroot &lt;dir&gt;] [--emit-llvm] [--emit-c] [--emit-c-header &lt;path&gt;] [--run]
+           [-V|--version] [-l&lt;lib&gt;] [-L&lt;dir&gt;] [&lt;extra.o|.obj|.s|.S|.a|.lib&gt;] [--runtime &lt;path&gt;]</code></pre></figure>
 <h3 id="subcommands">Subcommands<a class="wiki-h-anchor" href="#subcommands" aria-label="Section link: Subcommands">#</a></h3>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Subcommand</th>
@@ -170,12 +174,52 @@
 <td style="text-align:left"><code>test</code></td>
 <td style="text-align:left">Discovers <code>*_test.hln</code> files and <code>def test_*()</code> functions, compiles and runs a native test harness with <code>std/test</code></td>
 </tr>
+<tr>
+<td style="text-align:left"><code>check</code> (or <code>--check</code>)</td>
+<td style="text-align:left">Runs parsing, typechecking, <code>@[nogc]</code>, lexical <code>with_arena</code> region checks, <code>static_assert</code>, and <code>match</code> exhaustiveness without codegen (supports <code>--emit-cert</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>cert-keygen</code></td>
+<td style="text-align:left">Generates an Ed25519 keypair (<code>&lt;prefix&gt;.key</code> 32-byte seed and <code>&lt;prefix&gt;.pub</code> public key via <code>-o &lt;prefix&gt;</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>verify-cert</code></td>
+<td style="text-align:left">Verifies a <code>.hlcert.json</code> certificate's SHA-256, optional/required Ed25519 signature, transitive source/lockfile hashes, optional artifact hash, and replayed frontend obligations</td>
+</tr>
 </tbody></table></div>
 <h3 id="flags">Flags<a class="wiki-h-anchor" href="#flags" aria-label="Section link: Flags">#</a></h3>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Flag</th>
 <th style="text-align:left">Description</th>
 </tr></thead><tbody>
+<tr>
+<td style="text-align:left"><code>--mcp</code></td>
+<td style="text-align:left">Starts the built-in JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mcp-root &lt;dir&gt;</code></td>
+<td style="text-align:left">Confines <code>--mcp</code> file, output, key, and project paths strictly inside <code>&lt;dir&gt;</code> (<code>realpath</code>-checked)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mcp-allow-exec</code></td>
+<td style="text-align:left">Enables the <code>hl_run_tests</code> MCP tool (target execution is disabled by default)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--emit-cert &lt;path.hlcert.json&gt;</code></td>
+<td style="text-align:left">Writes a deterministic SHA-256 <code>hlc.proof_certificate.v1</code> certificate (signed with Ed25519 when <code>--cert-key</code> / <code>$HLC_CERT_KEY</code> is provided)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cert-key &lt;seed|hex&gt;</code>, <code>--pubkey &lt;pub|hex&gt;</code>, <code>--require-sig</code>, <code>--artifact &lt;bin&gt;</code></td>
+<td style="text-align:left">Ed25519 signing seed, pinned verification public key, signature requirement, and artifact hash verification for proof certificates</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--strict-memory</code>, <code>--mem-profile</code>, <code>--mem-trace</code></td>
+<td style="text-align:left">Enforces declared package <code>[memory]</code> bounds or enables <code>HlMemStats</code> runtime allocation/pause attribution</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--incremental</code>, <code>--no-cache</code>, <code>--clean-cache</code>, <code>--cache-dir &lt;dir&gt;</code></td>
+<td style="text-align:left">Opt-in experimental content-addressed object build cache (off by default)</td>
+</tr>
 <tr>
 <td style="text-align:left"><code>--backend &lt;llvm|c&gt;</code></td>
 <td style="text-align:left">Selects backend (<code>llvm</code> by default, or <code>c</code> when built with <code>NO_LLVM=1</code> / <code>--cfg no_llvm</code>)</td>
@@ -282,7 +326,7 @@
 </tr>
 <tr>
 <td style="text-align:left"><code>-V</code>, <code>--version</code></td>
-<td style="text-align:left">Print <code>hlc 0.4.2</code> and exit <code>0</code></td>
+<td style="text-align:left">Print <code>hlc 0.5.0</code> and exit <code>0</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><code>-h</code>, <code>--help</code></td>
@@ -318,6 +362,10 @@ gdb ./chaining_fn</code></pre></figure>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>hlc test tests/
 hlc test tests/http_and_ergonomics_test.hln -g</code></pre></figure>
 <hr>
+<h2 id="built-in-compiler-mcp-server-hlc---mcp">Built-in Compiler MCP Server (<code>hlc --mcp</code>) &amp; Proof Certificates<a class="wiki-h-anchor" href="#built-in-compiler-mcp-server-hlc---mcp" aria-label="Section link: Built-in Compiler MCP Server (hlc --mcp) &amp; Proof Certificates">#</a></h2>
+<p><code>hlc</code> embeds a self-contained JSON-RPC 2.0 MCP server (<code>hlc --mcp [--mcp-root &lt;dir&gt;] [--mcp-allow-exec]</code>) accepting both <code>Content-Length</code> framing (up to <code>64 MiB</code>) and newline-delimited JSON over stdio. By default, only static analysis and compilation tools are active (<code>hl_check</code>, <code>hl_abi_layout</code>, <code>hl_inspect_symbols</code>, <code>hl_emit_ir</code>, <code>hl_build</code>, <code>hl_emit_cert</code>, and <code>hl_verify_cert</code>); running compiled tests via <code>hl_run_tests</code> requires <code>--mcp-allow-exec</code>.</p>
+<p><code>hlc check</code>, <code>hlc build --emit-cert</code>, <code>hlc cert-keygen</code>, and <code>hlc verify-cert</code> emit and independently replay deterministic SHA-256 <code>hlc.proof_certificate.v1</code> certificates with optional RFC 8032 Ed25519 signatures attesting frontend type/nil safety, <code>@[nogc]</code> checks, lexical <code>with_arena</code> region containment, and target C-ABI struct/union layouts. See <a href="https://github.com/buntatoes/h-lang/blob/main/wiki/Tooling-and-LSP.md" target="_blank" rel="noopener"><code>wiki/Tooling-and-LSP.md</code></a> for the full schema and scope.</p>
+<hr>
 <h2 id="4-canonical-source-formatter-hlfmt">4. Canonical Source Formatter (<code>hlfmt</code>)<a class="wiki-h-anchor" href="#4-canonical-source-formatter-hlfmt" aria-label="Section link: 4. Canonical Source Formatter (hlfmt)">#</a></h2>
 <p><code>tools/hlfmt.hln</code> (<code>hlfmt</code>) formats <code>.hln</code> source files according to canonical H style:</p>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># Format to stdout
@@ -338,7 +386,7 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 </ul>
 <hr>
 <h2 id="5-package-manager-hlpkg">5. Package Manager (<code>hlpkg</code>)<a class="wiki-h-anchor" href="#5-package-manager-hlpkg" aria-label="Section link: 5. Package Manager (hlpkg)">#</a></h2>
-<p><code>tools/hlpkg.hln</code> (<code>hlpkg 0.4.2</code>) manages <code>h.toml</code> projects and <code>h.lock</code> SHA-256 dependency locks in <code>$H_PKG_CACHE</code> using pure H (<code>std/http</code>, <code>std/tls</code>, <code>std/hash/sha256</code>, <code>std/archive/tar</code>, and <code>std/compress/zip</code>):</p>
+<p><code>tools/hlpkg.hln</code> (<code>hlpkg 0.5.0</code>) manages <code>h.toml</code> projects and <code>h.lock</code> SHA-256 dependency locks in <code>$H_PKG_CACHE</code> using pure H (<code>std/http</code>, <code>std/tls</code>, <code>std/hash/sha256</code>, <code>std/archive/tar</code>, and <code>std/compress/zip</code>):</p>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Command</th>
 <th style="text-align:left">Behavior</th>
@@ -376,8 +424,12 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 <td style="text-align:left">Removes a dependency from <code>h.toml</code> and prunes <code>h.lock</code></td>
 </tr>
 <tr>
+<td style="text-align:left"><code>hlpkg memory [dir]</code></td>
+<td style="text-align:left">Verifies package <code>[memory]</code> compatibility requirements across dependencies</td>
+</tr>
+<tr>
 <td style="text-align:left"><code>-V</code>, <code>--version</code></td>
-<td style="text-align:left">Prints <code>hlpkg 0.4.2</code></td>
+<td style="text-align:left">Prints <code>hlpkg 0.5.0</code></td>
 </tr>
 </tbody></table></div>
 <h3 id="official-hllibs-monorepo-28-packages">Official <code>hllibs</code> Monorepo (28 Packages)<a class="wiki-h-anchor" href="#official-hllibs-monorepo-28-packages" aria-label="Section link: Official hllibs Monorepo (28 Packages)">#</a></h3>
@@ -518,6 +570,7 @@ hl-bindgen-v --from-h &lt;lib.hln&gt; --out-v &lt;bindings.v&gt; [--module &lt;n
 <a class="hllib-toc-item" href="#bootstrap-c-seeds">Bootstrap C Seeds</a>
 <a class="hllib-toc-sec" href="#2-dwarf-debugging--g">2. DWARF Debugging (-g)</a>
 <a class="hllib-toc-sec" href="#3-native-test-runner-hlc-test">3. Native Test Runner (hlc test)</a>
+<a class="hllib-toc-sec" href="#built-in-compiler-mcp-server-hlc---mcp">Built-in Compiler MCP Server &amp; Proof Certs</a>
 <a class="hllib-toc-sec" href="#4-canonical-source-formatter-hlfmt">4. Canonical Source Formatter (hlfmt)</a>
 <a class="hllib-toc-item" href="#formatting-rules">Formatting Rules</a>
 <a class="hllib-toc-sec" href="#5-package-manager-hlpkg">5. Package Manager (hlpkg)</a>

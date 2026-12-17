@@ -118028,7 +118028,7 @@ static Hlt_mcp_json__McpJson * hlf_cert__cert_emit_json_obj(Hlt_typecheck__TypeC
   Hlt_mcp_json__McpJson * _r67198 = hlf_mcp_json__mj_str(_str67197);
   hlf_mcp_json__McpJson__put(_v67195_comp, _str67196, _r67198);
   HlString _str67199 = { (uint8_t *)"version", 7ULL };
-  HlString _str67200 = { (uint8_t *)"0.4.2", 5ULL };
+  HlString _str67200 = { (uint8_t *)"0.5.0", 5ULL };
   Hlt_mcp_json__McpJson * _r67201 = hlf_mcp_json__mj_str(_str67200);
   hlf_mcp_json__McpJson__put(_v67195_comp, _str67199, _r67201);
   HlString _str67202 = { (uint8_t *)"backend", 7ULL };
@@ -122331,7 +122331,7 @@ static Hlt_mcp_json__McpJson * hlf_mcp__mcp_compiler_info_json(HlString _p0, boo
   Hlt_mcp_json__McpJson * _r70043 = hlf_mcp_json__mj_str(_str70042);
   hlf_mcp_json__McpJson__put(_v70040_info, _str70041, _r70043);
   HlString _str70044 = { (uint8_t *)"version", 7ULL };
-  HlString _str70045 = { (uint8_t *)"0.4.2", 5ULL };
+  HlString _str70045 = { (uint8_t *)"0.5.0", 5ULL };
   Hlt_mcp_json__McpJson * _r70046 = hlf_mcp_json__mj_str(_str70045);
   hlf_mcp_json__McpJson__put(_v70040_info, _str70044, _r70046);
   HlString _str70047 = { (uint8_t *)"language", 8ULL };
@@ -122486,7 +122486,7 @@ static Hlt_mcp_json__McpJson * hlf_mcp__mcp_dispatch_json(Hlt_mcp_json__McpJson 
   Hlt_mcp_json__McpJson * _r70148 = hlf_mcp_json__mj_str(_str70147);
   hlf_mcp_json__McpJson__put(_v70145_sinfo, _str70146, _r70148);
   HlString _str70149 = { (uint8_t *)"version", 7ULL };
-  HlString _str70150 = { (uint8_t *)"0.4.2", 5ULL };
+  HlString _str70150 = { (uint8_t *)"0.5.0", 5ULL };
   Hlt_mcp_json__McpJson * _r70151 = hlf_mcp_json__mj_str(_str70150);
   hlf_mcp_json__McpJson__put(_v70145_sinfo, _str70149, _r70151);
   HlString _str70152 = { (uint8_t *)"serverInfo", 10ULL };
@@ -128841,7 +128841,7 @@ static int32_t hlf___hl_user_main(void) {
   }
   bool _cond74288 = _or74284;
   if (_cond74288) {
-  HlString _str74289 = { (uint8_t *)"hlc 0.4.2", 9ULL };
+  HlString _str74289 = { (uint8_t *)"hlc 0.5.0", 9ULL };
   int32_t _puts74290 = hl_puts_len((_str74289).ptr, (_str74289).len);
   int32_t _ret74291 = ((int32_t)(0LL));
   return _ret74291;

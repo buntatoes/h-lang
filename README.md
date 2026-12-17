@@ -59,7 +59,7 @@ end
 Run it with `hlc run sample.hln` (output: `player: pos=(4, 3) len2=25 sum=15`).
 
 > [!NOTE]
-> Language syntax is frozen as of `0.4.0`. Main updates ship weekly alongside occasional pre-releases. Also, AI was used throughout development of this project.
+> With `0.5.0`, **H** is frozen completely across language features, syntax, and grammar. Further updates will focus on bug fixes for the foreseeable future. Also, AI was used throughout development of this project.
 
 ## Why H
 
@@ -68,7 +68,7 @@ Run it with `hlc run sample.hln` (output: `player: pos=(4, 3) len2=25 sum=15`).
 - **Memory control:** Uses an H-written garbage collector by default, with `@[nogc]` checks, scoped `with_arena` blocks, `--no-gc`, and `--freestanding` modes.
 - **Native binaries and libraries:** Builds executables, shared libraries (`--shared`), and static libraries (`--static-lib`) across Linux, Windows, macOS, and FreeBSD.
 - **Direct interop:** Calls C directly, generates C11 headers (`--emit-c-header`), and includes binding generators for C++ (`hl-bindgen-cpp`) and V (`hl-bindgen-v`).
-- **Batteries included:** Ships with the `hlc` compiler, `hlpkg` package manager, `hlfmt` formatter, `hl-lsp` language server, `hlc test` runner, and a 42-module standard library.
+- **Batteries included:** Ships with the `hlc` compiler, `hlpkg` package manager, `hlfmt` formatter, `hl-lsp` language server, `hlproj` projectional editor, `hlc test` runner, and a 45-module standard library.
 
 ## Getting Started
 

@@ -1,3 +1,17 @@
+h-lang (0.5.0-1~ppa1~noble1) noble; urgency=medium
+
+  * H 0.5.0 (complete language, syntax, and grammar freeze): built-in
+    hlc --mcp server, SHA-256 + Ed25519 .hlcert.json proof certificates,
+    hybrid memory diagnostics and region provenance, LLVM TLAB, MD_prof,
+    and devirtualization optimizations, opt-in --incremental build cache,
+    HlMemStats profiler (std/mem_profile), std/arena_util and
+    std/nogc_collections (45 stdlib modules), hlproj projectional editor
+    and hl-lsp integration, [memory] package requirements (hlpkg memory),
+    multi-editor and Tree-sitter integrations, macOS Homebrew support, and
+    compiler, runtime, stdlib, and tooling bug fixes.
+
+ -- @MAINTAINER@  Thu, 17 Dec 2026 04:20:00 -0600
+
 h-lang (0.4.2-1~ppa1~noble1) noble; urgency=medium
 
   * H 0.4.2: compiler frontend, LLVM and C backend (including value-type

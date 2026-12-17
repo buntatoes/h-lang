@@ -1,4 +1,4 @@
-.TH HLPKG 1 "December 2026" "H 0.4.2" "User Commands"
+.TH HLPKG 1 "December 2026" "H 0.5.0" "User Commands"
 .SH NAME
 hlpkg \- decentralized SHA-256 package manager for H projects
 .SH SYNOPSIS
@@ -18,7 +18,10 @@ hlpkg \- decentralized SHA-256 package manager for H projects
 [\fB\-\-dev\fR] [\fB\-\-offline\fR] [\fIdir\fR]
 .br
 .B hlpkg verify
-[\fB\-\-dev\fR] [\fIdir\fR]
+[\fB\-\-dev\fR] [\fB\-\-strict\-memory\fR] [\fIdir\fR]
+.br
+.B hlpkg memory
+[\fB\-\-dev\fR] [\fB\-\-strict\-memory\fR] [\fB\-\-offline\fR] [\fIdir\fR]
 .br
 .B hlpkg drop
 \fIname\fR
@@ -29,7 +32,7 @@ hlpkg \- decentralized SHA-256 package manager for H projects
 .B hlpkg
 manages \fIh.toml\fR manifests, transitive dependency graphs, and SHA-256 verified \fIh.lock\fR files in pure H. Remote \fI.tar.gz\fR, \fI.tgz\fR, \fI.tar\fR, and \fI.zip\fR archives are verified against their \fIh.lock\fR digest and extracted atomically into \fI$H_PKG_CACHE\fR with a \fI.hl_ok\fR validation marker.
 .PP
-Manifests support \fB[dependencies]\fR, \fB[dev\-dependencies]\fR (resolved during \fBhlc test\fR or with \fB\-\-dev\fR), \fB[patch]\fR local path overrides (active without editing \fIh.lock\fR), \fBsubdir = "..."\fR monorepo subdirectory selection inside inline dependency tables and \fIh.lock\fR entries, and OS-specific \fB[link]\fR / \fB[link.linux]\fR / \fB[link.windows]\fR / \fB[link.macos]\fR / \fB[link.freebsd]\fR native library metadata.
+Manifests support \fBmemory\fR / \fB[memory]\fR compatibility contracts, \fB[dependencies]\fR, \fB[dev\-dependencies]\fR (resolved during \fBhlc test\fR or with \fB\-\-dev\fR), \fB[patch]\fR local path overrides (active without editing \fIh.lock\fR), \fBsubdir = "..."\fR monorepo subdirectory selection inside inline dependency tables and \fIh.lock\fR entries, and OS-specific \fB[link]\fR / \fB[link.linux]\fR / \fB[link.windows]\fR / \fB[link.macos]\fR / \fB[link.freebsd]\fR native library metadata.
 .SH COMMANDS
 .TP
 .B seed
@@ -48,7 +51,10 @@ Download missing remote dependencies, validate SHA-256 checksums against \fIh.lo
 Display the resolved direct and transitive dependency tree, active \fB[patch]\fR overrides, monorepo \fBsubdir\fR selections, and SHA-256 prefixes.
 .TP
 .B verify
-Verify offline that \fIh.lock\fR entries, \fI.hl_ok\fR cache markers, monorepo \fBsubdir\fR paths, and local path dependencies are intact and free of source conflicts.
+Verify offline that \fIh.lock\fR entries, \fI.hl_ok\fR cache markers, monorepo \fBsubdir\fR paths, local path dependencies, and memory requirements are intact and free of source conflicts (\fB\-\-strict\-memory\fR requires explicit declarations on \fBnogc\fR/\fBfreestanding\fR deps).
+.TP
+.B memory
+Inspect and verify transitive package memory compatibility (\fBfreestanding <= nogc <= gc\fR) across \fIh.toml\fR and \fIh.lock\fR.
 .TP
 .B drop
 Remove a dependency from \fIh.toml\fR and prune unreferenced entries from \fIh.lock\fR.

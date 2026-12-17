@@ -1,4 +1,4 @@
-.TH H-LANG 7 "December 2026" "H 0.4.2" "H Programmer's Manual"
+.TH H-LANG 7 "December 2026" "H 0.5.0" "H Programmer's Manual"
 .SH NAME
 h-lang \- the H programming language, toolchain, and standard library
 .SH DESCRIPTION
@@ -33,16 +33,19 @@ Region checks do not enforce Rust-style ownership or mutable-aliasing rules for 
 .SH TOOLCHAIN
 .TP
 .BR hlc (1)
-Ahead-of-time compiler, project builder, script runner, and test runner.
+Ahead-of-time compiler, project builder, script runner, test runner, built-in MCP server (\fB\-\-mcp\fR), and Ed25519 proof certificate tool (\fBcheck\fR, \fBcert\-keygen\fR, \fBverify\-cert\fR).
 .TP
 .BR hlpkg (1)
-Package manager for \fIh.toml\fR manifests, \fIh.lock\fR SHA-256 locks, and standalone binary installs.
+Package manager for \fIh.toml\fR manifests, \fIh.lock\fR SHA-256 locks, memory compatibility checks, and standalone binary installs.
 .TP
 .BR hlfmt (1)
 Canonical H source formatter.
 .TP
 .BR hl-lsp (1)
 Zero-LLVM Language Server Protocol server over JSON-RPC 2.0 stdio.
+.TP
+.BR hlproj (1)
+Projectional AST viewer, structural editor, JSON-RPC daemon, and terminal editor.
 .TP
 .BR hl-bindgen-cpp (1)
 C++ header shim and H binding generator.
@@ -56,7 +59,7 @@ Static text and workspace consistency checker.
 .BR hlrun (1)
 Directory launcher and \fItasks.json\fR runner.
 .SH STANDARD LIBRARY
-Standard modules live under \fI$H_HOME/std/\fR and include \fIstd/math\fR, \fIstd/str\fR, \fIstd/unicode\fR, \fIstd/cpu\fR, \fIstd/path\fR, \fIstd/fs\fR, \fIstd/io\fR, \fIstd/binary\fR, \fIstd/hex\fR, \fIstd/base64\fR, \fIstd/utf16\fR, \fIstd/rand\fR, \fIstd/hash/*\fR, \fIstd/compress/*\fR, \fIstd/archive/tar\fR, \fIstd/ffi\fR, \fIstd/sync\fR, \fIstd/process\fR, \fIstd/map\fR, \fIstd/result\fR, \fIstd/test\fR, \fIstd/env\fR, \fIstd/time\fR, \fIstd/args\fR, \fIstd/log\fR, \fIstd/uuid\fR, \fIstd/csv\fR, \fIstd/json\fR, \fIstd/toml\fR, \fIstd/regex\fR, \fIstd/net\fR, \fIstd/tls\fR, \fIstd/url\fR, \fIstd/http\fR, \fIstd/thread\fR, and \fIstd/interop/v\fR.
+Standard modules live under \fI$H_HOME/std/\fR (45 modules total) and include \fIstd/math\fR, \fIstd/str\fR, \fIstd/unicode\fR, \fIstd/cpu\fR, \fIstd/path\fR, \fIstd/fs\fR, \fIstd/io\fR, \fIstd/binary\fR, \fIstd/hex\fR, \fIstd/base64\fR, \fIstd/utf16\fR, \fIstd/rand\fR, \fIstd/hash/*\fR, \fIstd/compress/*\fR, \fIstd/archive/tar\fR, \fIstd/ffi\fR, \fIstd/sync\fR, \fIstd/process\fR, \fIstd/map\fR, \fIstd/result\fR, \fIstd/test\fR, \fIstd/env\fR, \fIstd/time\fR, \fIstd/args\fR, \fIstd/log\fR, \fIstd/uuid\fR, \fIstd/csv\fR, \fIstd/json\fR, \fIstd/toml\fR, \fIstd/regex\fR, \fIstd/net\fR, \fIstd/tls\fR, \fIstd/url\fR, \fIstd/http\fR, \fIstd/thread\fR, \fIstd/arena_util\fR, \fIstd/nogc_collections\fR, \fIstd/mem_profile\fR, and \fIstd/interop/v\fR.
 .SH ECOSYSTEM LIBRARIES
 External H libraries (\fBhllibs\fR) are documented in
 .BR hllibs (3)
@@ -74,6 +77,7 @@ Override directory for downloaded and verified \fBhlpkg\fR package archives.
 .BR hlpkg (1),
 .BR hlfmt (1),
 .BR hl-lsp (1),
+.BR hlproj (1),
 .BR hl-bindgen-cpp (1),
 .BR hl-bindgen-v (1),
 .BR hlcheck (1),

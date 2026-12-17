@@ -25,5 +25,5 @@ Description: H programming language compiler, standard library, and tools
  .
  This package provides the self-hosted H compiler (hlc), standard library,
  standalone runtime objects, formatter (hlfmt), language server (hl-lsp),
- package manager (hlpkg), binding generators (hl-bindgen-cpp,
- hl-bindgen-v), and companion utilities (hlcheck, hlrun).
+ projectional editor (hlproj), package manager (hlpkg), binding generators
+ (hl-bindgen-cpp, hl-bindgen-v), and companion utilities (hlcheck, hlrun).

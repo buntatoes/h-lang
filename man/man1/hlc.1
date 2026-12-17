@@ -1,6 +1,6 @@
-.TH HLC 1 "December 2026" "H 0.4.2" "User Commands"
+.TH HLC 1 "December 2026" "H 0.5.0" "User Commands"
 .SH NAME
-hlc \- H programming language compiler and project runner
+hlc \- H programming language compiler, MCP server, and certificate tool
 .SH SYNOPSIS
 .B hlc
 [\fIoptions\fR] \fIfile.hln\fR [\fB\-o\fR \fIoutput\fR]
@@ -13,11 +13,23 @@ hlc \- H programming language compiler and project runner
 .br
 .B hlc test
 [\fIdir\fR|\fIfile_test.hln\fR] [\fIoptions\fR]
+.br
+.B hlc check
+[\fIfile.hln\fR|\fIproject_dir\fR] [\fB\-\-emit\-cert\fR \fIpath.hlcert.json\fR] [\fB\-\-cert\-key\fR \fIseed.key|hex\fR] [\fIoptions\fR]
+.br
+.B hlc cert-keygen
+\fB\-o\fR \fIprefix\fR
+.br
+.B hlc verify-cert
+\fIcert.hlcert.json\fR [\fB\-\-pubkey\fR \fIkey.pub|hex\fR] [\fB\-\-require\-sig\fR] [\fB\-\-artifact\fR \fIbin\fR]
+.br
+.B hlc \-\-mcp
+[\fB\-\-mcp\-root\fR \fIdir\fR] [\fB\-\-mcp\-allow\-exec\fR]
 .SH DESCRIPTION
 .B hlc
-is the ahead-of-time compiler for H (\fI.hln\fR). It runs static type, nil-safety, \fB@[nogc]\fR, and lexical \fBwith_arena\fR / stack-closure region checks, then compiles source files or \fIh.toml\fR projects to native executables, relocatable object files (\fB\-c\fR), shared libraries (\fB\-\-shared\fR), static archives (\fB\-\-static\-lib\fR), LLVM IR (\fB\-\-emit\-llvm\fR), C11 headers (\fB\-\-emit\-c\-header\fR), or C11 bootstrap source (\fB\-\-emit\-c\fR).
+is the ahead-of-time compiler for H (\fI.hln\fR). It runs static type, nil-safety, \fB@[nogc]\fR, and lexical \fBwith_arena\fR / stack-closure region checks, then checks programs or compiles source files and \fIh.toml\fR projects to native executables, relocatable object files (\fB\-c\fR), shared libraries (\fB\-\-shared\fR), static archives (\fB\-\-static\-lib\fR), LLVM IR (\fB\-\-emit\-llvm\fR), C11 headers (\fB\-\-emit\-c\-header\fR), C11 bootstrap source (\fB\-\-emit\-c\fR), or SHA-256 + Ed25519 proof certificates (\fB\-\-emit\-cert\fR).
 .PP
-In \fBhlc test\fR, both \fB[dependencies]\fR and \fB[dev\-dependencies]\fR from \fIh.toml\fR are resolved, and transitive \fB[link]\fR / \fB[link.<os>]\fR library metadata is merged into \fBbuild\fR and \fBtest\fR links.
+In \fBhlc test\fR, both \fB[dependencies]\fR and \fB[dev\-dependencies]\fR from \fIh.toml\fR are resolved, and transitive \fB[link]\fR / \fB[link.<os>]\fR library metadata is merged into \fBbuild\fR and \fBtest\fR links. \fBhlc \-\-mcp\fR exposes static analysis, C-ABI inspection, IR emission, builds, and certificate tooling over JSON-RPC 2.0 stdio in static/compile-only mode by default.
 .SH OPTIONS
 .TP
 .BR \-o " " \fIpath\fR
@@ -58,6 +70,24 @@ Require an existing \fIh.lock\fR matching \fIh.toml\fR without modifying lock en
 .TP
 .BR \-\-offline
 Resolve cached dependencies and local paths without network requests.
+.TP
+.BR \-\-strict\-memory
+Require every dependency of a \fB\-\-no\-gc\fR or \fB\-\-freestanding\fR target to declare a compatible memory model in its \fIh.toml\fR.
+.TP
+.BR \-\-mem\-profile ", " \-\-mem\-trace
+Enable runtime GC, arena, and heap allocation profiling counters or per-event memory tracing.
+.TP
+.BR \-\-incremental ", " \-\-no\-cache ", " \-\-clean\-cache ", " \-\-cache\-dir " " \fIdir\fR
+Experimental opt-in content-addressed object build cache (disabled by default; may also be enabled via \fIHL_INCREMENTAL=1\fR).
+.TP
+.BR \-\-mcp ", " \-\-mcp\-root " " \fIdir\fR ", " \-\-mcp\-allow\-exec
+Run the built-in JSON-RPC 2.0 MCP server over stdio, optionally confining file paths and symlink targets under \fIdir\fR and enabling \fBhl_run_tests\fR execution.
+.TP
+.BR \-\-emit\-cert " " \fIpath\fR ", " \-\-cert\-key " " \fIseed.key|hex\fR
+Emit an \fIhlc.proof_certificate.v1\fR (\fI.hlcert.json\fR) proof certificate for type/nil/\fB@[nogc]\fR/arena/ABI obligations, optionally signed with an RFC 8032 Ed25519 seed (or \fIHLC_CERT_KEY\fR).
+.TP
+.BR \-\-pubkey " " \fIkey.pub|hex\fR ", " \-\-require\-sig ", " \-\-artifact " " \fIbin\fR
+With \fBverify-cert\fR, pin the expected Ed25519 public key (or \fIHLC_CERT_PUBKEY\fR), require a valid pinned Ed25519 signature, or verify an emitted binary artifact SHA-256 digest.
 .TP
 .BR \-I " " \fIdir\fR
 Add an extra module import search directory (repeatable).
@@ -117,10 +147,17 @@ Overrides automatic standard-library and runtime lookup relative to the \fBhlc\f
 .TP
 .B H_PKG_CACHE
 Package download and extraction cache directory.
+.TP
+.B HLC_CERT_KEY
+Fallback Ed25519 signing seed file or 64-char hex seed when \fB\-\-cert\-key\fR is omitted.
+.TP
+.B HLC_CERT_PUBKEY
+Fallback pinned Ed25519 public key file or 64-char hex key for \fBverify-cert\fR when \fB\-\-pubkey\fR is omitted.
 .SH SEE ALSO
 .BR h-lang (7),
 .BR hlpkg (1),
 .BR hlfmt (1),
-.BR hl-lsp (1)
+.BR hl-lsp (1),
+.BR hlproj (1)
 .SH BUGS
 Report bugs at https://github.com/buntatoes/h-lang/issues

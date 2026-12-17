@@ -603,7 +603,7 @@ def cert_emit_json_obj(
 
   comp = mcp_json.mj_obj()
   comp.put("name", mcp_json.mj_str("hlc"))
-  comp.put("version", mcp_json.mj_str("0.4.2"))
+  comp.put("version", mcp_json.mj_str("0.5.0"))
   comp.put("backend", mcp_json.mj_str(backend))
   comp.put("entry_path", mcp_json.mj_str(loader.ml_canonicalize_mod_path(entry_path)))
   comp.put("target_triple", mcp_json.mj_str(target_triple))

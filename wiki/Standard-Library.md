@@ -1,6 +1,6 @@
 # Standard Library
 
-The **H** standard library lives in `std/` (`42` modules: `41` general modules plus `std/interop/v`, installed to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written in H on top of the portable C-ABI OS/TLS/FFI shims (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32, `runtime/hl_tls.c`, `runtime/hl_ffi.c`). Because the module loader searches `std/<name>.hln` and `$H_HOME/std/<name>.hln` automatically, standard modules can be imported concisely or with explicit paths:
+The **H** standard library lives in `std/` (`45` modules: `44` general modules plus `std/interop/v`, installed to `$PREFIX/share/h/std/` via `scripts/install.sh`) and is written in H on top of the portable C-ABI OS/TLS/FFI shims (`runtime/hl_os.c` on POSIX, `runtime/hl_os_win32.c` on Win32, `runtime/hl_tls.c`, `runtime/hl_ffi.c`). Because the module loader searches `std/<name>.hln` and `$H_HOME/std/<name>.hln` automatically, standard modules can be imported concisely or with explicit paths:
 
 ```ruby
 import math
@@ -52,6 +52,9 @@ For foreign interop (`std/interop/v`, `hl-bindgen-cpp`, and `hl-bindgen-v`), see
 | `std/http` | HTTP/1.1 server and HTTP/HTTPS client (`std/net` + `std/tls` + `std/url` + `std/compress/gzip`): chunked decoding, gzip decompression, redirects, and SSE (no HTTP/2) |
 | `std/thread` | OS threads registered with the H collector (POSIX pthreads / Win32 threads), plus `Mutex`, `CondVar`, and generic `Channel[T]` |
 | `std/sync` | `@[nogc]` hardware atomics (`AtomicI32`..`AtomicUsize`, `AtomicBool`), memory fences, `cpu_pause`, and `SpinLock` |
+| `std/arena_util` | `@[nogc]` `FixedBuf` (freestanding-safe), `ArenaBuf`, double-buffered `HeapRingArena` (`PingPongScratch`), and GC <-> Arena promotion/copy helpers |
+| `std/mem_profile` | `@[nogc]` runtime memory attribution snapshots (`MemStats`, `MemDelta`), tracing toggles, and fixed-buffer summary/delta formatters |
+| `std/nogc_collections` | `@[nogc]` containers (`RawVec[T]`, `ArenaVec[T]`, `RingDeque[T]`, `U64Map[V]`, `ArenaU64Map[V]`, `BytesMap[V]`, `BinaryHeap[T]`) and freestanding-safe slice algorithms (`sort_slice`, `binary_search_slice`) |
 | `std/ffi` | Runtime shared-library loader (`DynLib` via `dlopen`/`LoadLibraryW`) |
 | `std/hash/*` | Pure-H `crc32`, `adler32`, `sha1`, and `sha256` digests and incremental classes |
 | `std/compress/*` | Pure-H `flate`, `gzip`, `bzip2` (decode), and `zip` (ZIP32/ZIP64 reader) codecs |
@@ -683,6 +686,88 @@ Unicode 16.0.0 UTF-8 codec, General Category lookup, decimal digit queries, and 
 - **`std/uuid`:** `@[nogc]` `struct Uuid` (`to_buf`, `is_nil`, `version`, `variant`, `==`), `nil_uuid()`, `from_bytes`, `v4()`, `v7()`, `v7_at(unix_ms)`, `parse`, `.to_string`, and `.to_hex`.
 - **`std/toml`:** `enum TomlValue`, `class TomlEntry`, `parse`, `stringify`, typed extractors (`as_bool`, `as_i64`, `as_f64`, `as_str`, `as_arr`, `as_table`), and table lookups (`get`, `get_path`, `get_str`, `get_i64`, `get_f64`, `get_bool`, `get_arr`, `get_table`).
 - **`std/regex`:** Linear-time UTF-8 Thompson NFA engine (no catastrophic backtracking; bounded nesting depth): `compile(pattern) -> Result[Regex, String]`, `Regex` (`is_match`, `find`, `find_all`, `replace`, `replace_all`, `split`), and `class RegexMatch` (`start`, `end_idx`, `text`, `groups`, `group`, `group_count`).
+
+---
+
+## `std/arena_util`
+
+Zero-GC (`@[nogc]`) bump buffers, growable arena string builders, double-buffered manual-heap scratch allocators, and GC <-> Arena transfer helpers.
+
+### Freestanding-Safe Fixed Buffer (`@[nogc]`, `--freestanding`-safe)
+
+- `struct FixedBuf { backing: Slice[U8], pos: Usize }`:
+  - `FixedBuf.from_slice(backing: Slice[U8]) -> FixedBuf`, `fixed_buf_from_slice(backing: Slice[U8]) -> FixedBuf`
+  - `mut def reset() -> Void`, `def remaining() -> Usize`, `def mark() -> Usize`, `mut def rewind(mark_pos: Usize) -> Void`
+  - `mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?`: aligns up to power-of-two boundary, zero-fills, and returns `nil` when capacity is insufficient
+  - `mut def push_byte(b: U8) -> Bool`, `mut def append_slice(s: Slice[U8]) -> Bool`, `mut def append_str(s: String) -> Bool`, `mut def append_u64(v: U64) -> Bool`, `mut def append_i64(v: I64) -> Bool`
+  - `def written() -> Slice[U8]`
+
+### Arena Builder & Double-Buffered Scratch (`@[nogc]`, `@[cfg(not(freestanding))]`)
+
+- `struct ArenaBuf { arena: Arena, buf: Slice[U8], len: Usize }`:
+  - `ArenaBuf.init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf` (clamped to `>= 8`), `arena_buf_init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf`
+  - `def cap() -> Usize`, `mut def clear() -> Void`, `mut def reserve(extra: Usize) -> Void`
+  - `mut def push_byte(b: U8)`, `mut def append_slice(s: Slice[U8])`, `mut def append_cstr(p: Ptr[U8])`, `mut def append_str(s: String)`, `mut def append_u64(v: U64)`, `mut def append_i64(v: I64)`, `mut def append_f64(v: F64, precision: I32)` (precision clamped `0..18`), `mut def append_hex(s: Slice[U8])`
+  - `def as_slice() -> Slice[U8]`, `mut def cstr() -> Ptr[U8]` (appends NUL terminator)
+  - `def to_gc_string() -> String` (`@[cfg(not(no_gc))]`)
+- `struct HeapRingArena` and `type PingPongScratch = HeapRingArena`:
+  - Double-buffered front/back manual-heap bump scratch (`Heap.alloc` / `Heap.alloc_slice`); `flip()` swaps buffers and resets only the new front buffer while keeping back-buffer data intact. Pair with `defer buf.deinit()`.
+  - `HeapRingArena.init(cap: Usize) -> HeapRingArena` (minimum `16` bytes per buffer), `heap_ring_arena_init(cap)`, `ping_pong_init(cap)`
+  - `mut def deinit() -> Void`, `def is_active() -> Bool`, `def cap() -> Usize`, `def active_index() -> Usize`, `def front_used() -> Usize`, `def back_used() -> Usize`, `def front_written() -> Slice[U8]`, `def back_written() -> Slice[U8]`
+  - `mut def flip() -> Void`, `mut def reset_all() -> Void`
+  - `mut def try_alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?`, `mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]` (aborts if uninitialized or out of space)
+  - Generic free functions: `alloc[T](s: HeapRingArena) -> Ptr[T]`, `alloc_slice[T](s: HeapRingArena, n: Usize) -> Slice[T]` (abort on failure or overflow)
+
+### GC <-> Arena Bridge Helpers
+
+- `@[nogc]` (`@[cfg(not(freestanding))]`): `copy_to_arena[T](a: Arena, src: Slice[T]) -> Slice[T]`, `copy_str_to_arena(a: Arena, s: String) -> Slice[U8]`, `copy_cstr_to_arena(a: Arena, s: String) -> Ptr[U8]`, `arena_concat(a: Arena, left: Slice[U8], right: Slice[U8]) -> Slice[U8]`, `arena_join(a: Arena, parts: Slice[Slice[U8]], sep: Slice[U8]) -> Slice[U8]`
+- `@[cfg(not(no_gc))]`: `promote_to_gc_array[T](src: Slice[T]) -> Array[T]`, `promote_to_gc_string(src: Slice[U8]) -> String`
+
+---
+
+## `std/mem_profile`
+
+Runtime memory attribution counters, GC pause tracking, and allocation tracing backed by `HlMemStats` (`hlc --mem-profile`, `hlc --mem-trace`, `HL_MEM_PROFILE=1`, `HL_MEM_TRACE=1`). All core snapshot, delta, control, and fixed-buffer formatting routines are `@[nogc]` and work in default GC builds and `--no-gc` builds (unavailable under `--freestanding`, which omits the OS/libc runtime and profiling counters).
+
+### Stats & Delta Types (`@[repr(C)]`)
+
+- `struct MemStats` (`104` bytes): `gc_alloc_bytes`, `gc_alloc_count`, `gc_live_bytes`, `gc_collections`, `gc_pause_ns_total`, `gc_pause_ns_max`, `gc_pause_ns_last`, `arena_alloc_bytes`, `arena_alloc_count`, `arena_blocks_created`, `heap_alloc_bytes`, `heap_alloc_count`, `heap_free_count` (`U64`); `@[nogc]` methods `total_alloc_bytes() -> U64`, `heap_live_count() -> U64`, `gc_byte_share() -> F64`, `arena_byte_share() -> F64`, `heap_byte_share() -> F64`
+- `struct MemDelta` (`88` bytes): `gc_bytes`, `gc_count`, `gc_collections`, `gc_pause_ns`, `arena_bytes`, `arena_count`, `arena_blocks`, `heap_bytes`, `heap_count`, `heap_frees` (`U64`), `elapsed_ns: I64`; `@[nogc]` methods `total_bytes() -> U64`, `gc_time_fraction() -> F64`, `gc_byte_share() -> F64`, `arena_byte_share() -> F64`, `heap_byte_share() -> F64`
+
+### Functions
+
+- `@[nogc]` core & controls: `snapshot() -> MemStats`, `reset() -> Void`, `diff(before: MemStats, after: MemStats, elapsed_ns: I64 = 0) -> MemDelta`, `set_enabled(on: Bool)`, `is_enabled() -> Bool`, `set_trace(on: Bool)`, `is_trace() -> Bool`, `dump_stderr() -> Void`
+- `@[nogc]` manual recording: `record_arena(bytes: Usize, count: Usize = 1)`, `record_heap_alloc(bytes: Usize)`, `record_heap_free()`
+- `@[nogc]` buffer formatting: `format_summary_buf(s: MemStats, out: Ptr[U8], cap: Usize) -> Usize`, `format_delta_buf(d: MemDelta, out: Ptr[U8], cap: Usize) -> Usize`
+- Allocating GC wrappers (`@[cfg(all(not(nogc), not(freestanding)))]`): `format_summary(s: MemStats) -> String`, `format_delta(d: MemDelta) -> String`
+
+---
+
+## `std/nogc_collections`
+
+Zero-GC (`@[nogc]`) generic value-struct containers (`@[cfg(not(freestanding))]`) and zero-allocation, `--freestanding`-safe generic slice algorithms, hash functions, and comparators.
+
+> **GC root caveat:** Backing buffers for `Heap`-backed `@[nogc]` containers (`RawVec[T]`, `RingDeque[T]`, `U64Map[V]`, `BytesMap[V]`, `BinaryHeap[T]`) are allocated with `Heap.alloc_slice` outside the garbage collector's root set (`ArenaVec[T]` and `ArenaU64Map[V]` likewise allocate inside a lexical `Arena`). In GC-enabled builds, store only scalars, POD value `struct`/`enum` types, or manually managed pointers in these containers; use `Array[T]` or `std/map` whenever elements hold GC `String`, `class`, or `Array` references. Pair `Heap`-backed containers with `defer c.deinit()`.
+
+### Freestanding-Safe Hashes, Comparators & Slice Algorithms (`@[nogc]`)
+
+- **Hashing & byte comparison:** `hash_u64(k: U64) -> U64`, `hash_bytes_fnv1a(s: Slice[U8]) -> U64`, `bytes_equal(a: Slice[U8], b: Slice[U8]) -> Bool`
+- **Comparators & equality:** `cmp_i64`, `cmp_u64`, `cmp_i32`, `cmp_u32`, `cmp_u8`, `cmp_f64` (total order placing `NaN`s last), `cmp_bytes`, `eq_i64`, `eq_u64`, `eq_i32`, `eq_u32`, `eq_u8`, `eq_bytes`
+- **Slice algorithms (`O(1)` stack, zero allocation):**
+  - `sort_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Void` — iterative introsort (median-of-three 3-way partition, insertion-sort cutoff `<= 16`, heapsort fallback, bounded 128-frame explicit stack)
+  - `is_sorted_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Bool`
+  - `binary_search_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Isize` — returns index `>= 0` when found, or `-(insertion_point + 1)` otherwise
+  - `lower_bound_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Usize`
+  - `reverse_slice[T](s: Slice[T])`, `fill_slice[T](s: Slice[T], val: T)`, `copy_slice[T](dst: Slice[T], src: Slice[T]) -> Usize` (overlap-safe), `dedup_sorted_slice[T](s: Slice[T], eq: @[nogc] Fn(T, T) -> Bool) -> Usize`
+
+### `@[nogc]` Containers (`@[cfg(not(freestanding))]`)
+
+- `struct RawVec[T]` (`raw_vec_init[T]()`, `raw_vec_with_capacity[T](cap)`): `init()`, `with_capacity(cap)`, `deinit()`, `is_empty()`, `reserve(min_cap)`, `push(val)`, `pop() -> T?`, `clear()`, `truncate(new_len)`, `as_slice() -> Slice[T]`, `swap_remove(idx) -> T`, `get(idx) -> T`, `get_opt(idx) -> T?`, `get_ptr(idx) -> Ptr[T]`, `set(idx, val)`
+- `struct ArenaVec[T]` (`arena_vec_init[T](a: Arena, initial_cap: Usize = 8)`): `init(a, initial_cap = 8)`, `cap()`, `is_empty()`, `reserve(min_cap)`, `push(val)`, `pop() -> T?`, `clear()`, `truncate(new_len)`, `as_slice() -> Slice[T]`, `swap_remove(idx) -> T`, `get(idx) -> T`, `get_ptr(idx) -> Ptr[T]`, `set(idx, val)`
+- `struct RingDeque[T]` (`ring_deque_init[T]()`, `ring_deque_with_capacity[T](cap)`): power-of-two circular queue with `init()`, `with_capacity(cap)`, `deinit()`, `is_empty()`, `clear()`, `reserve(min_cap)`, `push_back(val)`, `push_front(val)`, `pop_front() -> T?`, `pop_back() -> T?`, `peek_front() -> T?`, `peek_back() -> T?`, `get(idx) -> T?`
+- `struct U64Map[V]` (`u64_map_init[V]()`, `u64_map_with_capacity[V](cap)`) & `struct ArenaU64Map[V]` (`arena_u64_map_init[V](a: Arena, initial_cap: Usize = 16)`): open-addressed `U64 -> V` hash maps with tombstone reuse (`init`, `with_capacity` / `init(a, ...)`, `deinit`, `is_empty`, `clear`, `put(key, val) -> Bool`, `get(key) -> V?`, `get_ptr(key) -> Ptr[V]?`, `contains(key) -> Bool`, `remove(key) -> Bool`; `ArenaU64Map` also exposes `cap()`)
+- `struct BytesMap[V]` (`bytes_map_init[V]()`, `bytes_map_with_capacity[V](cap)`): open-addressed `Slice[U8] -> V` hash map cloning inserted key bytes onto manual heap (`init`, `with_capacity`, `deinit`, `is_empty`, `clear`, `put`, `get`, `get_ptr`, `contains`, `remove`, plus `put_str`, `get_str`, `contains_str`, `remove_str`)
+- `struct BinaryHeap[T]` (`binary_heap_init[T](cmp)`, `binary_heap_with_capacity[T](cap, cmp)`): binary min-heap parameterized by `cmp: @[nogc] Fn(T, T) -> I32` (`init`, `with_capacity`, `deinit`, `is_empty`, `clear`, `as_slice`, `reserve`, `push`, `peek() -> T?`, `pop() -> T?`)
 
 ---
 

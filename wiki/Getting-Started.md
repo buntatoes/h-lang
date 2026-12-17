@@ -12,7 +12,7 @@ On Linux (`x86_64` or `aarch64`), macOS (`arm64`), and FreeBSD (`x86_64`), insta
 curl -fsSL https://h-lang.dev/install.sh | sh
 ```
 
-The installer accepts `--version <tag>` and `--prefix <dir>` (default `$HOME/.local`) and unpacks `bin/` (`hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, `hlrun`), `share/h/` (`std/` and runtime archives), and `share/man/` (UNIX man pages).
+The installer accepts `--version <tag>` and `--prefix <dir>` (default `$HOME/.local`) and unpacks `bin/` (`hlc`, `hlfmt`, `hl-lsp`, `hlproj`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, `hlrun`), `share/h/` (`std/` and runtime archives), and `share/man/` (UNIX man pages).
 
 On **Windows (`x86_64`)**, install with PowerShell (downloads the latest `.zip`, verifies SHA-256 against `SHA256SUMS.txt`, extracts into `%LOCALAPPDATA%\h`, and adds `bin\` to your user `PATH`):
 
@@ -58,7 +58,7 @@ make test
 2. Uses `hlc-seed` to compile `runtime/hl_gc.hln` and `runtime/hl_runtime.hln`, and compiles `runtime/hl_os.c`, `runtime/hl_tls.c`, `runtime/hl_ffi.c`, and `runtime/hl_nogc_rt.c` with `$CC`, archiving `build/lib/libhl_runtime_h.o` and `build/lib/libhl_runtime_nogc.a`.
 3. Uses `hlc-seed` to compile `compiler/` into `build/bin/hlc`.
 4. Compiles `compiler/` twice more to verify fixed-point reproducibility (`hlc` == `hlc2` == `hlc3` on Linux/FreeBSD, or matching compiler `.o` object files on macOS where ad-hoc Mach-O code signatures embed output paths) and checks that `hlc --emit-c compiler/` matches `bootstrap/hlc_seed.c`.
-5. Builds `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` in `build/bin/`, verifying none link `libgc` and none of the tools/apps link `libLLVM`.
+5. Builds `hlfmt`, `hl-lsp`, `hlproj`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, and `hlrun` in `build/bin/`, verifying none link `libgc` and none of the tools/apps link `libLLVM`.
 
 To build `hlc` without LLVM (C backend, compiler bootstrap subset only):
 
@@ -82,10 +82,10 @@ Use `scripts/install.sh` to install a locally built toolchain so all binaries wo
 
 By default `PREFIX` is `$HOME/.local`. Unless `--no-build` is passed, `scripts/install.sh` runs `scripts/bootstrap.sh` if any binary is missing, then installs:
 
-- `$PREFIX/bin/hlc`, `hlfmt`, `hl-lsp`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, `hlrun`
+- `$PREFIX/bin/hlc`, `hlfmt`, `hl-lsp`, `hlproj`, `hlpkg`, `hl-bindgen-cpp`, `hl-bindgen-v`, `hlcheck`, `hlrun`
 - `$PREFIX/share/h/libhl_runtime_h.o`
 - `$PREFIX/share/h/libhl_runtime_nogc.a` (when built)
-- `$PREFIX/share/h/std/` (all 42 `std/` modules across `std/`, `std/hash/`, `std/compress/`, `std/archive/`, and `std/interop/`)
+- `$PREFIX/share/h/std/` (all 45 `std/` modules across `std/`, `std/hash/`, `std/compress/`, `std/archive/`, and `std/interop/`)
 
 Ensure `$PREFIX/bin` is on your `PATH`.
 
@@ -185,6 +185,8 @@ When `hlc build`, `hlc run`, or `hlc test` is invoked without a file argument (o
 | `debug` | Boolean (`true` / `false`) | Enables `-g` DWARF debug emission when `true` |
 | `nogc` | Boolean (`true` / `false`) | Enables whole-target `--no-gc` mode when `true` (omitting `runtime/hl_gc.hln` and rejecting `class`, `Array[T]`, and GC `String` allocations) |
 | `freestanding` | Boolean (`true` / `false`) | Enables `--freestanding` mode when `true` (implies `nogc`, omits CRT startup and runtime archive) |
+| `memory` | String | Shorthand memory model declaration: `"gc"`, `"nogc"`, or `"freestanding"` |
+| `[memory]` | Section | Structured memory contract (`model = "gc" \| "nogc" \| "freestanding"`, `gc = "required" \| "optional" \| "forbidden"`, `arena = true \| false`, `heap = true \| false`, `max_stack_bytes`, `min_heap_bytes`) checked by `hlpkg memory`, `hlpkg verify`, and `hlc build` / `hlc test` (`--strict-memory`) |
 | `libs` | String | Space-separated libraries or linker flags (bare names like `sqlite3` become `-lsqlite3`; flags starting with `-` such as `-L/opt/lib` are passed verbatim) |
 | `[dependencies]` | Section | Maps package names to local directory paths (`mylib = "../mylib"` or `{ path = "../mylib" }`), GitHub archives (`{ github = "owner/repo", tag = "v0.1.0" }` or `rev = "<40-hex>"`), or direct archive URLs (`{ url = "https://.../pkg.tar.gz" }`) |
 | `[dev-dependencies]` | Section | Test-only dependencies with the same syntax, resolved during `hlc test` (`hlpkg pin --dev`, `hlpkg sync --dev`) |
@@ -231,8 +233,13 @@ hlpkg update --latest
 # Inspect dependency graph, [patch] overrides, and SHA-256 prefixes offline
 hlpkg tree --offline
 
-# Verify h.lock checksums, cache markers, and local paths offline
+# Verify h.lock checksums, cache markers, local paths, and memory requirements offline
 hlpkg verify
+hlpkg verify --strict-memory
+
+# Audit declared memory models across the package and its dependencies
+hlpkg memory
+hlpkg memory --strict-memory
 
 # Build and install a standalone binary CLI into ~/.local/bin (or H_BIN_DIR)
 hlpkg install owner/repo@v0.1.0
@@ -247,8 +254,8 @@ With `h.toml` in the current directory:
 # Compiles src/main.hln at -O2, resolves [dependencies], links -lz -lcurl, outputs ./myapp
 hlc build
 
-# Enforce h.lock checksums or cached-only builds
-hlc build --locked --offline
+# Enforce h.lock checksums, cached-only builds, or explicit dependency memory models
+hlc build --locked --offline --strict-memory
 
 # Compiles to a temporary binary and runs it immediately
 hlc run
@@ -259,7 +266,19 @@ hlc build -g -O0 -o myapp_dbg
 
 ## Editor Setup
 
-Editor configurations live under `editors/` for **VS Code** (`editors/vscode/`) and **Neovim** (`editors/neovim/h.lua`), integrating `.hln` syntax highlighting, `hlfmt`, and `hl-lsp` (multi-module semantic diagnostics plus cross-file hover/definition, outline symbols, and dot/prefix completions). See [Tooling and LSP](Tooling-and-LSP.md#7-standalone-installation--editor-integrations) for installation steps.
+Editor configurations live under `editors/` for 11 integrations:
+
+- **Vim** (`editors/vim/`): syntax, indentation, `matchit`, `:HFormat`, `:compiler hlc`, `:HProjView`/`:HProjEdit`/`:HProjApply`, and LSP client configs
+- **Neovim** (`editors/neovim/h.lua`): filetype detection, `hl-lsp` (`vim.lsp.config` / `vim.lsp.start`), `:HFormat`, and `:HProj*` commands (pair with `editors/vim/` or `editors/tree-sitter-h/`)
+- **Emacs** (`editors/emacs/h-mode.el`): font-lock, indentation, Imenu, `hlc` error matching, `hlfmt`, `hlproj` commands, and `eglot` hook
+- **VS Code** (`editors/vscode/`): TextMate grammar, block folding, bracket pairs, and `hlproj` task/command definitions
+- **Helix** (`editors/helix/`): Tree-sitter queries (`highlights`, `indents`, `folds`, `locals`) and `languages.toml` for `hl-lsp`
+- **Zed** (`editors/zed/`): Tree-sitter dev extension with indentation, brackets, and outline queries (uses CLI `hlfmt`; no bundled WASM `hl-lsp` wrapper)
+- **Kate** (`editors/kate/`): KSyntaxHighlighting `h.xml` and `lspclient.json` for `hl-lsp`
+- **Sublime Text** (`editors/sublime/`): `.sublime-syntax`, 2-space settings, comment toggling, symbol list, and `LSP` config
+- **Micro** (`editors/micro/h.yaml`), **GNU nano** (`editors/nano/h.nanorc`), and **Tree-sitter** (`editors/tree-sitter-h/`): shared grammar and queries for Helix, Zed, and Neovim
+
+See [Tooling and LSP](Tooling-and-LSP.md#10-standalone-installation--editor-integrations) for installation steps.
 
 ---
 
