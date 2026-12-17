@@ -105,9 +105,10 @@
 <a class="hllib-nav-link" href="/wiki/getting-started/"><span>Getting Started</span></a>
 </div>
 <div class="hllib-nav-section">
-<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">3</span></div>
+<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">4</span></div>
 <a class="hllib-nav-link" href="/wiki/language-guide/"><span>Language Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/memory-model/"><span>Memory Model</span></a>
+<a class="hllib-nav-link" href="/wiki/gc-and-systems-guide/"><span>GC and Systems Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/generics-and-interfaces/"><span>Generics &amp; Interfaces</span></a>
 </div>
 <div class="hllib-nav-section">
@@ -156,7 +157,8 @@
            [--target &lt;triple&gt;] [--cpu &lt;name&gt;] [--pic|--no-pic|--reloc &lt;mode&gt;]
            [--visibility &lt;viz&gt;] [--symbol-prefix &lt;pfx&gt;] [--linker &lt;gnu|msvc&gt;] [--cc &lt;bin&gt;]
            [--sysroot &lt;dir&gt;] [--emit-llvm] [--emit-c] [--emit-c-header &lt;path&gt;] [--run]
-           [-V|--version] [-l&lt;lib&gt;] [-L&lt;dir&gt;] [&lt;extra.o|.obj|.s|.S|.a|.lib&gt;] [--runtime &lt;path&gt;]</code></pre></figure>
+           [-V|--version] [-l&lt;lib&gt;] [-L&lt;dir&gt;] [&lt;extra.o|.obj|.s|.S|.a|.lib&gt;] [--runtime &lt;path&gt;]
+Experimental flags (opt-in, off by default): --incremental (or HL_INCREMENTAL=1), --cache-dir &lt;dir&gt;, --no-cache, --clean-cache</code></pre></figure>
 <h3 id="subcommands">Subcommands<a class="wiki-h-anchor" href="#subcommands" aria-label="Section link: Subcommands">#</a></h3>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Subcommand</th>
@@ -176,15 +178,15 @@
 </tr>
 <tr>
 <td style="text-align:left"><code>check</code> (or <code>--check</code>)</td>
-<td style="text-align:left">Runs parsing, typechecking, <code>@[nogc]</code>, lexical <code>with_arena</code> region checks, <code>static_assert</code>, and <code>match</code> exhaustiveness without codegen (supports <code>--emit-cert</code>)</td>
+<td style="text-align:left">Runs module loading, parsing, typechecking, <code>@[nogc]</code>, lexical <code>with_arena</code> region checks, <code>static_assert</code>, and <code>match</code> exhaustiveness without emitting code (supports <code>--emit-cert</code>)</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>cert-keygen</code></td>
-<td style="text-align:left">Generates an Ed25519 keypair (<code>&lt;prefix&gt;.key</code> 32-byte seed and <code>&lt;prefix&gt;.pub</code> public key via <code>-o &lt;prefix&gt;</code>)</td>
+<td style="text-align:left"><code>cert-keygen</code> (or <code>--cert-keygen</code>)</td>
+<td style="text-align:left">Generates an Ed25519 keypair (<code>&lt;prefix&gt;.key</code> private 32-byte seed and <code>&lt;prefix&gt;.pub</code> public key via <code>-o &lt;prefix&gt;</code> or positional <code>&lt;prefix&gt;</code>)</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>verify-cert</code></td>
-<td style="text-align:left">Verifies a <code>.hlcert.json</code> certificate's SHA-256, optional/required Ed25519 signature, transitive source/lockfile hashes, optional artifact hash, and replayed frontend obligations</td>
+<td style="text-align:left"><code>verify-cert</code> (or <code>--verify-cert</code>)</td>
+<td style="text-align:left">Verifies a <code>.hlcert.json</code> certificate's SHA-256, optional/required Ed25519 signature, transitive source/lockfile Merkle hashes, optional artifact hash, and replayed frontend obligations</td>
 </tr>
 </tbody></table></div>
 <h3 id="flags">Flags<a class="wiki-h-anchor" href="#flags" aria-label="Section link: Flags">#</a></h3>
@@ -198,7 +200,7 @@
 </tr>
 <tr>
 <td style="text-align:left"><code>--mcp-root &lt;dir&gt;</code></td>
-<td style="text-align:left">Confines <code>--mcp</code> file, output, key, and project paths strictly inside <code>&lt;dir&gt;</code> (<code>realpath</code>-checked)</td>
+<td style="text-align:left">Confines <code>--mcp</code> file, output, key, and project path operations strictly inside <code>&lt;dir&gt;</code> (canonicalized via <code>realpath</code>)</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--mcp-allow-exec</code></td>
@@ -206,19 +208,23 @@
 </tr>
 <tr>
 <td style="text-align:left"><code>--emit-cert &lt;path.hlcert.json&gt;</code></td>
-<td style="text-align:left">Writes a deterministic SHA-256 <code>hlc.proof_certificate.v1</code> certificate (signed with Ed25519 when <code>--cert-key</code> / <code>$HLC_CERT_KEY</code> is provided)</td>
+<td style="text-align:left">Writes a <code>hlc.proof_certificate.v1</code> JSON certificate attesting frontend static safety, region non-escape, <code>static_assert</code>, and C-ABI layouts</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>--cert-key &lt;seed|hex&gt;</code>, <code>--pubkey &lt;pub|hex&gt;</code>, <code>--require-sig</code>, <code>--artifact &lt;bin&gt;</code></td>
-<td style="text-align:left">Ed25519 signing seed, pinned verification public key, signature requirement, and artifact hash verification for proof certificates</td>
+<td style="text-align:left"><code>--cert-key &lt;seed.key|hex&gt;</code></td>
+<td style="text-align:left">Signs <code>--emit-cert</code> output with an Ed25519 private seed file or 64-char hex seed (falls back to <code>$HLC_CERT_KEY</code>)</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>--strict-memory</code>, <code>--mem-profile</code>, <code>--mem-trace</code></td>
-<td style="text-align:left">Enforces declared package <code>[memory]</code> bounds or enables <code>HlMemStats</code> runtime allocation/pause attribution</td>
+<td style="text-align:left"><code>--pubkey &lt;key.pub|hex&gt;</code></td>
+<td style="text-align:left">Pins the expected Ed25519 public key file or 64-char hex key during <code>verify-cert</code> (falls back to <code>$HLC_CERT_PUBKEY</code>)</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>--incremental</code>, <code>--no-cache</code>, <code>--clean-cache</code>, <code>--cache-dir &lt;dir&gt;</code></td>
-<td style="text-align:left">Opt-in experimental content-addressed object build cache (off by default)</td>
+<td style="text-align:left"><code>--require-sig</code></td>
+<td style="text-align:left">Fails <code>verify-cert</code> if the certificate is unsigned (requires <code>--pubkey</code> or <code>$HLC_CERT_PUBKEY</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--artifact &lt;bin&gt;</code></td>
+<td style="text-align:left">Overrides the compiled artifact path hashed by <code>verify-cert</code> against <code>artifact.sha256</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--backend &lt;llvm|c&gt;</code></td>
@@ -231,6 +237,10 @@
 <tr>
 <td style="text-align:left"><code>--locked</code>, <code>--offline</code></td>
 <td style="text-align:left">Enforces <code>h.lock</code> SHA-256 verification / uses cached dependencies in <code>$H_PKG_CACHE</code> without network fetches</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--strict-memory</code></td>
+<td style="text-align:left">Requires every dependency of a <code>nogc</code> or <code>freestanding</code> <code>h.toml</code> project to declare an explicit compatible memory model</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>-o &lt;path&gt;</code></td>
@@ -255,6 +265,30 @@
 <tr>
 <td style="text-align:left"><code>--freestanding</code></td>
 <td style="text-align:left">Implies <code>--no-gc</code>, omits libc startup and runtime archives, rejects <code>with_arena</code>, <code>Heap.*</code>, and <code>puts</code>, lowers bounds/slice traps to <code>llvm.trap</code>, and automatically emits a weak hidden <code>_fltused</code> symbol on Windows targets (<code>x86_64</code>, <code>i686</code>, <code>aarch64</code>) when not defined by user code (also settable via <code>freestanding = true</code> in <code>h.toml</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mem-profile</code></td>
+<td style="text-align:left">Instruments <code>with_arena</code> / <code>Heap</code> sites and enables <code>HlMemStats</code> reporting on exit (<code>atexit</code>), compatible with default GC and <code>--no-gc</code> (rejected with <code>--freestanding</code>; runtime toggle <code>HL_MEM_PROFILE=1</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--mem-trace</code></td>
+<td style="text-align:left">Implies <code>--mem-profile</code> and logs GC collections plus large (<code>&gt;= 64 KiB</code> or 1 MiB boundary) arena/heap events to <code>stderr</code> (rejected with <code>--freestanding</code>; runtime toggle <code>HL_MEM_TRACE=1</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--incremental</code></td>
+<td style="text-align:left">Experimental opt-in (off by default; also <code>HL_INCREMENTAL=1</code>): caches compiled <code>.o</code>/<code>.obj</code> artifacts keyed by a 256-bit digest of the <code>hlc</code> executable, build flags, and all loaded module sources (skipped if any module source contains <code>"Embed."</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--cache-dir &lt;dir&gt;</code></td>
+<td style="text-align:left">Sets the <code>--incremental</code> object cache directory (defaults to <code>$HL_CACHE_DIR</code> or <code>&lt;temp&gt;/hlc-cache</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--no-cache</code></td>
+<td style="text-align:left">Disables <code>--incremental</code> caching even when <code>HL_INCREMENTAL=1</code> is set (also <code>HL_NO_CACHE=1</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>--clean-cache</code></td>
+<td style="text-align:left">Deletes the resolved incremental cache directory before building (or exits <code>0</code> immediately when given no input)</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>--def &lt;file.def&gt;</code></td>
@@ -321,7 +355,7 @@
 <td style="text-align:left">Explicit path to the runtime object/archive (<code>libhl_runtime_h.o</code> / <code>libhl_runtime_nogc.a</code> on POSIX, <code>libhl_runtime_win.{a,lib}</code> / <code>libhl_runtime_nogc_win.{a,lib}</code> on Windows)</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>-l&lt;lib&gt;</code>, <code>-L&lt;dir&gt;</code>, <code>-Wl,...</code>, <code>-e</code>, <code>--entry</code>, <code>*.o</code>, <code>*.obj</code>, <code>*.a</code>, <code>*.lib</code>, <code>*.s</code>, <code>*.S</code></td>
+<td style="text-align:left"><code>-l&lt;lib&gt;</code>, <code>-L&lt;dir&gt;</code>, <code>-Wl,...</code>, <code>-T</code>, <code>-e</code>, <code>--entry</code>, <code>-static</code>, <code>-nostdlib</code>, <code>-pie</code>, <code>-no-pie</code>, <code>-m32</code>, <code>*.o</code>, <code>*.obj</code>, <code>*.a</code>, <code>*.lib</code>, <code>*.s</code>, <code>*.S</code></td>
 <td style="text-align:left">Forwarded to the linker or archiver</td>
 </tr>
 <tr>
@@ -362,11 +396,75 @@ gdb ./chaining_fn</code></pre></figure>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>hlc test tests/
 hlc test tests/http_and_ergonomics_test.hln -g</code></pre></figure>
 <hr>
-<h2 id="built-in-compiler-mcp-server-hlc---mcp">Built-in Compiler MCP Server (<code>hlc --mcp</code>) &amp; Proof Certificates<a class="wiki-h-anchor" href="#built-in-compiler-mcp-server-hlc---mcp" aria-label="Section link: Built-in Compiler MCP Server (hlc --mcp) &amp; Proof Certificates">#</a></h2>
-<p><code>hlc</code> embeds a self-contained JSON-RPC 2.0 MCP server (<code>hlc --mcp [--mcp-root &lt;dir&gt;] [--mcp-allow-exec]</code>) accepting both <code>Content-Length</code> framing (up to <code>64 MiB</code>) and newline-delimited JSON over stdio. By default, only static analysis and compilation tools are active (<code>hl_check</code>, <code>hl_abi_layout</code>, <code>hl_inspect_symbols</code>, <code>hl_emit_ir</code>, <code>hl_build</code>, <code>hl_emit_cert</code>, and <code>hl_verify_cert</code>); running compiled tests via <code>hl_run_tests</code> requires <code>--mcp-allow-exec</code>.</p>
-<p><code>hlc check</code>, <code>hlc build --emit-cert</code>, <code>hlc cert-keygen</code>, and <code>hlc verify-cert</code> emit and independently replay deterministic SHA-256 <code>hlc.proof_certificate.v1</code> certificates with optional RFC 8032 Ed25519 signatures attesting frontend type/nil safety, <code>@[nogc]</code> checks, lexical <code>with_arena</code> region containment, and target C-ABI struct/union layouts. See <a href="https://github.com/buntatoes/h-lang/blob/main/wiki/Tooling-and-LSP.md" target="_blank" rel="noopener"><code>wiki/Tooling-and-LSP.md</code></a> for the full schema and scope.</p>
+<h2 id="4-built-in-compiler-mcp-server-hlc---mcp">4. Built-in Compiler MCP Server (<code>hlc --mcp</code>)<a class="wiki-h-anchor" href="#4-built-in-compiler-mcp-server-hlc---mcp" aria-label="Section link: 4. Built-in Compiler MCP Server (hlc --mcp)">#</a></h2>
+<p><code>compiler/mcp.hln</code> and <code>compiler/mcp_json.hln</code> provide a built-in JSON-RPC 2.0 Model Context Protocol (MCP) server inside <code>hlc</code>. The stdio transport (<code>McpStdio</code>) auto-detects both <code>Content-Length</code> headers (bounded to <code>64 MiB</code>) and newline-delimited JSON, negotiates MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and <code>2025-06-18</code>, and exposes the <code>hlc://compiler/info</code> resource.</p>
+<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># Safe-by-default static/compile-only server confined to ./project
+hlc --mcp --mcp-root ./project
+
+# Opt in to executing unit tests via hl_run_tests
+hlc --mcp --mcp-root ./project --mcp-allow-exec</code></pre></figure>
+<ul>
+<li><strong>Path confinement (<code>--mcp-root &lt;dir&gt;</code>):</strong> Every file path, <code>include_dirs</code> entry, output path, key file, and certificate <code>entry_path</code>/<code>artifact.path</code> is canonicalized (resolving existing ancestor directories via <code>realpath</code>) and rejected if it escapes <code>&lt;dir&gt;</code>.</li>
+<li><strong>Safe-by-default execution policy:</strong> Compiled user code is never executed unless <code>--mcp-allow-exec</code> is passed (<code>hl_build</code> runs <code>hlc build</code> without executing the target binary, and <code>hl_run_tests</code> is hidden from <code>tools/list</code> and rejected unless <code>--mcp-allow-exec</code> is active).</li>
+</ul>
+<div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
+<th style="text-align:left">MCP Tool</th>
+<th style="text-align:left">Purpose</th>
+</tr></thead><tbody>
+<tr>
+<td style="text-align:left"><code>hl_check</code></td>
+<td style="text-align:left">In-memory parse, typecheck, <code>@[nogc]</code>, <code>static_assert</code>, and <code>Pass 2d</code> region escape diagnostics (supports unsaved <code>source_text</code> overlay)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_abi_layout</code></td>
+<td style="text-align:left">Target-aware <code>struct</code>/<code>union</code>/<code>enum</code> byte sizes, alignments, bit/byte field offsets, and optional C11 header preview</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_inspect_symbols</code></td>
+<td style="text-align:left">Typed functions, methods, <code>@[nogc]</code> / <code>@[export]</code> status, and <code>Pass 2d</code> region escape summaries (<code>region_ret_param_mask</code>, <code>region_gc_param_mask</code>, <code>region_stores_escape</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_emit_ir</code></td>
+<td style="text-align:left">In-memory C11 (<code>format='c'</code>) or verified LLVM IR (<code>format='llvm'</code>), truncated to <code>max_bytes</code> (default <code>65536</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_build</code></td>
+<td style="text-align:left">Compiles a file or <code>h.toml</code> project (<code>-O0..3</code>, <code>-c</code>, <code>--shared</code>, <code>--static-lib</code>, <code>--no-gc</code>, <code>--freestanding</code>, <code>--target</code>) with optional <code>cert_out</code> / <code>cert_key</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_emit_cert</code></td>
+<td style="text-align:left">Emits an on-disk or in-response <code>hlc.proof_certificate.v1</code> JSON certificate (requires on-disk <code>path</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_verify_cert</code></td>
+<td style="text-align:left">Independently verifies canonical SHA-256, optional/required Ed25519 signature, source Merkle hashes, artifact SHA-256, and replayed frontend obligations</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hl_run_tests</code></td>
+<td style="text-align:left">Runs <code>hlc test</code> on a test file or directory (advertised and permitted only when <code>--mcp-allow-exec</code> is enabled)</td>
+</tr>
+</tbody></table></div>
 <hr>
-<h2 id="4-canonical-source-formatter-hlfmt">4. Canonical Source Formatter (<code>hlfmt</code>)<a class="wiki-h-anchor" href="#4-canonical-source-formatter-hlfmt" aria-label="Section link: 4. Canonical Source Formatter (hlfmt)">#</a></h2>
+<h2 id="5-proof-certificates---emit-cert-hlc-check-cert-keygen-verify-cert">5. Proof Certificates (<code>--emit-cert</code>, <code>hlc check</code>, <code>cert-keygen</code>, <code>verify-cert</code>)<a class="wiki-h-anchor" href="#5-proof-certificates---emit-cert-hlc-check-cert-keygen-verify-cert" aria-label="Section link: 5. Proof Certificates (--emit-cert, hlc check, cert-keygen, verify-cert)">#</a></h2>
+<p><code>compiler/cert.hln</code> and <code>compiler/ed25519.hln</code> generate and independently replay deterministic JSON proof certificates (schema <code>hlc.proof_certificate.v1</code>) bound with FIPS 180-4 SHA-256 and optional RFC 8032 Ed25519 signatures.</p>
+<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># 1. Generate an Ed25519 signing keypair (writes release.key and release.pub)
+hlc cert-keygen -o release
+
+# 2. Check or build while emitting a signed proof certificate
+hlc check --no-gc src/main.hln --emit-cert main.hlcert.json --cert-key release.key
+hlc build src/main.hln -o app --emit-cert app.hlcert.json --cert-key release.key
+
+# 3. Independently verify hashes, signature, artifact, and replayed obligations
+hlc verify-cert app.hlcert.json --pubkey release.pub --require-sig --artifact app</code></pre></figure>
+<p>Environment variable fallbacks: <code>$HLC_CERT_KEY</code> supplies the private signing seed when <code>--cert-key</code> is omitted, and <code>$HLC_CERT_PUBKEY</code> supplies the trusted public key when <code>--pubkey</code> is omitted.</p>
+<h3 id="certificate-schema--verification-steps">Certificate Schema &amp; Verification Steps<a class="wiki-h-anchor" href="#certificate-schema--verification-steps" aria-label="Section link: Certificate Schema &amp; Verification Steps">#</a></h3>
+<ul>
+<li><strong>Recorded sections:</strong> <code>schema</code>, <code>scope_statement</code>, <code>compiler</code> (version, backend, entry path, resolved target/ABI/flags/deps), <code>source_merkle</code> (sorted module paths, byte lengths, SHA-256 digests, optional <code>h.lock</code> SHA-256, and <code>merkle_root_sha256</code>), <code>artifact</code> (kind, path, bytes, SHA-256, or <code>check_only</code>), <code>obligations</code> (<code>type_and_nil_soundness</code>, <code>nogc_allocation_freedom</code>, <code>lexical_region_non_escape</code>, <code>pattern_and_type_well_foundedness</code>, <code>static_assertions</code>, <code>c_abi_layout_witnesses</code>), <code>certificate_sha256</code>, and optional <code>signature</code> (<code>ed25519-sha256</code> over <code>"hlc.proof_certificate.v1:&lt;certificate_sha256&gt;"</code>).</li>
+<li><strong>Verification checks (<code>hlc verify-cert</code>):</strong> Recomputes canonical <code>certificate_sha256</code>, verifies the Ed25519 signature (if present, or fails if <code>--require-sig</code> / <code>--pubkey</code> is given without a signature), re-hashes every referenced <code>.hln</code> module and <code>h.lock</code> on disk to verify <code>merkle_root_sha256</code>, hashes the compiled artifact (or <code>--artifact &lt;bin&gt;</code>) if present, and replays <code>ModuleLoader</code> + <code>TypeChecker</code> from scratch to confirm all proof obligations and C-ABI witnesses match.</li>
+</ul>
+<div class="wiki-callout"><p><strong>Documented Scope &amp; Limits (<code>cert_scope_statement</code>):</strong> Proof certificates certify static type soundness, non-null <code>T?</code> flow-narrowing, transitive <code>@[nogc]</code> allocation freedom, lexical <code>with_arena</code> region non-escape, <code>match</code> exhaustiveness, acyclic value types, compile-time <code>static_assert</code> witnesses, and target C-ABI layouts discharged by the <code>hlc</code> frontend verifier, bound via FIPS 180-4 SHA-256 and optional RFC 8032 Ed25519 signatures to the transitive <code>.hln</code> source graph and emitted artifact. They do <strong>not</strong> prove arbitrary functional postconditions or formal verification of backend machine-code generation.</p></div>
+<hr>
+<h2 id="6-canonical-source-formatter-hlfmt">6. Canonical Source Formatter (<code>hlfmt</code>)<a class="wiki-h-anchor" href="#6-canonical-source-formatter-hlfmt" aria-label="Section link: 6. Canonical Source Formatter (hlfmt)">#</a></h2>
 <p><code>tools/hlfmt.hln</code> (<code>hlfmt</code>) formats <code>.hln</code> source files according to canonical H style:</p>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># Format to stdout
 hlfmt examples/vec2.hln
@@ -385,7 +483,7 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 <li><strong>Whitespace hygiene:</strong> Strips trailing whitespace, collapses consecutive blank lines to at most one, and ensures a single trailing newline.</li>
 </ul>
 <hr>
-<h2 id="5-package-manager-hlpkg">5. Package Manager (<code>hlpkg</code>)<a class="wiki-h-anchor" href="#5-package-manager-hlpkg" aria-label="Section link: 5. Package Manager (hlpkg)">#</a></h2>
+<h2 id="7-package-manager-hlpkg">7. Package Manager (<code>hlpkg</code>)<a class="wiki-h-anchor" href="#7-package-manager-hlpkg" aria-label="Section link: 7. Package Manager (hlpkg)">#</a></h2>
 <p><code>tools/hlpkg.hln</code> (<code>hlpkg 0.5.0</code>) manages <code>h.toml</code> projects and <code>h.lock</code> SHA-256 dependency locks in <code>$H_PKG_CACHE</code> using pure H (<code>std/http</code>, <code>std/tls</code>, <code>std/hash/sha256</code>, <code>std/archive/tar</code>, and <code>std/compress/zip</code>):</p>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Command</th>
@@ -409,11 +507,15 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 </tr>
 <tr>
 <td style="text-align:left"><code>hlpkg tree [--dev] [--offline] [dir]</code></td>
-<td style="text-align:left">Displays direct and transitive dependencies, <code>[patch]</code> overrides, and SHA-256 prefixes</td>
+<td style="text-align:left">Displays direct and transitive dependencies, <code>[patch]</code> overrides, memory tags, and SHA-256 prefixes</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>hlpkg verify [--dev] [dir]</code></td>
-<td style="text-align:left">Verifies <code>h.lock</code> entries, <code>.hl_ok</code> cache markers, and local path dependencies offline</td>
+<td style="text-align:left"><code>hlpkg verify [--dev] [--strict-memory] [dir]</code></td>
+<td style="text-align:left">Verifies <code>h.lock</code> entries, <code>.hl_ok</code> cache markers, local path dependencies, and dependency memory requirements offline</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>hlpkg memory [--dev] [--strict-memory] [--offline] [dir]</code></td>
+<td style="text-align:left">Audits declared <code>memory</code> / <code>[memory]</code> contracts across the package and its dependency graph</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>hlpkg install &lt;hllib | owner/repo[@tag] | https://... | ./path&gt; [--name &lt;bin&gt;] [--opt &lt;0-3&gt;] [--bin-dir &lt;dir&gt;] [--runtime &lt;obj&gt;] [--locked] [--offline]</code></td>
@@ -422,10 +524,6 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 <tr>
 <td style="text-align:left"><code>hlpkg drop &lt;name&gt;</code></td>
 <td style="text-align:left">Removes a dependency from <code>h.toml</code> and prunes <code>h.lock</code></td>
-</tr>
-<tr>
-<td style="text-align:left"><code>hlpkg memory [dir]</code></td>
-<td style="text-align:left">Verifies package <code>[memory]</code> compatibility requirements across dependencies</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>-V</code>, <code>--version</code></td>
@@ -442,21 +540,21 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 <li><strong>Formats, CLI &amp; Terminal:</strong> <code>hl_cli</code> (flags/subcommands/completions), <code>hl_tui</code> (cell-buffer TUI &amp; widgets), <code>hl_datetime</code> (RFC 3339 &amp; HTTP dates), <code>hl_yaml</code> (YAML parser/emitter), <code>hl_markdown</code> (CommonMark/GFM), <code>hl_xml</code> (XML 1.0 tokenizer/DOM), <code>hl_wire</code> (MessagePack, CBOR, Protobuf)</li>
 </ul>
 <hr>
-<h2 id="6-zero-llvm-semantic-language-server-hl-lsp">6. Zero-LLVM Semantic Language Server (<code>hl-lsp</code>)<a class="wiki-h-anchor" href="#6-zero-llvm-semantic-language-server-hl-lsp" aria-label="Section link: 6. Zero-LLVM Semantic Language Server (hl-lsp)">#</a></h2>
-<p><code>tools/hl_lsp.hln</code> (<code>hl-lsp</code>) implements a JSON-RPC 2.0 Language Server over stdio (<code>Content-Length</code> framing bounded to <code>64 MiB</code>). Because <code>compiler/typecheck.hln</code> is written in pure H with <strong>zero <code>libLLVM</code> dependency</strong>, <code>hl-lsp</code> imports the exact same frontend and typechecker modules as <code>hlc</code> (<code>compiler/token.hln</code>, <code>compiler/lexer.hln</code>, <code>compiler/ast.hln</code>, <code>compiler/parser.hln</code>, and <code>compiler/typecheck.hln</code>) while linking <strong>zero <code>libLLVM</code></strong>.</p>
+<h2 id="8-zero-llvm-semantic-language-server-hl-lsp">8. Zero-LLVM Semantic Language Server (<code>hl-lsp</code>)<a class="wiki-h-anchor" href="#8-zero-llvm-semantic-language-server-hl-lsp" aria-label="Section link: 8. Zero-LLVM Semantic Language Server (hl-lsp)">#</a></h2>
+<p><code>tools/hl_lsp.hln</code> (<code>hl-lsp</code>) implements a JSON-RPC 2.0 Language Server over stdio (<code>Content-Length</code> framing bounded to <code>64 MiB</code>). Because <code>compiler/typecheck.hln</code> is written in pure H with <strong>zero <code>libLLVM</code> dependency</strong>, <code>hl-lsp</code> imports the exact same frontend and typechecker modules as <code>hlc</code> (<code>compiler/token.hln</code>, <code>compiler/lexer.hln</code>, <code>compiler/ast.hln</code>, <code>compiler/parser.hln</code>, and <code>compiler/typecheck.hln</code>) plus <code>tools/hlproj_core.hln</code> while linking <strong>zero <code>libLLVM</code></strong>.</p>
 <h3 id="current-scope--supported-requests">Current Scope &amp; Supported Requests<a class="wiki-h-anchor" href="#current-scope--supported-requests" aria-label="Section link: Current Scope &amp; Supported Requests">#</a></h3>
-<p>Diagnostics run the full multi-module typechecker (<code>TypeChecker.check_modules</code>) across unsaved canonical file overlays (<code>overlay_docs</code>) and imported project modules. <code>LspLoader</code> discovers <code>h.toml</code>, <code>src/</code>, local <code>[patch]</code> overrides, and cached <code>h.lock</code> dependencies (<code>manifest.collect_cached_dep_dirs</code>), filters imports by <code>@[cfg]</code> predicates, decodes percent-encoded <code>file://</code> URIs (including <code>file://localhost/</code> and Windows drive paths), converts UTF-16 LSP character offsets into byte offsets, and returns JSON-RPC errors (<code>-32700</code>, <code>-32601</code>, <code>-32602</code>) for invalid payloads or requests. Go-to-definition, hover, outline symbols, and dot/prefix completions operate across the open overlay and loaded imports.</p>
+<p>Diagnostics run the full multi-module typechecker (<code>TypeChecker.check_modules</code>) across unsaved canonical file overlays (<code>overlay_docs</code>) and imported project modules, and also surface unresolved projectional hole warnings (<code>hlproj_core</code>). <code>LspLoader</code> discovers <code>h.toml</code>, <code>src/</code>, local <code>[patch]</code> overrides, and cached <code>h.lock</code> dependencies (<code>manifest.collect_cached_dep_dirs</code>), filters imports by <code>@[cfg]</code> predicates, decodes percent-encoded <code>file://</code> URIs (including <code>file://localhost/</code> and Windows drive paths), converts UTF-16 LSP character offsets into byte offsets, and returns JSON-RPC errors (<code>-32700</code>, <code>-32601</code>, <code>-32602</code>) for invalid payloads or requests. Go-to-definition, hover, outline symbols, selection ranges, <code>@[nogc]</code> and projectional code actions, and dot/prefix completions operate across the open overlay and loaded imports.</p>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Method</th>
 <th style="text-align:left">Behavior</th>
 </tr></thead><tbody>
 <tr>
 <td style="text-align:left"><code>initialize</code></td>
-<td style="text-align:left">Advertises <code>textDocumentSync: 1</code> (full sync), <code>documentSymbolProvider</code>, <code>definitionProvider</code>, <code>hoverProvider</code>, <code>completionProvider</code> (trigger character <code>.</code>), and server info <code>hl-lsp 0.1.0</code></td>
+<td style="text-align:left">Advertises <code>textDocumentSync: 1</code> (full sync), <code>documentSymbolProvider</code>, <code>definitionProvider</code>, <code>hoverProvider</code>, <code>completionProvider</code> (trigger character <code>.</code>), <code>selectionRangeProvider</code>, <code>codeActionProvider</code>, <code>executeCommandProvider</code> (<code>h.projectionalEdit</code>), and server info <code>hl-lsp 0.1.0</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><code>textDocument/didOpen</code>, <code>didChange</code>, <code>didClose</code></td>
-<td style="text-align:left">Maintains a canonical-path unsaved overlay map, loads imported modules via <code>LspLoader</code> (supporting relative paths, <code>src/</code>, <code>[patch]</code> paths, cached <code>h.lock</code> deps, <code>std/</code>, and <code>$H_HOME/std/</code>), runs <code>TypeChecker.check_modules</code>, and publishes multi-diagnostic semantic/type errors alongside lexer/parser errors and import-line cross-file failures via <code>textDocument/publishDiagnostics</code></td>
+<td style="text-align:left">Maintains a canonical-path unsaved overlay map, loads imported modules via <code>LspLoader</code> (supporting relative paths, <code>src/</code>, <code>[patch]</code> paths, cached <code>h.lock</code> deps, <code>std/</code>, and <code>$H_HOME/std/</code>), runs <code>TypeChecker.check_modules</code>, and publishes multi-diagnostic semantic/type errors, lexer/parser errors, import-line cross-file failures, and projectional hole warnings via <code>textDocument/publishDiagnostics</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><code>textDocument/documentSymbol</code></td>
@@ -468,11 +566,27 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 </tr>
 <tr>
 <td style="text-align:left"><code>textDocument/hover</code></td>
-<td style="text-align:left">Displays formatted Markdown signatures (<code>@[nogc]</code>, <code>mut def</code>, <code>type</code> aliases, generic type parameters &amp; bounds, parameter/field/global/extern types, return types, variants) across the open document and loaded imports</td>
+<td style="text-align:left">Displays formatted Markdown signatures (<code>@[nogc]</code>, <code>mut def</code>, <code>type</code> aliases, generic type parameters &amp; bounds, parameter/field/global/extern types, return types, variants) plus <code>Memory:</code> / <code>Strategy:</code> / <code>Allocation:</code> diagnostics across functions, types, and bindings</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>textDocument/completion</code></td>
 <td style="text-align:left">Suggests H keywords, built-in types, <code>type</code> aliases, local/imported declarations, and dot-qualified <code>alias.</code> / <code>Type.</code> members with prefix filtering</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>textDocument/selectionRange</code></td>
+<td style="text-align:left">Computes nested AST-guided selection ranges from <code>hlproj_core</code> for cursor positions</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>textDocument/codeAction</code></td>
+<td style="text-align:left">Offers <code>"Add @[nogc] attribute"</code> on GC-free <code>def</code>/<code>mut def</code> functions (or <code>"Add @[nogc] attribute to '&lt;helper&gt;'"</code> on calls to GC-free same-file helpers), plus projectional wrap/unwrap/hole-fill actions</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>workspace/executeCommand</code></td>
+<td style="text-align:left">Executes <code>h.projectionalEdit</code> (<code>[uri, op, node_id, arg?]</code>), returning the edit result and triggering <code>workspace/applyEdit</code> when supported by the client</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>h/projectionalView</code>, <code>h/projectionalTree</code>, <code>h/projectionalHoles</code>, <code>h/projectionalEdit</code></td>
+<td style="text-align:left">Custom LSP endpoints exposing projection rendering (<code>outline</code>, <code>tree</code>, <code>table</code>, <code>source</code>, <code>json</code>), JSON AST trees, hole locations, and structural AST edits</td>
 </tr>
 <tr>
 <td style="text-align:left"><code>shutdown</code>, <code>exit</code></td>
@@ -480,27 +594,110 @@ hlfmt --check compiler/*.hln std/*.hln</code></pre></figure>
 </tr>
 </tbody></table></div>
 <hr>
-<h2 id="7-standalone-installation--editor-integrations">7. Standalone Installation &amp; Editor Integrations<a class="wiki-h-anchor" href="#7-standalone-installation--editor-integrations" aria-label="Section link: 7. Standalone Installation &amp; Editor Integrations">#</a></h2>
-<h3 id="standalone-install-scriptsinstallsh">Standalone Install (<code>scripts/install.sh</code>)<a class="wiki-h-anchor" href="#standalone-install-scriptsinstallsh" aria-label="Section link: Standalone Install (scripts/install.sh)">#</a></h3>
-<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>./scripts/install.sh [--prefix=&lt;dir&gt;] [--no-build]</code></pre></figure>
-<p>Installs <code>hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, and <code>hlrun</code> to <code>$PREFIX/bin</code> (default <code>$HOME/.local/bin</code>), installs <code>libhl_runtime_h.o</code>, <code>libhl_runtime_nogc.a</code> (if present), and <code>std/</code> (including <code>std/interop/</code>, <code>std/hash/</code>, <code>std/compress/</code>, and <code>std/archive/</code>) to <code>$PREFIX/share/h/</code>, and installs manual pages to <code>$PREFIX/share/man/man{1,3,7}/</code>.</p>
-<h3 id="vs-code-editorsvscode">VS Code (<code>editors/vscode/</code>)<a class="wiki-h-anchor" href="#vs-code-editorsvscode" aria-label="Section link: VS Code (editors/vscode/)">#</a></h3>
-<p>Contains a TextMate grammar (<code>syntaxes/h.tmLanguage.json</code>), <code>language-configuration.json</code> (comment toggling, bracket/quote pairs, <code>do</code>/<code>end</code> block folding), and <code>package.json</code>:</p>
-<ol>
-<li>Copy or symlink <code>editors/vscode</code> into <code>~/.vscode/extensions/h-language/</code>.</li>
-<li>Reload VS Code for <code>.hln</code> syntax highlighting and block folding.</li>
-<li>Install <code>hl-lsp</code> via <code>./scripts/install.sh</code> and connect it with any generic stdio LSP extension for language ID <code>h</code>.</li>
-</ol>
-<h3 id="neovim-editorsneovimhlua">Neovim (<code>editors/neovim/h.lua</code>)<a class="wiki-h-anchor" href="#neovim-editorsneovimhlua" aria-label="Section link: Neovim (editors/neovim/h.lua)">#</a></h3>
-<p>Drop <code>editors/neovim/h.lua</code> into <code>~/.config/nvim/after/plugin/h.lua</code> (or <code>require()</code> it from <code>init.lua</code>). It automatically configures:</p>
+<h2 id="9-projectional-editor-hlproj">9. Projectional Editor (<code>hlproj</code>)<a class="wiki-h-anchor" href="#9-projectional-editor-hlproj" aria-label="Section link: 9. Projectional Editor (hlproj)">#</a></h2>
+<p><code>tools/hlproj.hln</code> (<code>hlproj 0.1.0</code>) and <code>tools/hlproj_core.hln</code> implement a structural AST projection engine, terminal TUI, and JSON-RPC 2.0 server over <code>.hln</code> files (linking zero <code>libLLVM</code> and zero <code>libgc</code>).</p>
+<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># Render projection views and inspect typed holes
+hlproj view src/main.hln --mode=outline --ids
+hlproj view src/main.hln --mode=json --holes
+
+# Apply structural AST edits
+hlproj apply src/main.hln --op=wrap_arena --node=12 --in-place
+
+# Verify zero syntax errors and zero unresolved holes
+hlproj check src/main.hln
+
+# Launch interactive terminal editor (or line REPL when non-TTY / on Windows)
+hlproj edit src/main.hln
+
+# Run JSON-RPC 2.0 server over stdio
+hlproj serve</code></pre></figure>
 <ul>
-<li><code>.hln</code> -&gt; <code>h</code> filetype detection</li>
-<li>2-space indentation (<code>shiftwidth = 2</code>, <code>tabstop = 2</code>, <code>expandtab = true</code>) and <code># %s</code> comments</li>
-<li>Automatic <code>hl-lsp</code> attachment via <code>vim.lsp.start</code> rooted at <code>h.toml</code> or <code>.git</code></li>
-<li><code>:HFormat</code> user command running <code>hlfmt --write</code> and reloading the buffer</li>
+<li><strong>Projection views (<code>--mode</code>):</strong> <code>source</code>, <code>outline</code>, <code>tree</code>, <code>table</code>, and <code>json</code> (with <code>--ids</code> node tags and <code>--holes</code> listing).</li>
+<li><strong>Typed structural holes:</strong> <code>__hole_expr__</code>, <code>HoleType</code>, <code>__hole_stmt__</code>, and <code>__hole_pat__</code> (rendered visually as <code>⟨?Expr⟩</code>, <code>⟨?Type⟩</code>, <code>⟨?Stmt⟩</code>, <code>⟨?Pattern⟩</code>). <code>hlproj check</code> fails if any syntax error or unresolved hole remains.</li>
+<li><strong>Structural ops (<code>--op</code>):</strong> <code>rename</code>, <code>fill_hole</code>, <code>delete</code>, <code>wrap_if</code>, <code>wrap_while</code>, <code>wrap_arena</code>, <code>wrap_match</code>, <code>unwrap</code>, <code>move_up</code>, <code>move_down</code>, <code>toggle_priv</code>, <code>toggle_mut</code>, <code>toggle_nogc</code>, <code>insert_before</code>, <code>insert_after</code>, <code>insert_child</code>, <code>extract_let</code>, <code>undo</code>, and <code>redo</code>.</li>
+<li><strong>Interactive TUI (<code>hlproj edit</code>) &amp; RPC (<code>hlproj serve</code>):</strong> On POSIX TTYs, <code>hlproj edit</code> runs a raw-mode terminal interface with view switching (<code>1</code>–<code>4</code>), tree navigation (<code>h</code>/<code>j</code>/<code>k</code>/<code>l</code>/arrows), hole jumping (<code>Tab</code>), and in-place structural edits (<code>w</code>, <code>u</code>, <code>r</code>, <code>i</code>, <code>o</code>, <code>a</code>, <code>x</code>, <code>p</code>, <code>g</code>, <code>t</code>, <code>d</code>, <code>z</code>/<code>y</code>, <code>s</code>), falling back to a line REPL on non-TTYs or Windows. <code>hlproj serve</code> handles <code>Content-Length</code> (up to <code>64 MiB</code>) and newline-delimited JSON-RPC (<code>load</code>, <code>view</code>, <code>apply</code>, <code>selectionRanges</code>, <code>codeActions</code>, <code>holes</code>, <code>undo</code>, <code>redo</code>, <code>shutdown</code>, <code>exit</code>).</li>
 </ul>
 <hr>
-<h2 id="8-binding-generators--standalone-apps">8. Binding Generators &amp; Standalone Apps<a class="wiki-h-anchor" href="#8-binding-generators--standalone-apps" aria-label="Section link: 8. Binding Generators &amp; Standalone Apps">#</a></h2>
+<h2 id="10-standalone-installation--editor-integrations">10. Standalone Installation &amp; Editor Integrations<a class="wiki-h-anchor" href="#10-standalone-installation--editor-integrations" aria-label="Section link: 10. Standalone Installation &amp; Editor Integrations">#</a></h2>
+<h3 id="standalone-install-scriptsinstallsh">Standalone Install (<code>scripts/install.sh</code>)<a class="wiki-h-anchor" href="#standalone-install-scriptsinstallsh" aria-label="Section link: Standalone Install (scripts/install.sh)">#</a></h3>
+<figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>./scripts/install.sh [--prefix=&lt;dir&gt;] [--no-build]</code></pre></figure>
+<p>Installs all 9 binaries (<code>hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlproj</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, and <code>hlrun</code>) to <code>$PREFIX/bin</code> (default <code>$HOME/.local/bin</code>), installs <code>libhl_runtime_h.o</code>, <code>libhl_runtime_nogc.a</code> (if present), and <code>std/</code> (all 45 modules across <code>std/</code>, <code>std/interop/</code>, <code>std/hash/</code>, <code>std/compress/</code>, and <code>std/archive/</code>) to <code>$PREFIX/share/h/</code>, and installs manual pages to <code>$PREFIX/share/man/man{1,3,7}/</code>.</p>
+<h3 id="editor-integrations-editors">Editor Integrations (<code>editors/</code>)<a class="wiki-h-anchor" href="#editor-integrations-editors" aria-label="Section link: Editor Integrations (editors/)">#</a></h3>
+<div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
+<th style="text-align:left">Editor / Tool</th>
+<th style="text-align:left">Directory</th>
+<th style="text-align:left">Highlights &amp; Indent</th>
+<th style="text-align:left">LSP / Formatting / Projectional</th>
+</tr></thead><tbody>
+<tr>
+<td style="text-align:left"><strong>Vim</strong></td>
+<td style="text-align:left"><code>editors/vim/</code></td>
+<td style="text-align:left"><code>syntax/h.vim</code>, <code>indent/h.vim</code>, <code>matchit</code></td>
+<td style="text-align:left"><code>:HFormat</code>, <code>:compiler hlc</code>, <code>:HProjView</code>/<code>:HProjEdit</code>/<code>:HProjApply</code>, <code>vim-lsp</code>/<code>yegappan/lsp</code>/<code>coc.nvim</code> configs</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Neovim</strong></td>
+<td style="text-align:left"><code>editors/neovim/</code></td>
+<td style="text-align:left">Pair with <code>editors/vim/</code> or <code>editors/tree-sitter-h/</code></td>
+<td style="text-align:left"><code>h.lua</code> (<code>vim.lsp.config</code> / <code>vim.lsp.start</code> for <code>hl-lsp</code>), <code>:HFormat</code>, <code>:HProjView</code>, <code>:HProjEdit</code>, <code>:HProjWrap</code>, <code>:HProjUnwrap</code>, <code>:HProjNextHole</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Emacs</strong></td>
+<td style="text-align:left"><code>editors/emacs/</code></td>
+<td style="text-align:left"><code>h-mode.el</code> font-lock, <code>h-indent-line</code>, Imenu, <code>hlc</code> error regex</td>
+<td style="text-align:left">Automatic <code>eglot</code> hook, <code>M-x h-format-buffer</code>, <code>h-proj-view</code> (<code>C-c C-p v</code>), <code>h-proj-apply</code> (<code>C-c C-p a</code>), <code>h-proj-next-hole</code> (<code>C-c C-p h</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>VS Code</strong></td>
+<td style="text-align:left"><code>editors/vscode/</code></td>
+<td style="text-align:left">TextMate <code>h.tmLanguage.json</code>, <code>language-configuration.json</code></td>
+<td style="text-align:left">Contributes <code>hlproj</code> task/command definitions; wire <code>hl-lsp</code> over stdio for language ID <code>h</code> with any generic LSP extension</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Helix</strong></td>
+<td style="text-align:left"><code>editors/helix/</code></td>
+<td style="text-align:left">Tree-sitter <code>queries/h/</code> (<code>highlights</code>, <code>indents</code>, <code>folds</code>, <code>locals</code>)</td>
+<td style="text-align:left"><code>languages.toml</code> configures <code>hl-lsp</code> (<code>hx --grammar fetch &amp;&amp; hx --grammar build</code>)</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Zed</strong></td>
+<td style="text-align:left"><code>editors/zed/</code></td>
+<td style="text-align:left">Tree-sitter dev extension (<code>indents.scm</code>, <code>brackets.scm</code>, <code>outline.scm</code>)</td>
+<td style="text-align:left">Uses CLI <code>hlfmt</code>; no bundled WASM <code>hl-lsp</code> wrapper yet</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Kate / KDE</strong></td>
+<td style="text-align:left"><code>editors/kate/</code></td>
+<td style="text-align:left">KSyntaxHighlighting <code>h.xml</code></td>
+<td style="text-align:left"><code>lspclient.json</code> snippet for <code>hl-lsp</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Sublime Text</strong></td>
+<td style="text-align:left"><code>editors/sublime/</code></td>
+<td style="text-align:left"><code>H.sublime-syntax</code>, 2-space settings, Symbol List</td>
+<td style="text-align:left"><code>LSP</code> package config for <code>hl-lsp</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>GNU nano</strong></td>
+<td style="text-align:left"><code>editors/nano/</code></td>
+<td style="text-align:left"><code>h.nanorc</code> (2-space <code>tabgives</code>, <code>#</code> comments)</td>
+<td style="text-align:left">CLI <code>hlfmt</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Micro</strong></td>
+<td style="text-align:left"><code>editors/micro/</code></td>
+<td style="text-align:left"><code>h.yaml</code> syntax &amp; filetype detection</td>
+<td style="text-align:left">CLI <code>hlfmt</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Tree-sitter</strong></td>
+<td style="text-align:left"><code>editors/tree-sitter-h/</code></td>
+<td style="text-align:left">Shared <code>grammar.js</code> + <code>queries/*.scm</code> (<code>highlights</code>, <code>indents</code>, <code>folds</code>, <code>locals</code>)</td>
+<td style="text-align:left">Shared parser for Helix, Zed, and Neovim</td>
+</tr>
+</tbody></table></div>
+<hr>
+<h2 id="11-binding-generators--standalone-apps">11. Binding Generators &amp; Standalone Apps<a class="wiki-h-anchor" href="#11-binding-generators--standalone-apps" aria-label="Section link: 11. Binding Generators &amp; Standalone Apps">#</a></h2>
 <h3 id="c-binding-generator-hl-bindgen-cpp">C++ Binding Generator (<code>hl-bindgen-cpp</code>)<a class="wiki-h-anchor" href="#c-binding-generator-hl-bindgen-cpp" aria-label="Section link: C++ Binding Generator (hl-bindgen-cpp)">#</a></h3>
 <p><code>tools/hl_bindgen_cpp.hln</code> (<code>hl-bindgen-cpp</code>) generates <code>extern "C"</code> C++17 shims and H wrapper bindings (mapping POD C++ structs with <code>: width</code> and <code>: 0</code> bitfields to <code>@[repr(C)]</code> H structs):</p>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>hl-bindgen-cpp &lt;header.hpp&gt; \
@@ -519,7 +716,7 @@ hl-bindgen-v --from-h &lt;lib.hln&gt; --out-v &lt;bindings.v&gt; [--module &lt;n
 <li><strong><code>apps/hlrun/</code> (<code>hlrun</code>):</strong> Directory executable and <code>tasks.json</code> runner (<code>--list</code>, <code>--check</code>, <code>--capture</code>, <code>--json</code> with <code>--capture</code>, and <code>-- &lt;args...&gt;</code>) using shell-free <code>std/process</code>. Both apps link zero <code>libLLVM</code> and zero <code>libgc</code>.</li>
 </ul>
 <hr>
-<h2 id="9-makefile-targets--llvm-detection">9. Makefile Targets &amp; LLVM Detection<a class="wiki-h-anchor" href="#9-makefile-targets--llvm-detection" aria-label="Section link: 9. Makefile Targets &amp; LLVM Detection">#</a></h2>
+<h2 id="12-makefile-targets--llvm-detection">12. Makefile Targets &amp; LLVM Detection<a class="wiki-h-anchor" href="#12-makefile-targets--llvm-detection" aria-label="Section link: 12. Makefile Targets &amp; LLVM Detection">#</a></h2>
 <p><code>scripts/bootstrap.sh</code> probes <code>llvm-config-23</code> down through <code>llvm-config-19</code>, then <code>llvm-config</code> (or builds with <code>NO_LLVM=1</code> / <code>--no-llvm</code> using <code>bootstrap/hlc_seed_nollvm.c</code> and C backend mode when LLVM is absent or disabled). This tree is developed with LLVM 23.</p>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
 <th style="text-align:left">Command</th>
@@ -570,21 +767,24 @@ hl-bindgen-v --from-h &lt;lib.hln&gt; --out-v &lt;bindings.v&gt; [--module &lt;n
 <a class="hllib-toc-item" href="#bootstrap-c-seeds">Bootstrap C Seeds</a>
 <a class="hllib-toc-sec" href="#2-dwarf-debugging--g">2. DWARF Debugging (-g)</a>
 <a class="hllib-toc-sec" href="#3-native-test-runner-hlc-test">3. Native Test Runner (hlc test)</a>
-<a class="hllib-toc-sec" href="#built-in-compiler-mcp-server-hlc---mcp">Built-in Compiler MCP Server &amp; Proof Certs</a>
-<a class="hllib-toc-sec" href="#4-canonical-source-formatter-hlfmt">4. Canonical Source Formatter (hlfmt)</a>
+<a class="hllib-toc-sec" href="#4-built-in-compiler-mcp-server-hlc---mcp">4. Built-in Compiler MCP Server (hlc --mcp)</a>
+<a class="hllib-toc-sec" href="#5-proof-certificates---emit-cert-hlc-check-cert-keygen-verify-cert">5. Proof Certificates (--emit-cert, hlc check, cert-keygen, verify-cert)</a>
+<a class="hllib-toc-item" href="#certificate-schema--verification-steps">Certificate Schema &amp; Verification Steps</a>
+<a class="hllib-toc-sec" href="#6-canonical-source-formatter-hlfmt">6. Canonical Source Formatter (hlfmt)</a>
 <a class="hllib-toc-item" href="#formatting-rules">Formatting Rules</a>
-<a class="hllib-toc-sec" href="#5-package-manager-hlpkg">5. Package Manager (hlpkg)</a>
-<a class="hllib-toc-sec" href="#6-zero-llvm-semantic-language-server-hl-lsp">6. Zero-LLVM Semantic Language Server (hl-lsp)</a>
+<a class="hllib-toc-sec" href="#7-package-manager-hlpkg">7. Package Manager (hlpkg)</a>
+<a class="hllib-toc-item" href="#official-hllibs-monorepo-28-packages">Official hllibs Monorepo (28 Packages)</a>
+<a class="hllib-toc-sec" href="#8-zero-llvm-semantic-language-server-hl-lsp">8. Zero-LLVM Semantic Language Server (hl-lsp)</a>
 <a class="hllib-toc-item" href="#current-scope--supported-requests">Current Scope &amp; Supported Requests</a>
-<a class="hllib-toc-sec" href="#7-standalone-installation--editor-integrations">7. Standalone Installation &amp; Editor Integrations</a>
+<a class="hllib-toc-sec" href="#9-projectional-editor-hlproj">9. Projectional Editor (hlproj)</a>
+<a class="hllib-toc-sec" href="#10-standalone-installation--editor-integrations">10. Standalone Installation &amp; Editor Integrations</a>
 <a class="hllib-toc-item" href="#standalone-install-scriptsinstallsh">Standalone Install (scripts/install.sh)</a>
-<a class="hllib-toc-item" href="#vs-code-editorsvscode">VS Code (editors/vscode/)</a>
-<a class="hllib-toc-item" href="#neovim-editorsneovimhlua">Neovim (editors/neovim/h.lua)</a>
-<a class="hllib-toc-sec" href="#8-binding-generators--standalone-apps">8. Binding Generators &amp; Standalone Apps</a>
+<a class="hllib-toc-item" href="#editor-integrations-editors">Editor Integrations (editors/)</a>
+<a class="hllib-toc-sec" href="#11-binding-generators--standalone-apps">11. Binding Generators &amp; Standalone Apps</a>
 <a class="hllib-toc-item" href="#c-binding-generator-hl-bindgen-cpp">C++ Binding Generator (hl-bindgen-cpp)</a>
 <a class="hllib-toc-item" href="#v-binding-generator-hl-bindgen-v">V Binding Generator (hl-bindgen-v)</a>
 <a class="hllib-toc-item" href="#standalone-pure-h-applications-hlcheck--hlrun">Standalone Pure-H Applications (hlcheck &amp; hlrun)</a>
-<a class="hllib-toc-sec" href="#9-makefile-targets--llvm-detection">9. Makefile Targets &amp; LLVM Detection</a>
+<a class="hllib-toc-sec" href="#12-makefile-targets--llvm-detection">12. Makefile Targets &amp; LLVM Detection</a>
 </div>
     </aside>
   </div>

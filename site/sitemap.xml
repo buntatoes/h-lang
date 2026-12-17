@@ -25,6 +25,10 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://h-lang.dev/wiki/gc-and-systems-guide/</loc>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://h-lang.dev/wiki/generics-and-interfaces/</loc>
     <priority>0.8</priority>
   </url>

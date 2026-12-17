@@ -105,9 +105,10 @@
 <a class="hllib-nav-link is-active" href="/wiki/getting-started/" aria-current="page"><span>Getting Started</span></a>
 </div>
 <div class="hllib-nav-section">
-<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">3</span></div>
+<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">4</span></div>
 <a class="hllib-nav-link" href="/wiki/language-guide/"><span>Language Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/memory-model/"><span>Memory Model</span></a>
+<a class="hllib-nav-link" href="/wiki/gc-and-systems-guide/"><span>GC and Systems Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/generics-and-interfaces/"><span>Generics &amp; Interfaces</span></a>
 </div>
 <div class="hllib-nav-section">
@@ -179,7 +180,7 @@ make test</code></pre></figure>
 <li>Uses <code>hlc-seed</code> to compile <code>runtime/hl_gc.hln</code> and <code>runtime/hl_runtime.hln</code>, and compiles <code>runtime/hl_os.c</code>, <code>runtime/hl_tls.c</code>, <code>runtime/hl_ffi.c</code>, and <code>runtime/hl_nogc_rt.c</code> with <code>$CC</code>, archiving <code>build/lib/libhl_runtime_h.o</code> and <code>build/lib/libhl_runtime_nogc.a</code>.</li>
 <li>Uses <code>hlc-seed</code> to compile <code>compiler/</code> into <code>build/bin/hlc</code>.</li>
 <li>Compiles <code>compiler/</code> twice more to verify fixed-point reproducibility (<code>hlc</code> == <code>hlc2</code> == <code>hlc3</code> on Linux/FreeBSD, or matching compiler <code>.o</code> object files on macOS where ad-hoc Mach-O code signatures embed output paths) and checks that <code>hlc --emit-c compiler/</code> matches <code>bootstrap/hlc_seed.c</code>.</li>
-<li>Builds <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, and <code>hlrun</code> in <code>build/bin/</code>, verifying none link <code>libgc</code> and none of the tools/apps link <code>libLLVM</code>.</li>
+<li>Builds <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlproj</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, and <code>hlrun</code> in <code>build/bin/</code>, verifying none link <code>libgc</code> and none of the tools/apps link <code>libLLVM</code>.</li>
 </ol>
 <p>To build <code>hlc</code> without LLVM (C backend, compiler bootstrap subset only):</p>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>NO_LLVM=1 ./scripts/bootstrap.sh</code></pre></figure>
@@ -191,7 +192,7 @@ make test</code></pre></figure>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code>./scripts/install.sh [--prefix=&lt;dir&gt;] [--no-build]</code></pre></figure>
 <p>By default <code>PREFIX</code> is <code>$HOME/.local</code>. Unless <code>--no-build</code> is passed, <code>scripts/install.sh</code> runs <code>scripts/bootstrap.sh</code> if any binary is missing, then installs:</p>
 <ul>
-<li><code>$PREFIX/bin/hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, <code>hlrun</code></li>
+<li><code>$PREFIX/bin/hlc</code>, <code>hlfmt</code>, <code>hl-lsp</code>, <code>hlproj</code>, <code>hlpkg</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, <code>hlrun</code></li>
 <li><code>$PREFIX/share/h/libhl_runtime_h.o</code></li>
 <li><code>$PREFIX/share/h/libhl_runtime_nogc.a</code> (when built)</li>
 <li><code>$PREFIX/share/h/std/</code> (all 45 <code>std/</code> modules across <code>std/</code>, <code>std/hash/</code>, <code>std/compress/</code>, <code>std/archive/</code>, and <code>std/interop/</code>)</li>
@@ -285,6 +286,16 @@ hlc test tests/</code></pre></figure>
 <td style="text-align:left">Enables <code>--freestanding</code> mode when <code>true</code> (implies <code>nogc</code>, omits CRT startup and runtime archive)</td>
 </tr>
 <tr>
+<td style="text-align:left"><code>memory</code></td>
+<td style="text-align:left">String</td>
+<td style="text-align:left">Shorthand memory model declaration: <code>"gc"</code>, <code>"nogc"</code>, or <code>"freestanding"</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>[memory]</code></td>
+<td style="text-align:left">Section</td>
+<td style="text-align:left">Structured memory contract (<code>model = "gc" | "nogc" | "freestanding"</code>, <code>gc = "required" | "optional" | "forbidden"</code>, <code>arena = true | false</code>, <code>heap = true | false</code>, <code>max_stack_bytes</code>, <code>min_heap_bytes</code>) checked by <code>hlpkg memory</code>, <code>hlpkg verify</code>, and <code>hlc build</code> / <code>hlc test</code> (<code>--strict-memory</code>)</td>
+</tr>
+<tr>
 <td style="text-align:left"><code>libs</code></td>
 <td style="text-align:left">String</td>
 <td style="text-align:left">Space-separated libraries or linker flags (bare names like <code>sqlite3</code> become <code>-lsqlite3</code>; flags starting with <code>-</code> such as <code>-L/opt/lib</code> are passed verbatim)</td>
@@ -346,8 +357,13 @@ hlpkg update --latest
 # Inspect dependency graph, [patch] overrides, and SHA-256 prefixes offline
 hlpkg tree --offline
 
-# Verify h.lock checksums, cache markers, and local paths offline
+# Verify h.lock checksums, cache markers, local paths, and memory requirements offline
 hlpkg verify
+hlpkg verify --strict-memory
+
+# Audit declared memory models across the package and its dependencies
+hlpkg memory
+hlpkg memory --strict-memory
 
 # Build and install a standalone binary CLI into ~/.local/bin (or H_BIN_DIR)
 hlpkg install owner/repo@v0.1.0
@@ -358,8 +374,8 @@ hlpkg drop repo</code></pre></figure>
 <figure class="code-box wiki-code-box"><div class="code-bar"><div class="code-bar-left"><div class="code-dots" aria-hidden="true"><span class="code-dot r"></span><span class="code-dot y"></span><span class="code-dot g"></span></div><span class="hllib-code-label">Bash</span></div><button class="copy-btn wiki-copy-btn" type="button">Copy</button></div><pre class="code-pre"><code># Compiles src/main.hln at -O2, resolves [dependencies], links -lz -lcurl, outputs ./myapp
 hlc build
 
-# Enforce h.lock checksums or cached-only builds
-hlc build --locked --offline
+# Enforce h.lock checksums, cached-only builds, or explicit dependency memory models
+hlc build --locked --offline --strict-memory
 
 # Compiles to a temporary binary and runs it immediately
 hlc run
@@ -367,7 +383,19 @@ hlc run
 # CLI flags override manifest defaults
 hlc build -g -O0 -o myapp_dbg</code></pre></figure>
 <h2 id="editor-setup">Editor Setup<a class="wiki-h-anchor" href="#editor-setup" aria-label="Section link: Editor Setup">#</a></h2>
-<p>Editor configurations live under <code>editors/</code> for <strong>VS Code</strong> (<code>editors/vscode/</code>) and <strong>Neovim</strong> (<code>editors/neovim/h.lua</code>), integrating <code>.hln</code> syntax highlighting, <code>hlfmt</code>, and <code>hl-lsp</code> (multi-module semantic diagnostics plus cross-file hover/definition, outline symbols, and dot/prefix completions). See <a href="/wiki/tooling-and-lsp/#7-standalone-installation--editor-integrations">Tooling and LSP</a> for installation steps.</p>
+<p>Editor configurations live under <code>editors/</code> for 11 integrations:</p>
+<ul>
+<li><strong>Vim</strong> (<code>editors/vim/</code>): syntax, indentation, <code>matchit</code>, <code>:HFormat</code>, <code>:compiler hlc</code>, <code>:HProjView</code>/<code>:HProjEdit</code>/<code>:HProjApply</code>, and LSP client configs</li>
+<li><strong>Neovim</strong> (<code>editors/neovim/h.lua</code>): filetype detection, <code>hl-lsp</code> (<code>vim.lsp.config</code> / <code>vim.lsp.start</code>), <code>:HFormat</code>, and <code>:HProj*</code> commands (pair with <code>editors/vim/</code> or <code>editors/tree-sitter-h/</code>)</li>
+<li><strong>Emacs</strong> (<code>editors/emacs/h-mode.el</code>): font-lock, indentation, Imenu, <code>hlc</code> error matching, <code>hlfmt</code>, <code>hlproj</code> commands, and <code>eglot</code> hook</li>
+<li><strong>VS Code</strong> (<code>editors/vscode/</code>): TextMate grammar, block folding, bracket pairs, and <code>hlproj</code> task/command definitions</li>
+<li><strong>Helix</strong> (<code>editors/helix/</code>): Tree-sitter queries (<code>highlights</code>, <code>indents</code>, <code>folds</code>, <code>locals</code>) and <code>languages.toml</code> for <code>hl-lsp</code></li>
+<li><strong>Zed</strong> (<code>editors/zed/</code>): Tree-sitter dev extension with indentation, brackets, and outline queries (uses CLI <code>hlfmt</code>; no bundled WASM <code>hl-lsp</code> wrapper)</li>
+<li><strong>Kate</strong> (<code>editors/kate/</code>): KSyntaxHighlighting <code>h.xml</code> and <code>lspclient.json</code> for <code>hl-lsp</code></li>
+<li><strong>Sublime Text</strong> (<code>editors/sublime/</code>): <code>.sublime-syntax</code>, 2-space settings, comment toggling, symbol list, and <code>LSP</code> config</li>
+<li><strong>Micro</strong> (<code>editors/micro/h.yaml</code>), <strong>GNU nano</strong> (<code>editors/nano/h.nanorc</code>), and <strong>Tree-sitter</strong> (<code>editors/tree-sitter-h/</code>): shared grammar and queries for Helix, Zed, and Neovim</li>
+</ul>
+<p>See <a href="/wiki/tooling-and-lsp/#10-standalone-installation--editor-integrations">Tooling and LSP</a> for installation steps.</p>
 <hr>
 <p>Next: <a href="/wiki/language-guide/">Language Guide</a></p>
 

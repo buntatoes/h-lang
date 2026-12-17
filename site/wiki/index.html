@@ -105,9 +105,10 @@
 <a class="hllib-nav-link" href="/wiki/getting-started/"><span>Getting Started</span></a>
 </div>
 <div class="hllib-nav-section">
-<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">3</span></div>
+<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">4</span></div>
 <a class="hllib-nav-link" href="/wiki/language-guide/"><span>Language Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/memory-model/"><span>Memory Model</span></a>
+<a class="hllib-nav-link" href="/wiki/gc-and-systems-guide/"><span>GC and Systems Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/generics-and-interfaces/"><span>Generics &amp; Interfaces</span></a>
 </div>
 <div class="hllib-nav-section">
@@ -152,7 +153,7 @@
 </tr></thead><tbody>
 <tr>
 <td style="text-align:left"><a href="/wiki/getting-started/">Getting Started</a></td>
-<td style="text-align:left">Prebuilt installs, GCC/Clang, optional LLVM 19+ (<code>NO_LLVM=1</code>), <code>make bootstrap</code>, fixed-point checks, <code>scripts/install.sh</code>, <code>make test</code>, <code>make windows</code>, <code>h.toml</code>, <code>h.lock</code>, and <code>hlpkg</code></td>
+<td style="text-align:left">Prebuilt installs, GCC/Clang, optional LLVM 19+ (<code>NO_LLVM=1</code>), <code>make bootstrap</code>, fixed-point checks, <code>scripts/install.sh</code> (9 binaries), <code>make test</code>, <code>make windows</code>, <code>h.toml</code> (<code>[memory]</code>/<code>memory</code>), <code>h.lock</code>, <code>hlpkg</code>, and all 11 editor setups</td>
 </tr>
 <tr>
 <td style="text-align:left"><a href="/wiki/language-guide/">Language Guide</a></td>
@@ -161,6 +162,10 @@
 <tr>
 <td style="text-align:left"><a href="/wiki/memory-model/">Memory Model</a></td>
 <td style="text-align:left">GC <code>class</code>es vs value <code>struct</code>s &amp; <code>union</code>s (with bitfields), <code>Simd[T, N]</code>, runtime <code>Interface</code> layout, BIBOP slabs &amp; TLAB bump allocation (<code>runtime/hl_gc.hln</code>), target-aware C ABI struct lowering, <code>String</code> <code>.rodata</code> coercion, <code>Embed.bytes</code>/<code>Embed.str</code>, lexical <code>with_arena</code> lifetime checking, <code>Heap.alloc</code>, <code>@[nogc]</code> stack closures &amp; <code>--no-gc</code>/<code>--freestanding</code>, <code>Ptr[T]</code> intrinsics (<code>bitcast</code>, <code>field_parent_ptr</code>, volatile/atomics), and NPO optionals</td>
+</tr>
+<tr>
+<td style="text-align:left"><a href="/wiki/gc-and-systems-guide/">GC and Systems Guide</a></td>
+<td style="text-align:left">Choosing between the four memory tiers (default GC, hybrid <code>@[nogc]</code>, whole-target <code>--no-gc</code>, and <code>--freestanding</code>), progressive 4-tier migration (<code>examples/memory_tiers/</code>) and hybrid (<code>examples/hybrid/</code>) guides, reading <code>@[nogc]</code> and <code>with_arena</code> compiler diagnostics, <code>--mem-profile</code> / <code>std/mem_profile</code> attribution, <code>hl-lsp</code> <code>@[nogc]</code> hover &amp; quick-fixes, <code>arena_util</code> / <code>nogc_collections</code>, and <code>h.toml</code> <code>[memory]</code> / <code>hlpkg memory</code> / <code>--strict-memory</code> checks</td>
 </tr>
 <tr>
 <td style="text-align:left"><a href="/wiki/generics-and-interfaces/">Generics and Interfaces</a></td>
@@ -176,11 +181,11 @@
 </tr>
 <tr>
 <td style="text-align:left"><a href="/wiki/tooling-and-lsp/">Tooling and LSP</a></td>
-<td style="text-align:left"><code>hlc</code> CLI flags (<code>build</code>, <code>run</code>, <code>test</code>, <code>check</code>, <code>cert-keygen</code>, <code>verify-cert</code>, <code>--mcp</code>, <code>--emit-cert</code>, <code>--mem-profile</code>, <code>--strict-memory</code>, opt-in <code>--incremental</code>), <code>-g</code> DWARF debugging, <code>hlpkg</code> (<code>memory</code>), <code>hlfmt</code>, <code>hlproj</code>, zero-<code>libLLVM</code> <code>hl-lsp</code>, <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, <code>hlrun</code>, standalone install, all 11 editor setups, and <code>Makefile</code></td>
+<td style="text-align:left"><code>hlc</code> CLI (<code>build</code>, <code>run</code>, <code>test</code>, <code>check</code>, <code>cert-keygen</code>, <code>verify-cert</code>), <code>--mcp</code> (<code>--mcp-root</code>, <code>--mcp-allow-exec</code>), <code>--emit-cert</code> proof certificates, <code>--mem-profile</code>/<code>--mem-trace</code>, <code>--strict-memory</code>, opt-in <code>--incremental</code>, <code>-g</code> DWARF debugging, <code>hlpkg</code> (<code>memory</code>, <code>verify --strict-memory</code>), <code>hlfmt</code>, <code>hlproj</code> projectional editor, zero-<code>libLLVM</code> <code>hl-lsp</code> (<code>selectionRange</code>, <code>@[nogc]</code> code actions, projectional LSP endpoints), <code>hl-bindgen-cpp</code>, <code>hl-bindgen-v</code>, <code>hlcheck</code>, <code>hlrun</code>, standalone install, all 11 editor setups, and <code>Makefile</code></td>
 </tr>
 <tr>
 <td style="text-align:left"><a href="/wiki/compiler-architecture/">Compiler Architecture</a></td>
-<td style="text-align:left">C snapshots (<code>hlc_seed.c</code>, <code>hlc_seed_nollvm.c</code>) vs the H compiler, <code>typecheck.hln</code> &amp; <code>region.hln</code>, <code>codegen.hln</code> (ABI lowering &amp; passes), <code>c_emit.hln</code> (<code>--backend c</code> &amp; <code>--emit-c-header</code>), <code>runtime/hl_gc.hln</code>, and fixed-point verification</td>
+<td style="text-align:left">C snapshots (<code>hlc_seed.c</code>, <code>hlc_seed_nollvm.c</code>) vs the H compiler, <code>loader.hln</code>, <code>diag.hln</code>, <code>typecheck.hln</code> &amp; <code>region.hln</code>, <code>mcp.hln</code>/<code>mcp_json.hln</code>, <code>cert.hln</code>/<code>ed25519.hln</code>, <code>codegen.hln</code> (inline TLAB, <code>MD_prof</code>, conservative devirtualization, ABI lowering, passes), opt-in <code>--incremental</code>, <code>c_emit.hln</code>, <code>tools/hlproj*.hln</code>, <code>runtime/hl_gc.hln</code> &amp; <code>runtime/hl_nogc_rt.c</code> (<code>HlMemStats</code>), and fixed-point verification</td>
 </tr>
 <tr>
 <td style="text-align:left"><a href="/wiki/benchmarks/">Benchmarks</a></td>
@@ -207,6 +212,7 @@
 <a class="wiki-guide-card" href="/wiki/getting-started/"><strong>Getting Started</strong><span>Install H binaries or bootstrap from C11, run your first .hln program, and organize multi-file projects with h.toml.</span></a>
 <a class="wiki-guide-card" href="/wiki/language-guide/"><strong>Language Guide</strong><span>Complete guide to H types, Simd[T, N], bitfields, nil-safety flow typing, structs, unions, priv visibility, closures, enums, and control flow.</span></a>
 <a class="wiki-guide-card" href="/wiki/memory-model/"><strong>Memory Model</strong><span>Mark-and-sweep GC with BIBOP slabs and TLABs, explicit @[nogc], stack closures, --no-gc, --freestanding, and lexical with_arena lifetime checking.</span></a>
+<a class="wiki-guide-card" href="/wiki/gc-and-systems-guide/"><strong>GC and Systems Guide</strong><span>Choosing between the four memory tiers, progressive 4-tier migration, compiler diagnostics, --mem-profile, and h.toml [memory] checks.</span></a>
 <a class="wiki-guide-card" href="/wiki/generics-and-interfaces/"><strong>Generics &amp; Interfaces</strong><span>Bracketed generic parameters, [T: Bound] static bounds, runtime Interface dispatch, and ? error conversions.</span></a>
 <a class="wiki-guide-card" href="/wiki/standard-library/"><strong>Standard Library</strong><span>Reference for H&#x27;s 45 standard library modules spanning collections, I/O, compression, crypto, JSON/TOML/CSV, regex, HTTP, TLS, and SIMD.</span></a>
 <a class="wiki-guide-card" href="/wiki/foreign-interop/"><strong>Foreign Interop</strong><span>Direct C ABI compatibility, @[repr(C)], extern def, inline asm, Windows/System V ABI handling, C++ and V interop, and --emit-c-header.</span></a>

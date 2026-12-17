@@ -92,6 +92,31 @@
     <section class="section">
       <div class="container">
         <div class="blog-feed">
+          <article class="hllib-card blog-post" id="h-0-5-0">
+            <div class="blog-post-meta">
+              <span class="hllib-badge">0.5.0 Release</span>
+              <time datetime="2026-12-17">December 17, 2026</time>
+              <span>&middot;</span>
+              <span>By <strong>Buntatoes</strong></span>
+            </div>
+            <h2 class="blog-post-title"><a href="#h-0-5-0">H 0.5.0: Frozen Core, Built-in MCP Server, Proof Certificates, and Hybrid Memory Tooling</a></h2>
+            <div class="blog-post-body">
+              <p>With H <code>0.5.0</code>, the language itself is frozen across features, syntax, and grammar. Future releases will focus on bug fixes in the compiler, runtime, and standard library rather than introducing new syntax or changing core language semantics.</p>
+              <p>The compiler now ships with a built-in JSON-RPC 2.0 MCP server inside <code>hlc</code> (invoked via <code>hlc --mcp</code>, in both LLVM and <code>NO_LLVM=1</code> bootstrap builds). It defaults to static analysis and compilation only, exposing <code>hl_check</code> (with optional unsaved source overlays), <code>hl_abi_layout</code>, <code>hl_inspect_symbols</code>, <code>hl_emit_ir</code>, <code>hl_build</code>, <code>hl_emit_cert</code>, and <code>hl_verify_cert</code>. Passing <code>--mcp-root &lt;dir&gt;</code> confines all file and project paths inside <code>&lt;dir&gt;</code> via <code>realpath</code>, while test execution (<code>hl_run_tests</code>) remains disabled unless <code>--mcp-allow-exec</code> is explicitly set.</p>
+              <p>For build attestation, <code>hlc check</code> and <code>hlc build</code> now accept <code>--emit-cert &lt;path.hlcert.json&gt;</code> to emit deterministic <code>hlc.proof_certificate.v1</code> certificates bound with FIPS 180-4 SHA-256 Merkle digests over the transitive <code>.hln</code> source graph, <code>h.lock</code>, and emitted binary. You can generate RFC 8032 Ed25519 keys with <code>hlc cert-keygen -o &lt;prefix&gt;</code>, sign certificates with <code>--cert-key</code> (or <code>$HLC_CERT_KEY</code>), and independently replay frontend checks and verify hashes, <code>--pubkey</code>/<code>--require-sig</code> signatures, and <code>--artifact</code> binaries via <code>hlc verify-cert</code>. These certificates attest static type soundness, non-null <code>T?</code> flow narrowing, transitive <code>@[nogc]</code> allocation freedom, lexical <code>with_arena</code> region non-escape, <code>match</code> exhaustiveness, acyclic value types, <code>static_assert</code> witnesses, and target C-ABI struct and union layouts checked by the <code>hlc</code> frontend. They do not prove arbitrary functional postconditions or formally verify backend machine-code generation.</p>
+              <p>Tooling also expands with <code>hlproj</code>, a projectional AST editor, terminal TUI (<code>hlproj edit</code>), and JSON-RPC server (<code>hlproj serve</code>) built directly on the existing H parser with valid token holes (<code>__hole_expr__</code>, <code>HoleType</code>, <code>__hole_stmt__</code>, <code>__hole_pat__</code>) and five views (<code>source</code>, <code>outline</code>, <code>tree</code>, <code>table</code>, and <code>json</code>). Alongside that, <code>hl-lsp</code> adds selection ranges, <code>@[nogc]</code> allocation hover diagnostics, quick-fix code actions, and projectional LSP commands, backed by 11 editor integrations under <code>editors/</code>.</p>
+              <p>Finally, H <code>0.5.0</code> rounds out hybrid GC and systems workflows. Packages can declare <code>memory = &quot;gc&quot; | &quot;nogc&quot; | &quot;freestanding&quot;</code> or a structured <code>[memory]</code> section in <code>h.toml</code>, verified across dependencies with <code>hlpkg memory</code>, <code>hlpkg verify</code>, and <code>--strict-memory</code>. Both the H GC runtime and the <code>--no-gc</code> archive expose <code>HlMemStats</code> attribution counters (<code>--mem-profile</code>, <code>--mem-trace</code>, <code>HL_MEM_PROFILE=1</code>), and the standard library grows from 42 to 45 modules with <code>std/arena_util</code>, <code>std/mem_profile</code>, and <code>std/nogc_collections</code>, documented alongside the four memory tiers in the new <a href="../wiki/gc-and-systems-guide/">GC and Systems Guide</a>.</p>
+            </div>
+            <div class="blog-post-foot">
+              <div class="hero-secondary-actions">
+                <a class="btn btn-primary" href="../wiki/gc-and-systems-guide/">GC &amp; Systems Guide</a>
+                <a class="btn btn-outline" href="../wiki/tooling-and-lsp/">Tooling &amp; LSP</a>
+                <a class="btn btn-outline" href="https://github.com/buntatoes/h-lang/releases/tag/v0.5.0">Release v0.5.0</a>
+              </div>
+              <a class="hllib-open-link" href="../#overview">Back to Home</a>
+            </div>
+          </article>
+
           <article class="hllib-card blog-post" id="why-i-created-h">
             <div class="blog-post-meta">
               <span class="hllib-badge">0.4.0 Pre-release</span>

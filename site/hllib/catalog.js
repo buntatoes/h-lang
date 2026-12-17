@@ -611,6 +611,451 @@ window.HLLIB_CATALOG = {
       ]
     },
     {
+      "id": "std/arena_util",
+      "scope": "std",
+      "title": "std/arena_util",
+      "shortName": "arena_util",
+      "pkg": "std",
+      "group": "Interop & Memory",
+      "license": "Apache-2.0",
+      "version": "v0.5.0",
+      "sourceUrl": "https://github.com/buntatoes/h-lang/blob/main/std/arena_util.hln",
+      "nogcModule": false,
+      "summary": "@[nogc] FixedBuf (freestanding-safe), ArenaBuf, double-buffered HeapRingArena (PingPongScratch), and GC <-> Arena helpers.",
+      "note": "FixedBuf works under --freestanding; ArenaBuf, HeapRingArena (type alias PingPongScratch), and arena copy helpers are @[nogc] and require libc/Arena; promote_to_gc_* helpers require GC.",
+      "importCode": "import \"std/arena_util\" as arena_util\n# or short form:\nimport arena_util",
+      "example": "import \"std/arena_util\" as au\n\nwith_arena(512) do |scratch|\n  buf = ArenaBuf.init(scratch, 64)\n  buf.append_str(\"id=\")\n  buf.append_u64(42)\n  msg = au.promote_to_gc_string(buf.as_slice())\n  puts(msg)\nend",
+      "consts": [],
+      "types": [
+        {
+          "kind": "struct",
+          "name": "FixedBuf",
+          "header": "struct FixedBuf",
+          "attrs": [],
+          "doc": "Zero-libc bump allocator and byte builder operating over a caller-supplied Slice[U8]. Safe in standard GC, @[nogc], --no-gc, and --freestanding modes.",
+          "fields": [
+            "backing: Slice[U8]",
+            "pos: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def from_slice(backing: Slice[U8]) -> FixedBuf",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reset() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def remaining() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def mark() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def rewind(mark_pos: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push_byte(b: U8) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_slice(s: Slice[U8]) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_str(s: String) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_u64(v: U64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_i64(v: I64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def written() -> Slice[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "ArenaBuf",
+          "header": "struct ArenaBuf",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Growable @[nogc] byte and string builder backed by a lexical Arena.",
+          "fields": [
+            "arena: Arena",
+            "buf: Slice[U8]",
+            "len: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def cap() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reserve(extra: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push_byte(b: U8) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_slice(s: Slice[U8]) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_cstr(p: Ptr[U8]) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_str(s: String) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_u64(v: U64) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_i64(v: I64) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_f64(v: F64, precision: I32) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def append_hex(s: Slice[U8]) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def as_slice() -> Slice[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def cstr() -> Ptr[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def to_gc_string() -> String",
+              "attrs": [
+                "@[cfg(not(no_gc))]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "HeapRingArena",
+          "header": "struct HeapRingArena",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Reusable double-buffered (front / back) manual-heap bump scratch allocator. Frame N writes to the front buffer while frame N-1 data in the back buffer stays intact; flip() swaps buffers and O(1)-resets the new front buffer. Type alias PingPongScratch = HeapRingArena.",
+          "fields": [
+            "ctrl: Ptr[HeapRingCtrl]?"
+          ],
+          "methods": [
+            {
+              "sig": "def init(cap: Usize) -> HeapRingArena",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_active() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def cap() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def active_index() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def front_used() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def back_used() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def front_written() -> Slice[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def back_written() -> Slice[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def flip() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reset_all() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def try_alloc_bytes(n: Usize, align: Usize) -> Slice[U8]?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def alloc_bytes(n: Usize, align: Usize) -> Slice[U8]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        }
+      ],
+      "funcs": [
+        {
+          "sig": "def fixed_buf_from_slice(backing: Slice[U8]) -> FixedBuf",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def arena_buf_init(a: Arena, initial_cap: Usize = 64) -> ArenaBuf",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def heap_ring_arena_init(cap: Usize) -> HeapRingArena",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def ping_pong_init(cap: Usize) -> PingPongScratch",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def alloc[T](s: HeapRingArena) -> Ptr[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def alloc_slice[T](s: HeapRingArena, n: Usize) -> Slice[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def copy_to_arena[T](a: Arena, src: Slice[T]) -> Slice[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def copy_str_to_arena(a: Arena, s: String) -> Slice[U8]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def copy_cstr_to_arena(a: Arena, s: String) -> Ptr[U8]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def arena_concat(a: Arena, left: Slice[U8], right: Slice[U8]) -> Slice[U8]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def arena_join(a: Arena, parts: Slice[Slice[U8]], sep: Slice[U8]) -> Slice[U8]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def promote_to_gc_array[T](src: Slice[T]) -> Array[T]",
+          "attrs": [
+            "@[cfg(not(no_gc))]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def promote_to_gc_string(src: Slice[U8]) -> String",
+          "attrs": [
+            "@[cfg(not(no_gc))]"
+          ],
+          "doc": ""
+        }
+      ]
+    },
+    {
       "id": "std/args",
       "scope": "std",
       "title": "std/args",
@@ -5481,6 +5926,252 @@ window.HLLIB_CATALOG = {
       ]
     },
     {
+      "id": "std/mem_profile",
+      "scope": "std",
+      "title": "std/mem_profile",
+      "shortName": "mem_profile",
+      "pkg": "std",
+      "group": "Testing & Diagnostics",
+      "license": "Apache-2.0",
+      "version": "v0.5.0",
+      "sourceUrl": "https://github.com/buntatoes/h-lang/blob/main/std/mem_profile.hln",
+      "nogcModule": false,
+      "summary": "@[nogc] runtime GC, arena, and manual-heap attribution snapshots (MemStats, MemDelta), tracing toggles, and buffer formatters.",
+      "note": "Core snapshot, delta, control, and fixed-buffer formatters are @[nogc] and work in default GC and --no-gc builds (not available under --freestanding); format_summary and format_delta return GC Strings.",
+      "importCode": "import \"std/mem_profile\" as mem_profile\n# or short form:\nimport mem_profile",
+      "example": "import \"std/mem_profile\" as mp\n\nmp.set_enabled(true)\nbefore = mp.snapshot()\nbuf = Heap.alloc_slice[U8](256)\nHeap.free_slice(buf)\nafter = mp.snapshot()\ndelta = mp.diff(before, after)\nputs(mp.format_delta(delta))",
+      "consts": [],
+      "types": [
+        {
+          "kind": "struct",
+          "name": "MemStats",
+          "header": "struct MemStats",
+          "attrs": [
+            "@[repr(C)]"
+          ],
+          "doc": "104-byte C-ABI runtime memory attribution snapshot matching HlMemStats.",
+          "fields": [
+            "gc_alloc_bytes: U64",
+            "gc_alloc_count: U64",
+            "gc_live_bytes: U64",
+            "gc_collections: U64",
+            "gc_pause_ns_total: U64",
+            "gc_pause_ns_max: U64",
+            "gc_pause_ns_last: U64",
+            "arena_alloc_bytes: U64",
+            "arena_alloc_count: U64",
+            "arena_blocks_created: U64",
+            "heap_alloc_bytes: U64",
+            "heap_alloc_count: U64",
+            "heap_free_count: U64"
+          ],
+          "methods": [
+            {
+              "sig": "def total_alloc_bytes() -> U64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def heap_live_count() -> U64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def gc_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def arena_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def heap_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "MemDelta",
+          "header": "struct MemDelta",
+          "attrs": [
+            "@[repr(C)]"
+          ],
+          "doc": "88-byte C-ABI allocation delta computed between two MemStats snapshots.",
+          "fields": [
+            "gc_bytes: U64",
+            "gc_count: U64",
+            "gc_collections: U64",
+            "gc_pause_ns: U64",
+            "arena_bytes: U64",
+            "arena_count: U64",
+            "arena_blocks: U64",
+            "heap_bytes: U64",
+            "heap_count: U64",
+            "heap_frees: U64",
+            "elapsed_ns: I64"
+          ],
+          "methods": [
+            {
+              "sig": "def total_bytes() -> U64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def gc_time_fraction() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def gc_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def arena_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def heap_byte_share() -> F64",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        }
+      ],
+      "funcs": [
+        {
+          "sig": "def snapshot() -> MemStats",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def reset() -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def diff(before: MemStats, after: MemStats, elapsed_ns: I64 = 0) -> MemDelta",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def set_enabled(on: Bool) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def is_enabled() -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def set_trace(on: Bool) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def is_trace() -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def dump_stderr() -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def record_arena(bytes: Usize, count: Usize = 1) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def record_heap_alloc(bytes: Usize) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def record_heap_free() -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def format_summary_buf(s: MemStats, out: Ptr[U8], cap: Usize) -> Usize",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def format_delta_buf(d: MemDelta, out: Ptr[U8], cap: Usize) -> Usize",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def format_summary(s: MemStats) -> String",
+          "attrs": [
+            "@[cfg(all(not(nogc), not(freestanding)))]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def format_delta(d: MemDelta) -> String",
+          "attrs": [
+            "@[cfg(all(not(nogc), not(freestanding)))]"
+          ],
+          "doc": ""
+        }
+      ]
+    },
+    {
       "id": "std/net",
       "scope": "std",
       "title": "std/net",
@@ -5678,6 +6369,1010 @@ window.HLLIB_CATALOG = {
         {
           "sig": "def udp_bind(host: String, port: U16) -> Result[UdpSocket, String]",
           "attrs": [],
+          "doc": ""
+        }
+      ]
+    },
+    {
+      "id": "std/nogc_collections",
+      "scope": "std",
+      "title": "std/nogc_collections",
+      "shortName": "nogc_collections",
+      "pkg": "std",
+      "group": "Core & Collections",
+      "license": "Apache-2.0",
+      "version": "v0.5.0",
+      "sourceUrl": "https://github.com/buntatoes/h-lang/blob/main/std/nogc_collections.hln",
+      "nogcModule": true,
+      "summary": "@[nogc] containers (RawVec, ArenaVec, RingDeque, U64Map, ArenaU64Map, BytesMap, BinaryHeap) and freestanding-safe slice algorithms.",
+      "note": "Backing buffers in RawVec, RingDeque, U64Map, BytesMap, and BinaryHeap use Heap.alloc_slice outside the GC root set (pair with defer deinit()); store scalars, POD structs/enums, or manual pointers rather than GC references. Slice algorithms, hashes, and comparators also work under --freestanding.",
+      "importCode": "import \"std/nogc_collections\" as nogc_collections\n# or short form:\nimport nogc_collections",
+      "example": "import \"std/nogc_collections\" as nc\n\n@[nogc]\ndef demo() -> I64\n  vec = nc.raw_vec_init[I64]()\n  defer vec.deinit()\n  vec.push(30)\n  vec.push(10)\n  nc.sort_slice[I64](vec.as_slice(), &nc.cmp_i64)\n  vec.get(0)\nend",
+      "consts": [],
+      "types": [
+        {
+          "kind": "struct",
+          "name": "RawVec[T]",
+          "header": "struct RawVec[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Heap-backed @[nogc] growable vector.",
+          "fields": [
+            "data: Ptr[T]?",
+            "len: Usize",
+            "cap: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init() -> RawVec[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def with_capacity(cap: Usize) -> RawVec[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reserve(min_cap: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push(val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def pop() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def truncate(new_len: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def as_slice() -> Slice[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def swap_remove(idx: Usize) -> T",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get(idx: Usize) -> T",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_opt(idx: Usize) -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_ptr(idx: Usize) -> Ptr[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def set(idx: Usize, val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "ArenaVec[T]",
+          "header": "struct ArenaVec[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Arena-backed @[nogc] growable vector requiring zero manual free.",
+          "fields": [
+            "arena: Arena",
+            "buf: Slice[T]",
+            "len: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init(a: Arena, initial_cap: Usize = 8) -> ArenaVec[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def cap() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reserve(min_cap: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push(val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def pop() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def truncate(new_len: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def as_slice() -> Slice[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def swap_remove(idx: Usize) -> T",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get(idx: Usize) -> T",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_ptr(idx: Usize) -> Ptr[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def set(idx: Usize, val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "RingDeque[T]",
+          "header": "struct RingDeque[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Heap-backed @[nogc] power-of-two double-ended ring queue.",
+          "fields": [
+            "data: Ptr[T]?",
+            "cap: Usize",
+            "head: Usize",
+            "len: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init() -> RingDeque[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def with_capacity(cap: Usize) -> RingDeque[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reserve(min_cap: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push_back(val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push_front(val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def pop_front() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def pop_back() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def peek_front() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def peek_back() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get(idx: Usize) -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "U64Map[V]",
+          "header": "struct U64Map[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Open-addressed Heap-backed @[nogc] U64 -> V hash table with tombstone reuse. Slot states: 0 = empty, 1 = occupied, 2 = tombstone.",
+          "fields": [
+            "keys: Ptr[U64]?",
+            "vals: Ptr[V]?",
+            "states: Ptr[U8]?",
+            "cap: Usize",
+            "len: Usize",
+            "used: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init() -> U64Map[V]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def with_capacity(cap: Usize) -> U64Map[V]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def put(key: U64, val: V) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": "Inserts or updates key -> val. Returns true if newly inserted, false if updated."
+            },
+            {
+              "sig": "def get(key: U64) -> V?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_ptr(key: U64) -> Ptr[V]?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def contains(key: U64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def remove(key: U64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "ArenaU64Map[V]",
+          "header": "struct ArenaU64Map[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Open-addressed Arena-backed @[nogc] U64 -> V hash table with tombstone reuse.",
+          "fields": [
+            "arena: Arena",
+            "keys: Slice[U64]",
+            "vals: Slice[V]",
+            "states: Slice[U8]",
+            "len: Usize",
+            "used: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init(a: Arena, initial_cap: Usize = 16) -> ArenaU64Map[V]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def cap() -> Usize",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def put(key: U64, val: V) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get(key: U64) -> V?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_ptr(key: U64) -> Ptr[V]?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def contains(key: U64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def remove(key: U64) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "BytesMap[V]",
+          "header": "struct BytesMap[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Open-addressed Heap-backed @[nogc] Slice[U8] -> V hash table with tombstone reuse and owned heap key copies (safe across temporary stack/arena lookup slices).",
+          "fields": [
+            "keys: Ptr[Slice[U8]]?",
+            "hashes: Ptr[U64]?",
+            "vals: Ptr[V]?",
+            "states: Ptr[U8]?",
+            "cap: Usize",
+            "len: Usize",
+            "used: Usize"
+          ],
+          "methods": [
+            {
+              "sig": "def init() -> BytesMap[V]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def with_capacity(cap: Usize) -> BytesMap[V]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def put(key: Slice[U8], val: V) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": "Inserts or updates key -> val. Copies key bytes onto manual heap on new insert. Returns true if newly inserted, false if an existing entry was replaced."
+            },
+            {
+              "sig": "def get(key: Slice[U8]) -> V?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_ptr(key: Slice[U8]) -> Ptr[V]?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def contains(key: Slice[U8]) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def remove(key: Slice[U8]) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def put_str(key: String, val: V) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def get_str(key: String) -> V?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def contains_str(key: String) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def remove_str(key: String) -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        },
+        {
+          "kind": "struct",
+          "name": "BinaryHeap[T]",
+          "header": "struct BinaryHeap[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]"
+          ],
+          "doc": "Heap-backed @[nogc] binary min-heap priority queue.",
+          "fields": [
+            "data: Ptr[T]?",
+            "len: Usize",
+            "cap: Usize",
+            "cmp: @[nogc] Fn(T, T) -> I32"
+          ],
+          "methods": [
+            {
+              "sig": "def init(cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def with_capacity(cap: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def deinit() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def is_empty() -> Bool",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def clear() -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def as_slice() -> Slice[T]",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def reserve(min_cap: Usize) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def push(val: T) -> Void",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "def peek() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            },
+            {
+              "sig": "mut def pop() -> T?",
+              "attrs": [
+                "@[nogc]"
+              ],
+              "doc": ""
+            }
+          ]
+        }
+      ],
+      "funcs": [
+        {
+          "sig": "def hash_u64(k: U64) -> U64",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def hash_bytes_fnv1a(s: Slice[U8]) -> U64",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def bytes_equal(a: Slice[U8], b: Slice[U8]) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_i64(a: I64, b: I64) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_u64(a: U64, b: U64) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_i32(a: I32, b: I32) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_u32(a: U32, b: U32) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_u8(a: U8, b: U8) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_f64(a: F64, b: F64) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def cmp_bytes(a: Slice[U8], b: Slice[U8]) -> I32",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_i64(a: I64, b: I64) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_u64(a: U64, b: U64) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_i32(a: I32, b: I32) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_u32(a: U32, b: U32) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_u8(a: U8, b: U8) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def eq_bytes(a: Slice[U8], b: Slice[U8]) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def raw_vec_init[T]() -> RawVec[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def raw_vec_with_capacity[T](cap: Usize) -> RawVec[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def arena_vec_init[T](a: Arena, initial_cap: Usize = 8) -> ArenaVec[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def ring_deque_init[T]() -> RingDeque[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def ring_deque_with_capacity[T](cap: Usize) -> RingDeque[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def u64_map_init[V]() -> U64Map[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def u64_map_with_capacity[V](cap: Usize) -> U64Map[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def arena_u64_map_init[V](a: Arena, initial_cap: Usize = 16) -> ArenaU64Map[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def bytes_map_init[V]() -> BytesMap[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def bytes_map_with_capacity[V](cap: Usize) -> BytesMap[V]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def binary_heap_init[T](cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def binary_heap_with_capacity[T](cap: Usize, cmp: @[nogc] Fn(T, T) -> I32) -> BinaryHeap[T]",
+          "attrs": [
+            "@[cfg(not(freestanding))]",
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def sort_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": "Iterative introsort: median-of-three 3-way quicksort + insertion-sort cutoff + heapsort depth-limit fallback (O(N log N) worst-case, O(1) stack, zero alloc)."
+        },
+        {
+          "sig": "def is_sorted_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -> I32) -> Bool",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def binary_search_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Isize",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": "Returns index >= 0 if needle is found, or -(insertion_point + 1) if not found."
+        },
+        {
+          "sig": "def lower_bound_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -> I32) -> Usize",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def reverse_slice[T](s: Slice[T]) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def fill_slice[T](s: Slice[T], val: T) -> Void",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def copy_slice[T](dst: Slice[T], src: Slice[T]) -> Usize",
+          "attrs": [
+            "@[nogc]"
+          ],
+          "doc": ""
+        },
+        {
+          "sig": "def dedup_sorted_slice[T](s: Slice[T], eq: @[nogc] Fn(T, T) -> Bool) -> Usize",
+          "attrs": [
+            "@[nogc]"
+          ],
           "doc": ""
         }
       ]

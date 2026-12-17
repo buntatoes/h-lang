@@ -105,9 +105,10 @@
 <a class="hllib-nav-link" href="/wiki/getting-started/"><span>Getting Started</span></a>
 </div>
 <div class="hllib-nav-section">
-<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">3</span></div>
+<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">4</span></div>
 <a class="hllib-nav-link" href="/wiki/language-guide/"><span>Language Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/memory-model/"><span>Memory Model</span></a>
+<a class="hllib-nav-link" href="/wiki/gc-and-systems-guide/"><span>GC and Systems Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/generics-and-interfaces/"><span>Generics &amp; Interfaces</span></a>
 </div>
 <div class="hllib-nav-section">
@@ -886,13 +887,80 @@ end</code></pre></figure>
 </ul>
 <hr>
 <h2 id="stdarena_util"><code>std/arena_util</code><a class="wiki-h-anchor" href="#stdarena_util" aria-label="Section link: std/arena_util">#</a></h2>
-<p>Zero-GC (<code>@[nogc]</code>) bump buffers, growable arena string builders, double-buffered manual-heap scratch allocators, and GC &lt;-&gt; Arena transfer helpers (<code>FixedBuf</code>, <code>ArenaBuf</code>, <code>HeapRingArena</code> / <code>PingPongScratch</code>, <code>copy_to_arena</code>, <code>promote_to_gc_array</code>, <code>promote_to_gc_string</code>).</p>
+<p>Zero-GC (<code>@[nogc]</code>) bump buffers, growable arena string builders, double-buffered manual-heap scratch allocators, and GC &lt;-&gt; Arena transfer helpers.</p>
+<h3 id="freestanding-safe-fixed-buffer-nogc---freestanding-safe">Freestanding-Safe Fixed Buffer (<code>@[nogc]</code>, <code>--freestanding</code>-safe)<a class="wiki-h-anchor" href="#freestanding-safe-fixed-buffer-nogc---freestanding-safe" aria-label="Section link: Freestanding-Safe Fixed Buffer (@[nogc], --freestanding-safe)">#</a></h3>
+<ul>
+<li><code>struct FixedBuf { backing: Slice[U8], pos: Usize }</code>:<ul>
+<li><code>FixedBuf.from_slice(backing: Slice[U8]) -&gt; FixedBuf</code>, <code>fixed_buf_from_slice(backing: Slice[U8]) -&gt; FixedBuf</code></li>
+<li><code>mut def reset() -&gt; Void</code>, <code>def remaining() -&gt; Usize</code>, <code>def mark() -&gt; Usize</code>, <code>mut def rewind(mark_pos: Usize) -&gt; Void</code></li>
+<li><code>mut def alloc_bytes(n: Usize, align: Usize) -&gt; Slice[U8]?</code>: aligns up to power-of-two boundary, zero-fills, and returns <code>nil</code> when capacity is insufficient</li>
+<li><code>mut def push_byte(b: U8) -&gt; Bool</code>, <code>mut def append_slice(s: Slice[U8]) -&gt; Bool</code>, <code>mut def append_str(s: String) -&gt; Bool</code>, <code>mut def append_u64(v: U64) -&gt; Bool</code>, <code>mut def append_i64(v: I64) -&gt; Bool</code></li>
+<li><code>def written() -&gt; Slice[U8]</code></li>
+</ul></li>
+</ul>
+<h3 id="arena-builder--double-buffered-scratch-nogc-cfgnotfreestanding">Arena Builder &amp; Double-Buffered Scratch (<code>@[nogc]</code>, <code>@[cfg(not(freestanding))]</code>)<a class="wiki-h-anchor" href="#arena-builder--double-buffered-scratch-nogc-cfgnotfreestanding" aria-label="Section link: Arena Builder &amp; Double-Buffered Scratch (@[nogc], @[cfg(not(freestanding))])">#</a></h3>
+<ul>
+<li><code>struct ArenaBuf { arena: Arena, buf: Slice[U8], len: Usize }</code>:<ul>
+<li><code>ArenaBuf.init(a: Arena, initial_cap: Usize = 64) -&gt; ArenaBuf</code> (clamped to <code>&gt;= 8</code>), <code>arena_buf_init(a: Arena, initial_cap: Usize = 64) -&gt; ArenaBuf</code></li>
+<li><code>def cap() -&gt; Usize</code>, <code>mut def clear() -&gt; Void</code>, <code>mut def reserve(extra: Usize) -&gt; Void</code></li>
+<li><code>mut def push_byte(b: U8)</code>, <code>mut def append_slice(s: Slice[U8])</code>, <code>mut def append_cstr(p: Ptr[U8])</code>, <code>mut def append_str(s: String)</code>, <code>mut def append_u64(v: U64)</code>, <code>mut def append_i64(v: I64)</code>, <code>mut def append_f64(v: F64, precision: I32)</code> (precision clamped <code>0..18</code>), <code>mut def append_hex(s: Slice[U8])</code></li>
+<li><code>def as_slice() -&gt; Slice[U8]</code>, <code>mut def cstr() -&gt; Ptr[U8]</code> (appends NUL terminator)</li>
+<li><code>def to_gc_string() -&gt; String</code> (<code>@[cfg(not(no_gc))]</code>)</li>
+</ul></li>
+<li><code>struct HeapRingArena</code> and <code>type PingPongScratch = HeapRingArena</code>:<ul>
+<li>Double-buffered front/back manual-heap bump scratch (<code>Heap.alloc</code> / <code>Heap.alloc_slice</code>); <code>flip()</code> swaps buffers and resets only the new front buffer while keeping back-buffer data intact. Pair with <code>defer buf.deinit()</code>.</li>
+<li><code>HeapRingArena.init(cap: Usize) -&gt; HeapRingArena</code> (minimum <code>16</code> bytes per buffer), <code>heap_ring_arena_init(cap)</code>, <code>ping_pong_init(cap)</code></li>
+<li><code>mut def deinit() -&gt; Void</code>, <code>def is_active() -&gt; Bool</code>, <code>def cap() -&gt; Usize</code>, <code>def active_index() -&gt; Usize</code>, <code>def front_used() -&gt; Usize</code>, <code>def back_used() -&gt; Usize</code>, <code>def front_written() -&gt; Slice[U8]</code>, <code>def back_written() -&gt; Slice[U8]</code></li>
+<li><code>mut def flip() -&gt; Void</code>, <code>mut def reset_all() -&gt; Void</code></li>
+<li><code>mut def try_alloc_bytes(n: Usize, align: Usize) -&gt; Slice[U8]?</code>, <code>mut def alloc_bytes(n: Usize, align: Usize) -&gt; Slice[U8]</code> (aborts if uninitialized or out of space)</li>
+<li>Generic free functions: <code>alloc[T](s: HeapRingArena) -&gt; Ptr[T]</code>, <code>alloc_slice[T](s: HeapRingArena, n: Usize) -&gt; Slice[T]</code> (abort on failure or overflow)</li>
+</ul></li>
+</ul>
+<h3 id="gc---arena-bridge-helpers">GC &lt;-&gt; Arena Bridge Helpers<a class="wiki-h-anchor" href="#gc---arena-bridge-helpers" aria-label="Section link: GC &lt;-&gt; Arena Bridge Helpers">#</a></h3>
+<ul>
+<li><code>@[nogc]</code> (<code>@[cfg(not(freestanding))]</code>): <code>copy_to_arena[T](a: Arena, src: Slice[T]) -&gt; Slice[T]</code>, <code>copy_str_to_arena(a: Arena, s: String) -&gt; Slice[U8]</code>, <code>copy_cstr_to_arena(a: Arena, s: String) -&gt; Ptr[U8]</code>, <code>arena_concat(a: Arena, left: Slice[U8], right: Slice[U8]) -&gt; Slice[U8]</code>, <code>arena_join(a: Arena, parts: Slice[Slice[U8]], sep: Slice[U8]) -&gt; Slice[U8]</code></li>
+<li><code>@[cfg(not(no_gc))]</code>: <code>promote_to_gc_array[T](src: Slice[T]) -&gt; Array[T]</code>, <code>promote_to_gc_string(src: Slice[U8]) -&gt; String</code></li>
+</ul>
 <hr>
 <h2 id="stdmem_profile"><code>std/mem_profile</code><a class="wiki-h-anchor" href="#stdmem_profile" aria-label="Section link: std/mem_profile">#</a></h2>
-<p><code>@[nogc]</code> runtime GC, arena, and manual-heap memory profiling snapshots (<code>MemStats</code>, <code>MemDelta</code>), pause-tracing toggles, and fixed-buffer or GC string summary/delta formatters.</p>
+<p>Runtime memory attribution counters, GC pause tracking, and allocation tracing backed by <code>HlMemStats</code> (<code>hlc --mem-profile</code>, <code>hlc --mem-trace</code>, <code>HL_MEM_PROFILE=1</code>, <code>HL_MEM_TRACE=1</code>). All core snapshot, delta, control, and fixed-buffer formatting routines are <code>@[nogc]</code> and work in default GC builds and <code>--no-gc</code> builds (unavailable under <code>--freestanding</code>, which omits the OS/libc runtime and profiling counters).</p>
+<h3 id="stats--delta-types-reprc">Stats &amp; Delta Types (<code>@[repr(C)]</code>)<a class="wiki-h-anchor" href="#stats--delta-types-reprc" aria-label="Section link: Stats &amp; Delta Types (@[repr(C)])">#</a></h3>
+<ul>
+<li><code>struct MemStats</code> (<code>104</code> bytes): <code>gc_alloc_bytes</code>, <code>gc_alloc_count</code>, <code>gc_live_bytes</code>, <code>gc_collections</code>, <code>gc_pause_ns_total</code>, <code>gc_pause_ns_max</code>, <code>gc_pause_ns_last</code>, <code>arena_alloc_bytes</code>, <code>arena_alloc_count</code>, <code>arena_blocks_created</code>, <code>heap_alloc_bytes</code>, <code>heap_alloc_count</code>, <code>heap_free_count</code> (<code>U64</code>); <code>@[nogc]</code> methods <code>total_alloc_bytes() -&gt; U64</code>, <code>heap_live_count() -&gt; U64</code>, <code>gc_byte_share() -&gt; F64</code>, <code>arena_byte_share() -&gt; F64</code>, <code>heap_byte_share() -&gt; F64</code></li>
+<li><code>struct MemDelta</code> (<code>88</code> bytes): <code>gc_bytes</code>, <code>gc_count</code>, <code>gc_collections</code>, <code>gc_pause_ns</code>, <code>arena_bytes</code>, <code>arena_count</code>, <code>arena_blocks</code>, <code>heap_bytes</code>, <code>heap_count</code>, <code>heap_frees</code> (<code>U64</code>), <code>elapsed_ns: I64</code>; <code>@[nogc]</code> methods <code>total_bytes() -&gt; U64</code>, <code>gc_time_fraction() -&gt; F64</code>, <code>gc_byte_share() -&gt; F64</code>, <code>arena_byte_share() -&gt; F64</code>, <code>heap_byte_share() -&gt; F64</code></li>
+</ul>
+<h3 id="functions">Functions<a class="wiki-h-anchor" href="#functions" aria-label="Section link: Functions">#</a></h3>
+<ul>
+<li><code>@[nogc]</code> core &amp; controls: <code>snapshot() -&gt; MemStats</code>, <code>reset() -&gt; Void</code>, <code>diff(before: MemStats, after: MemStats, elapsed_ns: I64 = 0) -&gt; MemDelta</code>, <code>set_enabled(on: Bool)</code>, <code>is_enabled() -&gt; Bool</code>, <code>set_trace(on: Bool)</code>, <code>is_trace() -&gt; Bool</code>, <code>dump_stderr() -&gt; Void</code></li>
+<li><code>@[nogc]</code> manual recording: <code>record_arena(bytes: Usize, count: Usize = 1)</code>, <code>record_heap_alloc(bytes: Usize)</code>, <code>record_heap_free()</code></li>
+<li><code>@[nogc]</code> buffer formatting: <code>format_summary_buf(s: MemStats, out: Ptr[U8], cap: Usize) -&gt; Usize</code>, <code>format_delta_buf(d: MemDelta, out: Ptr[U8], cap: Usize) -&gt; Usize</code></li>
+<li>Allocating GC wrappers (<code>@[cfg(all(not(nogc), not(freestanding)))]</code>): <code>format_summary(s: MemStats) -&gt; String</code>, <code>format_delta(d: MemDelta) -&gt; String</code></li>
+</ul>
 <hr>
 <h2 id="stdnogc_collections"><code>std/nogc_collections</code><a class="wiki-h-anchor" href="#stdnogc_collections" aria-label="Section link: std/nogc_collections">#</a></h2>
-<p>Zero-GC (<code>@[nogc]</code>) containers (<code>RawVec[T]</code>, <code>ArenaVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>ArenaU64Map[V]</code>, <code>BytesMap[V]</code>, <code>BinaryHeap[T]</code>; non-freestanding) and freestanding-safe slice algorithms (<code>sort_slice</code>, <code>is_sorted_slice</code>, <code>binary_search_slice</code>, <code>lower_bound_slice</code>, <code>reverse_slice</code>, <code>fill_slice</code>, <code>copy_slice</code>, <code>dedup_sorted_slice</code>).</p>
+<p>Zero-GC (<code>@[nogc]</code>) generic value-struct containers (<code>@[cfg(not(freestanding))]</code>) and zero-allocation, <code>--freestanding</code>-safe generic slice algorithms, hash functions, and comparators.</p>
+<div class="wiki-callout"><p><strong>GC root caveat:</strong> Backing buffers for <code>Heap</code>-backed <code>@[nogc]</code> containers (<code>RawVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>BytesMap[V]</code>, <code>BinaryHeap[T]</code>) are allocated with <code>Heap.alloc_slice</code> outside the garbage collector's root set (<code>ArenaVec[T]</code> and <code>ArenaU64Map[V]</code> likewise allocate inside a lexical <code>Arena</code>). In GC-enabled builds, store only scalars, POD value <code>struct</code>/<code>enum</code> types, or manually managed pointers in these containers; use <code>Array[T]</code> or <code>std/map</code> whenever elements hold GC <code>String</code>, <code>class</code>, or <code>Array</code> references. Pair <code>Heap</code>-backed containers with <code>defer c.deinit()</code>.</p></div>
+<h3 id="freestanding-safe-hashes-comparators--slice-algorithms-nogc">Freestanding-Safe Hashes, Comparators &amp; Slice Algorithms (<code>@[nogc]</code>)<a class="wiki-h-anchor" href="#freestanding-safe-hashes-comparators--slice-algorithms-nogc" aria-label="Section link: Freestanding-Safe Hashes, Comparators &amp; Slice Algorithms (@[nogc])">#</a></h3>
+<ul>
+<li><strong>Hashing &amp; byte comparison:</strong> <code>hash_u64(k: U64) -&gt; U64</code>, <code>hash_bytes_fnv1a(s: Slice[U8]) -&gt; U64</code>, <code>bytes_equal(a: Slice[U8], b: Slice[U8]) -&gt; Bool</code></li>
+<li><strong>Comparators &amp; equality:</strong> <code>cmp_i64</code>, <code>cmp_u64</code>, <code>cmp_i32</code>, <code>cmp_u32</code>, <code>cmp_u8</code>, <code>cmp_f64</code> (total order placing <code>NaN</code>s last), <code>cmp_bytes</code>, <code>eq_i64</code>, <code>eq_u64</code>, <code>eq_i32</code>, <code>eq_u32</code>, <code>eq_u8</code>, <code>eq_bytes</code></li>
+<li><strong>Slice algorithms (<code>O(1)</code> stack, zero allocation):</strong><ul>
+<li><code>sort_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -&gt; I32) -&gt; Void</code> — iterative introsort (median-of-three 3-way partition, insertion-sort cutoff <code>&lt;= 16</code>, heapsort fallback, bounded 128-frame explicit stack)</li>
+<li><code>is_sorted_slice[T](s: Slice[T], cmp: @[nogc] Fn(T, T) -&gt; I32) -&gt; Bool</code></li>
+<li><code>binary_search_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -&gt; I32) -&gt; Isize</code> — returns index <code>&gt;= 0</code> when found, or <code>-(insertion_point + 1)</code> otherwise</li>
+<li><code>lower_bound_slice[T](s: Slice[T], needle: T, cmp: @[nogc] Fn(T, T) -&gt; I32) -&gt; Usize</code></li>
+<li><code>reverse_slice[T](s: Slice[T])</code>, <code>fill_slice[T](s: Slice[T], val: T)</code>, <code>copy_slice[T](dst: Slice[T], src: Slice[T]) -&gt; Usize</code> (overlap-safe), <code>dedup_sorted_slice[T](s: Slice[T], eq: @[nogc] Fn(T, T) -&gt; Bool) -&gt; Usize</code></li>
+</ul></li>
+</ul>
+<h3 id="nogc-containers-cfgnotfreestanding"><code>@[nogc]</code> Containers (<code>@[cfg(not(freestanding))]</code>)<a class="wiki-h-anchor" href="#nogc-containers-cfgnotfreestanding" aria-label="Section link: @[nogc] Containers (@[cfg(not(freestanding))])">#</a></h3>
+<ul>
+<li><code>struct RawVec[T]</code> (<code>raw_vec_init[T]()</code>, <code>raw_vec_with_capacity[T](cap)</code>): <code>init()</code>, <code>with_capacity(cap)</code>, <code>deinit()</code>, <code>is_empty()</code>, <code>reserve(min_cap)</code>, <code>push(val)</code>, <code>pop() -&gt; T?</code>, <code>clear()</code>, <code>truncate(new_len)</code>, <code>as_slice() -&gt; Slice[T]</code>, <code>swap_remove(idx) -&gt; T</code>, <code>get(idx) -&gt; T</code>, <code>get_opt(idx) -&gt; T?</code>, <code>get_ptr(idx) -&gt; Ptr[T]</code>, <code>set(idx, val)</code></li>
+<li><code>struct ArenaVec[T]</code> (<code>arena_vec_init[T](a: Arena, initial_cap: Usize = 8)</code>): <code>init(a, initial_cap = 8)</code>, <code>cap()</code>, <code>is_empty()</code>, <code>reserve(min_cap)</code>, <code>push(val)</code>, <code>pop() -&gt; T?</code>, <code>clear()</code>, <code>truncate(new_len)</code>, <code>as_slice() -&gt; Slice[T]</code>, <code>swap_remove(idx) -&gt; T</code>, <code>get(idx) -&gt; T</code>, <code>get_ptr(idx) -&gt; Ptr[T]</code>, <code>set(idx, val)</code></li>
+<li><code>struct RingDeque[T]</code> (<code>ring_deque_init[T]()</code>, <code>ring_deque_with_capacity[T](cap)</code>): power-of-two circular queue with <code>init()</code>, <code>with_capacity(cap)</code>, <code>deinit()</code>, <code>is_empty()</code>, <code>clear()</code>, <code>reserve(min_cap)</code>, <code>push_back(val)</code>, <code>push_front(val)</code>, <code>pop_front() -&gt; T?</code>, <code>pop_back() -&gt; T?</code>, <code>peek_front() -&gt; T?</code>, <code>peek_back() -&gt; T?</code>, <code>get(idx) -&gt; T?</code></li>
+<li><code>struct U64Map[V]</code> (<code>u64_map_init[V]()</code>, <code>u64_map_with_capacity[V](cap)</code>) &amp; <code>struct ArenaU64Map[V]</code> (<code>arena_u64_map_init[V](a: Arena, initial_cap: Usize = 16)</code>): open-addressed <code>U64 -&gt; V</code> hash maps with tombstone reuse (<code>init</code>, <code>with_capacity</code> / <code>init(a, ...)</code>, <code>deinit</code>, <code>is_empty</code>, <code>clear</code>, <code>put(key, val) -&gt; Bool</code>, <code>get(key) -&gt; V?</code>, <code>get_ptr(key) -&gt; Ptr[V]?</code>, <code>contains(key) -&gt; Bool</code>, <code>remove(key) -&gt; Bool</code>; <code>ArenaU64Map</code> also exposes <code>cap()</code>)</li>
+<li><code>struct BytesMap[V]</code> (<code>bytes_map_init[V]()</code>, <code>bytes_map_with_capacity[V](cap)</code>): open-addressed <code>Slice[U8] -&gt; V</code> hash map cloning inserted key bytes onto manual heap (<code>init</code>, <code>with_capacity</code>, <code>deinit</code>, <code>is_empty</code>, <code>clear</code>, <code>put</code>, <code>get</code>, <code>get_ptr</code>, <code>contains</code>, <code>remove</code>, plus <code>put_str</code>, <code>get_str</code>, <code>contains_str</code>, <code>remove_str</code>)</li>
+<li><code>struct BinaryHeap[T]</code> (<code>binary_heap_init[T](cmp)</code>, <code>binary_heap_with_capacity[T](cap, cmp)</code>): binary min-heap parameterized by <code>cmp: @[nogc] Fn(T, T) -&gt; I32</code> (<code>init</code>, <code>with_capacity</code>, <code>deinit</code>, <code>is_empty</code>, <code>clear</code>, <code>as_slice</code>, <code>reserve</code>, <code>push</code>, <code>peek() -&gt; T?</code>, <code>pop() -&gt; T?</code>)</li>
+</ul>
 <hr>
 <p>Next: <a href="/wiki/foreign-interop/">Foreign Interop</a></p>
 
@@ -967,8 +1035,15 @@ end</code></pre></figure>
 <a class="hllib-toc-sec" href="#stdcpu">std/cpu</a>
 <a class="hllib-toc-sec" href="#stdbase64-stdcsv-stdlog-stduuid-stdtoml--stdregex">std/base64, std/csv, std/log, std/uuid, std/toml, &amp; std/regex</a>
 <a class="hllib-toc-sec" href="#stdarena_util">std/arena_util</a>
+<a class="hllib-toc-item" href="#freestanding-safe-fixed-buffer-nogc---freestanding-safe">Freestanding-Safe Fixed Buffer (@[nogc], --freestanding-safe)</a>
+<a class="hllib-toc-item" href="#arena-builder--double-buffered-scratch-nogc-cfgnotfreestanding">Arena Builder &amp; Double-Buffered Scratch (@[nogc], @[cfg(not(freestanding))])</a>
+<a class="hllib-toc-item" href="#gc---arena-bridge-helpers">GC &lt;-&gt; Arena Bridge Helpers</a>
 <a class="hllib-toc-sec" href="#stdmem_profile">std/mem_profile</a>
+<a class="hllib-toc-item" href="#stats--delta-types-reprc">Stats &amp; Delta Types (@[repr(C)])</a>
+<a class="hllib-toc-item" href="#functions">Functions</a>
 <a class="hllib-toc-sec" href="#stdnogc_collections">std/nogc_collections</a>
+<a class="hllib-toc-item" href="#freestanding-safe-hashes-comparators--slice-algorithms-nogc">Freestanding-Safe Hashes, Comparators &amp; Slice Algorithms (@[nogc])</a>
+<a class="hllib-toc-item" href="#nogc-containers-cfgnotfreestanding">@[nogc] Containers (@[cfg(not(freestanding))])</a>
 </div>
     </aside>
   </div>

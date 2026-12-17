@@ -105,9 +105,10 @@
 <a class="hllib-nav-link" href="/wiki/getting-started/"><span>Getting Started</span></a>
 </div>
 <div class="hllib-nav-section">
-<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">3</span></div>
+<div class="hllib-nav-heading"><span>Language</span><span class="hllib-count">4</span></div>
 <a class="hllib-nav-link" href="/wiki/language-guide/"><span>Language Guide</span></a>
 <a class="hllib-nav-link is-active" href="/wiki/memory-model/" aria-current="page"><span>Memory Model</span></a>
+<a class="hllib-nav-link" href="/wiki/gc-and-systems-guide/"><span>GC and Systems Guide</span></a>
 <a class="hllib-nav-link" href="/wiki/generics-and-interfaces/"><span>Generics &amp; Interfaces</span></a>
 </div>
 <div class="hllib-nav-section">
@@ -502,12 +503,15 @@ end</code></pre></figure>
 <li>Passing a closure into a <code>@[nogc] Fn</code> parameter rejects any captured GC-allocating body at the call site.</li>
 </ul>
 <hr>
-<p>Next: <a href="/wiki/generics-and-interfaces/">Generics and Interfaces</a></p>
+<h2 id="9-choosing-a-memory-tier">9. Choosing a Memory Tier<a class="wiki-h-anchor" href="#9-choosing-a-memory-tier" aria-label="Section link: 9. Choosing a Memory Tier">#</a></h2>
+<p>For practical guidance on when to stay on the default GC versus dropping down to <code>@[nogc]</code>, <code>--no-gc</code>, or <code>--freestanding</code>, see <a href="/wiki/gc-and-systems-guide/">GC and Systems Guide</a>. It includes a decision matrix, a runnable 4-tier migration tutorial (<code>examples/memory_tiers/</code>), compiler diagnostic examples, and <code>h.toml</code> memory metadata.</p>
+<hr>
+<p>Next: <a href="/wiki/gc-and-systems-guide/">GC and Systems Guide</a></p>
 
         </article>
 <nav class="hllib-pager" id="wiki-pager" aria-label="Guide navigation">
 <a class="hllib-pager-link" href="/wiki/language-guide/"><span>&larr; Previous</span><strong>Language Guide</strong></a>
-<a class="hllib-pager-link is-next" href="/wiki/generics-and-interfaces/"><span>Next &rarr;</span><strong>Generics &amp; Interfaces</strong></a>
+<a class="hllib-pager-link is-next" href="/wiki/gc-and-systems-guide/"><span>Next &rarr;</span><strong>GC and Systems Guide</strong></a>
 </nav>
       </div>
     </main>
@@ -531,6 +535,7 @@ end</code></pre></figure>
 <a class="hllib-toc-sec" href="#7-null-pointer-optimization-npo-for-optionals-t">7. Null-Pointer Optimization (NPO) for Optionals (T?)</a>
 <a class="hllib-toc-sec" href="#8-nogc-verification--whole-target---no-gc-mode">8. @[nogc] Verification &amp; Whole-Target --no-gc Mode</a>
 <a class="hllib-toc-item" href="#closure-abi--auto-boxing">Closure ABI &amp; Auto-Boxing</a>
+<a class="hllib-toc-sec" href="#9-choosing-a-memory-tier">9. Choosing a Memory Tier</a>
 </div>
     </aside>
   </div>
