@@ -2,6 +2,11 @@
 
 All notable changes to the H compiler (`hlc`), runtime, standard library, and developer tools are documented in this file and in [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
 
+## [Unreleased]
+
+### Changed
+- Moved the proprietary `h-lang.dev` website files (`site/*` and `CNAME`) out of `h-lang` into a standalone website repository (`h-lang-site`), keeping only the Apache-2.0 `site/install.sh` and `site/install.ps1` installers so `h-lang` is 100% Apache-2.0 across its entire tree.
+
 ## [0.5.0] - 2026-12-17
 
 > With `0.5.0`, **H** is frozen completely across language features, syntax, and grammar. Subsequent updates will focus on bug fixes.
