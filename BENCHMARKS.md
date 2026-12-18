@@ -1,4 +1,4 @@
-# H Synthetic Benchmarks (`0.4.0`)
+# H Synthetic Benchmarks
 
 > **Disclaimer:** These are **synthetic microbenchmarks**, not real-world applications. They are published only to give a rough, reproducible picture of where the **H** compiler (`hlc`) sits on compute, parsing, compression, hashing, multi-threaded execution, heap allocation, and compile throughput compared to other compiled and JIT-compiled languages. Numbers come from one Linux `x86_64` machine and one toolchain snapshot; results will differ across CPUs, OSes, compiler versions, flags, and real application workloads.
 
@@ -6,7 +6,54 @@ The full cross-language source code and harness live in [`buntatoes/hbench`](htt
 
 ---
 
-## Methodology & Caveats
+## H (`0.5.0`) vs Alien vs C (Two-Pass Head-to-Head)
+
+![H (hlc 0.5.0) vs Alien vs C across 20 hbench workloads](assets/benchmarks/h_vs_alien_050.png)
+
+- **Sampling:** 2 independent full-suite passes of `python3 scripts/run.py --langs c,h,aln --warmup 1 --runs 5` (`1` warmup + `5` timed runs per pass = **10 timed samples** per language per benchmark; table values are combined 10-sample medians in ms alongside each pass's median).
+- **Parity:** `20/20` exact `RESULT=` checksum parity verified before timing and on every timed sample across C, H, and Alien.
+- **Hardware & OS:** Linux `7.3.4+deb13-amd64` `x86_64`, AMD Ryzen 9 7950X (16 cores / 32 threads).
+- **Compilers & flags:**
+  - **C:** `gcc (Debian 14.2.0-19) 14.2.0` (`-O3 -std=c11 -pthread -lm`)
+  - **H:** `hlc 0.5.0` (`-O3`)
+  - **Alien:** `alien` git `bdce9247` (`--file bench.aln -O2 --out-elf ...`, zero-libc ELF64)
+- **Summary & caveats:**
+  - **Scorecard:** H wins **13/20** workloads; Alien wins **7/20**. Geometric mean across all 20 workloads: **H is `1.50x` faster than Alien** (`1.57x` on single-threaded `01`–`15`, `1.33x` on multi-threaded `16`–`20`), sitting at **`1.04x` of `gcc -O3`** (Alien `1.56x` of `gcc -O3`).
+  - **Codegen target difference:** Alien emits AVX2/FMA3 instructions by default on x86-64, which gives it an advantage on tight floating-point loops (`02_nbody`, `03_matmul`, `04_mandelbrot`, `11_fft`, `16_mt_mandelbrot`), whereas `gcc -O3` and `hlc -O3` target baseline `x86_64` without `-march=native`.
+  - **Allocator difference (`08_binary_trees`, `20_mt_binary_trees`):** Alien uses a per-thread 32 MiB generational bump-pointer nursery GC on cons cells; H uses its BIBOP Stop-The-World mark-sweep GC (`runtime/hl_gc.hln`); C uses glibc `malloc`/`free`.
+
+| Benchmark | C (`gcc`) | H (`hlc`) | Alien (`alien`) | Alien / H | H Pass 1 / Pass 2 | Alien Pass 1 / Pass 2 | Parity Checksum |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `01_sieve` | 83.55 ms | **70.14 ms** | 112.00 ms | 1.60x | 69.30 / 70.35 ms | 112.33 / 111.53 ms | `RESULT=5761455:17422162` |
+| `02_nbody` | 761.74 ms | 742.37 ms | **503.75 ms** | 0.68x | 745.98 / 739.27 ms | 504.81 / 499.32 ms | `RESULT=-169031665` |
+| `03_matmul` | 17.66 ms | 18.58 ms | **14.48 ms** | 0.78x | 18.60 / 18.53 ms | 14.49 / 14.48 ms | `RESULT=26242188:15750000` |
+| `04_mandelbrot` | 771.30 ms | 821.61 ms | **745.04 ms** | 0.91x | 821.28 / 822.50 ms | 745.34 / 744.42 ms | `RESULT=1594960:14681621457362101993` |
+| `05_quicksort` | 89.83 ms | **88.13 ms** | 217.08 ms | 2.46x | 88.15 / 87.56 ms | 217.90 / 216.40 ms | `RESULT=1:19606741146561:9231308693830019223:18446737634249660920` |
+| `06_sha256` | 280.97 ms | **332.85 ms** | 1084.28 ms | 3.26x | 330.50 / 333.36 ms | 1082.37 / 1085.96 ms | `RESULT=52bc53846995fd9be5576e1806b9aa336ed6c8a7ca6dba6ee19ca791617d1a53` |
+| `07_hashmap` | 120.69 ms | **121.80 ms** | 444.19 ms | 3.65x | 122.11 / 121.51 ms | 444.84 / 443.55 ms | `RESULT=1500000:1500000:5625008250000` |
+| `08_binary_trees` | 136.15 ms | 126.87 ms | **47.01 ms** | 0.37x | 124.45 / 131.66 ms | 45.01 / 47.60 ms | `RESULT=262143:14592688:131071` |
+| `09_json_parse` | 9.78 ms | **8.52 ms** | 29.79 ms | 3.50x | 8.38 / 8.78 ms | 32.34 / 28.02 ms | `RESULT=200000:3250000:4999950000:4999950000:66666` |
+| `10_dijkstra` | 87.17 ms | **89.17 ms** | 98.51 ms | 1.10x | 83.48 / 91.05 ms | 96.21 / 99.24 ms | `RESULT=1301433947 4191` |
+| `11_fft` | 81.00 ms | 71.68 ms | **62.25 ms** | 0.87x | 71.42 / 72.08 ms | 61.25 / 62.38 ms | `RESULT=3998720:789757` |
+| `12_raytrace` | 16.69 ms | **16.36 ms** | 27.13 ms | 1.66x | 16.45 / 16.18 ms | 26.51 / 27.22 ms | `RESULT=9817260:12124669:15460613` |
+| `13_lz77` | 33.27 ms | **33.63 ms** | 61.44 ms | 1.83x | 33.12 / 33.72 ms | 60.32 / 63.26 ms | `RESULT=1843973:6235489784869813101` |
+| `14_blake3` | 126.94 ms | **140.50 ms** | 561.19 ms | 3.99x | 136.79 / 141.69 ms | 557.11 / 566.08 ms | `RESULT=4ec337e3aad2c0aaa15e0b62f2e7d10c41aba0c3a4fa48f439e41c686e797ca7` |
+| `15_regex_nfa` | 384.12 ms | **309.14 ms** | 782.53 ms | 2.53x | 309.19 / 308.88 ms | 781.23 / 785.70 ms | `RESULT=99806:12534607399846086761` |
+| `16_mt_mandelbrot` | 206.10 ms | 219.97 ms | **206.01 ms** | 0.94x | 219.94 / 220.48 ms | 205.82 / 206.51 ms | `RESULT=6380124:1738002543:16431120539883852268` |
+| `17_mt_matmul` | 18.33 ms | **16.38 ms** | 22.09 ms | 1.35x | 17.29 / 16.00 ms | 20.70 / 24.30 ms | `RESULT=2000000:148533203` |
+| `18_mt_raytrace` | 70.54 ms | **64.27 ms** | 266.91 ms | 4.15x | 65.07 / 63.83 ms | 264.81 / 269.66 ms | `RESULT=39265129:48494499:61838188` |
+| `19_mt_blake3` | 19.91 ms | **25.55 ms** | 93.26 ms | 3.65x | 24.20 / 26.32 ms | 87.76 / 95.76 ms | `RESULT=7e55f4b606e0aa92765d4bddc23eedee246c3007f5f09ea69c06433f806f1d2c:4276244280556121230` |
+| `20_mt_binary_trees` | 51.98 ms | 135.88 ms | **29.17 ms** | 0.21x | 138.34 / 135.80 ms | 28.44 / 29.53 ms | `RESULT=262143:29185376:131071` |
+
+```bash
+git clone https://github.com/buntatoes/hbench.git
+cd hbench
+python3 scripts/run.py --langs c,h,aln --warmup 1 --runs 5
+```
+
+---
+
+## 8-Language Baseline (`0.4.0`) — Methodology & Caveats
 
 - **Suite:** 20 synthetic benchmarks implemented with equivalent algorithms and data structures across **C**, **C3**, **Rust**, **D**, **V**, **Go**, **C#**, and **H**:
   - `01_sieve` through `15_regex_nfa` (single-threaded)
