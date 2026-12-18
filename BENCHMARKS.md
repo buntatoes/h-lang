@@ -1,8 +1,113 @@
-# H Synthetic Benchmarks
+# H Synthetic Benchmarks (`0.5.0`)
 
 > **Disclaimer:** These are **synthetic microbenchmarks**, not real-world applications. They are published only to give a rough, reproducible picture of where the **H** compiler (`hlc`) sits on compute, parsing, compression, hashing, multi-threaded execution, heap allocation, and compile throughput compared to other compiled and JIT-compiled languages. Numbers come from one Linux `x86_64` machine and one toolchain snapshot; results will differ across CPUs, OSes, compiler versions, flags, and real application workloads.
 
 The full cross-language source code and harness live in [`buntatoes/hbench`](https://github.com/buntatoes/hbench).
+
+---
+
+## Full 9-Language Suite (`0.5.0`, Two-Pass Results)
+
+![hbench Full 9-Language Benchmark Suite (H 0.5.0)](assets/benchmarks/hbench_9lang_050.png)
+
+### Methodology & Caveats
+
+- **Suite:** 20 synthetic benchmarks implemented with equivalent algorithms and data structures across **C**, **C3**, **Rust**, **D**, **V**, **Go**, **C#**, **Alien**, and **H**:
+  - `01_sieve` through `15_regex_nfa` (single-threaded)
+  - `16_mt_mandelbrot` through `20_mt_binary_trees` (16-worker parallel workloads)
+- **Parity check:** Every binary prints a deterministic `RESULT=...` checksum. The harness verifies 9-way exact output parity before timing and on every timed sample (`20/20` exact parity across all `1,800` timed samples).
+- **Sampling:** 2 independent full-suite passes of `python3 scripts/run.py --langs c,c3,rs,d,v,go,cs,h,aln --warmup 1 --runs 5` (`1` warmup + `5` timed runs per pass = **10 timed samples** per language per benchmark; table values are combined 10-sample medians in milliseconds).
+- **Measurement:** Wall-clock process execution time, so startup and teardown are included for every binary.
+- **Important limits and differences between languages:**
+  - **Bounds checking & pointer style:** H's compute workloads (`01`–`07`, `09`–`19`) use `@[nogc]` and raw `Ptr[T]` indexing (matching C, C3, and D's `-boundscheck=off`), whereas Rust, Go, C#, and Alien keep safe bounds checks enabled on slice/vector indexing.
+  - **ISA / backend differences:** Alien emits AVX2/FMA3 instructions by default on x86-64 (boosting tight `f64` loops such as `02_nbody`, `03_matmul`, `04_mandelbrot`, `11_fft`, `16_mt_mandelbrot`), whereas `gcc -O3`, `hlc -O3`, `c3c -O3`, `rustc -C opt-level=3`, and `ldc2 -O3` target baseline `x86_64` without `-march=native`. Where H edges out `gcc 14.2 -O3`, LLVM's optimizer vs GCC 14 accounts for much of the difference.
+  - **C# (.NET 10):** Process wall-clock time includes .NET host startup and tiered JIT compilation on every invocation; short-running benchmarks (`03_matmul`, `09_json_parse`, `12_raytrace`, `17_mt_matmul`) are heavily affected by cold-process JIT/startup overhead compared to AOT binaries.
+  - **Memory management (`08_binary_trees`, `20_mt_binary_trees`):** C and C3 use manual `malloc`/`free`, Rust uses `Box<Node>`, while H (`runtime/hl_gc.hln` BIBOP slabs + per-thread TLAB bump allocator), Alien (per-thread 32 MiB generational bump-pointer nursery), D, V, Go, and C# rely on garbage collection.
+  - **Platform & Hardware:** Linux `7.3.4+deb13-amd64` `x86_64`, AMD Ryzen 9 7950X 16-Core / 32-Thread Processor, Gen5 NVMe SSD.
+
+### Toolchain Versions (`0.5.0` Full Run)
+
+| Language | Compiler & Flags | Version |
+| :--- | :--- | :--- |
+| **C** | `gcc -O3 -std=c11 -pthread -lm` | `gcc (Debian 14.2.0-19) 14.2.0` |
+| **C3** | `c3c compile -O3` | `c3c 0.8.7` |
+| **Rust** | `rustc -C opt-level=3` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| **D** | `ldc2 -O3 -release -boundscheck=off` | `LDC 1.43.0` |
+| **V** | `v -prod` | `V 0.5.3 c5e0272` |
+| **Go** | `go build` | `go1.27.5 linux/amd64` |
+| **C#** | `csc.dll -optimize+` / `dotnet` | `.NET 10.0.405` |
+| **Alien** | `alien --file bench.aln -O2 --out-elf <out>` | `alien` git `bdce9247` |
+| **H** | `hlc -O3` | `hlc 0.5.0` |
+
+### Overall Geometric Mean vs C (`gcc -O3` = `1.00x`, Lower Is Faster)
+
+| Rank | Language | All 20 Geomean | ST (`01`–`15`) | MT (`16`–`20`) | Fastest in Row |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1 | **C (`gcc`)** | `1.00x` | `1.00x` | `1.00x` | 5 |
+| 2 | **H (`hlc`)** | **`1.03x`** | **`0.97x`** | **`1.24x`** | **1** |
+| 3 | **Rust (`rustc`)** | `1.03x` | `1.02x` | `1.06x` | 3 |
+| 4 | **C3 (`c3c`)** | `1.14x` | `1.13x` | `1.20x` | 2 |
+| 5 | **V (`v -prod`)** | `1.30x` | `1.24x` | `1.52x` | 1 |
+| 6 | **D (`ldc2`)** | `1.30x` | `1.03x` | `2.63x` | 2 |
+| 7 | **Go (`go`)** | `1.46x` | `1.40x` | `1.66x` | 0 |
+| 8 | **Alien (`alien`)** | `1.53x` | `1.50x` | `1.62x` | 6 |
+| 9 | **C# (`.NET`)** | `2.61x` | `2.21x` | `4.31x` | 0 |
+
+### 9-Language Two-Pass Results (10-Sample Medians, Lower Is Faster)
+
+| Benchmark | C (`gcc`) | C3 (`c3c`) | Rust (`rustc`) | D (`ldc2`) | V (`v -prod`) | Go (`go`) | C# (`.NET`) | Alien (`alien`) | **H (`hlc`)** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_sieve` | 83.95 ms | 76.09 ms | 67.49 ms | 68.77 ms | 83.78 ms | 108.56 ms | 120.72 ms | 110.99 ms | **68.77 ms** |
+| `02_nbody` | 765.87 ms | 752.47 ms | 877.28 ms | 755.66 ms | 3231.93 ms | 1881.25 ms | 1025.82 ms | 502.36 ms | **742.79 ms** |
+| `03_matmul` | 17.82 ms | 19.90 ms | 18.61 ms | 19.81 ms | 18.06 ms | 53.16 ms | 55.16 ms | 14.45 ms | **18.56 ms** |
+| `04_mandelbrot` | 769.13 ms | 815.58 ms | 816.83 ms | 821.15 ms | 771.98 ms | 773.93 ms | 836.91 ms | 742.84 ms | **820.44 ms** |
+| `05_quicksort` | 88.84 ms | 86.48 ms | 89.42 ms | 85.98 ms | 90.07 ms | 91.74 ms | 145.22 ms | 210.87 ms | **87.45 ms** |
+| `06_sha256` | 282.80 ms | 630.42 ms | 316.29 ms | 331.07 ms | 298.28 ms | 331.77 ms | 400.00 ms | 1078.22 ms | **329.51 ms** |
+| `07_hashmap` | 125.35 ms | 118.49 ms | 128.99 ms | 112.60 ms | 109.92 ms | 126.84 ms | 144.76 ms | 428.74 ms | **110.95 ms** |
+| `08_binary_trees` | 137.37 ms | 202.38 ms | 161.23 ms | 284.48 ms | 142.18 ms | 204.94 ms | 167.97 ms | 44.06 ms | **130.41 ms** |
+| `09_json_parse` | 9.71 ms | 9.05 ms | 9.58 ms | 9.17 ms | 9.35 ms | 12.33 ms | 101.14 ms | 28.51 ms | **8.75 ms** |
+| `10_dijkstra` | 89.10 ms | 73.01 ms | 85.16 ms | 85.69 ms | 257.02 ms | 94.68 ms | 142.19 ms | 97.72 ms | **87.21 ms** |
+| `11_fft` | 80.07 ms | 71.15 ms | 72.45 ms | 71.78 ms | 81.86 ms | 97.04 ms | 103.77 ms | 62.34 ms | **71.59 ms** |
+| `12_raytrace` | 16.67 ms | 21.91 ms | 15.70 ms | 20.68 ms | 23.49 ms | 19.93 ms | 198.34 ms | 27.17 ms | **16.27 ms** |
+| `13_lz77` | 33.62 ms | 48.25 ms | 34.87 ms | 34.79 ms | 47.21 ms | 46.03 ms | 77.86 ms | 59.26 ms | **33.71 ms** |
+| `14_blake3` | 125.78 ms | 242.54 ms | 153.70 ms | 144.67 ms | 130.21 ms | 379.87 ms | 1275.29 ms | 563.59 ms | **140.64 ms** |
+| `15_regex_nfa` | 380.15 ms | 285.77 ms | 366.33 ms | 246.92 ms | 382.73 ms | 429.15 ms | 430.78 ms | 781.30 ms | **309.01 ms** |
+| `16_mt_mandelbrot` | 205.86 ms | 217.68 ms | 219.57 ms | 220.18 ms | 209.78 ms | 209.79 ms | 242.46 ms | 206.38 ms | **220.99 ms** |
+| `17_mt_matmul` | 16.89 ms | 15.01 ms | 16.10 ms | 20.22 ms | 16.49 ms | 25.89 ms | 74.81 ms | 20.51 ms | **16.03 ms** |
+| `18_mt_raytrace` | 72.11 ms | 88.59 ms | 67.42 ms | 83.08 ms | 102.19 ms | 87.47 ms | 275.49 ms | 268.17 ms | **67.64 ms** |
+| `19_mt_blake3` | 20.87 ms | 39.54 ms | 27.78 ms | 28.21 ms | 22.06 ms | 68.55 ms | 216.23 ms | 91.88 ms | **25.02 ms** |
+| `20_mt_binary_trees` | 52.63 ms | 59.20 ms | 55.60 ms | 3344.28 ms | 289.35 ms | 107.87 ms | 378.98 ms | 29.17 ms | **133.15 ms** |
+
+### H (`0.5.0`) Stability Across Both Passes
+
+| Benchmark | Pass 1 | Pass 2 | 10-Sample Median | Min – Max | Parity Checksum |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `01_sieve` | 68.54 ms | 69.31 ms | **68.77 ms** | 66.98 – 72.29 ms | `RESULT=5761455:17422162` |
+| `02_nbody` | 738.87 ms | 746.05 ms | **742.79 ms** | 733.38 – 748.57 ms | `RESULT=-169031665` |
+| `03_matmul` | 18.57 ms | 18.54 ms | **18.56 ms** | 17.49 – 19.23 ms | `RESULT=26242188:15750000` |
+| `04_mandelbrot` | 822.81 ms | 817.34 ms | **820.44 ms** | 814.62 – 823.02 ms | `RESULT=1594960:14681621457362101993` |
+| `05_quicksort` | 87.54 ms | 86.30 ms | **87.45 ms** | 85.91 – 88.01 ms | `RESULT=1:19606741146561:9231308693830019223:18446737634249660920` |
+| `06_sha256` | 329.44 ms | 329.58 ms | **329.51 ms** | 323.71 – 332.25 ms | `RESULT=52bc53846995fd9be5576e1806b9aa336ed6c8a7ca6dba6ee19ca791617d1a53` |
+| `07_hashmap` | 111.08 ms | 110.82 ms | **110.95 ms** | 108.22 – 117.50 ms | `RESULT=1500000:1500000:5625008250000` |
+| `08_binary_trees` | 123.84 ms | 137.81 ms | **130.41 ms** | 121.36 – 138.38 ms | `RESULT=262143:14592688:131071` |
+| `09_json_parse` | 8.48 ms | 8.89 ms | **8.75 ms** | 8.30 – 9.24 ms | `RESULT=200000:3250000:4999950000:4999950000:66666` |
+| `10_dijkstra` | 86.12 ms | 91.59 ms | **87.21 ms** | 82.27 – 99.80 ms | `RESULT=1301433947 4191` |
+| `11_fft` | 71.52 ms | 72.10 ms | **71.59 ms** | 69.84 – 74.62 ms | `RESULT=3998720:789757` |
+| `12_raytrace` | 16.24 ms | 16.29 ms | **16.27 ms** | 15.67 – 16.89 ms | `RESULT=9817260:12124669:15460613` |
+| `13_lz77` | 33.61 ms | 33.80 ms | **33.71 ms** | 33.05 – 35.62 ms | `RESULT=1843973:6235489784869813101` |
+| `14_blake3` | 136.88 ms | 142.04 ms | **140.64 ms** | 135.67 – 144.98 ms | `RESULT=4ec337e3aad2c0aaa15e0b62f2e7d10c41aba0c3a4fa48f439e41c686e797ca7` |
+| `15_regex_nfa` | 306.76 ms | 312.12 ms | **309.01 ms** | 306.08 – 313.28 ms | `RESULT=99806:12534607399846086761` |
+| `16_mt_mandelbrot` | 221.56 ms | 220.00 ms | **220.99 ms** | 219.11 – 222.20 ms | `RESULT=6380124:1738002543:16431120539883852268` |
+| `17_mt_matmul` | 15.71 ms | 16.84 ms | **16.03 ms** | 14.48 – 21.36 ms | `RESULT=2000000:148533203` |
+| `18_mt_raytrace` | 67.28 ms | 67.99 ms | **67.64 ms** | 64.09 – 72.58 ms | `RESULT=39265129:48494499:61838188` |
+| `19_mt_blake3` | 24.94 ms | 25.09 ms | **25.02 ms** | 22.84 – 29.04 ms | `RESULT=7e55f4b606e0aa92765d4bddc23eedee246c3007f5f09ea69c06433f806f1d2c:4276244280556121230` |
+| `20_mt_binary_trees` | 132.72 ms | 133.57 ms | **133.15 ms** | 122.83 – 138.90 ms | `RESULT=262143:29185376:131071` |
+
+```bash
+git clone https://github.com/buntatoes/hbench.git
+cd hbench
+python3 scripts/run.py --langs c,c3,rs,d,v,go,cs,h,aln --warmup 1 --runs 5
+```
 
 ---
 
