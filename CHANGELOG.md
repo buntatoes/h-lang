@@ -4,6 +4,9 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 
 ## [Unreleased]
 
+### Changed
+- Moved the proprietary `h-lang.dev` website files (`site/*` and `CNAME`) out of `h-lang` into a standalone website repository (`h-lang-site`), keeping only the Apache-2.0 `site/install.sh` and `site/install.ps1` installers so `h-lang` is 100% Apache-2.0 across its entire tree.
+
 ### Fixed
 - **Compiler Frontend (`compiler/{typecheck,lexer,parser,manifest}.hln`, `tests/fix_frontend_test.hln`):**
   - Restored block-local region scoping (`reg_pop_locals_to`) across branches and loops so inner `with_arena` locals do not leak into sibling scopes.
