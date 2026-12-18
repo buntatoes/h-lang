@@ -15,9 +15,9 @@ make test
 
 `make bootstrap` builds `hlc` from `bootstrap/hlc_seed.c` and checks that the compiler reproduces itself. `make test` runs the H tests, the examples, and the interop programs that this machine can build.
 
-## Contributor License Agreement
+## License
 
-All contributions to **H** (`buntatoes/h-lang`) are governed by the [Contributor License Agreement (CLA)](CLA.md). Before a pull request can be merged, you must confirm in the pull request checklist that you have read and agree to [CLA.md](CLA.md) (and name your organization if contributing on behalf of an employer).
+All contributions to **H** (`buntatoes/h-lang`) are submitted under the [Apache License 2.0](LICENSE) (Section 5, Submission of Contributions).
 
 ## Pull requests
 
