@@ -4,6 +4,9 @@ All notable changes to the H compiler (`hlc`), runtime, standard library, and de
 
 ## [Unreleased]
 
+### Changed
+- Moved the proprietary `h-lang.dev` website files (`site/*` and `CNAME`) out of `h-lang` into a standalone website repository (`h-lang-site`), keeping only the Apache-2.0 `site/install.sh` and `site/install.ps1` installers so `h-lang` is 100% Apache-2.0 across its entire tree.
+
 ### Added
 - **Built-In Compiler MCP Server (`hlc --mcp`, `compiler/{mcp,mcp_json,loader}.hln`):**
   - Added a self-contained Model Context Protocol server (`JSON-RPC 2.0` over single-line `stdio`, with `Content-Length` input auto-detection) directly inside the `hlc` compiler binary (both LLVM and `NO_LLVM=1` C11 bootstrap builds), requiring zero external runtime wrappers.
