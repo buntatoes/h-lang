@@ -143946,7 +143946,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80519 = hl_str_eq_len(_sl80517.ptr, _sl80517.len, _sr80518.ptr, _sr80518.len);
   if (_cond80519) {
   Hlt_pkg__PkHllibSpec *_obj80520 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80521 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80521 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80522 = { (uint8_t *)"", 0ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80520, _str80521, _str80522);
   Hlt_pkg__PkHllibSpec * _ret80523 = ((Hlt_pkg__PkHllibSpec *)(_obj80520));
@@ -143958,7 +143958,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80527 = hl_str_eq_len(_sl80525.ptr, _sl80525.len, _sr80526.ptr, _sr80526.len);
   if (_cond80527) {
   Hlt_pkg__PkHllibSpec *_obj80528 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80529 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80529 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80530 = { (uint8_t *)"hlev", 4ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80528, _str80529, _str80530);
   Hlt_pkg__PkHllibSpec * _ret80531 = ((Hlt_pkg__PkHllibSpec *)(_obj80528));
@@ -143970,7 +143970,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80535 = hl_str_eq_len(_sl80533.ptr, _sl80533.len, _sr80534.ptr, _sr80534.len);
   if (_cond80535) {
   Hlt_pkg__PkHllibSpec *_obj80536 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80537 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80537 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80538 = { (uint8_t *)"hlwin", 5ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80536, _str80537, _str80538);
   Hlt_pkg__PkHllibSpec * _ret80539 = ((Hlt_pkg__PkHllibSpec *)(_obj80536));
@@ -143982,7 +143982,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80543 = hl_str_eq_len(_sl80541.ptr, _sl80541.len, _sr80542.ptr, _sr80542.len);
   if (_cond80543) {
   Hlt_pkg__PkHllibSpec *_obj80544 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80545 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80545 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80546 = { (uint8_t *)"hlgraphics", 10ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80544, _str80545, _str80546);
   Hlt_pkg__PkHllibSpec * _ret80547 = ((Hlt_pkg__PkHllibSpec *)(_obj80544));
@@ -143994,7 +143994,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80551 = hl_str_eq_len(_sl80549.ptr, _sl80549.len, _sr80550.ptr, _sr80550.len);
   if (_cond80551) {
   Hlt_pkg__PkHllibSpec *_obj80552 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80553 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80553 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80554 = { (uint8_t *)"hlgui", 5ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80552, _str80553, _str80554);
   Hlt_pkg__PkHllibSpec * _ret80555 = ((Hlt_pkg__PkHllibSpec *)(_obj80552));
@@ -144006,7 +144006,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80559 = hl_str_eq_len(_sl80557.ptr, _sl80557.len, _sr80558.ptr, _sr80558.len);
   if (_cond80559) {
   Hlt_pkg__PkHllibSpec *_obj80560 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80561 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80561 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80562 = { (uint8_t *)"hlshaders", 9ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80560, _str80561, _str80562);
   Hlt_pkg__PkHllibSpec * _ret80563 = ((Hlt_pkg__PkHllibSpec *)(_obj80560));
@@ -144018,7 +144018,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80567 = hl_str_eq_len(_sl80565.ptr, _sl80565.len, _sr80566.ptr, _sr80566.len);
   if (_cond80567) {
   Hlt_pkg__PkHllibSpec *_obj80568 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80569 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80569 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80570 = { (uint8_t *)"hltensor", 8ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80568, _str80569, _str80570);
   Hlt_pkg__PkHllibSpec * _ret80571 = ((Hlt_pkg__PkHllibSpec *)(_obj80568));
@@ -144038,7 +144038,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80580 = _or80576;
   if (_cond80580) {
   Hlt_pkg__PkHllibSpec *_obj80581 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80582 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80582 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80583 = { (uint8_t *)"hl_zip", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80581, _str80582, _str80583);
   Hlt_pkg__PkHllibSpec * _ret80584 = ((Hlt_pkg__PkHllibSpec *)(_obj80581));
@@ -144058,7 +144058,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80593 = _or80589;
   if (_cond80593) {
   Hlt_pkg__PkHllibSpec *_obj80594 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80595 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80595 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80596 = { (uint8_t *)"hl_zbench", 9ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80594, _str80595, _str80596);
   Hlt_pkg__PkHllibSpec * _ret80597 = ((Hlt_pkg__PkHllibSpec *)(_obj80594));
@@ -144078,7 +144078,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80606 = _or80602;
   if (_cond80606) {
   Hlt_pkg__PkHllibSpec *_obj80607 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80608 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80608 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80609 = { (uint8_t *)"hl_crypto", 9ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80607, _str80608, _str80609);
   Hlt_pkg__PkHllibSpec * _ret80610 = ((Hlt_pkg__PkHllibSpec *)(_obj80607));
@@ -144098,7 +144098,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80619 = _or80615;
   if (_cond80619) {
   Hlt_pkg__PkHllibSpec *_obj80620 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80621 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80621 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80622 = { (uint8_t *)"hl_cli", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80620, _str80621, _str80622);
   Hlt_pkg__PkHllibSpec * _ret80623 = ((Hlt_pkg__PkHllibSpec *)(_obj80620));
@@ -144118,7 +144118,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80632 = _or80628;
   if (_cond80632) {
   Hlt_pkg__PkHllibSpec *_obj80633 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80634 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80634 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80635 = { (uint8_t *)"hl_datetime", 11ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80633, _str80634, _str80635);
   Hlt_pkg__PkHllibSpec * _ret80636 = ((Hlt_pkg__PkHllibSpec *)(_obj80633));
@@ -144138,7 +144138,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80645 = _or80641;
   if (_cond80645) {
   Hlt_pkg__PkHllibSpec *_obj80646 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80647 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80647 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80648 = { (uint8_t *)"hl_yaml", 7ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80646, _str80647, _str80648);
   Hlt_pkg__PkHllibSpec * _ret80649 = ((Hlt_pkg__PkHllibSpec *)(_obj80646));
@@ -144158,7 +144158,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80658 = _or80654;
   if (_cond80658) {
   Hlt_pkg__PkHllibSpec *_obj80659 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80660 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80660 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80661 = { (uint8_t *)"hl_image", 8ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80659, _str80660, _str80661);
   Hlt_pkg__PkHllibSpec * _ret80662 = ((Hlt_pkg__PkHllibSpec *)(_obj80659));
@@ -144178,7 +144178,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80671 = _or80667;
   if (_cond80671) {
   Hlt_pkg__PkHllibSpec *_obj80672 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80673 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80673 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80674 = { (uint8_t *)"hl_sqlite", 9ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80672, _str80673, _str80674);
   Hlt_pkg__PkHllibSpec * _ret80675 = ((Hlt_pkg__PkHllibSpec *)(_obj80672));
@@ -144198,7 +144198,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80684 = _or80680;
   if (_cond80684) {
   Hlt_pkg__PkHllibSpec *_obj80685 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80686 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80686 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80687 = { (uint8_t *)"hl_ws", 5ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80685, _str80686, _str80687);
   Hlt_pkg__PkHllibSpec * _ret80688 = ((Hlt_pkg__PkHllibSpec *)(_obj80685));
@@ -144218,7 +144218,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80697 = _or80693;
   if (_cond80697) {
   Hlt_pkg__PkHllibSpec *_obj80698 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80699 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80699 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80700 = { (uint8_t *)"hl_linalg", 9ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80698, _str80699, _str80700);
   Hlt_pkg__PkHllibSpec * _ret80701 = ((Hlt_pkg__PkHllibSpec *)(_obj80698));
@@ -144238,7 +144238,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80710 = _or80706;
   if (_cond80710) {
   Hlt_pkg__PkHllibSpec *_obj80711 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80712 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80712 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80713 = { (uint8_t *)"hl_pool", 7ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80711, _str80712, _str80713);
   Hlt_pkg__PkHllibSpec * _ret80714 = ((Hlt_pkg__PkHllibSpec *)(_obj80711));
@@ -144258,7 +144258,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80723 = _or80719;
   if (_cond80723) {
   Hlt_pkg__PkHllibSpec *_obj80724 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80725 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80725 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80726 = { (uint8_t *)"hl_audio", 8ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80724, _str80725, _str80726);
   Hlt_pkg__PkHllibSpec * _ret80727 = ((Hlt_pkg__PkHllibSpec *)(_obj80724));
@@ -144278,7 +144278,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80736 = _or80732;
   if (_cond80736) {
   Hlt_pkg__PkHllibSpec *_obj80737 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80738 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80738 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80739 = { (uint8_t *)"hl_ecs", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80737, _str80738, _str80739);
   Hlt_pkg__PkHllibSpec * _ret80740 = ((Hlt_pkg__PkHllibSpec *)(_obj80737));
@@ -144298,7 +144298,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80749 = _or80745;
   if (_cond80749) {
   Hlt_pkg__PkHllibSpec *_obj80750 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80751 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80751 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80752 = { (uint8_t *)"hl_gamepad", 10ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80750, _str80751, _str80752);
   Hlt_pkg__PkHllibSpec * _ret80753 = ((Hlt_pkg__PkHllibSpec *)(_obj80750));
@@ -144318,7 +144318,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80762 = _or80758;
   if (_cond80762) {
   Hlt_pkg__PkHllibSpec *_obj80763 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80764 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80764 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80765 = { (uint8_t *)"hl_markdown", 11ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80763, _str80764, _str80765);
   Hlt_pkg__PkHllibSpec * _ret80766 = ((Hlt_pkg__PkHllibSpec *)(_obj80763));
@@ -144338,7 +144338,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80775 = _or80771;
   if (_cond80775) {
   Hlt_pkg__PkHllibSpec *_obj80776 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80777 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80777 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80778 = { (uint8_t *)"hl_physics", 10ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80776, _str80777, _str80778);
   Hlt_pkg__PkHllibSpec * _ret80779 = ((Hlt_pkg__PkHllibSpec *)(_obj80776));
@@ -144358,7 +144358,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80788 = _or80784;
   if (_cond80788) {
   Hlt_pkg__PkHllibSpec *_obj80789 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80790 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80790 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80791 = { (uint8_t *)"hl_wire", 7ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80789, _str80790, _str80791);
   Hlt_pkg__PkHllibSpec * _ret80792 = ((Hlt_pkg__PkHllibSpec *)(_obj80789));
@@ -144378,7 +144378,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80801 = _or80797;
   if (_cond80801) {
   Hlt_pkg__PkHllibSpec *_obj80802 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80803 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80803 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80804 = { (uint8_t *)"hl_xml", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80802, _str80803, _str80804);
   Hlt_pkg__PkHllibSpec * _ret80805 = ((Hlt_pkg__PkHllibSpec *)(_obj80802));
@@ -144398,7 +144398,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80814 = _or80810;
   if (_cond80814) {
   Hlt_pkg__PkHllibSpec *_obj80815 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80816 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80816 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80817 = { (uint8_t *)"hl_gltf", 7ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80815, _str80816, _str80817);
   Hlt_pkg__PkHllibSpec * _ret80818 = ((Hlt_pkg__PkHllibSpec *)(_obj80815));
@@ -144418,7 +144418,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80827 = _or80823;
   if (_cond80827) {
   Hlt_pkg__PkHllibSpec *_obj80828 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80829 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80829 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80830 = { (uint8_t *)"hl_tui", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80828, _str80829, _str80830);
   Hlt_pkg__PkHllibSpec * _ret80831 = ((Hlt_pkg__PkHllibSpec *)(_obj80828));
@@ -144438,7 +144438,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80840 = _or80836;
   if (_cond80840) {
   Hlt_pkg__PkHllibSpec *_obj80841 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80842 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80842 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80843 = { (uint8_t *)"hl_web", 6ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80841, _str80842, _str80843);
   Hlt_pkg__PkHllibSpec * _ret80844 = ((Hlt_pkg__PkHllibSpec *)(_obj80841));
@@ -144458,7 +144458,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80853 = _or80849;
   if (_cond80853) {
   Hlt_pkg__PkHllibSpec *_obj80854 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80855 = { (uint8_t *)"buntatoes/hllibs", 16ULL };
+  HlString _str80855 = { (uint8_t *)"hlangdev/hllibs", 15ULL };
   HlString _str80856 = { (uint8_t *)"hl_redis", 8ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80854, _str80855, _str80856);
   Hlt_pkg__PkHllibSpec * _ret80857 = ((Hlt_pkg__PkHllibSpec *)(_obj80854));
@@ -144470,7 +144470,7 @@ static Hlt_pkg__PkHllibSpec * hlf_pkg__pk_resolve_hllib_spec(HlString _p0) {
   bool _cond80861 = hl_str_eq_len(_sl80859.ptr, _sl80859.len, _sr80860.ptr, _sr80860.len);
   if (_cond80861) {
   Hlt_pkg__PkHllibSpec *_obj80862 = (Hlt_pkg__PkHllibSpec *)hl_gc_alloc(sizeof(Hlt_pkg__PkHllibSpec));
-  HlString _str80863 = { (uint8_t *)"buntatoes/hlinfer", 17ULL };
+  HlString _str80863 = { (uint8_t *)"hlangdev/hlinfer", 16ULL };
   HlString _str80864 = { (uint8_t *)"", 0ULL };
   hlf_pkg__PkHllibSpec__initialize(_obj80862, _str80863, _str80864);
   Hlt_pkg__PkHllibSpec * _ret80865 = ((Hlt_pkg__PkHllibSpec *)(_obj80862));

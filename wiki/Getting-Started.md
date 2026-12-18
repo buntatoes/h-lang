@@ -22,7 +22,7 @@ irm https://h-lang.dev/install.ps1 | iex
 
 Or extract `h-<version>-windows-x86_64.zip` manually anywhere and add its `bin\` directory to `PATH` (`hlc.exe` bundles `LLVM-C.dll` and resolves `share\h\` relative to itself). Linking compiled Windows executables requires Visual Studio Build Tools (**Desktop development with C++**, providing `link.exe` and Windows SDK libraries) or MinGW-w64 (`--linker gnu`). Windows release binaries are not Authenticode code-signed yet, so Windows Defender SmartScreen or antivirus scanners may display an unrecognized-app warning on first run; verify checksums with `SHA256SUMS.txt` before running.
 
-Prebuilt `.tar.gz` and Windows `x86_64` `.zip` archives (bundling `LLVM-C.dll`, `libhl_runtime_win.lib`, and `libhl_runtime_nogc_win.lib`) are published on [GitHub Releases](https://github.com/buntatoes/h-lang/releases).
+Prebuilt `.tar.gz` and Windows `x86_64` `.zip` archives (bundling `LLVM-C.dll`, `libhl_runtime_win.lib`, and `libhl_runtime_nogc_win.lib`) are published on [GitHub Releases](https://github.com/hlangdev/h-lang/releases).
 
 ## Building from Source
 
@@ -46,7 +46,7 @@ Only required when building or running the corresponding interop examples or pro
 ### Full Bootstrap & Verification
 
 ```bash
-git clone https://github.com/buntatoes/h-lang.git
+git clone https://github.com/hlangdev/h-lang.git
 cd h-lang
 make bootstrap
 make test

@@ -68,7 +68,7 @@
       </nav>
       <div class="header-actions">
         <a class="text-link" href="/wiki/" aria-current="page">Docs</a>
-        <a class="text-link" href="https://github.com/buntatoes/h-lang">GitHub</a>
+        <a class="text-link" href="https://github.com/hlangdev/h-lang">GitHub</a>
         <button class="icon-btn" id="theme-toggle" type="button" aria-label="Switch to dark theme">
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></svg>
@@ -125,8 +125,8 @@
 <div class="hllib-nav-section">
 <div class="hllib-nav-heading"><span>Reference</span></div>
 <a class="hllib-nav-link" href="/hllib/"><span>hllib API Docs</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
 </div>
       </nav>
     </aside>
@@ -141,7 +141,7 @@
             <nav class="hllib-breadcrumb" aria-label="Breadcrumb">
               <a href="/">Home</a> <span>/</span> <a href="/wiki/">Wiki</a> <span>/</span> <span>GC and Systems Guide</span>
             </nav>
-            <a class="hllib-source-link" href="https://github.com/buntatoes/h-lang/blob/main/wiki/GC-and-Systems-Guide.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
+            <a class="hllib-source-link" href="https://github.com/hlangdev/h-lang/blob/main/wiki/GC-and-Systems-Guide.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
           </div>
 <h1>GC and Systems Programming Guide</h1>
 <p><strong>H</strong> gives you four distinct memory tiers inside one language. You can write regular application code on the built-in garbage collector, isolate a single hot loop with <code>@[nogc]</code> and an arena, drop the collector from an entire library or binary with <code>--no-gc</code>, or compile a zero-libc object file with <code>--freestanding</code>.</p>
@@ -534,7 +534,7 @@ puts(mem_profile.format_delta(delta))</code></pre></figure>
 <li><strong><code>"Add @[nogc] attribute"</code> quick-fix (<code>textDocument/codeAction</code>):</strong><ul><li>When the cursor is on a GC-free <code>def</code> or <code>mut def</code> (excluding <code>class</code> <code>initialize</code> constructors, <code>interface</code> signatures, and <code>extern</code> declarations), <code>hl-lsp</code> offers <code>"Add @[nogc] attribute"</code> and inserts <code>@[nogc]</code> above the declaration with matching indentation.</li><li>When an <code>@[nogc]</code> function calls a non-<code>@[nogc]</code> helper in the same file that is itself transitively GC-free, invoking code actions on the call site offers <code>"Add @[nogc] attribute to '&lt;helper&gt;'"</code>.</li></ul></li>
 </ul>
 <h3 id="53-runnable-hybrid-cookbook-exampleshybrid">5.3 Runnable Hybrid Cookbook (<code>examples/hybrid/</code>)<a class="wiki-h-anchor" href="#53-runnable-hybrid-cookbook-exampleshybrid" aria-label="Section link: 5.3 Runnable Hybrid Cookbook (examples/hybrid/)">#</a></h3>
-<p>Alongside the four-tier comparison in <code>examples/memory_tiers/</code>, <a href="https://github.com/buntatoes/h-lang/blob/main/examples/hybrid/README.md" target="_blank" rel="noopener"><code>examples/hybrid/</code></a> provides three self-contained hybrid applications showing the "high-level GC shell + one <code>@[nogc]</code> arena hot path" architecture:</p>
+<p>Alongside the four-tier comparison in <code>examples/memory_tiers/</code>, <a href="https://github.com/hlangdev/h-lang/blob/main/examples/hybrid/README.md" target="_blank" rel="noopener"><code>examples/hybrid/</code></a> provides three self-contained hybrid applications showing the "high-level GC shell + one <code>@[nogc]</code> arena hot path" architecture:</p>
 <ol>
 <li><strong><code>examples/hybrid/01_log_analytics_arena.hln</code>:</strong> High-level GC reporting shell (<code>class ServiceSummary</code>, <code>Array</code>, formatted table output) paired with a 20,000-record telemetry parser and aggregator running in 256-record <code>with_arena(8192)</code> windows with zero GC churn.</li>
 <li><strong><code>examples/hybrid/02_http_frame_parser_hybrid.hln</code>:</strong> GC route dispatcher and response renderer paired with an <code>@[nogc]</code> + <code>with_arena(512)</code> HTTP request-line, query-parameter, and header parser that keeps scratch <code>KvSpan</code> tables on the stack and promotes only matched route fields to GC <code>String</code> values.</li>
@@ -560,7 +560,7 @@ hlc run examples/hybrid/03_game_frame_arena_scratch.hln</code></pre></figure>
 <td style="text-align:left"><code>std/nogc_collections</code></td><td style="text-align:left">Tier 1..3 (slice algorithms also Tier 4)</td><td style="text-align:left"><code>RawVec[T]</code>, <code>ArenaVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>ArenaU64Map[V]</code>, <code>BytesMap[V]</code>, <code>BinaryHeap[T]</code>, comparator and slice helpers</td>
 </tr>
 </tbody></table></div>
-<div class="wiki-callout"><p>For zero-GC file I/O, IPv4 sockets, and arena/zero-copy protocol parsers (<code>io_nogc</code>, <code>parse_nogc</code>), see the <code>hl_nogc_io</code> package in <code>buntatoes/hllibs</code>.</p><p><strong>Important GC root note:</strong> Backing buffers inside <code>RawVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>BytesMap[V]</code>, and <code>Heap.alloc_slice</code> live outside the garbage collector's root set. Store only scalar types, POD value <code>struct</code>/<code>enum</code> types, or manually managed pointers in those containers; use GC-managed <code>Array[T]</code> or <code>std/map</code> whenever elements hold GC <code>String</code>, <code>class</code>, or <code>Array</code> references.</p></div>
+<div class="wiki-callout"><p>For zero-GC file I/O, IPv4 sockets, and arena/zero-copy protocol parsers (<code>io_nogc</code>, <code>parse_nogc</code>), see the <code>hl_nogc_io</code> package in <code>hlangdev/hllibs</code>.</p><p><strong>Important GC root note:</strong> Backing buffers inside <code>RawVec[T]</code>, <code>RingDeque[T]</code>, <code>U64Map[V]</code>, <code>BytesMap[V]</code>, and <code>Heap.alloc_slice</code> live outside the garbage collector's root set. Store only scalar types, POD value <code>struct</code>/<code>enum</code> types, or manually managed pointers in those containers; use GC-managed <code>Array[T]</code> or <code>std/map</code> whenever elements hold GC <code>String</code>, <code>class</code>, or <code>Array</code> references.</p></div>
 <hr>
 <h2 id="7-checklist-before-dropping-down">7. Checklist Before Dropping Down<a class="wiki-h-anchor" href="#7-checklist-before-dropping-down" aria-label="Section link: 7. Checklist Before Dropping Down">#</a></h2>
 <p>Run through this short list before removing the GC from a module or project:</p>
@@ -619,10 +619,10 @@ hlc run examples/hybrid/03_game_frame_arena_scratch.hln</code></pre></figure>
         <a href="/wiki/">Wiki</a>
         <a href="/hllib/">hllib</a>
         <a href="/blog/">Blog</a>
-        <a href="https://github.com/buntatoes/h-lang">GitHub</a>
-        <a href="https://github.com/buntatoes/h-lang/releases">Releases</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/hlangdev/h-lang">GitHub</a>
+        <a href="https://github.com/hlangdev/h-lang/releases">Releases</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md">SPEC.md</a>
       </nav>
     </div>
   </footer>

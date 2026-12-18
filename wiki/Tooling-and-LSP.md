@@ -223,7 +223,7 @@ hlfmt --check compiler/*.hln std/*.hln
 
 ### Official `hllibs` Monorepo (28 Packages)
 
-[`buntatoes/hllibs`](https://github.com/buntatoes/hllibs) ships 28 Apache-2.0 H packages that can be pinned as a whole (`hlpkg pin hllibs`) or per-package via registered shorthands (`hlpkg pin <pkg>`) or `subdir = "<pkg>"` in `h.toml`:
+[`hlangdev/hllibs`](https://github.com/hlangdev/hllibs) ships 28 Apache-2.0 H packages that can be pinned as a whole (`hlpkg pin hllibs`) or per-package via registered shorthands (`hlpkg pin <pkg>`) or `subdir = "<pkg>"` in `h.toml`:
 
 - **Windowing, Graphics, UI & Audio:** `hlwin` (Wayland, X11, Win32), `hlgraphics` (2D SDF, FreeType, Vulkan), `hlgui` (immediate-mode widgets), `hlshaders` (SPIR-V PBR/ocean/cloth), `hl_gltf` (glTF 2.0/GLB), `hl_image` (PNG/JPEG/QOI/TGA/BMP/PPM), `hl_audio` (DSP, WAV/QOA/FLAC, spatial audio), `hl_gamepad` (`evdev`/XInput)
 - **Games, Math & ML:** `hl_linalg` (`@[nogc]` vectors/matrices/quaternions), `hl_physics` (2D/3D collision, BVH, rigid bodies), `hl_ecs` (generational ECS & scheduler), `hltensor` (quantized GEMV/GEMM, `.safetensors`, BPE)

@@ -2,7 +2,7 @@
 # Download, verify SHA-256, and install a prebuilt H toolchain release archive.
 set -eu
 
-REPO="buntatoes/h-lang"
+REPO="hlangdev/h-lang"
 PREFIX="${PREFIX:-$HOME/.local}"
 VERSION="${H_VERSION:-}"
 

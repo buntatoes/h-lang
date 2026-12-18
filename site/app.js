@@ -161,7 +161,7 @@
     }
   }
 
-  const RELEASE_BASE = "https://github.com/buntatoes/h-lang/releases/download/v0.5.0/";
+  const RELEASE_BASE = "https://github.com/hlangdev/h-lang/releases/download/v0.5.0/";
   const DOWNLOAD_TARGETS = {
     freebsd: {
       os: "freebsd",
@@ -344,7 +344,7 @@ end`
     source: {
       note: "Bootstraps from C11, runs make test, and installs hlc and tools to ~/.local.",
       code:
-`git clone https://github.com/buntatoes/h-lang.git
+`git clone https://github.com/hlangdev/h-lang.git
 cd h-lang
 make bootstrap
 make test

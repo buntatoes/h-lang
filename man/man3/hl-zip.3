@@ -13,7 +13,7 @@ hl-zip, hlz \- lossless parallel HLZ1 compression library and CLI in H
 [\fI\-1..9|\-\-ultra\fR] [\fB\-T\fR \fIthreads\fR] [\fB\-d\fR|\fB\-t\fR|\fB\-l\fR|\fB\-\-bench\fR] \fIfile\fR
 .SH DESCRIPTION
 .B hl_zip
-provides a lossless parallel block compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It combines reversible pre-filters (x86 BCJ, \fIdelta1\fR, \fIdelta4\fR), multi-level LZ77 parsing, 4-way interleaved 11-bit tANS entropy coding, and per-block CRC-32 checksums in the \fBHLZ1\fR format.
+provides a lossless parallel block compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It combines reversible pre-filters (x86 BCJ, \fIdelta1\fR, \fIdelta4\fR), multi-level LZ77 parsing, 4-way interleaved 11-bit tANS entropy coding, and per-block CRC-32 checksums in the \fBHLZ1\fR format.
 .SH MODULES
 .TP
 .B hl_zip
@@ -45,4 +45,4 @@ hlpkg install hl_zip \-\-name hlz
 .BR hl-zbench (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/h-lang/issues
+Report bugs at https://github.com/hlangdev/h-lang/issues

@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Repo = 'buntatoes/h-lang'
+$Repo = 'hlangdev/h-lang'
 $Target = 'windows-x86_64'
 
 if (-not [Environment]::Is64BitOperatingSystem) {

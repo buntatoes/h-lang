@@ -10,7 +10,7 @@ hl_crypto \- cryptographic hashes, MACs, KDF, AEAD, and CSPRNG helpers for H
 \fBimport "hllibs/hl_crypto" as crypto\fR
 .SH DESCRIPTION
 .B hl_crypto
-provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-512, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 (up to 8160 output bytes per expand), BLAKE3 256-bit hashing, keyed hashing, and key derivation (single-chunk and multi-chunk Merkle tree), RFC 8439 ChaCha20-Poly1305 AEAD (32-byte key, 12-byte nonce, 16-byte tag with constant-time tag verification), and OS CSPRNG helpers backed by \fIstd/rand\fR.
+provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIhlangdev/hllibs\fR): FIPS 180-4 SHA-512, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 (up to 8160 output bytes per expand), BLAKE3 256-bit hashing, keyed hashing, and key derivation (single-chunk and multi-chunk Merkle tree), RFC 8439 ChaCha20-Poly1305 AEAD (32-byte key, 12-byte nonce, 16-byte tag with constant-time tag verification), and OS CSPRNG helpers backed by \fIstd/rand\fR.
 .SH MODULES
 .TP
 .B hl_crypto
@@ -45,4 +45,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_ws (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/h-lang/issues
+Report bugs at https://github.com/hlangdev/h-lang/issues

@@ -68,7 +68,7 @@
       </nav>
       <div class="header-actions">
         <a class="text-link" href="/wiki/" aria-current="page">Docs</a>
-        <a class="text-link" href="https://github.com/buntatoes/h-lang">GitHub</a>
+        <a class="text-link" href="https://github.com/hlangdev/h-lang">GitHub</a>
         <button class="icon-btn" id="theme-toggle" type="button" aria-label="Switch to dark theme">
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></svg>
@@ -125,8 +125,8 @@
 <div class="hllib-nav-section">
 <div class="hllib-nav-heading"><span>Reference</span></div>
 <a class="hllib-nav-link" href="/hllib/"><span>hllib API Docs</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
 </div>
       </nav>
     </aside>
@@ -141,7 +141,7 @@
             <nav class="hllib-breadcrumb" aria-label="Breadcrumb">
               <a href="/">Home</a> <span>/</span> <a href="/wiki/">Wiki</a> <span>/</span> <span>Compiler Architecture</span>
             </nav>
-            <a class="hllib-source-link" href="https://github.com/buntatoes/h-lang/blob/main/wiki/Compiler-Architecture.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
+            <a class="hllib-source-link" href="https://github.com/hlangdev/h-lang/blob/main/wiki/Compiler-Architecture.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
           </div>
 <h1>Compiler Architecture</h1>
 <p><strong>H</strong> is an ahead-of-time compiler built in H with release builds targeting <strong>Linux (<code>x86_64</code>, <code>aarch64</code>)</strong>, <strong>Windows (<code>x86_64</code>)</strong>, <strong>macOS (<code>arm64</code>)</strong>, and <strong>FreeBSD (<code>x86_64</code>)</strong>, plus LLVM cross-compilation support for ARM targets (<code>armv7a-linux-gnueabihf</code>, <code>arm-none-eabi</code>) and 32-bit <code>i686</code>/Win32. It emits LLVM IR through LLVM-C (<code>--backend llvm</code>, optional via <code>NO_LLVM=1</code> / <code>--no-llvm</code>) or C11 via <code>compiler/c_emit.hln</code> (<code>--backend c</code> for the compiler subset), and links via <code>gcc</code>, <code>clang</code>, MinGW, <code>lld-link</code>, or MSVC <code>link.exe</code>. <code>scripts/bootstrap.sh</code> probes <code>llvm-config</code> from 23 down through 19 (falling back to <code>NO_LLVM=1</code> when <code>llvm-config</code> is absent). This tree is developed with LLVM 23.</p>
@@ -358,10 +358,10 @@
         <a href="/wiki/">Wiki</a>
         <a href="/hllib/">hllib</a>
         <a href="/blog/">Blog</a>
-        <a href="https://github.com/buntatoes/h-lang">GitHub</a>
-        <a href="https://github.com/buntatoes/h-lang/releases">Releases</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/hlangdev/h-lang">GitHub</a>
+        <a href="https://github.com/hlangdev/h-lang/releases">Releases</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md">SPEC.md</a>
       </nav>
     </div>
   </footer>

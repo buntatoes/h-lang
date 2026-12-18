@@ -247,7 +247,7 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
   t.assert(d1 != nil and e1.msg == nil, "bare hlev@v0.1.0 parses cleanly")
   if d1 != nil
     t.assert_eq_str(d1.name, "hlev", "hlev package name")
-    t.assert_eq_str(d1.github, "buntatoes/hllibs", "hlev resolved to buntatoes/hllibs")
+    t.assert_eq_str(d1.github, "hlangdev/hllibs", "hlev resolved to hlangdev/hllibs")
     t.assert_eq_str(d1.subdir, "hlev", "hlev subdir")
     t.assert_eq_str(d1.tag, "v0.1.0", "hlev explicit tag")
   end
@@ -257,7 +257,7 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
   t.assert(d2 != nil and e2.msg == nil, "hl-zip@v0.2.1 parses cleanly")
   if d2 != nil
     t.assert_eq_str(d2.name, "hl_zip", "hl-zip sanitized ident hl_zip")
-    t.assert_eq_str(d2.github, "buntatoes/hllibs", "hl-zip github slug")
+    t.assert_eq_str(d2.github, "hlangdev/hllibs", "hl-zip github slug")
     t.assert_eq_str(d2.subdir, "hl_zip", "hl-zip subdir hl_zip")
   end
 
@@ -266,7 +266,7 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
   t.assert(dm != nil and em.msg == nil, "hllibs@v0.4.0 parses cleanly")
   if dm != nil
     t.assert_eq_str(dm.name, "hllibs", "hllibs root package name")
-    t.assert_eq_str(dm.github, "buntatoes/hllibs", "hllibs root github slug")
+    t.assert_eq_str(dm.github, "hlangdev/hllibs", "hllibs root github slug")
     t.assert_eq_str(dm.subdir, "", "hllibs root has empty subdir")
   end
 
@@ -275,7 +275,7 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
   t.assert(di != nil and ei.msg == nil, "hlinfer@v0.1.0 parses cleanly")
   if di != nil
     t.assert_eq_str(di.name, "hlinfer", "hlinfer package name")
-    t.assert_eq_str(di.github, "buntatoes/hlinfer", "hlinfer github slug")
+    t.assert_eq_str(di.github, "hlangdev/hlinfer", "hlinfer github slug")
     t.assert_eq_str(di.subdir, "", "hlinfer has empty subdir")
   end
 
@@ -313,7 +313,7 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
     sd = pk.parse_add_spec_ex("#{shorts[si]}@v0.4.0", "", false, se)
     t.assert(sd != nil and se.msg == nil, "shorthand #{shorts[si]}@v0.4.0 parses cleanly")
     if sd != nil
-      t.assert_eq_str(sd.github, "buntatoes/hllibs", "#{shorts[si]} github monorepo")
+      t.assert_eq_str(sd.github, "hlangdev/hllibs", "#{shorts[si]} github monorepo")
       t.assert_eq_str(sd.subdir, exp_subs[si], "#{shorts[si]} subdir #{exp_subs[si]}")
       t.assert_eq_str(sd.name, exp_subs[si], "#{shorts[si]} sanitized dep name")
     end
@@ -334,8 +334,8 @@ def test_pkg_shorthand_and_latest_ref_parsers() -> Void
   t.assert(d5 == nil and e5.msg != nil, "unknown bare shorthand rejected")
 
   # Redirect Location tag extraction
-  t.assert_eq_str(pk.pk_extract_tag_from_release_location("https://github.com/buntatoes/h-lang/releases/tag/v0.3.4"), "v0.3.4", "extract v0.3.4 from Location")
-  t.assert_eq_str(pk.pk_extract_tag_from_release_location("https://github.com/buntatoes/hlev/releases"), "", "no tag when Location ends in /releases")
+  t.assert_eq_str(pk.pk_extract_tag_from_release_location("https://github.com/hlangdev/h-lang/releases/tag/v0.3.4"), "v0.3.4", "extract v0.3.4 from Location")
+  t.assert_eq_str(pk.pk_extract_tag_from_release_location("https://github.com/hlangdev/hllibs/releases"), "", "no tag when Location ends in /releases")
   t.assert_eq_str(pk.pk_extract_tag_from_release_location("https://github.com/a/b/releases/tag/v1.0.0?foo=1"), "v1.0.0", "strip query after tag")
 
   # Semver comparator ordering
@@ -392,7 +392,7 @@ def test_subdir_safety_and_toml_lockfile_roundtrip() -> Void
   bad_subs = ["../escape", "/abs", "tail/", "a\\\\b", "", "a b"]
   bi: Usize = 0
   while bi < bad_subs.len
-    bad_toml = "[package]\nname = \"app\"\n\n[dependencies]\nhlwin = { github = \"buntatoes/hllibs\", tag = \"v0.1.0\", subdir = \"#{bad_subs[bi]}\" }\n"
+    bad_toml = "[package]\nname = \"app\"\n\n[dependencies]\nhlwin = { github = \"hlangdev/hllibs\", tag = \"v0.1.0\", subdir = \"#{bad_subs[bi]}\" }\n"
     t.assert(fs.write_file("#{ws}/h.toml", bad_toml), "write bad subdir toml")
     bm = mf.load_manifest_data(ws)
     t.assert(bm.err_msg != nil, "reject unsafe manifest subdir '#{bad_subs[bi]}'")
@@ -406,8 +406,8 @@ def test_subdir_safety_and_toml_lockfile_roundtrip() -> Void
   good_toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n" + \
     "[dependencies]\n" + \
     "legacy = { github = \"acme/legacy\", tag = \"v1.0.0\" }\n" + \
-    "hlwin = { github = \"buntatoes/hllibs\", tag = \"v0.4.0\", subdir = \"hlwin\" }\n" + \
-    "hlev = { github = \"buntatoes/hllibs\", rev = \"0123456789abcdef0123456789abcdef01234567\", subdir = \"hlev\" }\n" + \
+    "hlwin = { github = \"hlangdev/hllibs\", tag = \"v0.4.0\", subdir = \"hlwin\" }\n" + \
+    "hlev = { github = \"hlangdev/hllibs\", rev = \"0123456789abcdef0123456789abcdef01234567\", subdir = \"hlev\" }\n" + \
     "hl_zip = { url = \"https://example.com/hllibs.tar.gz\", subdir = \"hl_zip\" }\n" + \
     "local_sub = { path = \"../mono\", subdir = \"local_sub\" }\n\n" + \
     "[patch]\n" + \
@@ -441,7 +441,7 @@ def test_subdir_safety_and_toml_lockfile_roundtrip() -> Void
   lf = mf.LockFileData.new()
   sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   lf.upsert("legacy", "https://github.com/acme/legacy/archive/refs/tags/v1.0.0.tar.gz", sha)
-  lf.upsert_ex("hlwin", "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.0.tar.gz", sha, "hlwin")
+  lf.upsert_ex("hlwin", "https://github.com/hlangdev/hllibs/archive/refs/tags/v0.4.0.tar.gz", sha, "hlwin")
   lf_text = mf.format_lockfile(lf)
   t.assert(str.contains(lf_text, "subdir = \"hlwin\""), "lockfile emits subdir for hlwin")
   t.assert(fs.write_file("#{ws}/h.lock", lf_text), "write h.lock")
@@ -522,12 +522,12 @@ def test_monorepo_subdir_resolution_and_shared_cache() -> Void
   t.assert(!pk.resolve_project_dependencies_ex(app, false, true, false, false, names_bad, dirs_bad, err_bad), "missing local subdir fails")
   t.assert(err_bad.msg != nil, "missing local subdir sets error message")
 
-  # Shared tarball cache offline verification for two subdirs of buntatoes/hllibs
+  # Shared tarball cache offline verification for two subdirs of hlangdev/hllibs
   sha = "1111111111111111222222222222222233333333333333334444444444444444"
-  mono_url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.0.tar.gz"
+  mono_url = "https://github.com/hlangdev/hllibs/archive/refs/tags/v0.4.0.tar.gz"
   c_win = mf.cached_pkg_dir_ex(cache, "hlwin", mono_url, "hlwin", sha)
   c_ev = mf.cached_pkg_dir_ex(cache, "hlev", mono_url, "hlev", sha)
-  t.assert_eq_str(c_win, c_ev, "two subdirs of buntatoes/hllibs share one cache directory")
+  t.assert_eq_str(c_win, c_ev, "two subdirs of hlangdev/hllibs share one cache directory")
   t.assert(str.contains(c_win, "hllibs-1111111111111111"), "shared cache dir named after hllibs repo")
 
   t.assert(fs.mkdir_all("#{c_win}/hlev/src"), "mkdir cached hlev/src")
@@ -539,7 +539,7 @@ def test_monorepo_subdir_resolution_and_shared_cache() -> Void
   app2 = "#{ws}/app_cached"
   t.assert(fs.mkdir_all(app2), "mkdir app_cached")
   t.assert(
-    fs.write_file("#{app2}/h.toml", "[package]\nname = \"app_cached\"\nversion = \"0.1.0\"\n\n[dependencies]\nhlev = { github = \"buntatoes/hllibs\", tag = \"v0.4.0\", subdir = \"hlev\" }\nhlwin = { github = \"buntatoes/hllibs\", tag = \"v0.4.0\", subdir = \"hlwin\" }\n"),
+    fs.write_file("#{app2}/h.toml", "[package]\nname = \"app_cached\"\nversion = \"0.1.0\"\n\n[dependencies]\nhlev = { github = \"hlangdev/hllibs\", tag = \"v0.4.0\", subdir = \"hlev\" }\nhlwin = { github = \"hlangdev/hllibs\", tag = \"v0.4.0\", subdir = \"hlwin\" }\n"),
     "write app_cached h.toml"
   )
   lf_c = mf.LockFileData.new()
@@ -752,7 +752,7 @@ def test_cmd_verify_legacy_cache_fallback() -> Void
   t.assert(fs.mkdir_all(cache), "mkdir cache")
 
   sha = "2222222222222222333333333333333344444444444444445555555555555555"
-  mono_url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.0.tar.gz"
+  mono_url = "https://github.com/hlangdev/hllibs/archive/refs/tags/v0.4.0.tar.gz"
   legacy_dir = mf.cached_pkg_dir(cache, "hl_zip", sha)
   t.assert(fs.mkdir_all("#{legacy_dir}/hl_zip/src"), "mkdir legacy cache subdir")
   t.assert(fs.write_file("#{legacy_dir}/.hl_ok", "#{sha}\n"), "write legacy .hl_ok")
@@ -760,7 +760,7 @@ def test_cmd_verify_legacy_cache_fallback() -> Void
   t.assert(fs.write_file("#{legacy_dir}/hl_zip/src/lib.hln", "def z() -> I32\n  1\nend\n"), "write legacy hl_zip lib.hln")
 
   t.assert(
-    fs.write_file("#{app}/h.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhl_zip = { github = \"buntatoes/hllibs\", tag = \"v0.4.0\", subdir = \"hl_zip\" }\n"),
+    fs.write_file("#{app}/h.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhl_zip = { github = \"hlangdev/hllibs\", tag = \"v0.4.0\", subdir = \"hl_zip\" }\n"),
     "write app h.toml"
   )
   lf = mf.LockFileData.new()

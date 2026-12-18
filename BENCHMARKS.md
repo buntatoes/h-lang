@@ -2,7 +2,7 @@
 
 > **Disclaimer:** These are **synthetic microbenchmarks**, not real-world applications. They are published only to give a rough, reproducible picture of where the **H** compiler (`hlc`) sits on compute, parsing, compression, hashing, multi-threaded execution, heap allocation, and compile throughput compared to other compiled and JIT-compiled languages. Numbers come from one Linux `x86_64` machine and one toolchain snapshot; results will differ across CPUs, OSes, compiler versions, flags, and real application workloads.
 
-The full cross-language source code and harness live in [`buntatoes/hbench`](https://github.com/buntatoes/hbench).
+The full cross-language source code and harness live in [`hlangdev/hbench`](https://github.com/hlangdev/hbench).
 
 ---
 
@@ -104,7 +104,7 @@ The full cross-language source code and harness live in [`buntatoes/hbench`](htt
 | `20_mt_binary_trees` | 132.72 ms | 133.57 ms | **133.15 ms** | 122.83 – 138.90 ms | `RESULT=262143:29185376:131071` |
 
 ```bash
-git clone https://github.com/buntatoes/hbench.git
+git clone https://github.com/hlangdev/hbench.git
 cd hbench
 python3 scripts/run.py --langs c,c3,rs,d,v,go,cs,h,aln --warmup 1 --runs 5
 ```
@@ -151,7 +151,7 @@ python3 scripts/run.py --langs c,c3,rs,d,v,go,cs,h,aln --warmup 1 --runs 5
 | `20_mt_binary_trees` | 51.98 ms | 135.88 ms | **29.17 ms** | 0.21x | 138.34 / 135.80 ms | 28.44 / 29.53 ms | `RESULT=262143:29185376:131071` |
 
 ```bash
-git clone https://github.com/buntatoes/hbench.git
+git clone https://github.com/hlangdev/hbench.git
 cd hbench
 python3 scripts/run.py --langs c,h,aln --warmup 1 --runs 5
 ```
@@ -273,7 +273,7 @@ Per-pass medians (`Pass 1`, `Pass 2`) and full min–max range across all 10 sam
 ## Reproducing Locally
 
 ```bash
-git clone https://github.com/buntatoes/hbench.git
+git clone https://github.com/hlangdev/hbench.git
 cd hbench
 make build
 ./build/hlbench all --warmup 1 --runs 5

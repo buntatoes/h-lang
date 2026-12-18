@@ -595,65 +595,65 @@ end
 
 def pk_resolve_hllib_spec(raw_name: String) -> PkHllibSpec?
   if raw_name == "hllibs"
-    return PkHllibSpec.new("buntatoes/hllibs", "")
+    return PkHllibSpec.new("hlangdev/hllibs", "")
   elsif raw_name == "hlev"
-    return PkHllibSpec.new("buntatoes/hllibs", "hlev")
+    return PkHllibSpec.new("hlangdev/hllibs", "hlev")
   elsif raw_name == "hlwin"
-    return PkHllibSpec.new("buntatoes/hllibs", "hlwin")
+    return PkHllibSpec.new("hlangdev/hllibs", "hlwin")
   elsif raw_name == "hlgraphics"
-    return PkHllibSpec.new("buntatoes/hllibs", "hlgraphics")
+    return PkHllibSpec.new("hlangdev/hllibs", "hlgraphics")
   elsif raw_name == "hlgui"
-    return PkHllibSpec.new("buntatoes/hllibs", "hlgui")
+    return PkHllibSpec.new("hlangdev/hllibs", "hlgui")
   elsif raw_name == "hlshaders"
-    return PkHllibSpec.new("buntatoes/hllibs", "hlshaders")
+    return PkHllibSpec.new("hlangdev/hllibs", "hlshaders")
   elsif raw_name == "hltensor"
-    return PkHllibSpec.new("buntatoes/hllibs", "hltensor")
+    return PkHllibSpec.new("hlangdev/hllibs", "hltensor")
   elsif raw_name == "hl-zip" or raw_name == "hl_zip"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_zip")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_zip")
   elsif raw_name == "hl-zbench" or raw_name == "hl_zbench"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_zbench")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_zbench")
   elsif raw_name == "hl-crypto" or raw_name == "hl_crypto"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_crypto")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_crypto")
   elsif raw_name == "hl-cli" or raw_name == "hl_cli"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_cli")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_cli")
   elsif raw_name == "hl-datetime" or raw_name == "hl_datetime"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_datetime")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_datetime")
   elsif raw_name == "hl-yaml" or raw_name == "hl_yaml"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_yaml")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_yaml")
   elsif raw_name == "hl-image" or raw_name == "hl_image"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_image")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_image")
   elsif raw_name == "hl-sqlite" or raw_name == "hl_sqlite"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_sqlite")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_sqlite")
   elsif raw_name == "hl-ws" or raw_name == "hl_ws"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_ws")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_ws")
   elsif raw_name == "hl-linalg" or raw_name == "hl_linalg"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_linalg")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_linalg")
   elsif raw_name == "hl-pool" or raw_name == "hl_pool"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_pool")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_pool")
   elsif raw_name == "hl-audio" or raw_name == "hl_audio"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_audio")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_audio")
   elsif raw_name == "hl-ecs" or raw_name == "hl_ecs"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_ecs")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_ecs")
   elsif raw_name == "hl-gamepad" or raw_name == "hl_gamepad"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_gamepad")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_gamepad")
   elsif raw_name == "hl-markdown" or raw_name == "hl_markdown"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_markdown")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_markdown")
   elsif raw_name == "hl-physics" or raw_name == "hl_physics"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_physics")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_physics")
   elsif raw_name == "hl-wire" or raw_name == "hl_wire"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_wire")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_wire")
   elsif raw_name == "hl-xml" or raw_name == "hl_xml"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_xml")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_xml")
   elsif raw_name == "hl-gltf" or raw_name == "hl_gltf"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_gltf")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_gltf")
   elsif raw_name == "hl-tui" or raw_name == "hl_tui"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_tui")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_tui")
   elsif raw_name == "hl-web" or raw_name == "hl_web"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_web")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_web")
   elsif raw_name == "hl-redis" or raw_name == "hl_redis"
-    return PkHllibSpec.new("buntatoes/hllibs", "hl_redis")
+    return PkHllibSpec.new("hlangdev/hllibs", "hl_redis")
   elsif raw_name == "hlinfer"
-    return PkHllibSpec.new("buntatoes/hlinfer", "")
+    return PkHllibSpec.new("hlangdev/hlinfer", "")
   end
   nil
 end

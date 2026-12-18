@@ -68,7 +68,7 @@
       </nav>
       <div class="header-actions">
         <a class="text-link" href="/wiki/" aria-current="page">Docs</a>
-        <a class="text-link" href="https://github.com/buntatoes/h-lang">GitHub</a>
+        <a class="text-link" href="https://github.com/hlangdev/h-lang">GitHub</a>
         <button class="icon-btn" id="theme-toggle" type="button" aria-label="Switch to dark theme">
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></svg>
@@ -125,8 +125,8 @@
 <div class="hllib-nav-section">
 <div class="hllib-nav-heading"><span>Reference</span></div>
 <a class="hllib-nav-link" href="/hllib/"><span>hllib API Docs</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
-<a class="hllib-nav-link" href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span></a>
+<a class="hllib-nav-link" href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span>CHANGELOG.md</span></a>
 </div>
       </nav>
     </aside>
@@ -141,13 +141,13 @@
             <nav class="hllib-breadcrumb" aria-label="Breadcrumb">
               <a href="/">Home</a> <span>/</span> <a href="/wiki/">Wiki</a> <span>/</span> <span>Benchmarks</span>
             </nav>
-            <a class="hllib-source-link" href="https://github.com/buntatoes/h-lang/blob/main/wiki/Benchmarks.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
+            <a class="hllib-source-link" href="https://github.com/hlangdev/h-lang/blob/main/wiki/Benchmarks.md" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
           </div>
 <h1>Benchmarks</h1>
-<p>Cross-language runtime and compile-time benchmarks live in <a href="https://github.com/buntatoes/h-lang/blob/main/BENCHMARKS.md" target="_blank" rel="noopener"><code>BENCHMARKS.md</code></a> and the standalone <a href="https://github.com/buntatoes/hbench" target="_blank" rel="noopener"><code>buntatoes/hbench</code></a> repository. This page summarizes the compile-time scaling results, links to the 20-benchmark runtime suite, and documents the smaller in-repository smoke scripts under <code>benchmarks/</code>.</p>
+<p>Cross-language runtime and compile-time benchmarks live in <a href="https://github.com/hlangdev/h-lang/blob/main/BENCHMARKS.md" target="_blank" rel="noopener"><code>BENCHMARKS.md</code></a> and the standalone <a href="https://github.com/hlangdev/hbench" target="_blank" rel="noopener"><code>hlangdev/hbench</code></a> repository. This page summarizes the compile-time scaling results, links to the 20-benchmark runtime suite, and documents the smaller in-repository smoke scripts under <code>benchmarks/</code>.</p>
 <hr>
 <h2 id="compile-time-scaling-hbench-040">Compile-Time Scaling (<code>hbench</code>, <code>0.4.0</code>)<a class="wiki-h-anchor" href="#compile-time-scaling-hbench-040" aria-label="Section link: Compile-Time Scaling (hbench, 0.4.0)">#</a></h2>
-<p>Recorded on Linux <code>x86_64</code> (<code>AMD Ryzen 9 7950X 16-Core Processor</code>) using <a href="https://github.com/buntatoes/hbench/blob/main/scripts/bench_compile.py" target="_blank" rel="noopener"><code>scripts/bench_compile.py</code></a> (<code>--warmup 1 --runs 1</code>, <code>10</code> to <code>1,000</code> generated units: <code>170</code>–<code>16,010</code> C LOC / <code>231</code>–<code>22,011</code> H LOC). Every language generates identical 3-field <code>u64</code> structs, 4-iteration branching bitwise functions, and a dispatch loop in <code>main</code>, seeded from runtime <code>argc</code> / <code>os.Args</code> / <code>hl_argc()</code> so <code>-O3</code> cannot constant-fold the call chain. Every iteration adds a unique comment nonce, disables compiler caches (<code>v -nocache</code>, pre-warmed Go stdlib only), and verifies exact <code>RESULT=</code> checksum parity.</p>
+<p>Recorded on Linux <code>x86_64</code> (<code>AMD Ryzen 9 7950X 16-Core Processor</code>) using <a href="https://github.com/hlangdev/hbench/blob/main/scripts/bench_compile.py" target="_blank" rel="noopener"><code>scripts/bench_compile.py</code></a> (<code>--warmup 1 --runs 1</code>, <code>10</code> to <code>1,000</code> generated units: <code>170</code>–<code>16,010</code> C LOC / <code>231</code>–<code>22,011</code> H LOC). Every language generates identical 3-field <code>u64</code> structs, 4-iteration branching bitwise functions, and a dispatch loop in <code>main</code>, seeded from runtime <code>argc</code> / <code>os.Args</code> / <code>hl_argc()</code> so <code>-O3</code> cannot constant-fold the call chain. Every iteration adds a unique comment nonce, disables compiler caches (<code>v -nocache</code>, pre-warmed Go stdlib only), and verifies exact <code>RESULT=</code> checksum parity.</p>
 <p>Compilers: <code>gcc 16.2.1</code>, <code>clang 23.1.5</code>, <code>V 0.5.3</code>, <code>go 1.27.4</code>, <code>rustc 1.100.1</code>, and <code>hlc 0.4.0</code> (LLVM with lexical <code>check_regions</code> enabled, and <code>--backend c</code>).</p>
 <h3 id="debug--o0--v--nocache--go--gcflagsall-n--l">Debug (<code>-O0</code> / <code>v -nocache</code> / <code>go -gcflags=all=-N -l</code>)<a class="wiki-h-anchor" href="#debug--o0--v--nocache--go--gcflagsall-n--l" aria-label="Section link: Debug (-O0 / v -nocache / go -gcflags=all=-N -l)">#</a></h3>
 <div class="wiki-table-wrap"><table class="wiki-table"><thead><tr>
@@ -321,7 +321,7 @@
 <td style="text-align:right">5,268 LOC/s</td>
 </tr>
 </tbody></table></div>
-<p>See <a href="https://github.com/buntatoes/h-lang/blob/main/BENCHMARKS.md" target="_blank" rel="noopener"><code>BENCHMARKS.md</code></a> and the interactive charts at <a href="/#benchmarks">h-lang.dev/#benchmarks</a> for all 20 cross-language runtime workloads (<code>01_sieve</code>–<code>15_regex_nfa</code> single-threaded and <code>16_mt_mandelbrot</code>–<code>20_mt_binary_trees</code> multi-threaded across C, C3, Rust, D, V, Go, C#, and H), compile-time scaling, and exact cross-language Levenshtein source distance. In <a href="https://github.com/buntatoes/hbench" target="_blank" rel="noopener"><code>buntatoes/hbench</code></a>, run <code>hlbench</code> (or <code>hlbench gui</code> for the native H desktop Levenshtein graph) to reproduce locally.</p>
+<p>See <a href="https://github.com/hlangdev/h-lang/blob/main/BENCHMARKS.md" target="_blank" rel="noopener"><code>BENCHMARKS.md</code></a> and the interactive charts at <a href="/#benchmarks">h-lang.dev/#benchmarks</a> for all 20 cross-language runtime workloads (<code>01_sieve</code>–<code>15_regex_nfa</code> single-threaded and <code>16_mt_mandelbrot</code>–<code>20_mt_binary_trees</code> multi-threaded across C, C3, Rust, D, V, Go, C#, and H), compile-time scaling, and exact cross-language Levenshtein source distance. In <a href="https://github.com/hlangdev/hbench" target="_blank" rel="noopener"><code>hlangdev/hbench</code></a>, run <code>hlbench</code> (or <code>hlbench gui</code> for the native H desktop Levenshtein graph) to reproduce locally.</p>
 <hr>
 <h2 id="in-repository-smoke-benchmarks-benchmarksrunsh">In-Repository Smoke Benchmarks (<code>benchmarks/run.sh</code>)<a class="wiki-h-anchor" href="#in-repository-smoke-benchmarks-benchmarksrunsh" aria-label="Section link: In-Repository Smoke Benchmarks (benchmarks/run.sh)">#</a></h2>
 <p><code>benchmarks/</code> has three small programs. <code>benchmarks/run.sh</code> compiles them at <code>-O3</code> against <code>runtime/hl_gc.hln</code> and runs each binary once. The times below are one <code>CLOCK_MONOTONIC</code> sample. The script does not warm up, repeat, or take a median.</p>
@@ -433,10 +433,10 @@ end</code></pre></figure>
         <a href="/wiki/">Wiki</a>
         <a href="/hllib/">hllib</a>
         <a href="/blog/">Blog</a>
-        <a href="https://github.com/buntatoes/h-lang">GitHub</a>
-        <a href="https://github.com/buntatoes/h-lang/releases">Releases</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="https://github.com/buntatoes/h-lang/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/hlangdev/h-lang">GitHub</a>
+        <a href="https://github.com/hlangdev/h-lang/releases">Releases</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/hlangdev/h-lang/blob/main/SPEC.md">SPEC.md</a>
       </nav>
     </div>
   </footer>

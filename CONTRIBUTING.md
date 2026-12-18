@@ -17,7 +17,7 @@ make test
 
 ## License
 
-All contributions to **H** (`buntatoes/h-lang`) are submitted under the [Apache License 2.0](LICENSE) (Section 5, Submission of Contributions).
+All contributions to **H** (`hlangdev/h-lang`) are submitted under the [Apache License 2.0](LICENSE) (Section 5, Submission of Contributions).
 
 ## Pull requests
 

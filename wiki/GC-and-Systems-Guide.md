@@ -582,7 +582,7 @@ When writing `@[nogc]`, `--no-gc`, or `--freestanding` code, use these zero-GC s
 | `std/arena_util` | Tier 1..3 (`FixedBuf` also Tier 4) | `FixedBuf`, `ArenaBuf`, `HeapRingArena`, `PingPongScratch`, `copy_to_arena()`, `copy_str_to_arena()`, `arena_concat()`, `arena_join()`, `promote_to_gc_string()`, `promote_to_gc_array()` |
 | `std/nogc_collections` | Tier 1..3 (slice algorithms also Tier 4) | `RawVec[T]`, `ArenaVec[T]`, `RingDeque[T]`, `U64Map[V]`, `ArenaU64Map[V]`, `BytesMap[V]`, `BinaryHeap[T]`, comparator and slice helpers |
 
-> For zero-GC file I/O, IPv4 sockets, and arena/zero-copy protocol parsers (`io_nogc`, `parse_nogc`), see the `hl_nogc_io` package in `buntatoes/hllibs`.
+> For zero-GC file I/O, IPv4 sockets, and arena/zero-copy protocol parsers (`io_nogc`, `parse_nogc`), see the `hl_nogc_io` package in `hlangdev/hllibs`.
 >
 > **Important GC root note:** Backing buffers inside `RawVec[T]`, `RingDeque[T]`, `U64Map[V]`, `BytesMap[V]`, and `Heap.alloc_slice` live outside the garbage collector's root set. Store only scalar types, POD value `struct`/`enum` types, or manually managed pointers in those containers; use GC-managed `Array[T]` or `std/map` whenever elements hold GC `String`, `class`, or `Array` references.
 

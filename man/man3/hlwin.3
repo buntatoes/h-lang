@@ -10,7 +10,7 @@ hlwin \- Linux Wayland and X11/XWayland windowing library for H
 \fBimport "hllibs/hlwin/window"\fR
 .SH DESCRIPTION
 .B hlwin
-provides a lightweight Linux windowing and input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, and DRM syncobj detection) together with a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR).
+provides a lightweight Linux windowing and input library written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, and DRM syncobj detection) together with a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR).
 .SH MODULES
 .TP
 .B hlwin
@@ -43,4 +43,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlgui (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/h-lang/issues
+Report bugs at https://github.com/hlangdev/h-lang/issues
